@@ -1,6 +1,6 @@
 # Hivewise design
 
-Status: approved design, revised after review round 20 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
+Status: approved design, revised after review round 21 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
 
 Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slack and agent memory into one self-improving knowledge base that any LLM or agent can query. A question is answered from the knowledge base first. When it can't be answered, the asker can open a question, which stays open until new material fills it or a named expert answers.
 
@@ -262,7 +262,7 @@ Every response returns items as structured fields inside a data envelope, never 
 - **Member harvest.** Daily: connectors, privacy pipeline, member review, signed push, ingest.
 - **Team-source harvest.** On the server schedule: connectors, privacy pipeline, source-owner review, ingest.
 - **Question.** An agent calls `kb_answer`. On unknown, the agent or person may call `kb_ask`, which follows "Open questions".
-- **Feedback.** Human "wrong" votes past the threshold mark an item contested. The topic owner confirms it, or someone on the `kb forget <id>` authority list retracts it. A fallback owner from routing can only confirm, so a contested item with no listed expert for its topics also appears in `kb status` for admins, who can retract it.
+- **Feedback.** Human "wrong" votes past the threshold mark an item contested. The topic owner confirms it, or someone on the `kb forget <id>` authority list retracts it. A fallback owner from routing can only confirm, so a contested item with no eligible listed expert for its topics, under the eligibility rule in "Topic owners", also appears in `kb status` for admins, who can retract it.
 - **Cold start.** A session-start hook calls `kb_brief` for the current project and injects the result.
 
 ### Conflict kinds
@@ -317,7 +317,7 @@ Fail closed on privacy, fail soft on availability.
 | Notifier messages | Deleted through the Slack or email API where supported, otherwise listed in the report |
 | Member-local queues and caches | Removed on the next harvester sync through tombstones |
 | Git store | History rewrite; every clone must re-clone |
-| Person record and keys | `kb forget --person` deletes the Person record and its KeyRecords and removes the person from every corroborated_by list. Open questions they asked are their items and are removed. Questions assigned to them and disputes they own are routed to the next eligible owner. Notice records addressed to them are deleted. Votes cast by them, or by any token bound to or owned by them, are deleted and trust is recomputed on the affected items; contested status stays until the topic owner confirms or retracts. Service tokens bound to them or owned by them are revoked. Candidates from those tokens, and candidates the person authored under the same definition of "authored", are discarded whether pending or expired. Questions answered by their removed items reopen. Audit actor ids are kept by design; with the Person record gone they no longer resolve to a name |
+| Person record and keys | `kb forget --person` deletes the Person record and its KeyRecords and removes the person from every corroborated_by list. Open questions they asked are their items and are removed. Questions assigned to them and disputes they own are routed to the next eligible owner. Every held item signed by their keys is declined as part of erasure: withdrawn, row removed, no tombstone, co-contributors notified. Notice records addressed to them are deleted. Votes cast by them, or by any token bound to or owned by them, are deleted and trust is recomputed on the affected items; contested status stays until the topic owner confirms or retracts. Service tokens bound to them or owned by them are revoked. Candidates from those tokens, and candidates the person authored under the same definition of "authored", are discarded whether pending or expired. Questions answered by their removed items reopen. Audit actor ids are kept by design; with the Person record gone they no longer resolve to a name |
 | Session-browser facets | Not owned by Hivewise; listed in the report |
 | Model providers | Out of reach; governed by the provider's retention terms |
 
@@ -375,3 +375,4 @@ Each milestone ends at a pass-or-fail exit.
 - **Round 18 review, 2026-10-10.** A Fable 5.1 review confirmed both round-17 fixes and found 1 major and 1 minor issue. Addressed: each forget form names who may run it, and the server rejects anyone else; and M3's interim surface covers forget and retraction notices until the M4 notifier.
 - **Round 19 review, 2026-10-10.** A Fable 5.1 review confirmed the round-18 authorisation paragraph and found 1 major and 3 minor issues beside it. Addressed: erasure reports show claim text only for scopes the runner can read; co-contributor notices are Notice records built from the recipient's own merged entry; a declined held item is withdrawn without a tombstone; and forget authority belongs to listed experts, the person in a person scope and admins, never the routing fallback.
 - **Round 20 review, 2026-10-10.** A Fable 5.1 review confirmed every round-19 fix and found 3 minor follow-ons and no majors. Addressed: retraction uses the `kb forget <id>` authority list and a fallback owner can only confirm, with admin retraction for contested items that have no listed expert; a declined held item notifies co-contributors; and erasure deletes the person's Notice records.
+- **Round 21 review, 2026-10-10.** A Fable 5.1 review confirmed every round-20 fix and found 2 minor precision issues. Addressed: the admin surface for contested items triggers on no eligible listed expert; and erasure declines every held item signed by the person's keys.
