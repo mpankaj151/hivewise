@@ -1,6 +1,6 @@
 # Hivewise design
 
-Status: approved design, revised after review round 8 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
+Status: approved design, revised after review round 9 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
 
 Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slack and agent memory into one self-improving knowledge base that any LLM or agent can query. A question is answered from the knowledge base first. When it can't be answered, the asker can open a question, which stays open until new material fills it or a named expert answers.
 
@@ -84,7 +84,7 @@ Every source passes these steps in order, on the member's machine for member sou
 7. **Review** by the member or the source owner.
 8. **Approve and send.** Members sign approved items and push them. Server-side approvals go straight to ingest.
 
-Text that enters through tools rather than connectors also passes steps 3 and 4. That covers `kb_ask` questions, `kb_add` claims and `kb_feedback` notes. After those steps such text is embedded and classified like any stored text, through the roles `kb status` lists.
+Text that enters through tools rather than connectors also passes steps 3 and 4. That covers `kb_ask` questions, `kb_add` claims and `kb_feedback` notes. After those steps, questions and claims are embedded and classified like any stored text, through the roles `kb status` lists. Feedback notes are neither embedded nor classified. A flagged note is stored with an injection_suspect mark and shown only in review and `kb status`, and its vote still counts.
 
 **Where text leaves the machine.** With a remote extraction model, text that passed deterministic redaction reaches that provider. Teams that cannot accept this point the `extract`, `redact` and `screen` roles at a local model. In facets mode, the raw transcript has already gone through session-browser's own redaction and summariser, whose model is configured in session-browser. `kb status` lists every path by which text leaves the machine, including that one.
 
@@ -177,7 +177,7 @@ Every read takes the reader principal, and adapters enforce visibility.
 - `insert(items)` writes new approved items as one transaction. It is idempotent by id: the same id with the same signed fields is a no-op, and the same id with different signed fields is rejected.
 - `merge(target_id, sources, corroborator, signer_key_id?)` appends entries to merged_sources and corroborated_by, stamped with ingested_at. `unmerge(target_id, entry_ids)` removes entries; only withdrawal and erasure call it.
 - `update_state(id, status?, valid_to?, trust?, flags?)` changes server-managed fields only.
-- `record_vote(item_id, principal, value)` stores one vote per principal per item, replacing any earlier vote, and `clear_votes(item_id)` resets them. `update_question(id, fields)` changes question state only.
+- `record_vote(item_id, principal, value, note?)` stores one vote per principal per item, replacing any earlier vote, and `clear_votes(item_id)` resets them. `update_question(id, fields)` changes question state only.
 - `link(from_id, type, to_id)` adds a typed link, and `unlink(from_id, type, to_id)` removes one. Only withdrawal and erasure call `unlink`.
 - `get(id, reader)` returns one item.
 - `search(query, reader)` takes text, an optional vector, filters for scope, status, kind, project, topics, valid dates and ingested dates, an optional `as_of`, and k.
@@ -193,7 +193,7 @@ Every mutating call is audit-logged. The scope filter runs inside each retrieval
 
 For each approved item X:
 
-1. **Verify and authorise.** Every item's approver must be able to read the item's scope at approval time. A member push must also be signed by an unrevoked key whose person is the approver. A team-source item's scope must also be one the source owner configured when opting the source in. An item from a scope-bound bot, through `kb_add` or `kb_ask`, must also lie within the bot's bound scopes, and its approver is the bot token's owner. Anything that fails these checks is rejected.
+1. **Verify and authorise.** Every item's approver must be able to read the item's scope when ingest verifies the item. For server-side approvals that is the moment of approval; for member pushes it is never the signed approved_at, which could be backdated. A member push must also be signed by an unrevoked key whose person is the approver. A team-source item's scope must also be one the source owner configured when opting the source in. An item from a scope-bound bot, through `kb_add` or `kb_ask`, must also lie within the bot's bound scopes, and its approver is the bot token's owner. A screen-flagged question from a person is approved by the topic owner rather than its asker. Anything that fails these checks is rejected.
 2. **Tombstone check.** If X's keyed hash matches a tombstone, reject it. By default a tombstone covers the claim, scope and author, so only the forgotten author's re-harvests are blocked. A tombstone written by `kb forget --everyone` covers claim and scope only and blocks every author.
 3. **Exact duplicate.** Only active, contested and disputed items are merge targets. content_hash includes scope, so an exact match is always in the same scope, and X merges into the earlier item. An exact match against a superseded item does not merge; X continues to classification against the current head of that item's supersede chain. content_hash is not unique across items.
 4. **Shortlist.** `neighbours` over X's own scope, every wider scope and every narrower scope. Unrelated scopes are never compared. Only active, contested and disputed items are shortlisted.
@@ -201,7 +201,7 @@ For each approved item X:
 6. **Act** on the label using the table below.
 7. **Match open questions.** See "Open questions".
 
-open_question items skip steps 3 to 6 and are never merge targets or neighbours there. In step 7 a new question is also compared with open questions in its scope. A duplicate gets a duplicate_of link to the earlier question, and when the earlier one closes, the duplicate closes with it and both askers are notified.
+open_question items skip steps 3 to 6 and are never merge targets or neighbours there. In step 7 a new question is also compared with open questions in its scope. A duplicate gets a duplicate_of link to the earlier question and is neither routed nor matched while that link stands. When the earlier question closes, each duplicate gets the same answers link, closes with it, and its asker is notified. If withdrawal removes a duplicate's link, routing and matching start for it.
 8. **Write and audit.**
 
 | Label | Same scope | Different scopes |
@@ -220,7 +220,7 @@ A cross-scope relation only ever changes the narrower item, whose readers can al
 
 ## Open questions
 
-- **Asking.** `kb_ask(question, scope?, topics?, where)` creates an open_question item. Its topics are the caller's if given; otherwise they are the most common topics among its nearest live items in scopes the asker can read. Scope defaults to the principal's default team from config. The text is capped at 500 characters and passes deterministic redaction and the injection screen. A flagged question is written as a candidate in the topic owner's review queue, never as an active item, and becomes active only when that owner approves it.
+- **Asking.** `kb_ask(question, scope?, topics?, where)` creates an open_question item. Its topics are the caller's if given; otherwise they are the most common topics among its nearest live items in scopes the asker can read. Scope defaults to the principal's default team from config. The text is capped at 500 characters and passes deterministic redaction and the injection screen. A flagged question is written as a candidate, never as an active item. It waits in the topic owner's review queue, or in the bot token owner's queue when a bot asked it, and becomes active only when that reviewer approves it.
 - **Bots.** A question from a scope-bound bot is approved by the bot token's owner, who also receives its confirmation request and notices.
 - **Routing.** The expert is chosen as in "Topic owners". Notifications are rate-limited, and the question escalates to the next expert after a configured number of days, 3 by default.
 - **Matching.** At ingest, items in the question's scope or a wider scope are checked against open questions by the `classify` role. A narrower item never answers a wider question; its author is asked to share a wider-scoped copy.
@@ -249,7 +249,7 @@ Every response returns items as structured fields inside a data envelope, never 
 
 **Retrieval.** The scope filter runs inside the keyword and vector queries. Their results are fused by reciprocal rank fusion and boosted by trust and recency. Status rules follow "Status lifecycle". With `as_of`, items valid on that date are returned, including superseded ones. There is no rerank model in v1.
 
-**Slack app (M4).** A mention or slash command calls `kb_answer` as the person linked to the invoking Slack user, and refuses users with no linked person. The reply is ephemeral, visible only to that user, unless config maps the channel to a scope that every channel member can read, in which case the reply goes in the thread with citations from that scope only. On unknown, an "Ask the team" button calls `kb_ask`.
+**Slack app (M4).** A mention or slash command calls `kb_answer` as the person linked to the invoking Slack user, and refuses users with no linked person. The reply is ephemeral, visible only to that user, unless config maps the channel to a scope. Even then, the app checks at every reply that each current channel member is linked to a person who can read that scope. Only if that holds does the reply go in the thread, with citations from that scope only; otherwise it is ephemeral. On unknown, an "Ask the team" button calls `kb_ask`.
 
 `kb recall` (D16) is a local command over the member's raw index and is not exposed by the server.
 
@@ -355,3 +355,4 @@ Each milestone ends at a pass-or-fail exit.
 - **Round 6 review, 2026-10-10.** A Fable 5.1 review found 2 major and 5 minor issues, again in withdrawal. Withdrawal was reduced to unlink, reopen questions and re-check, with no stored state to restore; a re-check never merges; `unlink` joined the store interface; re-approval clears the compromise flag; flagged questions go to the owner's review queue; and routing re-runs on owner-file reloads, membership changes, and for ineligible question experts.
 - **Round 7 review, 2026-10-10.** A Fable 5.1 review confirmed every round-6 fix and found 2 major and 5 minor issues elsewhere. Addressed: question topics come from the caller or from nearby items; erasure by person covers unlinked speaker names; votes and question state have store operations; only live or superseded items can be held; held items return to the key's person and re-approval checks tombstones first; and scope-bound bot tokens name an owner.
 - **Round 8 review, 2026-10-10.** A Fable 5.1 review confirmed every round-7 fix and found 2 major and 5 minor issues, mostly around principals that are not people. Addressed: the Slack app acts as the linked person and replies privately unless the channel maps to a scope all members can read; notices go only to readers by direct message or email; service tokens have records, revocation and erasure; one approver-can-read rule covers every path; bots' questions go to the token owner; feedback notes are redacted and screened; open questions skip fact dedupe and classification; and history filters by reader.
+- **Round 9 review, 2026-10-10.** A Fable 5.1 review confirmed every round-8 fix and found 2 major and 3 minor issues. Addressed: approver readability is checked when ingest verifies, never at a signed approval time; the Slack app checks channel membership at every reply; duplicate questions get the answer link and stay unrouted while linked; flagged bot questions go to the token owner; and flagged feedback notes have a defined outcome.
