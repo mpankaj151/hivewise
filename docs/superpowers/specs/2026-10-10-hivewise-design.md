@@ -32,7 +32,7 @@ Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slac
 | D23 | Code repo | Private, code-only repo until M5, then public |
 | D24 | Team-source privacy | Team sources (Slack channels, meeting series) are opt-in by their source owner, run the same privacy pipeline on the server, and wait in a review queue owned by that source owner or a named delegate |
 | D25 | Explicit asks | `kb_answer` never opens a question. It returns "unknown" with a suggestion to ask. Only an explicit `kb_ask` from an agent or person opens one |
-| D26 | Session connector | Reuse session-browser. Facets mode reads its registry and per-session facets when installed. Native mode uses its parsers, vendored under the MIT licence with the notice kept |
+| D26 | Session connector | Reuse session-browser where installed; it is optional, never a dependency. Facets mode reads its registry and per-session facets when installed. Native mode uses its parsers, vendored under the MIT licence with the notice kept |
 | D27 | Agent identity | Agent tokens are bound at issuance to one person or to a fixed set of team and org scopes. Acting for anyone else requires that person's own token through on-behalf-of exchange |
 | D28 | Scope visibility | A reader sees their own person scope, their teams and their org, and nothing else |
 | D29 | Item identity | Items get a stable random id at creation. Approved items are immutable; a correction is a new item that supersedes the old one |
@@ -62,7 +62,7 @@ flowchart LR
 | Component | Responsibility | v1 scope |
 | --- | --- | --- |
 | Connector SDK | `fetch_since(cursor) -> (docs, next_cursor)`. Each doc has text, author identity, time, source link, scope hint. The runtime stores the cursor only after the batch is durably queued, so delivery is at-least-once | Sessions, agent memory files, meeting notes and transcripts (.md, .vtt, .docx), Slack |
-| Sessions connector | Facets mode reads session-browser's registry and facet files, and passes each facet plus session metadata to extraction instead of the raw transcript. Native mode parses Claude Code, Codex CLI, Copilot CLI and OpenCode transcripts with parsers vendored from session-browser, and drops tool output and file dumps before chunking | Both modes |
+| Sessions connector | Facets mode reads session-browser's registry and facet files, and passes each facet plus session metadata to extraction instead of the raw transcript. Native mode parses Claude Code, Codex CLI, Copilot CLI and OpenCode transcripts with parsers vendored from session-browser, and drops tool output and file dumps before chunking. The mode is chosen per session: facets when session-browser is installed and has summarised that session, native otherwise. Session-browser is optional and never a dependency; without it every session uses native mode, which spends more extraction tokens | Both modes |
 | Privacy pipeline | See its own section. Same code on member machines and on the server | Deterministic redaction, injection screen, extraction, model redaction |
 | Review | Member queue for member sources; source-owner queue for team sources. Pending items expire after a configurable period, 14 days by default | CLI plus a small local web page; server web page for source owners |
 | Ingest | Dedupe, classify, order, link, match open questions, write. See its own section | In-process for solo, inside `kb server` for teams |
