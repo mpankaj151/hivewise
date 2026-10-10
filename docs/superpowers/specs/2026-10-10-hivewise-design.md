@@ -1,6 +1,6 @@
 # Hivewise design
 
-Status: approved design, revised after review round 14 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
+Status: approved design, revised after review round 15 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
 
 Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slack and agent memory into one self-improving knowledge base that any LLM or agent can query. A question is answered from the knowledge base first. When it can't be answered, the asker can open a question, which stays open until new material fills it or a named expert answers.
 
@@ -122,7 +122,7 @@ One item per distilled piece of knowledge. Fields marked signed form the item's 
 | status | no | See "Status lifecycle" |
 | valid_to | no | When the claim stopped holding, set by supersession |
 | links[] | no | Typed links: supersedes, refines, disputes, answers, duplicate_of, related |
-| merged_sources[] | no | Sources appended by later duplicate merges. Each entry records the merged item's id and author, its signer_key_id if signed, and its ingested_at. Erasure by person matches on the recorded author |
+| merged_sources[] | no | Sources appended by later duplicate merges. Each entry records the merged item's id, author and content_hash, its signer_key_id if signed, and its ingested_at. Erasure by person matches on the recorded author |
 | corroborated_by[] | no | Other people whose duplicate items merged into this one. Each entry records its signer_key_id, if signed, and its ingested_at |
 | trust | no | Between 0 and 1. Starts from the source-authority table and moves with corroboration and feedback |
 | flags[] | no | For example injection_suspect, low_confidence, key_compromised, wider_conflict |
@@ -157,14 +157,14 @@ Candidates can be edited freely before approval and keep their id. Answer confid
 | active open_question | answered | An answer is confirmed |
 | answered | active | Its confirmed answer is withdrawn |
 
-Serving returns active items, disputed items with both sides, and contested items with a flag. Superseded items appear only when a query sets `as_of`. Answered questions are reached through their answer. Candidate, expired, retracted and held items are never served.
+Serving returns active items, disputed items with both sides, and contested items with a flag. Superseded items appear only when a query sets `as_of`. Answered questions are reached from their answer by a reverse lookup filtered by reader. Candidate, expired, retracted and held items are never served.
 
 ## Withdrawal
 
 An item W is withdrawn when it is forgotten, retracted, or set to held because its signing key was compromised. "Live" means active, contested or disputed. Withdrawal undoes W's effects in three steps:
 
 1. **Unlink.** Every link to or from W is removed with `unlink`, and W leaves any open dispute. A dispute left with one member closes, and that member returns to active, or to contested if its votes meet the threshold.
-2. **Reopen questions.** A question whose confirmed answer was W returns to active and re-enters matching.
+2. **Reopen questions.** A question whose confirmed answer was W returns to active and re-enters matching. W is also removed from every question's proposed answers, and its pending confirmation requests are cancelled.
 3. **Re-check.** Every item that lost a link in step 1 is re-checked as defined in "Ingest", except an item still superseded by another live item. A superseded item first returns to active, or to contested if its votes meet the threshold, with valid_to cleared.
 
 Withdrawal stores no earlier state to restore. Ingest decides again: a chain whose middle item is withdrawn re-links to its newer head, and items that a withdrawn ruling settled fall back into a dispute if they still contradict.
@@ -189,7 +189,7 @@ Every read takes the reader principal, and adapters enforce visibility.
 - `get_cursor`, `set_cursor`, `append_audit`, `query_audit`, `tombstones_since`, `put_key`, `revoke_key`, `get_key`, `put_token`, `revoke_token`, `get_token`, `open_dispute`, `update_dispute`, `close_dispute` and `get_dispute` manage the supporting records.
 - `capabilities` flags vector search, row-level security and history rewrite.
 
-Every mutating call is audit-logged. The scope filter runs inside each retrieval query, keyword and vector alike, before results are fused, on every adapter. Postgres also enforces it with row-level security keyed on the verified principal, the git adapter keeps one repo per scope, and SQLite serves a single user.
+Every mutating call is audit-logged. When a link's two ends are in different scopes it is stored with the narrower end, and `get`, `search` and `history` never return a link whose other end the reader cannot read. The scope filter runs inside each retrieval query, keyword and vector alike, before results are fused, on every adapter. Postgres also enforces it with row-level security keyed on the verified principal, the git adapter keeps one repo per scope, and SQLite serves a single user.
 
 ## Ingest
 
@@ -227,7 +227,7 @@ A cross-scope relation only ever changes the narrower item, whose readers can al
 - **Routing.** The expert is chosen as in "Topic owners". Notifications are rate-limited, and the question escalates to the next expert after a configured number of days, 3 by default.
 - **Matching.** At ingest, the `classify` role checks each item against open questions in its own scope and every narrower or wider scope. Only an item in the question's scope or a wider scope can answer it. A match from a narrower item never links answers; the item gets a wider_conflict flag and its author is asked to share a wider-scoped copy.
 - **Confirmation.** A match is only a proposal. The asker confirms through a notifier button or `kb questions`. If the asker has not responded by the escalation deadline, the assigned expert can confirm. Auto-close above a confidence threshold is off by default. The asker is notified either way.
-- **Closing.** A confirmed answer gets an answers link, and the question becomes answered.
+- **Closing.** A confirmed answer gets an answers link, stored with the question when the answer is wider, and the question becomes answered.
 
 ## Disputes and rulings
 
@@ -252,6 +252,8 @@ Every response returns items as structured fields inside a data envelope, never 
 **Retrieval.** The scope filter runs inside the keyword and vector queries. Their results are fused by reciprocal rank fusion and boosted by trust and recency. Status rules follow "Status lifecycle". With `as_of`, items valid on that date are returned, including superseded ones. There is no rerank model in v1.
 
 **Slack app (M4).** A mention or slash command calls `kb_answer` as the person linked to the invoking Slack user, and refuses users with no linked person. The reply is ephemeral, visible only to that user, unless config maps the channel to a scope. Even then, the app checks at every reply that each current channel member is linked to a person who can read that scope. Only if that holds does the reply go in the thread, with citations from that scope only; otherwise it is ephemeral. On unknown, an "Ask the team" button calls `kb_ask`.
+
+**Plain-file fallback (D10, M5).** For agents with neither MCP nor HTTP, the git adapter's markdown layout plus a generated instructions file gives read-only access. The instructions file tells an agent how items, statuses and links are laid out. Each repo holds one scope, so it carries only what that scope's readers may see.
 
 `kb recall` (D16) is a local command over the member's raw index and is not exposed by the server.
 
@@ -300,8 +302,9 @@ Fail closed on privacy, fail soft on availability.
 ### Erasure
 
 - **`kb forget <id>`** removes the item, its merged sources, embeddings, index entries and links. Its effects on other items are undone as in "Withdrawal". Co-contributors are listed in the report and notified.
+- **A merged id.** An item merged into another has no row of its own. `kb forget` or retraction on its id removes that merged entry with `unmerge`, writes a tombstone from the entry's content hash and recorded author, and recomputes the target's trust.
 - **`kb forget --person <id>`** removes every item that person authored and every source of theirs merged into other items. "Authored" means the author's person_id is theirs, or the author is unlinked and its display name is one of the speaker names linked to them. This is resolved before the Person record is deleted, and every match is listed in the report. Corroborators of removed items are notified and can re-add their own copies.
-- **Keyed hashes.** Tombstones keep the item id and an HMAC, keyed by a per-KB secret, over the content hash plus the author's person_id, or the harvester id when the author is unlinked. Ingest uses it to reject the forgotten author's re-harvested copies, so other people can still add their own. `kb forget --everyone` writes an author-free tombstone that blocks the claim in that scope for everyone, and the report says so. The audit log keeps item ids only. Neither can be reversed into the claim without the secret.
+- **Keyed hashes.** Tombstones keep the item id and an HMAC, keyed by a per-KB secret, over the content hash plus an author key: the author's person_id, or the author's normalised display name when the author is unlinked. Re-harvests of an unlinked speaker's words by any harvester therefore match. Ingest uses it to reject the forgotten author's re-harvested copies, so other people can still add their own. `kb forget --everyone` writes an author-free tombstone that blocks the claim in that scope for everyone, and the report says so. The audit log keeps item ids only. Neither can be reversed into the claim without the secret.
 
 | Surface | What happens |
 | --- | --- |
@@ -311,7 +314,7 @@ Fail closed on privacy, fail soft on availability.
 | Notifier messages | Deleted through the Slack or email API where supported, otherwise listed in the report |
 | Member-local queues and caches | Removed on the next harvester sync through tombstones |
 | Git store | History rewrite; every clone must re-clone |
-| Person record and keys | `kb forget --person` deletes the Person record and its KeyRecords and removes the person from every corroborated_by list. Open questions they asked are their items and are removed. Questions assigned to them and disputes they own are routed to the next eligible owner. Service tokens bound to them or owned by them are revoked. Candidates from those tokens, and candidates the person authored under the same definition of "authored", are discarded whether pending or expired. Questions answered by their removed items reopen. Audit actor ids are kept by design; with the Person record gone they no longer resolve to a name |
+| Person record and keys | `kb forget --person` deletes the Person record and its KeyRecords and removes the person from every corroborated_by list. Open questions they asked are their items and are removed. Questions assigned to them and disputes they own are routed to the next eligible owner. Their votes are deleted and trust is recomputed on the affected items; contested status stays until the topic owner confirms or retracts. Service tokens bound to them or owned by them are revoked. Candidates from those tokens, and candidates the person authored under the same definition of "authored", are discarded whether pending or expired. Questions answered by their removed items reopen. Audit actor ids are kept by design; with the Person record gone they no longer resolve to a name |
 | Session-browser facets | Not owned by Hivewise; listed in the report |
 | Model providers | Out of reach; governed by the provider's retention terms |
 
@@ -345,7 +348,7 @@ Each milestone ends at a pass-or-fail exit.
 2. **M2 Solo loop.** Privacy pipeline, sessions connector in both modes, agent-memory connector, per-document review, in-process ingest with exact, shortlist and classified dedupe and supersession, MCP server with `kb_search`, `kb_answer`, `kb_brief` and `kb_add`, session-start hook, golden corpus v1. A solo KB has one author, so contradicts outcomes are recorded as related links with a flag. Exit: 100% redaction recall on planted secrets, zero followed injections, a recall@5 baseline recorded on the golden corpus, and a solo user's new session opens with a brief.
 3. **M3 Team.** Postgres adapter with row-level security, `kb server`, OIDC sign-in, bound agent tokens and on-behalf-of exchange, person records, key enrolment and revocation, signed pushes, cross-scope ingest rules, disputes, `kb rule` from the CLI, the owners file, `kb_feedback` and contested items, scope-leak suite. In M3, disputes, wider_conflict prompts, key-compromise reviews and contested items surface through the review queue, `kb_brief` and `kb status`; the notifier adds messages in M4. Exit: zero scope leaks; conflict-classification accuracy of at least 85% on the golden corpus conflict set; no corpus disagreement silently superseded.
 4. **M4 Team sources.** Server-side pipeline, source-owner review, Slack and meetings connectors, `kb_ask` with screening, open-question matching and confirmation, expert routing and escalation, notifier, dispute threads in Slack, Slack app. Exit: D18 met end to end on the golden corpus and observed in a live pilot team.
-5. **M5 Release.** Git adapter, export and import, Helm chart, erasure reports, docs, repo made public. Exit: the contract suite is green on all three adapters; export then import is lossless between every pair of adapters; the erasure test suite passes.
+5. **M5 Release.** Git adapter with the plain-file fallback and its instructions file, export and import, Helm chart, erasure reports, docs, repo made public. Exit: the contract suite is green on all three adapters; export then import is lossless between every pair of adapters; the erasure test suite passes.
 
 ## Revision log
 
@@ -363,3 +366,4 @@ Each milestone ends at a pass-or-fail exit.
 - **Round 12 review, 2026-10-10.** A Fable 5.1 review confirmed both round-11 fixes and found 1 minor issue: held re-approval now clears valid_to and restores contested status when votes meet the threshold. Three residual risks it listed were also folded in: merges are idempotent by item id, ingested_at is set when step 8 writes an in-place approved candidate, and every candidate removal path is in the lifecycle.
 - **Round 13 review, 2026-10-10.** A Fable 5.1 review confirmed the round-12 changes and found 2 major and 2 minor issues. Addressed: ingest short-circuits a resent item before any step and never compares an item with its own row; `insert` is defined as step 8's write, including promotion of in-place candidates; merged-source entries record the merged item's author for erasure; and expired candidates have a removal path and are covered by erasure.
 - **Round 14 review, 2026-10-10.** A Fable 5.1 review confirmed every round-13 fix and found 2 minor issues. Addressed: question matching compares items in related scopes in both directions, with only same or wider items able to answer; and a resent item that was merged is a no-op.
+- **Round 15 review, 2026-10-10.** A Fable 5.1 review confirmed both round-14 fixes and found 1 major and 5 minor issues. Addressed: tombstones for unlinked speakers key on the display name, so any harvester's re-harvest matches; cross-scope links are stored with the narrower end and filtered by reader; a merged contribution can be forgotten or retracted on its own; erasure by person removes votes; withdrawal clears proposed answers; and the D10 plain-file fallback is designed for M5.
