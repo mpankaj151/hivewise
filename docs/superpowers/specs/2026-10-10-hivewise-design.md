@@ -1,6 +1,6 @@
 # Hivewise design
 
-Status: approved design, revised after review round 1 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
+Status: approved design, revised after review round 2 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
 
 Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slack and agent memory into one self-improving knowledge base that any LLM or agent can query. A question is answered from the knowledge base first. When it can't be answered, the asker can open a question, which stays open until new material fills it or a named expert answers.
 
@@ -16,7 +16,7 @@ Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slac
 | D6 | Storage | Pluggable store: Postgres + pgvector (default), SQLite + sqlite-vec (solo), git markdown with a local vector index. `kb export` / `kb import` move between them |
 | D7 | Open questions | Amended by D25. An open question is queued with a link back, new material is matched against it, and a named expert is asked, rate-limited, escalating after a configured number of days. The asker is notified |
 | D8 | Deployment | Self-hosted OSS in three tiers: solo (SQLite), team (Docker Compose), org (Helm). Each member runs a local harvester. Bring-your-own model. No hosted service in v1 |
-| D9 | Conflicts | Classified at ingest. Change over time: supersede, keep history. Different context: keep both, scoped. Real disagreement: mark disputed, topic owner rules, ruling supersedes both |
+| D9 | Conflicts | Classified at ingest. Change over time: supersede, keep history. Different context: keep both. Real disagreement: mark disputed, topic owner rules, ruling supersedes both |
 | D10 | Interface | MCP server and HTTP API over one core. Plain files plus an instructions file as fallback |
 | D11 | Privacy | Amended by D24. Every source passes the privacy pipeline and a human approval before its items are shared. Each source is opt-in |
 | D12 | Approach | Own pipeline with a pluggable core (rejected: plain RAG over raw sources; extending a per-agent memory library) |
@@ -32,10 +32,10 @@ Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slac
 | D23 | Code repo | Private, code-only repo until M5, then public |
 | D24 | Team-source privacy | Team sources (Slack channels, meeting series) are opt-in by their source owner, run the same privacy pipeline on the server, and wait in a review queue owned by that source owner or a named delegate |
 | D25 | Explicit asks | `kb_answer` never opens a question. It returns "unknown" with a suggestion to ask. Only an explicit `kb_ask` from an agent or person opens one |
-| D26 | Session connector | Reuse session-browser where installed; it is optional, never a dependency. Facets mode reads its registry and per-session facets when installed. Native mode uses its parsers, vendored under the MIT licence with the notice kept |
+| D26 | Session connector | Reuse session-browser where installed; it is optional, never a dependency. Facets mode reads its per-session facets. Native mode uses its parsers, vendored under the MIT licence with the notice kept |
 | D27 | Agent identity | Agent tokens are bound at issuance to one person or to a fixed set of team and org scopes. Acting for anyone else requires that person's own token through on-behalf-of exchange |
 | D28 | Scope visibility | A reader sees their own person scope, their teams and their org, and nothing else |
-| D29 | Item identity | Items get a stable random id at creation. Approved items are immutable; a correction is a new item that supersedes the old one |
+| D29 | Item identity | Items get a stable random id at creation. The approved core of an item is immutable; a correction is a new item that supersedes the old one |
 
 **Repo boundary.** This repo holds only code. Each team's knowledge lives in its own private store and never enters this repo.
 
@@ -61,119 +61,171 @@ flowchart LR
 
 | Component | Responsibility | v1 scope |
 | --- | --- | --- |
-| Connector SDK | `fetch_since(cursor) -> (docs, next_cursor)`. Each doc has text, author identity, time, source link, scope hint. The runtime stores the cursor only after the batch is durably queued, so delivery is at-least-once | Sessions, agent memory files, meeting notes and transcripts (.md, .vtt, .docx), Slack |
-| Sessions connector | Facets mode reads session-browser's registry and facet files, and passes each facet plus session metadata to extraction instead of the raw transcript. Native mode parses Claude Code, Codex CLI, Copilot CLI and OpenCode transcripts with parsers vendored from session-browser, and drops tool output and file dumps before chunking. The mode is chosen per session: facets when session-browser is installed and has summarised that session, native otherwise. Session-browser is optional and never a dependency; without it every session uses native mode, which spends more extraction tokens | Both modes |
+| Connector SDK | `fetch_since(cursor) -> (docs, next_cursor)`. Each doc has text, structured speaker or author fields, time, source link and a scope hint. The runtime stores the cursor only after the batch is durably queued, so delivery is at-least-once | Sessions, agent memory files, meeting notes and transcripts (.md, .vtt, .docx), Slack |
+| Sessions connector | Facets mode passes each session-browser facet plus session metadata to extraction instead of the raw transcript. Native mode parses Claude Code, Codex CLI, Copilot CLI and OpenCode transcripts with parsers vendored from session-browser, and drops tool output and file dumps before chunking. The mode is chosen per session: facets when session-browser is installed and has summarised that session, native otherwise. A session waits up to a configurable grace period, 48 hours by default, for its facet before falling back to native mode. Without session-browser every session uses native mode, which spends more extraction tokens | Both modes |
 | Privacy pipeline | See its own section. Same code on member machines and on the server | Deterministic redaction, injection screen, extraction, model redaction |
-| Review | Member queue for member sources; source-owner queue for team sources. Pending items expire after a configurable period, 14 days by default | CLI plus a small local web page; server web page for source owners |
+| Review | Candidates are grouped per source document: one session, one meeting, or one channel-day. A reviewer can accept a whole document at once and reject single items. Member sources go to the member's queue; team sources go to the source owner's queue. Candidates expire after a configurable period, 14 days by default, and `kb review --requeue` brings an expired document back. `kb status` shows queue depth and expiry counts | CLI plus a small local web page; server web page for source owners |
 | Ingest | Dedupe, classify, order, link, match open questions, write. See its own section | In-process for solo, inside `kb server` for teams |
 | Store adapters | The interface in "Store adapter interface" | Postgres + pgvector, SQLite + sqlite-vec, git with a local index |
 | Serving | Tools in "Serving". The internal answer model has no tools | MCP, HTTP, Slack app |
-| Model layer | Bring-your-own model per role: extract, redact, screen, classify, answer, embed. OpenAI-compatible, Anthropic or local endpoints. Embedding model is fixed per KB; changing it triggers a background re-embed. A `rerank` role is reserved for later | Config file |
-| Notifier | Messages askers, experts and source owners; runs dispute threads | Slack and email |
+| Model layer | Bring-your-own model per role: extract, redact, screen, classify, answer, embed. OpenAI-compatible, Anthropic or local endpoints. The embedding model is fixed per KB; changing it triggers a background re-embed. A `rerank` role is reserved for later | Config file |
+| Notifier | Messages askers, experts and source owners; runs dispute threads; carries confirm buttons | Slack and email |
 
 ## Privacy pipeline
 
-Every source, member or team, passes these steps in order. A failure at any step keeps the material where it is.
+Every source passes these steps in order, on the member's machine for member sources and on the server for team sources. A failure at any step keeps the material where it is.
 
 1. **Fetch** through the connector, from its cursor.
 2. **Filter.** Drop tool output, file dumps and binary content.
-3. **Deterministic redaction** on raw chunks, with no model involved: secret-scanner rules, an entropy check, personal-detail patterns, and configurable blocklists. If this step errors, the chunk is dropped and logged. It never reaches a model.
+3. **Deterministic redaction** of the text, with no model involved: secret-scanner rules, an entropy check, personal-detail patterns, and configurable blocklists. Structured speaker and author fields are exempt, because attribution depends on them; names inside the text are redacted. If this step errors, the chunk is dropped and logged. It never reaches a model.
 4. **Injection screen.** The `screen` role flags text that addresses instructions to an AI. Flagged chunks still go to extraction, but their items carry an `injection_suspect` flag and need explicit review.
 5. **Extraction.** The `extract` role produces candidate items against the JSON Schema.
 6. **Model redaction** on candidate items, catching contextual personal details the patterns missed. If it errors, candidates stay local and flagged.
 7. **Review** by the member or the source owner.
-8. **Approve, sign and send.** Members push signed items to the server. Server-side approvals go straight to ingest.
+8. **Approve and send.** Members sign approved items and push them. Server-side approvals go straight to ingest.
 
-With a remote extraction model, text that passed deterministic redaction reaches that provider. Teams that cannot accept this point the `extract`, `redact` and `screen` roles at a local model. `kb status` lists which roles leave the machine.
+Text that enters through tools rather than connectors also passes steps 3 and 4. That covers `kb_ask` questions and `kb_add` claims.
+
+**Where text leaves the machine.** With a remote extraction model, text that passed deterministic redaction reaches that provider. Teams that cannot accept this point the `extract`, `redact` and `screen` roles at a local model. In facets mode, the raw transcript has already gone through session-browser's own redaction and summariser, whose model is configured in session-browser. `kb status` lists every path by which text leaves the machine, including that one.
 
 ## Identity and scopes
 
-- **People.** A person record holds a display name and linked identities: OIDC subject, Slack user id, git email, and transcript speaker names. Speaker names are linked only when the person or an admin confirms them, never by name match alone. Unlinked speakers stay plain names.
-- **Scopes.** `person:<id>`, `team:<id>`, `org:<id>`. A reader sees their own person scope, every team they belong to and their org (D28). A person-scoped item is visible only to that person.
+- **People.** A person record holds a display name and linked identities: OIDC subject, Slack user id, git email, and transcript speaker names. Speaker names are linked only when the person or an admin confirms them, never by name match alone.
+- **Scopes.** `person:<id>`, `team:<id>`, `org:<id>`. A team belongs to one org. A reader sees their own person scope, every team they belong to and their org (D28).
+- **Wider scopes.** An org is wider than its teams, and both are wider than the person scopes of their members. Every reader of a scope can read every wider scope. Two scopes where neither is wider, such as two teams, are unrelated.
 - **Principals.** People sign in with OIDC. Agents use service tokens bound at issuance (D27), either to one person or to a fixed list of team and org scopes for shared bots. A scope-bound bot can never read person scopes. Acting for any other person requires on-behalf-of exchange with that person's OIDC token. A mismatch is rejected and audit-logged.
-- **Harvester keys.** `kb init` creates an Ed25519 key pair. The public key is enrolled to the person through an OIDC-authenticated call. Ingest verifies every signature and rejects revoked keys.
+- **Harvester keys.** Each device runs `kb init`, which creates an Ed25519 key pair and enrols the public key to the person through an OIDC-authenticated call. A KeyRecord holds key id, person, device label, enrolled_at, revoked_at, compromised_since and reason. The person or an admin runs `kb key revoke`, optionally with a compromise time. Ingest rejects revoked keys. Items signed by that key after the compromise time get a `key_compromised` flag, are excluded from `kb_brief`, and go back to the author for review. Revocations are audit-logged.
 - **Solo mode** has one implicit person and no auth.
 
 ## Item schema
 
-One item per distilled piece of knowledge.
+One item per distilled piece of knowledge. Fields marked signed form the item's core, which never changes after approval. The other fields are managed by the server through the store operations in "Store adapter interface".
 
-| Field | Meaning |
-| --- | --- |
-| id | ULID assigned when the candidate is created; never changes (D29) |
-| content_hash | sha256 of normalised claim plus scope, used only for dedupe. Normalisation: Unicode NFKC, casefold, collapse whitespace, strip trailing punctuation |
-| schema_version | Integer schema version |
-| kind | fact, decision, how-to, preference, open_question |
-| claim | One self-contained statement that makes sense out of context |
-| topics | Tags for owner routing and retrieval |
-| project | Optional. Normalised git remote URL, else folder name. Used by `kb_brief` |
-| scope | `person`, `team` or `org`, plus its id |
-| sources[] | Type, link back, excerpt, captured_at. Excerpts are redacted, capped at 280 characters by default, shown in review, and can be turned off per source family |
-| author | person_id the claim came from, plus the harvester id |
-| corroborated_by[] | Other person_ids whose duplicate items merged into this one |
-| valid_from / valid_to | When the claim holds. valid_from defaults to the earliest source captured_at |
-| ingested_at | Assigned by ingest on write |
-| status | candidate (local only), active, superseded, disputed, contested, retracted |
-| links[] | Typed links: supersedes, refines, disputes, answers, duplicate_of, related |
-| extraction_confidence | Set once by extraction |
-| trust | Starts from source authority; moved by corroboration and feedback |
-| flags[] | For example injection_suspect, low_confidence |
-| approval | Approver person_id and approved_at |
-| signature / signer_key_id | Harvester signature over the item's canonical JSON |
-| question | Only for open_question: asked_by, asked_at, origin_link, assigned_expert, escalations[], answered_by, closed_at |
+| Field | Signed | Meaning |
+| --- | --- | --- |
+| id | yes | ULID assigned when the candidate is created (D29) |
+| schema_version | yes | Integer schema version |
+| kind | yes | fact, decision, how-to, preference, open_question |
+| claim | yes | One self-contained statement that makes sense out of context |
+| topics | yes | Tags for owner routing and retrieval |
+| project | yes | Optional. Normalised git remote URL, else folder name. Used by `kb_brief` |
+| scope | yes | `person`, `team` or `org`, plus its id |
+| author | yes | person_id where linked, otherwise null, plus a display name and the harvester id |
+| valid_from | yes | When the claim starts to hold |
+| valid_from_explicit | yes | True when the date was stated in the source; false when it defaulted to the earliest source captured_at |
+| sources[] | yes | Type, link back, excerpt, captured_at. Excerpts are redacted, capped at 280 characters by default, shown in review, and can be turned off per source family |
+| extraction_confidence | yes | Set once by extraction |
+| approval | yes | Approver person_id and approved_at |
+| question.asked_by, asked_at, origin_link | yes | Only for open_question |
+| content_hash | no | sha256 of normalised claim plus scope, used only for exact dedupe. Normalisation: Unicode NFKC, casefold, collapse whitespace, strip trailing punctuation |
+| signature, signer_key_id | no | Harvester signature over the canonical JSON (RFC 8785) of the signed fields. Null for items approved on the server |
+| status | no | See "Status lifecycle" |
+| valid_to | no | When the claim stopped holding, set by supersession |
+| links[] | no | Typed links: supersedes, refines, disputes, answers, duplicate_of, related |
+| merged_sources[] | no | Sources appended by later duplicate merges |
+| corroborated_by[] | no | Other people whose duplicate items merged into this one |
+| trust | no | Between 0 and 1. Starts from the source-authority table and moves with corroboration and feedback |
+| flags[] | no | For example injection_suspect, low_confidence, key_compromised, wider_conflict |
+| ingested_at | no | Assigned by ingest on write |
+| question state | no | Only for open_question: assigned_expert, escalations[], proposed_answers[], answered_by, closed_at |
 
-Answer confidence is computed per query and never stored. Embeddings and indexes are derived from these fields and are never the source of truth.
+**Provenance.** Member-approved items carry the harvester's signature, which ingest verifies. Items approved on the server, meaning team-source items, `kb_add` candidates and rulings, carry no signature. Their approval record is their provenance, and the server audit-logs each approval.
 
-Candidates can be edited freely before approval and keep their id. After approval an item never changes except for status, links, trust and corroboration. A correction is a new item that supersedes it.
+Candidates can be edited freely before approval and keep their id. Answer confidence is computed per query and never stored. Embeddings and indexes are derived and never the source of truth.
 
-**Supporting records:** Person; ConnectorState (connector, scope, cursor, updated_at); AuditEvent (time, actor, on-behalf-of, action, item id, content hash, never claim text); Tombstone (item id, content hash, time) for propagating erasure; KBMeta (embedding model, schema version).
+**Supporting records:** Person; KeyRecord; ConnectorState (connector, scope, cursor, updated_at); AuditEvent (time, actor, on-behalf-of, action, item id; never claim text or hashes); Tombstone (item id, keyed hash, time); KBMeta (embedding model, schema version, the per-KB secret for keyed hashes); SourceAuthority (initial trust per source type, set in config).
+
+## Status lifecycle
+
+| From | To | Trigger |
+| --- | --- | --- |
+| candidate | active | Approved in review |
+| candidate | expired | Review window passes; can be re-queued |
+| candidate | removed | Rejected in review; nothing is kept |
+| active | superseded | A newer item supersedes it, or a ruling does |
+| active | disputed | A same-scope contradiction at ingest |
+| active | contested | The configured number of distinct human "wrong" votes is reached, 3 by default |
+| active or contested | retracted | The author or the topic owner retracts it |
+| contested | active | The topic owner confirms it; votes reset |
+| disputed | superseded | A ruling keeps one side or replaces both |
+| disputed | active | A ruling says the two hold in different contexts |
+| superseded | active | The item that superseded it is forgotten |
+| active open_question | answered | An answer is confirmed |
+
+Serving returns active items, disputed items with both sides, and contested items with a flag. Superseded items appear only when a query sets `as_of`. Answered questions are reached through their answer. Candidate, expired and retracted items are never served.
 
 ## Store adapter interface
 
-Every call takes the reader principal, and adapters enforce visibility.
+Every read takes the reader principal, and adapters enforce visibility.
 
-- `put(items)` writes a transactional batch, idempotent by id.
-- `get(id, reader)` returns one item.
-- `search(query, reader)` takes text, an optional vector, and filters for scope, status, kind, project, topics, valid dates and ingested dates, plus k.
-- `neighbours(item, k, scopes)` returns a keyword and vector shortlist restricted to the given scopes.
+- `insert(items)` writes new approved items as one transaction. It is idempotent by id: the same id with the same signed fields is a no-op, and the same id with different signed fields is rejected.
+- `merge(target_id, sources, corroborator)` appends to merged_sources and corroborated_by. It is append-only.
+- `update_state(id, status?, valid_to?, trust?, flags?)` changes server-managed fields only.
 - `link(from_id, type, to_id)` adds a typed link.
+- `get(id, reader)` returns one item.
+- `search(query, reader)` takes text, an optional vector, filters for scope, status, kind, project, topics, valid dates and ingested dates, an optional `as_of`, and k.
+- `neighbours(item, k, scopes)` returns a keyword and vector shortlist restricted to the given scopes.
 - `history(id)` returns entries ordered by time: the supersede chain in both directions, plus that item's audit events.
-- `forget(id)` erases the item and returns an erasure report.
-- `get_cursor`, `set_cursor`, `append_audit`, `query_audit` and `tombstones_since` manage the supporting records.
+- `forget(id)` and `forget_person(person_id)` erase and return an erasure report.
+- `get_cursor`, `set_cursor`, `append_audit`, `query_audit`, `tombstones_since`, `put_key`, `revoke_key` and `get_key` manage the supporting records.
 - `capabilities` flags vector search, row-level security and history rewrite.
 
-Visibility is enforced in the store: Postgres row-level security keyed on the verified principal, one git repo per scope, SQLite single-user.
+Every mutating call is audit-logged. The scope filter runs inside each retrieval query, keyword and vector alike, before results are fused, on every adapter. Postgres also enforces it with row-level security keyed on the verified principal, the git adapter keeps one repo per scope, and SQLite serves a single user.
 
 ## Ingest
 
-For each approved item:
+For each approved item X:
 
-1. **Exact duplicate.** A content_hash match in a scope the author can read merges: sources are appended, the author joins corroborated_by, the earliest author stays author, and trust rises.
-2. **Shortlist.** `neighbours` over the scopes the author can read, above a similarity threshold.
-3. **Same-claim check.** The `classify` role labels each shortlisted pair: duplicate, refines, supersedes, contradicts, different_context or unrelated. Embedding similarity alone never merges, so "deploys are Friday" and "deploys are Tuesday" reach the classifier. Thresholds and k live in config and are tuned on the golden corpus.
-4. **Order.** "Newer" means later valid_from, falling back to the earliest source captured_at. Arrival order never decides. A late-arriving older item is written as superseded, with valid_to set to the newer item's valid_from.
-5. **Dispute.** A contradiction that ordering can't explain marks both items disputed and opens a dispute thread with the topic owner.
-6. **Match open questions** in readable scopes. A confirmed answer links `answers`, closes the question and notifies the asker.
-7. **Write and audit.**
+1. **Verify.** Check the signature for member-approved items. Reject revoked keys.
+2. **Tombstone check.** If X's keyed hash matches a tombstone, reject it, so forgotten claims stay forgotten.
+3. **Exact duplicate.** content_hash includes scope, so an exact match is always in the same scope. It merges into the earlier item.
+4. **Shortlist.** `neighbours` over X's own scope, every wider scope and every narrower scope. Unrelated scopes are never compared.
+5. **Classify** each shortlisted pair with the `classify` role: duplicate, refines, supersedes, contradicts, different_context or unrelated. The label supersedes requires a change signal: the text says something changed, or the same author restates the claim later. Two people stating different facts is contradicts, however far apart their dates. Similarity alone never merges or supersedes. Thresholds and k live in config and are tuned on the golden corpus.
+6. **Act** on the label using the table below.
+7. **Match open questions.** See "Open questions".
+8. **Write and audit.**
 
-Ingest never compares an item with items its author cannot read. No merge, notice or dispute can reveal an unreadable item, and notices go only to people who can read every item they mention.
+| Label | Same scope | Different scopes |
+| --- | --- | --- |
+| duplicate | Merge into the earlier item | The narrower item gets a duplicate_of link to the wider one. Both are kept, and retrieval shows the wider one |
+| refines | Link refines | Link on the narrower item |
+| supersedes | The earlier valid_from gets valid_to set to the later valid_from and becomes superseded. A late-arriving older item is written already superseded | If the wider item is newer, the narrower item is superseded. If the narrower item is newer, it gets a wider_conflict flag and its author is asked to share a wider-scoped copy |
+| contradicts | Both become disputed, unless both have explicit validity intervals that do not overlap, in which case the later one supersedes | The narrower item gets a wider_conflict flag and its author is asked to share a wider-scoped copy |
+| different_context | Link related | Link on the narrower item |
+
+A cross-scope relation only ever changes the narrower item, whose readers can already see the wider one. Notices go only to readers of the item they change. So no merge, link, status change or notice can reveal an item to someone who cannot read it.
 
 **Cost controls.** Each role has a per-run token budget in config. A harvest that hits its budget stops cleanly and resumes from its cursor next run, and `kb status` shows spend. Classification runs only on shortlisted pairs. Facets mode extracts from summaries rather than raw transcripts.
+
+## Open questions
+
+- **Asking.** `kb_ask(question, scope?, where)` creates an open_question item. Scope defaults to the principal's default team from config. The text is capped at 500 characters and passes deterministic redaction and the injection screen. A flagged question is held for the topic owner and kept out of `kb_brief` and expert notifications until cleared.
+- **Routing.** The expert comes from the owners file, else the top author on the topic among readers of the question's scope. Notifications are rate-limited, and the question escalates to the next expert after a configured number of days, 3 by default.
+- **Matching.** At ingest, items in the question's scope or a wider scope are checked against open questions by the `classify` role. A narrower item never answers a wider question; its author is asked to share a wider-scoped copy.
+- **Confirmation.** A match is only a proposal. The asker confirms through a notifier button or `kb questions`. If the asker has not responded by the escalation deadline, the assigned expert can confirm. Auto-close above a confidence threshold is off by default. The asker is notified either way.
+- **Closing.** A confirmed answer gets an answers link, and the question becomes answered.
+
+## Disputes and rulings
+
+- **Opening.** A same-scope contradiction at ingest marks both items disputed and opens a dispute for the topic owner, with both items, their sources and dates.
+- **While open.** Agents cite both sides and lead with the better-supported one: an authoritative source over chat, then an explicit later valid_from, then the topic owner's own item, then corroboration, then trust.
+- **Ruling.** The topic owner runs `kb rule` with one of four outcomes: keep A, keep B, replace both with a new claim, or different contexts. Every ruling writes a decision item authored by the owner, approved by the owner, and written directly without classification against the two disputed items. Keep or replace links supersedes to both. Different contexts links refines to both and returns them to active.
+- **Reopening.** Anyone can add a contradicting item later, which follows the normal ingest path against the ruling item.
 
 ## Serving
 
 | Tool | Behaviour |
 | --- | --- |
-| kb_search(query, scope?, filters) | Matching items with sources |
-| kb_answer(question, scope?) | Answer with citations and per-query confidence, or status unknown with a suggestion to ask. Disputed items return both sides. Never opens a question (D25) |
-| kb_ask(question, where) | Opens an open question for the verified principal, with a link back |
-| kb_add(claim, source) | Creates a candidate in the review queue of the person the agent is bound to or acts for. A scope-bound bot's candidates go to its registered owner. Never active without approval |
-| kb_feedback(item, helpful or wrong, note?) | Adjusts trust |
-| kb_brief(project?, scope?, since?) | Recent decisions, open questions and active disputes. since is compared with ingested_at and defaults to 14 days |
+| kb_search(query, scope?, filters, as_of?) | Matching items with sources |
+| kb_answer(question, scope?, as_of?) | Answer with citations and per-query confidence, or status unknown with a suggestion to ask. Disputed items return both sides. Never opens a question (D25) |
+| kb_ask(question, scope?, where) | Opens an open question; see "Open questions" |
+| kb_add(claim, source, scope?) | Creates a candidate in a review queue. Scope defaults to the acting person's person scope, or to a bot's bound scope. The candidate waits in the queue of the person the agent is bound to or acts for, or the bot's registered owner. It is server-side in team mode and local in solo mode, and carries an approval record rather than a signature |
+| kb_feedback(item, helpful or wrong, note?) | One vote per principal per item. Moves trust within 0 to 1. Agent votes move trust but never count toward the contested threshold |
+| kb_brief(project?, scope?, since?) | Recent decisions, open questions and active disputes. since is compared with ingested_at and defaults to 14 days. Items flagged injection_suspect or key_compromised are excluded |
 
 Every response returns items as structured fields inside a data envelope, never as free text an agent might read as instructions. The internal answer model receives retrieved items as delimited data and has no tools.
 
-**Retrieval.** Keyword and vector results are combined by reciprocal rank fusion, then boosted by trust and recency, then filtered by reader scope and status. Active and disputed items are returned; superseded items appear only when the query asks about a past date. There is no rerank model in v1.
+**Retrieval.** The scope filter runs inside the keyword and vector queries. Their results are fused by reciprocal rank fusion and boosted by trust and recency. Status rules follow "Status lifecycle". With `as_of`, items valid on that date are returned, including superseded ones. There is no rerank model in v1.
 
 **Slack app (M4).** A mention or slash command calls `kb_answer` and replies in the thread with citations. On unknown, an "Ask the team" button calls `kb_ask`.
 
@@ -183,23 +235,21 @@ Every response returns items as structured fields inside a data envelope, never 
 
 - **Member harvest.** Daily: connectors, privacy pipeline, member review, signed push, ingest.
 - **Team-source harvest.** On the server schedule: connectors, privacy pipeline, source-owner review, ingest.
-- **Question.** An agent calls `kb_answer`. On unknown, the agent or person may call `kb_ask`. The open question goes to the expert from the owners file and closes when ingest matches an answer.
-- **Feedback.** Enough "wrong" votes mark a single item contested. The topic owner either confirms it, which returns it to active, or retracts it.
+- **Question.** An agent calls `kb_answer`. On unknown, the agent or person may call `kb_ask`, which follows "Open questions".
+- **Feedback.** Human "wrong" votes past the threshold mark an item contested. The topic owner confirms or retracts it.
 - **Cold start.** A session-start hook calls `kb_brief` for the current project and injects the result.
 
 ### Conflict kinds
 
 | Kind | Example | Handling |
 | --- | --- | --- |
-| Change over time | "Deploys are Friday" valid from March, "deploys are Tuesday" valid from June | The later valid_from supersedes; both keep validity dates |
-| Different context | "Retention is 30 days" for team A, "90 days" for finance | Both kept, each scoped |
-| Real disagreement | Two people state different current facts for the same period | Both disputed; topic owner rules; ruling supersedes both |
-
-While a dispute is open, agents cite both sides and lead with the better-supported one: authoritative source over chat, then later valid_from, then the topic owner, then corroboration, then trust.
+| Change over time | "We moved deploys from Friday to Tuesday in June" | Labelled supersedes; the later valid_from supersedes; both keep validity dates |
+| Different context | "Retention is 30 days" for team A, "90 days" for finance | Labelled different_context; both kept and linked related |
+| Real disagreement | Two people state different current facts, in the same week or months apart | Labelled contradicts; both disputed; the topic owner rules |
 
 ### Topic owners
 
-`owners.toml` in the server config directory maps topic patterns to an ordered list of experts. Teams keep it in their private deployment config repo, and the server reloads it on change. With no match, the expert is the top author on the topic among people who can read the question's scope.
+`owners.toml` in the server config directory maps topic patterns to an ordered list of experts. Teams keep it in their private deployment config repo, and the server reloads it on change. With no match, the expert is the top author on the topic among readers of the relevant scope.
 
 ## Error handling
 
@@ -209,39 +259,43 @@ Fail closed on privacy, fail soft on availability.
 - **Redaction fails closed.** A deterministic-redaction error drops the chunk before any model sees it. A model-redaction error keeps candidates local and flagged.
 - **Extraction** output is schema-checked and retried once with the error attached. After that the chunk goes to a needs-review bucket. Low-confidence items are flagged in review.
 - **Approval** is always human. Auto-approve exists only as a test fixture enabled by `HIVEWISE_TEST=1`; production builds reject it.
+- **Ingest rejections** cover bad signatures, revoked keys, tombstoned claims and id conflicts. Each is audit-logged and reported to the harvester, which shows it in `kb status`.
 - **Push queue** persists locally and resends. Ingest is idempotent by id.
 - **Model outage** pauses harvesting. Serving falls back to search only and says synthesised answers are unavailable.
 - **Writes** are transactional per batch. The git adapter rebases and retries on non-fast-forward pushes. Re-embedding runs in the background and switches over when complete.
-- **Git history rewrite** after `kb forget` invalidates every clone. The adapter detects rewritten history and refuses to push from a stale clone until it re-clones.
+- **Git history rewrite** after a forget invalidates every clone. The adapter detects rewritten history and refuses to push from a stale clone until it re-clones.
 
 ## Security
 
-- **Identity and scopes** as in "Identity and scopes".
-- **Prompt injection.** The injection screen runs at extraction and again at ingest. Flagged items need explicit review. Responses are data envelopes, and the answer model has no tools. The golden corpus contains planted injections.
-- **Integrity.** Harvesters sign pushes with enrolled keys. Every write, supersede, forget, token use on behalf of a person, and rejection is audit-logged.
+- **Identity, scopes and keys** as in "Identity and scopes".
+- **Prompt injection.** The screen runs in the pipeline and on tool input, and flagged items need explicit review. Flagged items never reach `kb_brief`. Responses are data envelopes, and the answer model has no tools. The golden corpus contains planted injections.
+- **Integrity.** Member pushes are signed with enrolled keys. Every mutation, on-behalf-of call and rejection is audit-logged.
 - **Secrets.** Deterministic redaction runs before any model call.
 - **Residency.** Fully self-hosted. Model calls go only to configured endpoints; local models allow fully offline use.
 
 ### Erasure
 
-`kb forget` returns a report covering each surface.
+- **`kb forget <id>`** removes the item, its merged sources, embeddings, index entries and links. Items it superseded return to active, with their valid_to cleared. Co-contributors are listed in the report and notified.
+- **`kb forget --person <id>`** removes every item that person authored and every source of theirs merged into other items. Corroborators of removed items are notified and can re-add their own copies.
+- **Keyed hashes.** Tombstones keep the item id and an HMAC of the content hash, keyed by a per-KB secret. Ingest uses it to reject re-harvested copies. The audit log keeps item ids only. Neither can be reversed into the claim without the secret.
 
 | Surface | What happens |
 | --- | --- |
 | Store rows, embeddings, indexes | Removed in the same transaction |
 | Derived exports | Regenerated without the item on the next run. Copies already taken elsewhere are out of reach |
-| Audit log | Content-free, so it is kept |
+| Audit log | Holds item ids only, so it is kept |
 | Notifier messages | Deleted through the Slack or email API where supported, otherwise listed in the report |
 | Member-local queues and caches | Removed on the next harvester sync through tombstones |
 | Git store | History rewrite; every clone must re-clone |
+| Session-browser facets | Not owned by Hivewise; listed in the report |
 | Model providers | Out of reach; governed by the provider's retention terms |
 
 ## Evaluation and testing
 
 - **Contract tests** every store adapter must pass, plus connector tests on recorded samples.
-- **Golden corpus.** A synthetic team with fake meetings, Slack threads and agent sessions. It is seeded with known facts, duplicates, conflicts with late arrivals, cross-scope traps, planted secrets, personal details and planted injections.
-- **Metrics.** Extraction precision and recall; redaction recall; dedupe precision; conflict-classification accuracy; answer groundedness; calibration of "unknown"; brief usefulness.
-- **Release gates.** 100% redaction recall on planted secrets, zero scope leaks, zero followed injections. Any miss blocks a release.
+- **Golden corpus.** A synthetic team with fake meetings, Slack threads and agent sessions. It is seeded with known facts, duplicates, change-over-time pairs, disagreements stated weeks apart, late arrivals, cross-scope traps, planted secrets, personal details and planted injections, including injections in questions.
+- **Metrics.** Extraction precision and recall; redaction recall; dedupe precision; conflict-classification accuracy; answer groundedness; calibration of "unknown"; brief usefulness; recall@5.
+- **Release gates.** 100% redaction recall on planted secrets, zero scope leaks, zero followed injections, and no disagreement in the corpus silently superseded. Any miss blocks a release.
 - **End to end.** A Docker Compose run that harvests, approves through the test fixture, ingests, and queries over MCP with a test agent. Evals run in CI on every prompt or model change.
 
 ## Repo layout
@@ -250,9 +304,9 @@ Fail closed on privacy, fail soft on availability.
 core/        schema, adapter interface, model layer, privacy pipeline, ingest
 adapters/    postgres, sqlite, git
 connectors/  sessions (facets and native), agent-memory, meetings, slack
-harvester/   CLI, review UI, push
+harvester/   CLI, review UI, push, keys
 server/      scheduler, auth, notifier, MCP, HTTP, Slack app
-evals/       golden corpus and metrics
+evals/       seed fixture, golden corpus and metrics
 deploy/      compose and helm
 docs/
 NOTICE       third-party notices, including vendored session-browser code
@@ -260,14 +314,15 @@ NOTICE       third-party notices, including vendored session-browser code
 
 ## Milestones
 
-Each milestone ends at a measurable exit.
+Each milestone ends at a pass-or-fail exit.
 
-1. **M1 Core.** Item schema and supporting records, store interface, contract suite, SQLite adapter, model layer with a deterministic fake provider, minimal CLI, eval harness v0. Exit: the contract suite is green on SQLite; add, get, search and forget round-trip offline with the fake embedder; the JSON Schema is emitted; a recall@5 baseline is recorded in CI.
-2. **M2 Solo loop.** Privacy pipeline, sessions connector in both modes, agent-memory connector, in-process ingest with exact, shortlist and same-claim dedupe, review UI, MCP server with `kb_search`, `kb_answer`, `kb_brief` and `kb_add`, session-start hook, golden corpus v1. Exit: 100% redaction recall on planted secrets, zero followed injections, and a solo user's new session opens with a brief.
-3. **M3 Team.** Postgres adapter with row-level security, `kb server`, OIDC sign-in, bound agent tokens and on-behalf-of exchange, person records, key enrolment and signed pushes, conflict ordering, disputes, contested items, scope-leak suite. Exit: zero scope leaks; conflict-classification baseline recorded.
-4. **M4 Team sources.** Server-side pipeline, source-owner review, Slack and meetings connectors, `kb_ask`, open-question matching, expert routing with the owners file, notifier, Slack app. Exit: D18 met on the golden corpus and in a live pilot.
-5. **M5 Release.** Git adapter, export and import, Helm chart, erasure reports, docs, repo made public.
+1. **M1 Core.** Item schema with signed and managed fields, supporting records, store interface, contract suite, SQLite adapter, model layer with a deterministic fake provider, minimal CLI, eval harness with a 20-item seed fixture. Exit: the contract suite is green on SQLite; insert, merge, get, search and forget round-trip offline; the JSON Schema is emitted; recall@5 is 1.0 on the seed fixture's exact-text queries.
+2. **M2 Solo loop.** Privacy pipeline, sessions connector in both modes, agent-memory connector, per-document review, in-process ingest with exact, shortlist and classified dedupe and supersession, MCP server with `kb_search`, `kb_answer`, `kb_brief` and `kb_add`, session-start hook, golden corpus v1. A solo KB has one author, so contradicts outcomes are recorded as related links with a flag. Exit: 100% redaction recall on planted secrets, zero followed injections, a recall@5 baseline recorded on the golden corpus, and a solo user's new session opens with a brief.
+3. **M3 Team.** Postgres adapter with row-level security, `kb server`, OIDC sign-in, bound agent tokens and on-behalf-of exchange, person records, key enrolment and revocation, signed pushes, cross-scope ingest rules, disputes, `kb rule` from the CLI, the owners file, contested items, scope-leak suite. Exit: zero scope leaks; conflict-classification accuracy of at least 85% on the golden corpus conflict set; no corpus disagreement silently superseded.
+4. **M4 Team sources.** Server-side pipeline, source-owner review, Slack and meetings connectors, `kb_ask` with screening, open-question matching and confirmation, expert routing and escalation, notifier, dispute threads in Slack, Slack app. Exit: D18 met end to end on the golden corpus and observed in a live pilot team.
+5. **M5 Release.** Git adapter, export and import, Helm chart, erasure reports, docs, repo made public. Exit: the contract suite is green on all three adapters; export then import is lossless between every pair of adapters; the erasure test suite passes.
 
 ## Revision log
 
 - **Round 1 review, 2026-10-10.** A Fable 5.1 review found 4 blockers, 15 major and 6 minor issues. All were addressed. D7 and D11 were amended, and D24 to D29 were added.
+- **Round 2 review, 2026-10-10.** A Fable 5.1 review found 2 blockers, 9 major and 8 minor issues, and 4 partially resolved round-1 findings. All were addressed: a signed core with server-managed fields, classifier-governed supersession, cross-scope effects on the narrower item only, keyed hashes, a status lifecycle, open-question confirmation, rulings, per-document review, key revocation, and pass-or-fail milestone exits.
