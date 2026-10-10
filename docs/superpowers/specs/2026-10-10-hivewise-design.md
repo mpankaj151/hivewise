@@ -1,6 +1,6 @@
 # Hivewise design
 
-Status: approved design, revised after review round 23 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
+Status: approved design, ready for the implementation plan. Reviewed through 24 rounds on 2026-10-10; round 24 found nothing to fix. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
 
 Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slack and agent memory into one self-improving knowledge base that any LLM or agent can query. A question is answered from the knowledge base first. When it can't be answered, the asker can open a question, which stays open until new material fills it or a named expert answers.
 
@@ -353,6 +353,15 @@ Each milestone ends at a pass-or-fail exit.
 4. **M4 Team sources.** Server-side pipeline, source-owner review, Slack and meetings connectors, `kb_ask` with screening, open-question matching and confirmation, expert routing and escalation, notifier, dispute threads in Slack, Slack app. Exit: D18 met end to end on the golden corpus and observed in a live pilot team.
 5. **M5 Release.** Git adapter, the plain-file fallback export and its instructions file, export and import, Helm chart, erasure reports, docs, repo made public. Exit: the contract suite is green on all three adapters; export then import is lossless between every pair of adapters; the erasure test suite passes.
 
+## Notes for the implementation plan
+
+Round 24 of review found no defects and listed these points for the plan to settle. They are not design changes.
+
+- **Dispute threads.** A linked author of a team-source item need not be a reader of its scope. The group direct message for a dispute must apply the reader-only rule when choosing members, and the scope-leak suite should include that case.
+- **Rulings.** The plan must fix what the ruling item's claim and sources are for the keep outcome, since the tombstone check hashes that claim, and stamp the ruling's source captured_at at ruling time so a retraction tombstone never blocks a fresh ruling.
+- **Tombstone checks.** Ingest step 2 checks an incoming item under its person_id and display name; the author-free hash written by `kb forget --everyone` is a third check the implementer must add.
+- **Solo mode after M3.** Decide whether a contradiction in solo mode keeps M2's related-link-plus-flag behaviour or opens a dispute owned by the single person, so solo and team ingest do not diverge silently.
+
 ## Revision log
 
 - **Round 1 review, 2026-10-10.** A Fable 5.1 review found 4 blockers, 15 major and 6 minor issues. All were addressed. D7 and D11 were amended, and D24 to D29 were added.
@@ -378,3 +387,4 @@ Each milestone ends at a pass-or-fail exit.
 - **Round 21 review, 2026-10-10.** A Fable 5.1 review confirmed every round-20 fix and found 2 minor precision issues. Addressed: the admin surface for contested items triggers on no eligible listed expert; and erasure declines every held item signed by the person's keys.
 - **Round 22 review, 2026-10-10.** A Fable 5.1 review confirmed both round-21 fixes and found 2 minor precision issues. Addressed: erasure declines only the held items the person signed but did not author, while authored ones keep their tombstones; and Slack thread replies come from a `kb_answer` call scoped to the mapped scope.
 - **Round 23 review, 2026-10-10.** A Fable 5.1 review confirmed both round-22 fixes and found 1 minor issue: rulings skipped the tombstone check. Rulings now run step 2 and skip only steps 3 to 6.
+- **Round 24 review, 2026-10-10.** A Fable 5.1 review confirmed the round-23 fix and returned nothing to fix. Its four residual risks are recorded under "Notes for the implementation plan".
