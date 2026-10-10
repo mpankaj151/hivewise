@@ -1,6 +1,6 @@
 # Hivewise design
 
-Status: approved design, revised after review round 13 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
+Status: approved design, revised after review round 14 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
 
 Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slack and agent memory into one self-improving knowledge base that any LLM or agent can query. A question is answered from the knowledge base first. When it can't be answered, the asker can open a question, which stays open until new material fills it or a named expert answers.
 
@@ -193,7 +193,7 @@ Every mutating call is audit-logged. The scope filter runs inside each retrieval
 
 ## Ingest
 
-For each approved item X, ingest first looks up X's id. If a non-candidate row already holds it, X is a no-op when the signed fields match and an id-conflict rejection otherwise, and no step below runs. Steps 3 and 4 never compare an item with its own row.
+For each approved item X, ingest first looks up X's id. If a non-candidate row already holds it, X is a no-op when the signed fields match and an id-conflict rejection otherwise, and no step below runs. An id already recorded in any item's merged_sources is likewise a no-op. Steps 3 and 4 never compare an item with its own row.
 
 1. **Verify and authorise.** Every item's approver must be able to read the item's scope when ingest verifies the item. For server-side approvals that is the moment of approval; for member pushes it is never the signed approved_at, which could be backdated. A member push must also be signed by an unrevoked key whose person is the approver. A team-source item's scope must also be one the source owner configured when opting the source in. An item from a scope-bound bot, through `kb_add` or `kb_ask`, must also lie within the bot's bound scopes, and its approver is the bot token's owner. A screen-flagged question from a person is approved by the topic owner rather than its asker. Anything that fails these checks is rejected.
 2. **Tombstone check.** If X's keyed hash matches a tombstone, reject it. By default a tombstone covers the claim, scope and author, so only the forgotten author's re-harvests are blocked. A tombstone written by `kb forget --everyone` covers claim and scope only and blocks every author.
@@ -225,7 +225,7 @@ A cross-scope relation only ever changes the narrower item, whose readers can al
 - **Asking.** `kb_ask(question, scope?, topics?, where)` creates an open_question item. Its topics are the caller's if given; otherwise they are the most common topics among its nearest live items in scopes the asker can read. Scope defaults to the principal's default team from config. A scope the asker cannot read, or outside a bot's bound scopes, is refused before screening. The text is capped at 500 characters and passes deterministic redaction and the injection screen. A flagged question is written as a candidate, never as an active item. It waits in the topic owner's review queue, or in the bot token owner's queue when a bot asked it, and becomes active only when that reviewer approves it.
 - **Bots.** A question from a scope-bound bot is approved by the bot token's owner, who also receives its confirmation request and notices.
 - **Routing.** The expert is chosen as in "Topic owners". Notifications are rate-limited, and the question escalates to the next expert after a configured number of days, 3 by default.
-- **Matching.** At ingest, items in the question's scope or a wider scope are checked against open questions by the `classify` role. A narrower item never answers a wider question; its author is asked to share a wider-scoped copy.
+- **Matching.** At ingest, the `classify` role checks each item against open questions in its own scope and every narrower or wider scope. Only an item in the question's scope or a wider scope can answer it. A match from a narrower item never links answers; the item gets a wider_conflict flag and its author is asked to share a wider-scoped copy.
 - **Confirmation.** A match is only a proposal. The asker confirms through a notifier button or `kb questions`. If the asker has not responded by the escalation deadline, the assigned expert can confirm. Auto-close above a confidence threshold is off by default. The asker is notified either way.
 - **Closing.** A confirmed answer gets an answers link, and the question becomes answered.
 
@@ -362,3 +362,4 @@ Each milestone ends at a pass-or-fail exit.
 - **Round 11 review, 2026-10-10.** A Fable 5.1 review confirmed every round-10 fix and found 2 major issues, both follow-ons from it. Addressed: an in-place approved candidate stays unserved until ingest writes it, and a rejection or merge discards its row; held re-approval runs the authorisation step as a server-side approval without re-checking the revoked signature.
 - **Round 12 review, 2026-10-10.** A Fable 5.1 review confirmed both round-11 fixes and found 1 minor issue: held re-approval now clears valid_to and restores contested status when votes meet the threshold. Three residual risks it listed were also folded in: merges are idempotent by item id, ingested_at is set when step 8 writes an in-place approved candidate, and every candidate removal path is in the lifecycle.
 - **Round 13 review, 2026-10-10.** A Fable 5.1 review confirmed the round-12 changes and found 2 major and 2 minor issues. Addressed: ingest short-circuits a resent item before any step and never compares an item with its own row; `insert` is defined as step 8's write, including promotion of in-place candidates; merged-source entries record the merged item's author for erasure; and expired candidates have a removal path and are covered by erasure.
+- **Round 14 review, 2026-10-10.** A Fable 5.1 review confirmed every round-13 fix and found 2 minor issues. Addressed: question matching compares items in related scopes in both directions, with only same or wider items able to answer; and a resent item that was merged is a no-op.
