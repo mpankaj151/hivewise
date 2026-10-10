@@ -1,6 +1,6 @@
 # Hivewise design
 
-Status: approved design, revised after review round 4 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
+Status: approved design, revised after review round 5 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
 
 Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slack and agent memory into one self-improving knowledge base that any LLM or agent can query. A question is answered from the knowledge base first. When it can't be answered, the asker can open a question, which stays open until new material fills it or a named expert answers.
 
@@ -94,7 +94,7 @@ Text that enters through tools rather than connectors also passes steps 3 and 4.
 - **Scopes.** `person:<id>`, `team:<id>`, `org:<id>`. A team belongs to one org. A reader sees their own person scope, every team they belong to and their org (D28).
 - **Wider scopes.** An org is wider than its teams, and both are wider than the person scopes of their members. Every reader of a scope can read every wider scope. Two scopes where neither is wider, such as two teams, are unrelated.
 - **Principals.** People sign in with OIDC. Agents use service tokens bound at issuance (D27), either to one person or to a fixed list of team and org scopes for shared bots. A scope-bound bot can never read person scopes. Acting for any other person requires on-behalf-of exchange with that person's OIDC token. A mismatch is rejected and audit-logged.
-- **Harvester keys.** Each device runs `kb init`, which creates an Ed25519 key pair and enrols the public key to the person through an OIDC-authenticated call. A KeyRecord holds key id, person, device label, enrolled_at, revoked_at, compromised_since and reason. The person or an admin runs `kb key revoke`, optionally with a compromise time. Ingest rejects revoked keys. Items from that key with an ingested_at after the compromise time get a `key_compromised` flag, are withdrawn, which undoes their effects, and go back to the author as described in "Withdrawal". The comparison uses ingested_at because the signed approved_at could be backdated. Revocations are audit-logged.
+- **Harvester keys.** Each device runs `kb init`, which creates an Ed25519 key pair and enrols the public key to the person through an OIDC-authenticated call. A KeyRecord holds key id, person, device label, enrolled_at, revoked_at, compromised_since and reason. The person or an admin runs `kb key revoke`, optionally with a compromise time. Ingest rejects revoked keys. Items from that key with an ingested_at after the compromise time are set to held with a `key_compromised` flag, which withdraws them as described in "Withdrawal". Entries that key added to other items' merged_sources and corroborated_by after that time are removed with `unmerge`, and the affected items' trust is recomputed. The comparison uses ingested_at because the signed approved_at could be backdated. Revocations are audit-logged.
 - **Solo mode** has one implicit person and no auth.
 
 ## Item schema
@@ -121,9 +121,9 @@ One item per distilled piece of knowledge. Fields marked signed form the item's 
 | signature, signer_key_id | no | Harvester signature over the canonical JSON (RFC 8785) of the signed fields. Null for items approved on the server |
 | status | no | See "Status lifecycle" |
 | valid_to | no | When the claim stopped holding, set by supersession |
-| links[] | no | Typed links: supersedes, refines, disputes, answers, duplicate_of, related. A supersedes link records the target's status before it was superseded |
-| merged_sources[] | no | Sources appended by later duplicate merges |
-| corroborated_by[] | no | Other people whose duplicate items merged into this one |
+| links[] | no | Typed links: supersedes, refines, disputes, answers, duplicate_of, related |
+| merged_sources[] | no | Sources appended by later duplicate merges. Each entry records its signer_key_id, if signed, and its ingested_at |
+| corroborated_by[] | no | Other people whose duplicate items merged into this one. Each entry records its signer_key_id, if signed, and its ingested_at |
 | trust | no | Between 0 and 1. Starts from the source-authority table and moves with corroboration and feedback |
 | flags[] | no | For example injection_suspect, low_confidence, key_compromised, wider_conflict |
 | ingested_at | no | Assigned by ingest on write |
@@ -149,29 +149,33 @@ Candidates can be edited freely before approval and keep their id. Answer confid
 | contested | active | The topic owner confirms it; votes reset |
 | disputed | superseded | A ruling keeps one side or replaces both |
 | disputed | active | A ruling says the items hold in different contexts, or every other item has left the dispute by supersession or withdrawal. Either way the dispute closes. An item whose votes still meet the contested threshold returns to contested instead |
-| superseded | active or disputed | The item that superseded it is withdrawn; see "Withdrawal" |
+| superseded | active or contested | The item that superseded it is withdrawn and nothing else supersedes it. It then re-runs ingest steps 4 to 6, which can put it in a dispute |
+| superseded or active | disputed | The ruling on its dispute is withdrawn, and the dispute reopens |
+| any approved status | held | It was ingested from a key after that key's reported compromise time |
+| held | active | Its author re-approves it; it re-runs ingest steps 2 to 7 |
+| held | removed | Its author declines it, which forgets it |
 | active open_question | answered | An answer is confirmed |
 | answered | active | Its confirmed answer is withdrawn |
 
-Serving returns active items, disputed items with both sides, and contested items with a flag. Superseded items appear only when a query sets `as_of`. Answered questions are reached through their answer. Candidate, expired and retracted items are never served, and neither is any item flagged key_compromised until it is re-approved.
+Serving returns active items, disputed items with both sides, and contested items with a flag. Superseded items appear only when a query sets `as_of`. Answered questions are reached through their answer. Candidate, expired, retracted and held items are never served.
 
 ## Withdrawal
 
-An item is withdrawn when it is forgotten, retracted, or flagged key_compromised. Withdrawal undoes the item's effects on other items:
+An item W is withdrawn when it is forgotten, retracted, or set to held because its signing key was compromised. "Live" means active, contested or disputed. Withdrawal undoes W's effects on other items:
 
-1. **Supersession.** For each item T that the withdrawn item W superseded: if another remaining item also supersedes T, T stays superseded. Otherwise, if W was itself superseded by Z, T is linked to Z, with valid_to set to Z's valid_from. Otherwise T is restored: valid_to is cleared and T returns to the status recorded on the supersedes link, which is disputed when W was a ruling.
-2. **Disputes.** W leaves any open dispute. A dispute left with one item closes, and that item returns to active, or to contested if its votes still meet the threshold. A dispute that W closed as a ruling reopens with its restored items, for the current topic owner.
+1. **Supersession.** For each item T that W superseded: if another live item also supersedes T, T stays superseded. Otherwise, if W was itself superseded by Z, Z is linked as superseding T and T's valid_to is set to Z's valid_from. Otherwise T is restored: valid_to is cleared, T becomes active, or contested if its votes meet the threshold, and T re-runs ingest steps 4 to 6 against live items, which puts it back into a dispute if it still contradicts one. Items handled by step 2 skip this re-run.
+2. **Disputes.** W leaves any open dispute. A dispute left with one member closes, and that member returns to active or contested. If W is a ruling of any outcome, its Dispute reopens with every member that is still live or that the ruling superseded; those members become disputed, the ruling's links are removed, and routing picks the current owner.
 3. **Answers.** A question whose confirmed answer is W returns to active and re-enters matching.
 4. **Duplicates.** duplicate_of links pointing at W are removed, so the narrower copies show again.
 
-A key_compromised item goes back to its author. Re-approval clears the flag through `update_state`, is audit-logged as the item's new provenance, and re-runs ingest steps 4 to 7 so its effects are re-applied. Declining forgets it.
+A held item goes back to its author. Re-approval returns it to active through `update_state`, is audit-logged as its new provenance, and re-runs ingest steps 2 to 7, so a claim tombstoned in the meantime stays blocked. Declining forgets it.
 
 ## Store adapter interface
 
 Every read takes the reader principal, and adapters enforce visibility.
 
 - `insert(items)` writes new approved items as one transaction. It is idempotent by id: the same id with the same signed fields is a no-op, and the same id with different signed fields is rejected.
-- `merge(target_id, sources, corroborator)` appends to merged_sources and corroborated_by. It is append-only.
+- `merge(target_id, sources, corroborator, signer_key_id?)` appends entries to merged_sources and corroborated_by, stamped with ingested_at. `unmerge(target_id, entry_ids)` removes entries; only withdrawal and erasure call it.
 - `update_state(id, status?, valid_to?, trust?, flags?)` changes server-managed fields only.
 - `link(from_id, type, to_id)` adds a typed link.
 - `get(id, reader)` returns one item.
@@ -179,7 +183,7 @@ Every read takes the reader principal, and adapters enforce visibility.
 - `neighbours(item, k, scopes)` returns a keyword and vector shortlist restricted to the given scopes.
 - `history(id)` returns entries ordered by time: the supersede chain in both directions, plus that item's audit events.
 - `forget(id)` and `forget_person(person_id)` erase and return an erasure report.
-- `get_cursor`, `set_cursor`, `append_audit`, `query_audit`, `tombstones_since`, `put_key`, `revoke_key` and `get_key` manage the supporting records.
+- `get_cursor`, `set_cursor`, `append_audit`, `query_audit`, `tombstones_since`, `put_key`, `revoke_key`, `get_key`, `open_dispute`, `update_dispute`, `close_dispute`, `reopen_dispute` and `get_dispute` manage the supporting records.
 - `capabilities` flags vector search, row-level security and history rewrite.
 
 Every mutating call is audit-logged. The scope filter runs inside each retrieval query, keyword and vector alike, before results are fused, on every adapter. Postgres also enforces it with row-level security keyed on the verified principal, the git adapter keeps one repo per scope, and SQLite serves a single user.
@@ -261,7 +265,7 @@ Every response returns items as structured fields inside a data envelope, never 
 
 ### Topic owners
 
-`owners.toml` in the server config directory maps topic patterns to an ordered list of experts. Teams keep it in their private deployment config repo, and the server reloads it on change. An expert is eligible only if they can read the scope of every item a notice or assignment would include. An ineligible expert in the owners file is skipped and logged, and routing falls through to the next listed expert, then to the top author on the topic among readers of the scope. In a person scope, the person is the owner. If no one is eligible, the dispute or question appears in `kb status` for admins who can read the scope.
+`owners.toml` in the server config directory maps topic patterns to an ordered list of experts. Teams keep it in their private deployment config repo, and the server reloads it on change. An expert is eligible only if they can read the scope of every item a notice or assignment would include. An ineligible expert in the owners file is skipped and logged, and routing falls through to the next listed expert, then to the top author on the topic among readers of the scope. In a person scope, the person is the owner. If no one is eligible, the dispute or question appears in `kb status` for admins who can read the scope. A dispute's owner is set by this routing when it opens or reopens, and again whenever its owner becomes ineligible or is erased. `kb rule` accepts only the dispute's current owner.
 
 ## Error handling
 
@@ -299,7 +303,7 @@ Fail closed on privacy, fail soft on availability.
 | Notifier messages | Deleted through the Slack or email API where supported, otherwise listed in the report |
 | Member-local queues and caches | Removed on the next harvester sync through tombstones |
 | Git store | History rewrite; every clone must re-clone |
-| Person record and keys | `kb forget --person` deletes the Person record and its KeyRecords and removes the person from every corroborated_by list. Open questions they asked are their items and are removed. Questions assigned to them are routed to the next expert. Questions answered by their removed items reopen. Audit actor ids are kept by design; with the Person record gone they no longer resolve to a name |
+| Person record and keys | `kb forget --person` deletes the Person record and its KeyRecords and removes the person from every corroborated_by list. Open questions they asked are their items and are removed. Questions assigned to them and disputes they own are routed to the next eligible owner. Questions answered by their removed items reopen. Audit actor ids are kept by design; with the Person record gone they no longer resolve to a name |
 | Session-browser facets | Not owned by Hivewise; listed in the report |
 | Model providers | Out of reach; governed by the provider's retention terms |
 
@@ -341,3 +345,4 @@ Each milestone ends at a pass-or-fail exit.
 - **Round 2 review, 2026-10-10.** A Fable 5.1 review found 2 blockers, 9 major and 8 minor issues, and 4 partially resolved round-1 findings. All were addressed: a signed core with server-managed fields, classifier-governed supersession, cross-scope effects on the narrower item only, keyed hashes, a status lifecycle, open-question confirmation, rulings, per-document review, key revocation, and pass-or-fail milestone exits.
 - **Round 3 review, 2026-10-10.** A Fable 5.1 review found 3 major and 6 minor issues. All were addressed: write-side scope and approver checks at ingest, per-author tombstones with an opt-in block for everyone, removal of the dead contradicts exception, multi-item disputes and how items leave them, forget in the middle of a supersede chain, ingest-time key-compromise checks, rulings that skip merge and classification, person-level erasure surfaces, and the M3 notification channel.
 - **Round 4 review, 2026-10-10.** A Fable 5.1 review found 4 major and 4 minor issues. All were addressed: one withdrawal rule that undoes an item's effects when it is forgotten, retracted or compromised, including reopening disputes behind a withdrawn ruling and reopening questions behind a withdrawn answer; reader-only expert routing; merge and shortlist limited to live statuses; scope checks for every server-approved item; contested items joining disputes; and `kb_feedback` in M3.
+- **Round 5 review, 2026-10-10.** A Fable 5.1 review found 3 major and 3 minor issues, all in the round-4 withdrawal rules. The mechanism was simplified rather than patched: restored items re-run ingest instead of recalling a stored prior status; compromised items get a held status that takes them out of serving, merging and comparison; a compromised key's merged contributions are removed by key and time; withdrawing any ruling reopens its dispute; dispute ownership follows routing; and the store interface gained unmerge and dispute operations.
