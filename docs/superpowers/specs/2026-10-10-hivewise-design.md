@@ -1,6 +1,6 @@
 # Hivewise design
 
-Status: approved design, revised after review round 22 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
+Status: approved design, revised after review round 23 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
 
 Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slack and agent memory into one self-improving knowledge base that any LLM or agent can query. A question is answered from the knowledge base first. When it can't be answered, the asker can open a question, which stays open until new material fills it or a named expert answers.
 
@@ -233,7 +233,7 @@ A cross-scope relation only ever changes the narrower item, whose readers can al
 
 - **Opening.** A same-scope contradiction at ingest marks both items disputed and opens a dispute for the topic owner, with the items, their sources and dates. A dispute can hold more than two items.
 - **While open.** Agents cite both sides and lead with the better-supported one: an authoritative source over chat, then an explicit later valid_from, then the topic owner's own item, then corroboration, then trust.
-- **Ruling.** The topic owner runs `kb rule` with one of three outcomes: keep one item, replace all of them with a new claim, or different contexts. Every ruling writes a decision item authored and approved by the owner. It skips ingest steps 2 to 6, so it is never merged into or classified against the disputed items, and is written directly with its links. Step 7 still runs. Keep or replace links supersedes to every disputed item. Different contexts links refines to each and returns them to active.
+- **Ruling.** The topic owner runs `kb rule` with one of three outcomes: keep one item, replace all of them with a new claim, or different contexts. Every ruling writes a decision item authored and approved by the owner. It runs ingest step 2, so a tombstone match rejects the ruling and tells the owner why. It skips steps 3 to 6, so it is never merged into or classified against the disputed items, and is written directly with its links. Step 7 still runs. Keep or replace links supersedes to every disputed item. Different contexts links refines to each and returns them to active.
 - **Reopening.** Anyone can add a contradicting item later, which follows the normal ingest path against the ruling item.
 
 ## Serving
@@ -377,3 +377,4 @@ Each milestone ends at a pass-or-fail exit.
 - **Round 20 review, 2026-10-10.** A Fable 5.1 review confirmed every round-19 fix and found 3 minor follow-ons and no majors. Addressed: retraction uses the `kb forget <id>` authority list and a fallback owner can only confirm, with admin retraction for contested items that have no listed expert; a declined held item notifies co-contributors; and erasure deletes the person's Notice records.
 - **Round 21 review, 2026-10-10.** A Fable 5.1 review confirmed every round-20 fix and found 2 minor precision issues. Addressed: the admin surface for contested items triggers on no eligible listed expert; and erasure declines every held item signed by the person's keys.
 - **Round 22 review, 2026-10-10.** A Fable 5.1 review confirmed both round-21 fixes and found 2 minor precision issues. Addressed: erasure declines only the held items the person signed but did not author, while authored ones keep their tombstones; and Slack thread replies come from a `kb_answer` call scoped to the mapped scope.
+- **Round 23 review, 2026-10-10.** A Fable 5.1 review confirmed both round-22 fixes and found 1 minor issue: rulings skipped the tombstone check. Rulings now run step 2 and skip only steps 3 to 6.
