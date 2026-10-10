@@ -1,6 +1,6 @@
 # Hivewise design
 
-Status: approved design, revised after review round 5 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
+Status: approved design, revised after review round 6 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
 
 Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slack and agent memory into one self-improving knowledge base that any LLM or agent can query. A question is answered from the knowledge base first. When it can't be answered, the asker can open a question, which stays open until new material fills it or a named expert answers.
 
@@ -143,16 +143,15 @@ Candidates can be edited freely before approval and keep their id. Answer confid
 | candidate | expired | Review window passes; can be re-queued |
 | candidate | removed | Rejected in review; nothing is kept |
 | active, contested or disputed | superseded | A newer item supersedes it, or a ruling does. Supersession removes the item from any dispute it was in |
-| active or contested | disputed | A same-scope contradiction at ingest. A contested item keeps its votes |
+| active or contested | disputed | A same-scope contradiction at ingest or re-check. A contested item keeps its votes |
 | active | contested | The configured number of distinct human "wrong" votes is reached, 3 by default |
 | active, contested or disputed | retracted | The author or the topic owner retracts it. Retraction removes the item from any dispute it was in |
 | contested | active | The topic owner confirms it; votes reset |
 | disputed | superseded | A ruling keeps one side or replaces both |
 | disputed | active | A ruling says the items hold in different contexts, or every other item has left the dispute by supersession or withdrawal. Either way the dispute closes. An item whose votes still meet the contested threshold returns to contested instead |
-| superseded | active or contested | The item that superseded it is withdrawn and nothing else supersedes it. It then re-runs ingest steps 4 to 6, which can put it in a dispute |
-| superseded or active | disputed | The ruling on its dispute is withdrawn, and the dispute reopens |
+| superseded | active or contested | The item that superseded it is withdrawn and no other live item supersedes it. It is then re-checked, which can supersede it again or put it in a dispute |
 | any approved status | held | It was ingested from a key after that key's reported compromise time |
-| held | active | Its author re-approves it; it re-runs ingest steps 2 to 7 |
+| held | active | Its author re-approves it; see "Withdrawal" |
 | held | removed | Its author declines it, which forgets it |
 | active open_question | answered | An answer is confirmed |
 | answered | active | Its confirmed answer is withdrawn |
@@ -161,14 +160,15 @@ Serving returns active items, disputed items with both sides, and contested item
 
 ## Withdrawal
 
-An item W is withdrawn when it is forgotten, retracted, or set to held because its signing key was compromised. "Live" means active, contested or disputed. Withdrawal undoes W's effects on other items:
+An item W is withdrawn when it is forgotten, retracted, or set to held because its signing key was compromised. "Live" means active, contested or disputed. Withdrawal undoes W's effects in three steps:
 
-1. **Supersession.** For each item T that W superseded: if another live item also supersedes T, T stays superseded. Otherwise, if W was itself superseded by Z, Z is linked as superseding T and T's valid_to is set to Z's valid_from. Otherwise T is restored: valid_to is cleared, T becomes active, or contested if its votes meet the threshold, and T re-runs ingest steps 4 to 6 against live items, which puts it back into a dispute if it still contradicts one. Items handled by step 2 skip this re-run.
-2. **Disputes.** W leaves any open dispute. A dispute left with one member closes, and that member returns to active or contested. If W is a ruling of any outcome, its Dispute reopens with every member that is still live or that the ruling superseded; those members become disputed, the ruling's links are removed, and routing picks the current owner.
-3. **Answers.** A question whose confirmed answer is W returns to active and re-enters matching.
-4. **Duplicates.** duplicate_of links pointing at W are removed, so the narrower copies show again.
+1. **Unlink.** Every link to or from W is removed with `unlink`, and W leaves any open dispute. A dispute left with one member closes, and that member returns to active, or to contested if its votes meet the threshold.
+2. **Reopen questions.** A question whose confirmed answer was W returns to active and re-enters matching.
+3. **Re-check.** Every item that lost a link in step 1 is re-checked as defined in "Ingest", except an item still superseded by another live item. A superseded item first returns to active, or to contested if its votes meet the threshold, with valid_to cleared.
 
-A held item goes back to its author. Re-approval returns it to active through `update_state`, is audit-logged as its new provenance, and re-runs ingest steps 2 to 7, so a claim tombstoned in the meantime stays blocked. Declining forgets it.
+Withdrawal stores no earlier state to restore. Ingest decides again: a chain whose middle item is withdrawn re-links to its newer head, and items that a withdrawn ruling settled fall back into a dispute if they still contradict.
+
+A held item goes back to its author. Re-approval clears key_compromised and returns the item to active in one `update_state` call, and is audit-logged as the item's new provenance. The item then runs ingest step 2, the re-check, and step 7, so a claim tombstoned in the meantime stays blocked. Declining forgets it.
 
 ## Store adapter interface
 
@@ -177,13 +177,13 @@ Every read takes the reader principal, and adapters enforce visibility.
 - `insert(items)` writes new approved items as one transaction. It is idempotent by id: the same id with the same signed fields is a no-op, and the same id with different signed fields is rejected.
 - `merge(target_id, sources, corroborator, signer_key_id?)` appends entries to merged_sources and corroborated_by, stamped with ingested_at. `unmerge(target_id, entry_ids)` removes entries; only withdrawal and erasure call it.
 - `update_state(id, status?, valid_to?, trust?, flags?)` changes server-managed fields only.
-- `link(from_id, type, to_id)` adds a typed link.
+- `link(from_id, type, to_id)` adds a typed link, and `unlink(from_id, type, to_id)` removes one. Only withdrawal and erasure call `unlink`.
 - `get(id, reader)` returns one item.
 - `search(query, reader)` takes text, an optional vector, filters for scope, status, kind, project, topics, valid dates and ingested dates, an optional `as_of`, and k.
 - `neighbours(item, k, scopes)` returns a keyword and vector shortlist restricted to the given scopes.
 - `history(id)` returns entries ordered by time: the supersede chain in both directions, plus that item's audit events.
 - `forget(id)` and `forget_person(person_id)` erase and return an erasure report.
-- `get_cursor`, `set_cursor`, `append_audit`, `query_audit`, `tombstones_since`, `put_key`, `revoke_key`, `get_key`, `open_dispute`, `update_dispute`, `close_dispute`, `reopen_dispute` and `get_dispute` manage the supporting records.
+- `get_cursor`, `set_cursor`, `append_audit`, `query_audit`, `tombstones_since`, `put_key`, `revoke_key`, `get_key`, `open_dispute`, `update_dispute`, `close_dispute` and `get_dispute` manage the supporting records.
 - `capabilities` flags vector search, row-level security and history rewrite.
 
 Every mutating call is audit-logged. The scope filter runs inside each retrieval query, keyword and vector alike, before results are fused, on every adapter. Postgres also enforces it with row-level security keyed on the verified principal, the git adapter keeps one repo per scope, and SQLite serves a single user.
@@ -211,11 +211,13 @@ For each approved item X:
 
 A cross-scope relation only ever changes the narrower item, whose readers can already see the wider one. Notices go only to readers of the item they change. So no merge, link, status change or notice can reveal an item to someone who cannot read it.
 
+**Re-check.** Withdrawal and re-approval re-run steps 4 to 6 for an item that already has a row. In a re-check a duplicate label never merges: the item approved later gets a duplicate_of link to the earlier one, and retrieval shows the earlier one. A contradiction joins an open dispute or opens a new one.
+
 **Cost controls.** Each role has a per-run token budget in config. A harvest that hits its budget stops cleanly and resumes from its cursor next run, and `kb status` shows spend. Classification runs only on shortlisted pairs. Facets mode extracts from summaries rather than raw transcripts.
 
 ## Open questions
 
-- **Asking.** `kb_ask(question, scope?, where)` creates an open_question item. Scope defaults to the principal's default team from config. The text is capped at 500 characters and passes deterministic redaction and the injection screen. A flagged question is held for the topic owner and kept out of `kb_brief` and expert notifications until cleared.
+- **Asking.** `kb_ask(question, scope?, where)` creates an open_question item. Scope defaults to the principal's default team from config. The text is capped at 500 characters and passes deterministic redaction and the injection screen. A flagged question is written as a candidate in the topic owner's review queue, never as an active item, and becomes active only when that owner approves it.
 - **Routing.** The expert is chosen as in "Topic owners". Notifications are rate-limited, and the question escalates to the next expert after a configured number of days, 3 by default.
 - **Matching.** At ingest, items in the question's scope or a wider scope are checked against open questions by the `classify` role. A narrower item never answers a wider question; its author is asked to share a wider-scoped copy.
 - **Confirmation.** A match is only a proposal. The asker confirms through a notifier button or `kb questions`. If the asker has not responded by the escalation deadline, the assigned expert can confirm. Auto-close above a confidence threshold is off by default. The asker is notified either way.
@@ -265,7 +267,7 @@ Every response returns items as structured fields inside a data envelope, never 
 
 ### Topic owners
 
-`owners.toml` in the server config directory maps topic patterns to an ordered list of experts. Teams keep it in their private deployment config repo, and the server reloads it on change. An expert is eligible only if they can read the scope of every item a notice or assignment would include. An ineligible expert in the owners file is skipped and logged, and routing falls through to the next listed expert, then to the top author on the topic among readers of the scope. In a person scope, the person is the owner. If no one is eligible, the dispute or question appears in `kb status` for admins who can read the scope. A dispute's owner is set by this routing when it opens or reopens, and again whenever its owner becomes ineligible or is erased. `kb rule` accepts only the dispute's current owner.
+`owners.toml` in the server config directory maps topic patterns to an ordered list of experts. Teams keep it in their private deployment config repo, and the server reloads it on change. An expert is eligible only if they can read the scope of every item a notice or assignment would include. An ineligible expert in the owners file is skipped and logged, and routing falls through to the next listed expert, then to the top author on the topic among readers of the scope. In a person scope, the person is the owner. If no one is eligible, the dispute or question appears in `kb status` for admins who can read the scope. Routing sets a dispute's owner and a question's assigned expert when the dispute or question opens. It runs again for one whose current owner or expert becomes ineligible or is erased, and for every one without an eligible owner whenever `owners.toml` reloads or scope membership changes. `kb rule` accepts only the dispute's current owner.
 
 ## Error handling
 
@@ -346,3 +348,4 @@ Each milestone ends at a pass-or-fail exit.
 - **Round 3 review, 2026-10-10.** A Fable 5.1 review found 3 major and 6 minor issues. All were addressed: write-side scope and approver checks at ingest, per-author tombstones with an opt-in block for everyone, removal of the dead contradicts exception, multi-item disputes and how items leave them, forget in the middle of a supersede chain, ingest-time key-compromise checks, rulings that skip merge and classification, person-level erasure surfaces, and the M3 notification channel.
 - **Round 4 review, 2026-10-10.** A Fable 5.1 review found 4 major and 4 minor issues. All were addressed: one withdrawal rule that undoes an item's effects when it is forgotten, retracted or compromised, including reopening disputes behind a withdrawn ruling and reopening questions behind a withdrawn answer; reader-only expert routing; merge and shortlist limited to live statuses; scope checks for every server-approved item; contested items joining disputes; and `kb_feedback` in M3.
 - **Round 5 review, 2026-10-10.** A Fable 5.1 review found 3 major and 3 minor issues, all in the round-4 withdrawal rules. The mechanism was simplified rather than patched: restored items re-run ingest instead of recalling a stored prior status; compromised items get a held status that takes them out of serving, merging and comparison; a compromised key's merged contributions are removed by key and time; withdrawing any ruling reopens its dispute; dispute ownership follows routing; and the store interface gained unmerge and dispute operations.
+- **Round 6 review, 2026-10-10.** A Fable 5.1 review found 2 major and 5 minor issues, again in withdrawal. Withdrawal was reduced to unlink, reopen questions and re-check, with no stored state to restore; a re-check never merges; `unlink` joined the store interface; re-approval clears the compromise flag; flagged questions go to the owner's review queue; and routing re-runs on owner-file reloads, membership changes, and for ineligible question experts.
