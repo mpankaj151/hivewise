@@ -1,6 +1,6 @@
 # Hivewise design
 
-Status: approved design, revised after review round 11 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
+Status: approved design, revised after review round 12 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
 
 Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slack and agent memory into one self-improving knowledge base that any LLM or agent can query. A question is answered from the knowledge base first. When it can't be answered, the asker can open a question, which stays open until new material fills it or a named expert answers.
 
@@ -122,11 +122,11 @@ One item per distilled piece of knowledge. Fields marked signed form the item's 
 | status | no | See "Status lifecycle" |
 | valid_to | no | When the claim stopped holding, set by supersession |
 | links[] | no | Typed links: supersedes, refines, disputes, answers, duplicate_of, related |
-| merged_sources[] | no | Sources appended by later duplicate merges. Each entry records its signer_key_id, if signed, and its ingested_at |
+| merged_sources[] | no | Sources appended by later duplicate merges. Each entry records the merged item's id, its signer_key_id if signed, and its ingested_at |
 | corroborated_by[] | no | Other people whose duplicate items merged into this one. Each entry records its signer_key_id, if signed, and its ingested_at |
 | trust | no | Between 0 and 1. Starts from the source-authority table and moves with corroboration and feedback |
 | flags[] | no | For example injection_suspect, low_confidence, key_compromised, wider_conflict |
-| ingested_at | no | Assigned by ingest on write |
+| ingested_at | no | Assigned by ingest step 8 when it writes the item, including a candidate approved in place |
 | question state | no | Only for open_question: assigned_expert, escalations[], proposed_answers[], answered_by, closed_at |
 
 **Provenance.** Member-approved items carry the harvester's signature, which ingest verifies. Items approved on the server, meaning team-source items, `kb_add` candidates and rulings, carry no signature. Their approval record is their provenance, and the server audit-logs each approval.
@@ -141,7 +141,7 @@ Candidates can be edited freely before approval and keep their id. Answer confid
 | --- | --- | --- |
 | candidate | active | Approved in review, then written by ingest step 8 |
 | candidate | expired | Review window passes; can be re-queued |
-| candidate | removed | Rejected in review; nothing is kept |
+| candidate | removed | Rejected in review, discarded by ingest after a rejection or merge, or discarded when its author or token is erased; nothing is kept |
 | active, contested or disputed | superseded | A newer item supersedes it, or a ruling does. Supersession removes the item from any dispute it was in |
 | active or contested | disputed | A same-scope contradiction at ingest or re-check. A contested item keeps its votes |
 | active | contested | The configured number of distinct human "wrong" votes is reached, 3 by default |
@@ -151,7 +151,7 @@ Candidates can be edited freely before approval and keep their id. Answer confid
 | disputed | active | A ruling says the items hold in different contexts, or every other item has left the dispute by supersession or withdrawal. Either way the dispute closes. An item whose votes still meet the contested threshold returns to contested instead |
 | superseded | active or contested | The item that superseded it is withdrawn and no other live item supersedes it. It is then re-checked, which can supersede it again or put it in a dispute |
 | active, contested, disputed or superseded | held | It was ingested from a key after that key's reported compromise time. Retracted items stay retracted |
-| held | active | The key's person re-approves it; see "Withdrawal" |
+| held | active or contested | The key's person re-approves it; contested if its votes meet the threshold. See "Withdrawal" |
 | held | removed | The key's person declines it, or re-approval hits a tombstone; either way it is forgotten |
 | active open_question | answered | An answer is confirmed |
 | answered | active | Its confirmed answer is withdrawn |
@@ -168,7 +168,7 @@ An item W is withdrawn when it is forgotten, retracted, or set to held because i
 
 Withdrawal stores no earlier state to restore. Ingest decides again: a chain whose middle item is withdrawn re-links to its newer head, and items that a withdrawn ruling settled fall back into a dispute if they still contradict.
 
-A held item goes back to the person whose key signed it, who is also its approver, to re-approve or decline. Re-approval first runs ingest step 1 as a server-side approval: the re-approver must be the key's person and able to read the scope now, and the revoked key's signature is not re-checked. It then runs step 2. A failed check or a tombstone match counts as a decline. Otherwise one `update_state` call clears key_compromised and returns the item to active, the re-approval is audit-logged as the item's new provenance, and the item runs the re-check and step 7. Declining forgets it.
+A held item goes back to the person whose key signed it, who is also its approver, to re-approve or decline. Re-approval first runs ingest step 1 as a server-side approval: the re-approver must be the key's person and able to read the scope now, and the revoked key's signature is not re-checked. It then runs step 2. A failed check or a tombstone match counts as a decline. Otherwise one `update_state` call clears key_compromised and valid_to and sets the item to active, or to contested if its votes meet the threshold, the re-approval is audit-logged as the item's new provenance, and the item runs the re-check and step 7. Declining forgets it.
 
 ## Store adapter interface
 
@@ -176,7 +176,7 @@ Every read takes the reader principal, and adapters enforce visibility.
 
 - `insert(items)` writes new approved items as one transaction. It is idempotent by id: the same id with the same signed fields is a no-op, and the same id with different signed fields is rejected.
 - Candidates are items with status candidate, stored in the member's local store or, for team sources, `kb_add` and flagged questions, in the team store. `put_candidate`, `edit_candidate`, `list_candidates(reviewer)` and `discard_candidate` manage them. `approve(id, approver)` records the approval on a stored candidate in place, and from then on its signed fields are immutable. The item stays a candidate, and unserved, until ingest step 8 makes it active. If ingest rejects it in step 1 or 2, or merges it into an earlier item in step 3 or 6, `discard_candidate` removes the row and the outcome is audit-logged. Candidates approved on a member machine reach the server through `insert`.
-- `merge(target_id, sources, corroborator, signer_key_id?)` appends entries to merged_sources and corroborated_by, stamped with ingested_at. `unmerge(target_id, entry_ids)` removes entries; only withdrawal and erasure call it.
+- `merge(target_id, item_id, sources, corroborator, signer_key_id?)` appends entries to merged_sources and corroborated_by, stamped with ingested_at. It is a no-op when that item_id is already recorded on the target, so a resent push merges once. `unmerge(target_id, entry_ids)` removes entries; only withdrawal and erasure call it.
 - `update_state(id, status?, valid_to?, trust?, flags?)` changes server-managed fields only.
 - `record_vote(item_id, principal, value, note?)` stores one vote per principal per item, replacing any earlier vote, and `clear_votes(item_id)` resets them. `update_question(id, fields)` changes question state only.
 - `link(from_id, type, to_id)` adds a typed link, and `unlink(from_id, type, to_id)` removes one. Only withdrawal and erasure call `unlink`.
@@ -359,3 +359,4 @@ Each milestone ends at a pass-or-fail exit.
 - **Round 9 review, 2026-10-10.** A Fable 5.1 review confirmed every round-8 fix and found 2 major and 3 minor issues. Addressed: approver readability is checked when ingest verifies, never at a signed approval time; the Slack app checks channel membership at every reply; duplicate questions get the answer link and stay unrouted while linked; flagged bot questions go to the token owner; and flagged feedback notes have a defined outcome.
 - **Round 10 review, 2026-10-10.** A Fable 5.1 review confirmed every round-9 fix and found 5 minor issues and no majors. Addressed: surviving duplicate questions re-compare before routing; re-check duplicates are same-scope and ordered by ingest time; `kb_ask` refuses unreadable scopes; candidates have store operations and an in-place approve; erasure discards a person's pending candidates; and re-approval re-runs the authorisation check.
 - **Round 11 review, 2026-10-10.** A Fable 5.1 review confirmed every round-10 fix and found 2 major issues, both follow-ons from it. Addressed: an in-place approved candidate stays unserved until ingest writes it, and a rejection or merge discards its row; held re-approval runs the authorisation step as a server-side approval without re-checking the revoked signature.
+- **Round 12 review, 2026-10-10.** A Fable 5.1 review confirmed both round-11 fixes and found 1 minor issue: held re-approval now clears valid_to and restores contested status when votes meet the threshold. Three residual risks it listed were also folded in: merges are idempotent by item id, ingested_at is set when step 8 writes an in-place approved candidate, and every candidate removal path is in the lifecycle.
