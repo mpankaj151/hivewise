@@ -1,6 +1,6 @@
 # Hivewise design
 
-Status: approved design, revised after review round 9 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
+Status: approved design, revised after review round 10 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
 
 Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slack and agent memory into one self-improving knowledge base that any LLM or agent can query. A question is answered from the knowledge base first. When it can't be answered, the asker can open a question, which stays open until new material fills it or a named expert answers.
 
@@ -168,13 +168,14 @@ An item W is withdrawn when it is forgotten, retracted, or set to held because i
 
 Withdrawal stores no earlier state to restore. Ingest decides again: a chain whose middle item is withdrawn re-links to its newer head, and items that a withdrawn ruling settled fall back into a dispute if they still contradict.
 
-A held item goes back to the person whose key signed it, who is also its approver, to re-approve or decline. Re-approval first runs ingest step 2, and a tombstone match counts as a decline. Otherwise one `update_state` call clears key_compromised and returns the item to active, the re-approval is audit-logged as the item's new provenance, and the item runs the re-check and step 7. Declining forgets it.
+A held item goes back to the person whose key signed it, who is also its approver, to re-approve or decline. Re-approval first runs ingest steps 1 and 2. A failed check or a tombstone match counts as a decline. Otherwise one `update_state` call clears key_compromised and returns the item to active, the re-approval is audit-logged as the item's new provenance, and the item runs the re-check and step 7. Declining forgets it.
 
 ## Store adapter interface
 
 Every read takes the reader principal, and adapters enforce visibility.
 
 - `insert(items)` writes new approved items as one transaction. It is idempotent by id: the same id with the same signed fields is a no-op, and the same id with different signed fields is rejected.
+- Candidates are items with status candidate, stored in the member's local store or, for team sources, `kb_add` and flagged questions, in the team store. `put_candidate`, `edit_candidate`, `list_candidates(reviewer)` and `discard_candidate` manage them. `approve(id, approver)` turns a stored candidate into an approved item in place, and from then on its signed fields are immutable. Candidates approved on a member machine reach the server through `insert`.
 - `merge(target_id, sources, corroborator, signer_key_id?)` appends entries to merged_sources and corroborated_by, stamped with ingested_at. `unmerge(target_id, entry_ids)` removes entries; only withdrawal and erasure call it.
 - `update_state(id, status?, valid_to?, trust?, flags?)` changes server-managed fields only.
 - `record_vote(item_id, principal, value, note?)` stores one vote per principal per item, replacing any earlier vote, and `clear_votes(item_id)` resets them. `update_question(id, fields)` changes question state only.
@@ -201,7 +202,7 @@ For each approved item X:
 6. **Act** on the label using the table below.
 7. **Match open questions.** See "Open questions".
 
-open_question items skip steps 3 to 6 and are never merge targets or neighbours there. In step 7 a new question is also compared with open questions in its scope. A duplicate gets a duplicate_of link to the earlier question and is neither routed nor matched while that link stands. When the earlier question closes, each duplicate gets the same answers link, closes with it, and its asker is notified. If withdrawal removes a duplicate's link, routing and matching start for it.
+open_question items skip steps 3 to 6 and are never merge targets or neighbours there. In step 7 a new question is also compared with open questions in its scope. A duplicate gets a duplicate_of link to the earlier question and is neither routed nor matched while that link stands. When the earlier question closes, each duplicate gets the same answers link, closes with it, and its asker is notified. If withdrawal removes a duplicate's link, the question is first compared with open questions in its scope as a new question would be, so surviving duplicates link to the earliest one. Routing and matching start only for a question left without a duplicate_of link.
 8. **Write and audit.**
 
 | Label | Same scope | Different scopes |
@@ -214,13 +215,13 @@ open_question items skip steps 3 to 6 and are never merge targets or neighbours 
 
 A cross-scope relation only ever changes the narrower item, whose readers can already see the wider one. Notices go only to readers of the item they change. So no merge, link, status change or notice can reveal an item to someone who cannot read it.
 
-**Re-check.** Withdrawal and re-approval re-run steps 4 to 6 for an item that already has a row. In a re-check a duplicate label never merges: the item approved later gets a duplicate_of link to the earlier one, and retrieval shows the earlier one. A contradiction joins an open dispute or opens a new one.
+**Re-check.** Withdrawal and re-approval re-run steps 4 to 6 for an item that already has a row. In a re-check a same-scope duplicate label never merges: the item ingested later gets a duplicate_of link to the earlier one, and retrieval shows the earlier one. Cross-scope duplicates follow the table. A contradiction joins an open dispute or opens a new one.
 
 **Cost controls.** Each role has a per-run token budget in config. A harvest that hits its budget stops cleanly and resumes from its cursor next run, and `kb status` shows spend. Classification runs only on shortlisted pairs. Facets mode extracts from summaries rather than raw transcripts.
 
 ## Open questions
 
-- **Asking.** `kb_ask(question, scope?, topics?, where)` creates an open_question item. Its topics are the caller's if given; otherwise they are the most common topics among its nearest live items in scopes the asker can read. Scope defaults to the principal's default team from config. The text is capped at 500 characters and passes deterministic redaction and the injection screen. A flagged question is written as a candidate, never as an active item. It waits in the topic owner's review queue, or in the bot token owner's queue when a bot asked it, and becomes active only when that reviewer approves it.
+- **Asking.** `kb_ask(question, scope?, topics?, where)` creates an open_question item. Its topics are the caller's if given; otherwise they are the most common topics among its nearest live items in scopes the asker can read. Scope defaults to the principal's default team from config. A scope the asker cannot read, or outside a bot's bound scopes, is refused before screening. The text is capped at 500 characters and passes deterministic redaction and the injection screen. A flagged question is written as a candidate, never as an active item. It waits in the topic owner's review queue, or in the bot token owner's queue when a bot asked it, and becomes active only when that reviewer approves it.
 - **Bots.** A question from a scope-bound bot is approved by the bot token's owner, who also receives its confirmation request and notices.
 - **Routing.** The expert is chosen as in "Topic owners". Notifications are rate-limited, and the question escalates to the next expert after a configured number of days, 3 by default.
 - **Matching.** At ingest, items in the question's scope or a wider scope are checked against open questions by the `classify` role. A narrower item never answers a wider question; its author is asked to share a wider-scoped copy.
@@ -309,7 +310,7 @@ Fail closed on privacy, fail soft on availability.
 | Notifier messages | Deleted through the Slack or email API where supported, otherwise listed in the report |
 | Member-local queues and caches | Removed on the next harvester sync through tombstones |
 | Git store | History rewrite; every clone must re-clone |
-| Person record and keys | `kb forget --person` deletes the Person record and its KeyRecords and removes the person from every corroborated_by list. Open questions they asked are their items and are removed. Questions assigned to them and disputes they own are routed to the next eligible owner. Service tokens bound to them or owned by them are revoked, and pending candidates from those tokens are discarded. Questions answered by their removed items reopen. Audit actor ids are kept by design; with the Person record gone they no longer resolve to a name |
+| Person record and keys | `kb forget --person` deletes the Person record and its KeyRecords and removes the person from every corroborated_by list. Open questions they asked are their items and are removed. Questions assigned to them and disputes they own are routed to the next eligible owner. Service tokens bound to them or owned by them are revoked, and pending candidates from those tokens are discarded, as are pending candidates the person authored under the same definition of "authored". Questions answered by their removed items reopen. Audit actor ids are kept by design; with the Person record gone they no longer resolve to a name |
 | Session-browser facets | Not owned by Hivewise; listed in the report |
 | Model providers | Out of reach; governed by the provider's retention terms |
 
@@ -356,3 +357,4 @@ Each milestone ends at a pass-or-fail exit.
 - **Round 7 review, 2026-10-10.** A Fable 5.1 review confirmed every round-6 fix and found 2 major and 5 minor issues elsewhere. Addressed: question topics come from the caller or from nearby items; erasure by person covers unlinked speaker names; votes and question state have store operations; only live or superseded items can be held; held items return to the key's person and re-approval checks tombstones first; and scope-bound bot tokens name an owner.
 - **Round 8 review, 2026-10-10.** A Fable 5.1 review confirmed every round-7 fix and found 2 major and 5 minor issues, mostly around principals that are not people. Addressed: the Slack app acts as the linked person and replies privately unless the channel maps to a scope all members can read; notices go only to readers by direct message or email; service tokens have records, revocation and erasure; one approver-can-read rule covers every path; bots' questions go to the token owner; feedback notes are redacted and screened; open questions skip fact dedupe and classification; and history filters by reader.
 - **Round 9 review, 2026-10-10.** A Fable 5.1 review confirmed every round-8 fix and found 2 major and 3 minor issues. Addressed: approver readability is checked when ingest verifies, never at a signed approval time; the Slack app checks channel membership at every reply; duplicate questions get the answer link and stay unrouted while linked; flagged bot questions go to the token owner; and flagged feedback notes have a defined outcome.
+- **Round 10 review, 2026-10-10.** A Fable 5.1 review confirmed every round-9 fix and found 5 minor issues and no majors. Addressed: surviving duplicate questions re-compare before routing; re-check duplicates are same-scope and ordered by ingest time; `kb_ask` refuses unreadable scopes; candidates have store operations and an in-place approve; erasure discards a person's pending candidates; and re-approval re-runs the authorisation check.
