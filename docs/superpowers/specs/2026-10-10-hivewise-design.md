@@ -1,6 +1,6 @@
 # Hivewise design
 
-Status: approved design, revised after review round 19 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
+Status: approved design, revised after review round 20 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
 
 Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slack and agent memory into one self-improving knowledge base that any LLM or agent can query. A question is answered from the knowledge base first. When it can't be answered, the asker can open a question, which stays open until new material fills it or a named expert answers.
 
@@ -146,14 +146,14 @@ Candidates can be edited freely before approval and keep their id. Answer confid
 | active, contested or disputed | superseded | A newer item supersedes it, or a ruling does. Supersession removes the item from any dispute it was in |
 | active or contested | disputed | A same-scope contradiction at ingest or re-check. A contested item keeps its votes |
 | active | contested | The configured number of distinct human "wrong" votes is reached, 3 by default |
-| active, contested or disputed | retracted | The author or the topic owner retracts it. Retraction removes the item from any dispute it was in and writes retraction tombstones; see "Erasure" |
+| active, contested or disputed | retracted | Someone on the `kb forget <id>` authority list retracts it. Retraction removes the item from any dispute it was in and writes retraction tombstones; see "Erasure" |
 | contested | active | The topic owner confirms it; votes reset |
 | disputed | superseded | A ruling keeps one side or replaces both |
 | disputed | active | A ruling says the items hold in different contexts, or every other item has left the dispute by supersession or withdrawal. Either way the dispute closes. An item whose votes still meet the contested threshold returns to contested instead |
 | superseded | active or contested | The item that superseded it is withdrawn and no other live item supersedes it. It is then re-checked, which can supersede it again or put it in a dispute |
 | active, contested, disputed or superseded | held | It was ingested from a key after that key's reported compromise time. Retracted items stay retracted |
 | held | active or contested | The key's person re-approves it; contested if its votes meet the threshold. See "Withdrawal" |
-| held | removed | The key's person declines it, or re-approval fails its checks; the row is withdrawn and removed without writing a tombstone |
+| held | removed | The key's person declines it, or re-approval fails its checks; the row is withdrawn and removed without writing a tombstone, and co-contributors are notified |
 | active open_question | answered | An answer is confirmed |
 | answered | active | Its confirmed answer is withdrawn |
 
@@ -169,7 +169,7 @@ An item W is withdrawn when it is forgotten, retracted, or set to held because i
 
 Withdrawal stores no earlier state to restore. Ingest decides again: a chain whose middle item is withdrawn re-links to its newer head, and items that a withdrawn ruling settled fall back into a dispute if they still contradict.
 
-A held item goes back to the person whose key signed it, who is also its approver, to re-approve or decline. Re-approval first runs ingest step 1 as a server-side approval: the re-approver must be the key's person and able to read the scope now, and the revoked key's signature is not re-checked. It then runs step 2. A failed check or a tombstone match counts as a decline. Otherwise one `update_state` call clears key_compromised and valid_to and sets the item to active, or to contested if its votes meet the threshold, the re-approval is audit-logged as the item's new provenance, and the item runs the re-check and step 7. Declining, or a failed re-approval, withdraws the item and removes its row. No tombstone is written, because the key's person is the approver and not always the author.
+A held item goes back to the person whose key signed it, who is also its approver, to re-approve or decline. Re-approval first runs ingest step 1 as a server-side approval: the re-approver must be the key's person and able to read the scope now, and the revoked key's signature is not re-checked. It then runs step 2. A failed check or a tombstone match counts as a decline. Otherwise one `update_state` call clears key_compromised and valid_to and sets the item to active, or to contested if its votes meet the threshold, the re-approval is audit-logged as the item's new provenance, and the item runs the re-check and step 7. Declining, or a failed re-approval, withdraws the item and removes its row. No tombstone is written, because the key's person is the approver and not always the author. Co-contributors whose merged entries go with the row are notified through the same Notice records as `kb forget <id>`.
 
 ## Store adapter interface
 
@@ -262,7 +262,7 @@ Every response returns items as structured fields inside a data envelope, never 
 - **Member harvest.** Daily: connectors, privacy pipeline, member review, signed push, ingest.
 - **Team-source harvest.** On the server schedule: connectors, privacy pipeline, source-owner review, ingest.
 - **Question.** An agent calls `kb_answer`. On unknown, the agent or person may call `kb_ask`, which follows "Open questions".
-- **Feedback.** Human "wrong" votes past the threshold mark an item contested. The topic owner confirms or retracts it.
+- **Feedback.** Human "wrong" votes past the threshold mark an item contested. The topic owner confirms it, or someone on the `kb forget <id>` authority list retracts it. A fallback owner from routing can only confirm, so a contested item with no listed expert for its topics also appears in `kb status` for admins, who can retract it.
 - **Cold start.** A session-start hook calls `kb_brief` for the current project and injects the result.
 
 ### Conflict kinds
@@ -317,7 +317,7 @@ Fail closed on privacy, fail soft on availability.
 | Notifier messages | Deleted through the Slack or email API where supported, otherwise listed in the report |
 | Member-local queues and caches | Removed on the next harvester sync through tombstones |
 | Git store | History rewrite; every clone must re-clone |
-| Person record and keys | `kb forget --person` deletes the Person record and its KeyRecords and removes the person from every corroborated_by list. Open questions they asked are their items and are removed. Questions assigned to them and disputes they own are routed to the next eligible owner. Votes cast by them, or by any token bound to or owned by them, are deleted and trust is recomputed on the affected items; contested status stays until the topic owner confirms or retracts. Service tokens bound to them or owned by them are revoked. Candidates from those tokens, and candidates the person authored under the same definition of "authored", are discarded whether pending or expired. Questions answered by their removed items reopen. Audit actor ids are kept by design; with the Person record gone they no longer resolve to a name |
+| Person record and keys | `kb forget --person` deletes the Person record and its KeyRecords and removes the person from every corroborated_by list. Open questions they asked are their items and are removed. Questions assigned to them and disputes they own are routed to the next eligible owner. Notice records addressed to them are deleted. Votes cast by them, or by any token bound to or owned by them, are deleted and trust is recomputed on the affected items; contested status stays until the topic owner confirms or retracts. Service tokens bound to them or owned by them are revoked. Candidates from those tokens, and candidates the person authored under the same definition of "authored", are discarded whether pending or expired. Questions answered by their removed items reopen. Audit actor ids are kept by design; with the Person record gone they no longer resolve to a name |
 | Session-browser facets | Not owned by Hivewise; listed in the report |
 | Model providers | Out of reach; governed by the provider's retention terms |
 
@@ -374,3 +374,4 @@ Each milestone ends at a pass-or-fail exit.
 - **Round 17 review, 2026-10-10.** A Fable 5.1 review confirmed every round-16 fix and found 1 major and 1 minor issue. Addressed: the plain-file fallback is a separate derived export holding only servable items, without history, while git-adapter store repos stay server-only; and retraction notifies co-contributors.
 - **Round 18 review, 2026-10-10.** A Fable 5.1 review confirmed both round-17 fixes and found 1 major and 1 minor issue. Addressed: each forget form names who may run it, and the server rejects anyone else; and M3's interim surface covers forget and retraction notices until the M4 notifier.
 - **Round 19 review, 2026-10-10.** A Fable 5.1 review confirmed the round-18 authorisation paragraph and found 1 major and 3 minor issues beside it. Addressed: erasure reports show claim text only for scopes the runner can read; co-contributor notices are Notice records built from the recipient's own merged entry; a declined held item is withdrawn without a tombstone; and forget authority belongs to listed experts, the person in a person scope and admins, never the routing fallback.
+- **Round 20 review, 2026-10-10.** A Fable 5.1 review confirmed every round-19 fix and found 3 minor follow-ons and no majors. Addressed: retraction uses the `kb forget <id>` authority list and a fallback owner can only confirm, with admin retraction for contested items that have no listed expert; a declined held item notifies co-contributors; and erasure deletes the person's Notice records.
