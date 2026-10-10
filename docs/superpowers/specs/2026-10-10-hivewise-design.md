@@ -1,6 +1,6 @@
 # Hivewise design
 
-Status: approved design, revised after review round 12 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
+Status: approved design, revised after review round 13 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
 
 Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slack and agent memory into one self-improving knowledge base that any LLM or agent can query. A question is answered from the knowledge base first. When it can't be answered, the asker can open a question, which stays open until new material fills it or a named expert answers.
 
@@ -122,7 +122,7 @@ One item per distilled piece of knowledge. Fields marked signed form the item's 
 | status | no | See "Status lifecycle" |
 | valid_to | no | When the claim stopped holding, set by supersession |
 | links[] | no | Typed links: supersedes, refines, disputes, answers, duplicate_of, related |
-| merged_sources[] | no | Sources appended by later duplicate merges. Each entry records the merged item's id, its signer_key_id if signed, and its ingested_at |
+| merged_sources[] | no | Sources appended by later duplicate merges. Each entry records the merged item's id and author, its signer_key_id if signed, and its ingested_at. Erasure by person matches on the recorded author |
 | corroborated_by[] | no | Other people whose duplicate items merged into this one. Each entry records its signer_key_id, if signed, and its ingested_at |
 | trust | no | Between 0 and 1. Starts from the source-authority table and moves with corroboration and feedback |
 | flags[] | no | For example injection_suspect, low_confidence, key_compromised, wider_conflict |
@@ -141,6 +141,7 @@ Candidates can be edited freely before approval and keep their id. Answer confid
 | --- | --- | --- |
 | candidate | active | Approved in review, then written by ingest step 8 |
 | candidate | expired | Review window passes; can be re-queued |
+| expired | removed | Discarded by its reviewer, or when its author or token is erased |
 | candidate | removed | Rejected in review, discarded by ingest after a rejection or merge, or discarded when its author or token is erased; nothing is kept |
 | active, contested or disputed | superseded | A newer item supersedes it, or a ruling does. Supersession removes the item from any dispute it was in |
 | active or contested | disputed | A same-scope contradiction at ingest or re-check. A contested item keeps its votes |
@@ -174,8 +175,8 @@ A held item goes back to the person whose key signed it, who is also its approve
 
 Every read takes the reader principal, and adapters enforce visibility.
 
-- `insert(items)` writes new approved items as one transaction. It is idempotent by id: the same id with the same signed fields is a no-op, and the same id with different signed fields is rejected.
-- Candidates are items with status candidate, stored in the member's local store or, for team sources, `kb_add` and flagged questions, in the team store. `put_candidate`, `edit_candidate`, `list_candidates(reviewer)` and `discard_candidate` manage them. `approve(id, approver)` records the approval on a stored candidate in place, and from then on its signed fields are immutable. The item stays a candidate, and unserved, until ingest step 8 makes it active. If ingest rejects it in step 1 or 2, or merges it into an earlier item in step 3 or 6, `discard_candidate` removes the row and the outcome is audit-logged. Candidates approved on a member machine reach the server through `insert`.
+- `insert(items)` is ingest step 8's write, as one transaction. It stamps ingested_at and sets the status ingest decided. For an id with no row it creates the item. For an id held by a candidate approved in place with the same signed fields, it promotes that row. For an id held by a non-candidate row it is a no-op when the signed fields match and a rejection otherwise.
+- Candidates are items with status candidate, stored in the member's local store or, for team sources, `kb_add` and flagged questions, in the team store. `put_candidate`, `edit_candidate`, `list_candidates(reviewer)` and `discard_candidate` manage them. `approve(id, approver)` records the approval on a stored candidate in place, and from then on its signed fields are immutable. The item stays a candidate, and unserved, until ingest step 8 makes it active. If ingest rejects it in step 1 or 2, or merges it into an earlier item in step 3 or 6, `discard_candidate` removes the row and the outcome is audit-logged. Candidates approved on a member machine reach the server as new rows through `insert`.
 - `merge(target_id, item_id, sources, corroborator, signer_key_id?)` appends entries to merged_sources and corroborated_by, stamped with ingested_at. It is a no-op when that item_id is already recorded on the target, so a resent push merges once. `unmerge(target_id, entry_ids)` removes entries; only withdrawal and erasure call it.
 - `update_state(id, status?, valid_to?, trust?, flags?)` changes server-managed fields only.
 - `record_vote(item_id, principal, value, note?)` stores one vote per principal per item, replacing any earlier vote, and `clear_votes(item_id)` resets them. `update_question(id, fields)` changes question state only.
@@ -192,7 +193,7 @@ Every mutating call is audit-logged. The scope filter runs inside each retrieval
 
 ## Ingest
 
-For each approved item X:
+For each approved item X, ingest first looks up X's id. If a non-candidate row already holds it, X is a no-op when the signed fields match and an id-conflict rejection otherwise, and no step below runs. Steps 3 and 4 never compare an item with its own row.
 
 1. **Verify and authorise.** Every item's approver must be able to read the item's scope when ingest verifies the item. For server-side approvals that is the moment of approval; for member pushes it is never the signed approved_at, which could be backdated. A member push must also be signed by an unrevoked key whose person is the approver. A team-source item's scope must also be one the source owner configured when opting the source in. An item from a scope-bound bot, through `kb_add` or `kb_ask`, must also lie within the bot's bound scopes, and its approver is the bot token's owner. A screen-flagged question from a person is approved by the topic owner rather than its asker. Anything that fails these checks is rejected.
 2. **Tombstone check.** If X's keyed hash matches a tombstone, reject it. By default a tombstone covers the claim, scope and author, so only the forgotten author's re-harvests are blocked. A tombstone written by `kb forget --everyone` covers claim and scope only and blocks every author.
@@ -310,7 +311,7 @@ Fail closed on privacy, fail soft on availability.
 | Notifier messages | Deleted through the Slack or email API where supported, otherwise listed in the report |
 | Member-local queues and caches | Removed on the next harvester sync through tombstones |
 | Git store | History rewrite; every clone must re-clone |
-| Person record and keys | `kb forget --person` deletes the Person record and its KeyRecords and removes the person from every corroborated_by list. Open questions they asked are their items and are removed. Questions assigned to them and disputes they own are routed to the next eligible owner. Service tokens bound to them or owned by them are revoked, and pending candidates from those tokens are discarded, as are pending candidates the person authored under the same definition of "authored". Questions answered by their removed items reopen. Audit actor ids are kept by design; with the Person record gone they no longer resolve to a name |
+| Person record and keys | `kb forget --person` deletes the Person record and its KeyRecords and removes the person from every corroborated_by list. Open questions they asked are their items and are removed. Questions assigned to them and disputes they own are routed to the next eligible owner. Service tokens bound to them or owned by them are revoked. Candidates from those tokens, and candidates the person authored under the same definition of "authored", are discarded whether pending or expired. Questions answered by their removed items reopen. Audit actor ids are kept by design; with the Person record gone they no longer resolve to a name |
 | Session-browser facets | Not owned by Hivewise; listed in the report |
 | Model providers | Out of reach; governed by the provider's retention terms |
 
@@ -360,3 +361,4 @@ Each milestone ends at a pass-or-fail exit.
 - **Round 10 review, 2026-10-10.** A Fable 5.1 review confirmed every round-9 fix and found 5 minor issues and no majors. Addressed: surviving duplicate questions re-compare before routing; re-check duplicates are same-scope and ordered by ingest time; `kb_ask` refuses unreadable scopes; candidates have store operations and an in-place approve; erasure discards a person's pending candidates; and re-approval re-runs the authorisation check.
 - **Round 11 review, 2026-10-10.** A Fable 5.1 review confirmed every round-10 fix and found 2 major issues, both follow-ons from it. Addressed: an in-place approved candidate stays unserved until ingest writes it, and a rejection or merge discards its row; held re-approval runs the authorisation step as a server-side approval without re-checking the revoked signature.
 - **Round 12 review, 2026-10-10.** A Fable 5.1 review confirmed both round-11 fixes and found 1 minor issue: held re-approval now clears valid_to and restores contested status when votes meet the threshold. Three residual risks it listed were also folded in: merges are idempotent by item id, ingested_at is set when step 8 writes an in-place approved candidate, and every candidate removal path is in the lifecycle.
+- **Round 13 review, 2026-10-10.** A Fable 5.1 review confirmed the round-12 changes and found 2 major and 2 minor issues. Addressed: ingest short-circuits a resent item before any step and never compares an item with its own row; `insert` is defined as step 8's write, including promotion of in-place candidates; merged-source entries record the merged item's author for erasure; and expired candidates have a removal path and are covered by erasure.
