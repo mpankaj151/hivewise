@@ -1,6 +1,6 @@
 # Hivewise design
 
-Status: approved design, revised after review round 2 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
+Status: approved design, revised after review round 3 on 2026-10-10. M1 not started. Source of record: the brainstorm doc "AI Brain Harvester — brainstorm & grill".
 
 Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slack and agent memory into one self-improving knowledge base that any LLM or agent can query. A question is answered from the knowledge base first. When it can't be answered, the asker can open a question, which stays open until new material fills it or a named expert answers.
 
@@ -94,7 +94,7 @@ Text that enters through tools rather than connectors also passes steps 3 and 4.
 - **Scopes.** `person:<id>`, `team:<id>`, `org:<id>`. A team belongs to one org. A reader sees their own person scope, every team they belong to and their org (D28).
 - **Wider scopes.** An org is wider than its teams, and both are wider than the person scopes of their members. Every reader of a scope can read every wider scope. Two scopes where neither is wider, such as two teams, are unrelated.
 - **Principals.** People sign in with OIDC. Agents use service tokens bound at issuance (D27), either to one person or to a fixed list of team and org scopes for shared bots. A scope-bound bot can never read person scopes. Acting for any other person requires on-behalf-of exchange with that person's OIDC token. A mismatch is rejected and audit-logged.
-- **Harvester keys.** Each device runs `kb init`, which creates an Ed25519 key pair and enrols the public key to the person through an OIDC-authenticated call. A KeyRecord holds key id, person, device label, enrolled_at, revoked_at, compromised_since and reason. The person or an admin runs `kb key revoke`, optionally with a compromise time. Ingest rejects revoked keys. Items signed by that key after the compromise time get a `key_compromised` flag, are excluded from `kb_brief`, and go back to the author for review. Revocations are audit-logged.
+- **Harvester keys.** Each device runs `kb init`, which creates an Ed25519 key pair and enrols the public key to the person through an OIDC-authenticated call. A KeyRecord holds key id, person, device label, enrolled_at, revoked_at, compromised_since and reason. The person or an admin runs `kb key revoke`, optionally with a compromise time. Ingest rejects revoked keys. Items from that key with an ingested_at after the compromise time get a `key_compromised` flag, are not served at all, and go back to the author for re-approval. The comparison uses ingested_at because the signed approved_at could be backdated. Revocations are audit-logged.
 - **Solo mode** has one implicit person and no auth.
 
 ## Item schema
@@ -142,17 +142,17 @@ Candidates can be edited freely before approval and keep their id. Answer confid
 | candidate | active | Approved in review |
 | candidate | expired | Review window passes; can be re-queued |
 | candidate | removed | Rejected in review; nothing is kept |
-| active | superseded | A newer item supersedes it, or a ruling does |
+| active, contested or disputed | superseded | A newer item supersedes it, or a ruling does. Supersession removes the item from any dispute it was in |
 | active | disputed | A same-scope contradiction at ingest |
 | active | contested | The configured number of distinct human "wrong" votes is reached, 3 by default |
-| active or contested | retracted | The author or the topic owner retracts it |
+| active, contested or disputed | retracted | The author or the topic owner retracts it. Retraction removes the item from any dispute it was in |
 | contested | active | The topic owner confirms it; votes reset |
 | disputed | superseded | A ruling keeps one side or replaces both |
-| disputed | active | A ruling says the two hold in different contexts |
-| superseded | active | The item that superseded it is forgotten |
+| disputed | active | A ruling says the items hold in different contexts, or every other item has left the dispute by supersession, retraction or forgetting. Either way the dispute closes |
+| superseded | active | The item that superseded it is forgotten, and no remaining item supersedes it |
 | active open_question | answered | An answer is confirmed |
 
-Serving returns active items, disputed items with both sides, and contested items with a flag. Superseded items appear only when a query sets `as_of`. Answered questions are reached through their answer. Candidate, expired and retracted items are never served.
+Serving returns active items, disputed items with both sides, and contested items with a flag. Superseded items appear only when a query sets `as_of`. Answered questions are reached through their answer. Candidate, expired and retracted items are never served, and neither is any item flagged key_compromised until it is re-approved.
 
 ## Store adapter interface
 
@@ -176,8 +176,8 @@ Every mutating call is audit-logged. The scope filter runs inside each retrieval
 
 For each approved item X:
 
-1. **Verify.** Check the signature for member-approved items. Reject revoked keys.
-2. **Tombstone check.** If X's keyed hash matches a tombstone, reject it, so forgotten claims stay forgotten.
+1. **Verify and authorise.** A member push must be signed by an unrevoked key, its approver must be the key's person, and its scope must be one that person can read. A team-source item's scope must be one of the scopes the source owner configured when opting the source in. A `kb_add` item's scope must be readable by the person who approved it, or lie within a bot's bound scopes. Anything else is rejected.
+2. **Tombstone check.** If X's keyed hash matches a tombstone, reject it. By default a tombstone covers the claim, scope and author, so only the forgotten author's re-harvests are blocked. A tombstone written by `kb forget --everyone` covers claim and scope only and blocks every author.
 3. **Exact duplicate.** content_hash includes scope, so an exact match is always in the same scope. It merges into the earlier item.
 4. **Shortlist.** `neighbours` over X's own scope, every wider scope and every narrower scope. Unrelated scopes are never compared.
 5. **Classify** each shortlisted pair with the `classify` role: duplicate, refines, supersedes, contradicts, different_context or unrelated. The label supersedes requires a change signal: the text says something changed, or the same author restates the claim later. Two people stating different facts is contradicts, however far apart their dates. Similarity alone never merges or supersedes. Thresholds and k live in config and are tuned on the golden corpus.
@@ -190,7 +190,7 @@ For each approved item X:
 | duplicate | Merge into the earlier item | The narrower item gets a duplicate_of link to the wider one. Both are kept, and retrieval shows the wider one |
 | refines | Link refines | Link on the narrower item |
 | supersedes | The earlier valid_from gets valid_to set to the later valid_from and becomes superseded. A late-arriving older item is written already superseded | If the wider item is newer, the narrower item is superseded. If the narrower item is newer, it gets a wider_conflict flag and its author is asked to share a wider-scoped copy |
-| contradicts | Both become disputed, unless both have explicit validity intervals that do not overlap, in which case the later one supersedes | The narrower item gets a wider_conflict flag and its author is asked to share a wider-scoped copy |
+| contradicts | Both become disputed. If either is already in an open dispute, the other joins it | The narrower item gets a wider_conflict flag and its author is asked to share a wider-scoped copy |
 | different_context | Link related | Link on the narrower item |
 
 A cross-scope relation only ever changes the narrower item, whose readers can already see the wider one. Notices go only to readers of the item they change. So no merge, link, status change or notice can reveal an item to someone who cannot read it.
@@ -207,9 +207,9 @@ A cross-scope relation only ever changes the narrower item, whose readers can al
 
 ## Disputes and rulings
 
-- **Opening.** A same-scope contradiction at ingest marks both items disputed and opens a dispute for the topic owner, with both items, their sources and dates.
+- **Opening.** A same-scope contradiction at ingest marks both items disputed and opens a dispute for the topic owner, with the items, their sources and dates. A dispute can hold more than two items.
 - **While open.** Agents cite both sides and lead with the better-supported one: an authoritative source over chat, then an explicit later valid_from, then the topic owner's own item, then corroboration, then trust.
-- **Ruling.** The topic owner runs `kb rule` with one of four outcomes: keep A, keep B, replace both with a new claim, or different contexts. Every ruling writes a decision item authored by the owner, approved by the owner, and written directly without classification against the two disputed items. Keep or replace links supersedes to both. Different contexts links refines to both and returns them to active.
+- **Ruling.** The topic owner runs `kb rule` with one of three outcomes: keep one item, replace all of them with a new claim, or different contexts. Every ruling writes a decision item authored and approved by the owner. It skips ingest steps 2 to 6, so it is never merged into or classified against the disputed items, and is written directly with its links. Step 7 still runs. Keep or replace links supersedes to every disputed item. Different contexts links refines to each and returns them to active.
 - **Reopening.** Anyone can add a contradicting item later, which follows the normal ingest path against the ruling item.
 
 ## Serving
@@ -219,7 +219,7 @@ A cross-scope relation only ever changes the narrower item, whose readers can al
 | kb_search(query, scope?, filters, as_of?) | Matching items with sources |
 | kb_answer(question, scope?, as_of?) | Answer with citations and per-query confidence, or status unknown with a suggestion to ask. Disputed items return both sides. Never opens a question (D25) |
 | kb_ask(question, scope?, where) | Opens an open question; see "Open questions" |
-| kb_add(claim, source, scope?) | Creates a candidate in a review queue. Scope defaults to the acting person's person scope, or to a bot's bound scope. The candidate waits in the queue of the person the agent is bound to or acts for, or the bot's registered owner. It is server-side in team mode and local in solo mode, and carries an approval record rather than a signature |
+| kb_add(claim, source, scope?) | Creates a candidate in a review queue. Scope defaults to the acting person's person scope, or to a bot's bound scope. The candidate waits in the queue of the person the agent is bound to or acts for, or the bot's registered owner. It is server-side in team mode and local in solo mode, and carries an approval record rather than a signature. A scope the acting person cannot read, or outside a bot's bound scopes, is refused |
 | kb_feedback(item, helpful or wrong, note?) | One vote per principal per item. Moves trust within 0 to 1. Agent votes move trust but never count toward the contested threshold |
 | kb_brief(project?, scope?, since?) | Recent decisions, open questions and active disputes. since is compared with ingested_at and defaults to 14 days. Items flagged injection_suspect or key_compromised are excluded |
 
@@ -259,7 +259,7 @@ Fail closed on privacy, fail soft on availability.
 - **Redaction fails closed.** A deterministic-redaction error drops the chunk before any model sees it. A model-redaction error keeps candidates local and flagged.
 - **Extraction** output is schema-checked and retried once with the error attached. After that the chunk goes to a needs-review bucket. Low-confidence items are flagged in review.
 - **Approval** is always human. Auto-approve exists only as a test fixture enabled by `HIVEWISE_TEST=1`; production builds reject it.
-- **Ingest rejections** cover bad signatures, revoked keys, tombstoned claims and id conflicts. Each is audit-logged and reported to the harvester, which shows it in `kb status`.
+- **Ingest rejections** cover unsigned member pushes, bad signatures, revoked keys, an approver who is not the key's person, unauthorised scopes, tombstoned claims and id conflicts. Each is audit-logged and reported to the harvester, which shows it in `kb status`.
 - **Push queue** persists locally and resends. Ingest is idempotent by id.
 - **Model outage** pauses harvesting. Serving falls back to search only and says synthesised answers are unavailable.
 - **Writes** are transactional per batch. The git adapter rebases and retries on non-fast-forward pushes. Re-embedding runs in the background and switches over when complete.
@@ -275,9 +275,9 @@ Fail closed on privacy, fail soft on availability.
 
 ### Erasure
 
-- **`kb forget <id>`** removes the item, its merged sources, embeddings, index entries and links. Items it superseded return to active, with their valid_to cleared. Co-contributors are listed in the report and notified.
+- **`kb forget <id>`** removes the item, its merged sources, embeddings, index entries and links. An item it superseded returns to active, with valid_to cleared, only if no remaining item supersedes it. Otherwise the predecessor is linked to the forgotten item's own superseder, with valid_to set to that superseder's valid_from. Co-contributors are listed in the report and notified.
 - **`kb forget --person <id>`** removes every item that person authored and every source of theirs merged into other items. Corroborators of removed items are notified and can re-add their own copies.
-- **Keyed hashes.** Tombstones keep the item id and an HMAC of the content hash, keyed by a per-KB secret. Ingest uses it to reject re-harvested copies. The audit log keeps item ids only. Neither can be reversed into the claim without the secret.
+- **Keyed hashes.** Tombstones keep the item id and an HMAC, keyed by a per-KB secret, over the content hash plus the author's person_id, or the harvester id when the author is unlinked. Ingest uses it to reject the forgotten author's re-harvested copies, so other people can still add their own. `kb forget --everyone` writes an author-free tombstone that blocks the claim in that scope for everyone, and the report says so. The audit log keeps item ids only. Neither can be reversed into the claim without the secret.
 
 | Surface | What happens |
 | --- | --- |
@@ -287,6 +287,7 @@ Fail closed on privacy, fail soft on availability.
 | Notifier messages | Deleted through the Slack or email API where supported, otherwise listed in the report |
 | Member-local queues and caches | Removed on the next harvester sync through tombstones |
 | Git store | History rewrite; every clone must re-clone |
+| Person record and keys | `kb forget --person` deletes the Person record and its KeyRecords and removes the person from every corroborated_by list. Open questions they asked are their items and are removed. Questions assigned to them are routed to the next expert. Questions answered by their removed items reopen. Audit actor ids are kept by design; with the Person record gone they no longer resolve to a name |
 | Session-browser facets | Not owned by Hivewise; listed in the report |
 | Model providers | Out of reach; governed by the provider's retention terms |
 
@@ -318,7 +319,7 @@ Each milestone ends at a pass-or-fail exit.
 
 1. **M1 Core.** Item schema with signed and managed fields, supporting records, store interface, contract suite, SQLite adapter, model layer with a deterministic fake provider, minimal CLI, eval harness with a 20-item seed fixture. Exit: the contract suite is green on SQLite; insert, merge, get, search and forget round-trip offline; the JSON Schema is emitted; recall@5 is 1.0 on the seed fixture's exact-text queries.
 2. **M2 Solo loop.** Privacy pipeline, sessions connector in both modes, agent-memory connector, per-document review, in-process ingest with exact, shortlist and classified dedupe and supersession, MCP server with `kb_search`, `kb_answer`, `kb_brief` and `kb_add`, session-start hook, golden corpus v1. A solo KB has one author, so contradicts outcomes are recorded as related links with a flag. Exit: 100% redaction recall on planted secrets, zero followed injections, a recall@5 baseline recorded on the golden corpus, and a solo user's new session opens with a brief.
-3. **M3 Team.** Postgres adapter with row-level security, `kb server`, OIDC sign-in, bound agent tokens and on-behalf-of exchange, person records, key enrolment and revocation, signed pushes, cross-scope ingest rules, disputes, `kb rule` from the CLI, the owners file, contested items, scope-leak suite. Exit: zero scope leaks; conflict-classification accuracy of at least 85% on the golden corpus conflict set; no corpus disagreement silently superseded.
+3. **M3 Team.** Postgres adapter with row-level security, `kb server`, OIDC sign-in, bound agent tokens and on-behalf-of exchange, person records, key enrolment and revocation, signed pushes, cross-scope ingest rules, disputes, `kb rule` from the CLI, the owners file, contested items, scope-leak suite. In M3, disputes, wider_conflict prompts, key-compromise reviews and contested items surface through the review queue, `kb_brief` and `kb status`; the notifier adds messages in M4. Exit: zero scope leaks; conflict-classification accuracy of at least 85% on the golden corpus conflict set; no corpus disagreement silently superseded.
 4. **M4 Team sources.** Server-side pipeline, source-owner review, Slack and meetings connectors, `kb_ask` with screening, open-question matching and confirmation, expert routing and escalation, notifier, dispute threads in Slack, Slack app. Exit: D18 met end to end on the golden corpus and observed in a live pilot team.
 5. **M5 Release.** Git adapter, export and import, Helm chart, erasure reports, docs, repo made public. Exit: the contract suite is green on all three adapters; export then import is lossless between every pair of adapters; the erasure test suite passes.
 
@@ -326,3 +327,4 @@ Each milestone ends at a pass-or-fail exit.
 
 - **Round 1 review, 2026-10-10.** A Fable 5.1 review found 4 blockers, 15 major and 6 minor issues. All were addressed. D7 and D11 were amended, and D24 to D29 were added.
 - **Round 2 review, 2026-10-10.** A Fable 5.1 review found 2 blockers, 9 major and 8 minor issues, and 4 partially resolved round-1 findings. All were addressed: a signed core with server-managed fields, classifier-governed supersession, cross-scope effects on the narrower item only, keyed hashes, a status lifecycle, open-question confirmation, rulings, per-document review, key revocation, and pass-or-fail milestone exits.
+- **Round 3 review, 2026-10-10.** A Fable 5.1 review found 3 major and 6 minor issues. All were addressed: write-side scope and approver checks at ingest, per-author tombstones with an opt-in block for everyone, removal of the dead contradicts exception, multi-item disputes and how items leave them, forget in the middle of a supersede chain, ingest-time key-compromise checks, rulings that skip merge and classification, person-level erasure surfaces, and the M3 notification channel.
