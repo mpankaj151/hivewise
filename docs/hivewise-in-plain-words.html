@@ -1,0 +1,400 @@
+<title>Hivewise in Plain Words</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=Source+Sans+3:ital,wght@0,400;0,600;1,400&display=swap">
+<style>
+  /* Layout: one reading column, a contents list up top, figures that span the column. Honey accent on a cool slate neutral. */
+  :root {
+    --bg: #f7f8fa;
+    --fg: #1d2430;
+    --muted: #5b6676;
+    --line: #d6dbe3;
+    --line-strong: #9aa4b2;
+    --tint: #eceff4;
+    --accent: #b9770e;
+    --accent-tint: #fbf1dc;
+    --accent-ink: #7a4d05;
+    --code-bg: #e9edf3;
+    --font-display: "Bricolage Grotesque", "Avenir Next", "Segoe UI", system-ui, sans-serif;
+    --font-body: "Source Sans 3", "Helvetica Neue", Arial, system-ui, sans-serif;
+    --measure: 66ch;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #141820; --fg: #e6e9ee; --muted: #a3acb9; --line: #2b3240; --line-strong: #5e6978;
+      --tint: #1c2230; --accent: #e3a93a; --accent-tint: #2a2416; --accent-ink: #f1c76d; --code-bg: #1f2633;
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #141820; --fg: #e6e9ee; --muted: #a3acb9; --line: #2b3240; --line-strong: #5e6978;
+    --tint: #1c2230; --accent: #e3a93a; --accent-tint: #2a2416; --accent-ink: #f1c76d; --code-bg: #1f2633;
+    color-scheme: dark;
+  }
+
+  body { background: var(--bg); color: var(--fg); font-family: var(--font-body); font-size: 17px; line-height: 1.55; }
+  .page { max-width: 760px; margin: 0 auto; padding-block: 40px 72px; padding-inline: 16px; }
+  @media (min-width: 720px) { .page { padding-inline: 24px; } }
+
+  header.masthead { border-bottom: 2px solid var(--accent); padding-bottom: 20px; margin-bottom: 28px; }
+  .eyebrow { font-family: var(--font-display); font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--accent-ink); margin: 0 0 10px; }
+  h1 { font-family: var(--font-display); font-weight: 700; font-size: clamp(32px, 6vw, 46px); line-height: 1.05; letter-spacing: -0.01em; margin: 0 0 14px; text-wrap: balance; }
+  .lede { font-size: 19px; max-width: var(--measure); margin: 0 0 10px; }
+  .byline { color: var(--muted); font-size: 14px; margin: 0; }
+
+  nav.contents { background: var(--tint); border-radius: 10px; padding: 14px 18px; margin: 0 0 36px; }
+  nav.contents p { margin: 0 0 6px; font-family: var(--font-display); font-weight: 700; font-size: 13px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+  nav.contents ol { margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 4px 20px; }
+  nav.contents a { color: var(--fg); text-decoration: none; border-bottom: 1px solid var(--line-strong); }
+  nav.contents a:hover, nav.contents a:focus-visible { border-bottom-color: var(--accent); outline: none; }
+
+  section { margin: 0 0 44px; }
+  h2 { font-family: var(--font-display); font-weight: 700; font-size: 26px; line-height: 1.15; margin: 0 0 12px; text-wrap: balance; }
+  p, li { max-width: var(--measure); }
+  p { margin: 0 0 14px; }
+  ul, ol { margin: 0 0 14px; padding-left: 22px; }
+  li { margin: 0 0 8px; }
+  li strong { font-weight: 600; }
+  a { color: var(--accent-ink); }
+  a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .92em; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+
+  figure { margin: 18px 0 20px; }
+  figure svg { display: block; width: 100%; height: auto; max-width: 100%; }
+  .scroll { overflow-x: auto; }
+  .scroll svg { min-width: 560px; }
+  figcaption { color: var(--muted); font-size: 14px; margin-top: 8px; max-width: var(--measure); }
+
+  svg text { font-family: var(--font-body); }
+  .t-title { font-size: 15px; font-weight: 700; fill: var(--fg); font-family: var(--font-display); }
+  .t-name { font-size: 13px; font-weight: 600; fill: var(--fg); }
+  .t-body { font-size: 11.5px; fill: var(--muted); }
+  .t-label { font-size: 11.5px; fill: var(--muted); }
+  .box { fill: none; stroke: var(--line-strong); stroke-width: 1.25; }
+  .box-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 2; }
+  .edge { fill: none; stroke: var(--line-strong); stroke-width: 1.25; }
+  .arrowhead { fill: var(--line-strong); }
+
+  .table-wrap { overflow-x: auto; margin: 0 0 16px; }
+  table { border-collapse: collapse; width: 100%; min-width: 520px; font-size: 16px; }
+  th, td { text-align: left; vertical-align: top; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  th { font-family: var(--font-display); font-weight: 700; font-size: 13px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); background: var(--tint); }
+  td:first-child { font-weight: 600; white-space: nowrap; }
+  .glossary td:first-child { white-space: normal; }
+
+  footer { border-top: 1px solid var(--line); padding-top: 18px; color: var(--muted); font-size: 14px; }
+  footer p { margin: 0 0 6px; }
+
+  @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+</style>
+
+<div class="page">
+  <header class="masthead">
+    <p class="eyebrow">Design overview</p>
+    <h1>Hivewise in plain words</h1>
+    <p class="lede">A plain-language companion to the Hivewise design spec. No prior knowledge needed.</p>
+    <p class="byline">As of 10 October 2026. The technical design lives in the repository under <code>docs/superpowers/specs</code>.</p>
+  </header>
+
+  <nav class="contents" aria-label="Contents">
+    <p>Contents</p>
+    <ol>
+      <li><a href="#what">What Hivewise is</a></li>
+      <li><a href="#problem">The problem it solves</a></li>
+      <li><a href="#picture">The big picture</a></li>
+      <li><a href="#day">A day in the life</a></li>
+      <li><a href="#private">Keeping private things private</a></li>
+      <li><a href="#disagree">When two facts disagree</a></li>
+      <li><a href="#forgetting">Forgetting things</a></li>
+      <li><a href="#parts">The parts, named</a></li>
+      <li><a href="#stages">What gets built, in what order</a></li>
+      <li><a href="#words">Words you will hear</a></li>
+    </ol>
+  </nav>
+
+  <section id="what">
+    <h2>What Hivewise is</h2>
+    <p>Hivewise is a shared memory for a team that fills itself from the work you already do. Every day it reads your meeting notes, chat threads and AI coding sessions, pulls out the facts and decisions worth keeping, and lets you check each one before anything is shared. Teammates and AI assistants can then ask it questions and get answers with the source attached. When it does not know, it says so, finds the right person to ask, and remembers the answer for next time.</p>
+    <p>You run it on your own computers. No company hosts your knowledge for you, and nothing private leaves your laptop until you say so.</p>
+  </section>
+
+  <section id="problem">
+    <h2>The problem it solves</h2>
+    <p>Three moments every team knows:</p>
+    <ul>
+      <li><strong>“Didn't we already decide this?”</strong> A choice made in a chat three weeks ago gets argued all over again, because nobody can find where it was settled.</li>
+      <li><strong>“Ask the one person who knows.”</strong> The answer lives in one colleague's head or notes, and they are on holiday.</li>
+      <li><strong>“Start from scratch, again.”</strong> Every new session with an AI assistant begins knowing nothing about your project, so you paste the same background one more time.</li>
+    </ul>
+    <p>Hivewise fixes all three the same way: it keeps the answers where every person and every assistant can reach them, and it keeps them current.</p>
+  </section>
+
+  <section id="picture">
+    <h2>The big picture</h2>
+    <figure>
+      <div class="scroll">
+      <svg viewBox="0 0 760 330" role="img" aria-label="Nothing reaches the team library until you have approved it">
+        <defs>
+          <marker id="arrow-journey" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="arrowhead"/></marker>
+        </defs>
+        <text x="24" y="34" class="t-title">Nothing reaches the team library until you have approved it</text>
+        <g class="edge">
+          <path d="M230 100H280" marker-end="url(#arrow-journey)"/>
+          <path d="M480 100H530" marker-end="url(#arrow-journey)"/>
+          <path d="M630 136V168H130V200" marker-end="url(#arrow-journey)"/>
+          <path d="M230 236H280" marker-end="url(#arrow-journey)"/>
+          <path d="M480 236H530" marker-end="url(#arrow-journey)"/>
+        </g>
+        <rect x="30" y="64" width="200" height="72" rx="8" class="box"/>
+        <text x="130" y="88" text-anchor="middle" class="t-name">Your work</text>
+        <text x="130" y="106" text-anchor="middle" class="t-body">Meeting notes, chat threads,</text>
+        <text x="130" y="122" text-anchor="middle" class="t-body">AI coding sessions</text>
+
+        <rect x="280" y="64" width="200" height="72" rx="8" class="box"/>
+        <text x="380" y="88" text-anchor="middle" class="t-name">Your laptop</text>
+        <text x="380" y="106" text-anchor="middle" class="t-body">Secrets scrubbed out,</text>
+        <text x="380" y="122" text-anchor="middle" class="t-body">facts and decisions pulled</text>
+
+        <rect x="530" y="64" width="200" height="72" rx="8" class="box-accent"/>
+        <text x="630" y="88" text-anchor="middle" class="t-name">You approve</text>
+        <text x="630" y="106" text-anchor="middle" class="t-body">Nothing is shared until</text>
+        <text x="630" y="122" text-anchor="middle" class="t-body">you say yes</text>
+
+        <rect x="30" y="200" width="200" height="72" rx="8" class="box"/>
+        <text x="130" y="224" text-anchor="middle" class="t-name">Team library</text>
+        <text x="130" y="242" text-anchor="middle" class="t-body">One shared memory, run</text>
+        <text x="130" y="258" text-anchor="middle" class="t-body">on your own servers</text>
+
+        <rect x="280" y="200" width="200" height="72" rx="8" class="box"/>
+        <text x="380" y="224" text-anchor="middle" class="t-name">Someone asks</text>
+        <text x="380" y="242" text-anchor="middle" class="t-body">A teammate, or an AI</text>
+        <text x="380" y="258" text-anchor="middle" class="t-body">assistant doing their work</text>
+
+        <rect x="530" y="200" width="200" height="72" rx="8" class="box"/>
+        <text x="630" y="224" text-anchor="middle" class="t-name">Answer with source</text>
+        <text x="630" y="242" text-anchor="middle" class="t-body">Or: it does not know, asks</text>
+        <text x="630" y="258" text-anchor="middle" class="t-body">an expert, and remembers</text>
+
+        <text x="255" y="56" text-anchor="middle" class="t-label">each day</text>
+        <text x="505" y="56" text-anchor="middle" class="t-label">you check each one</text>
+        <text x="380" y="160" text-anchor="middle" class="t-label">only approved facts travel</text>
+        <text x="255" y="192" text-anchor="middle" class="t-label">a question</text>
+        <text x="505" y="192" text-anchor="middle" class="t-label">source attached</text>
+        <text x="24" y="306" class="t-label">The library runs on computers your team controls. No outside company holds your knowledge.</text>
+      </svg>
+      </div>
+      <figcaption>How knowledge travels, in six steps. The top row happens on your own computer every day. The bottom row is what the whole team shares. The only bridge between them is your approval.</figcaption>
+    </figure>
+  </section>
+
+  <section id="day">
+    <h2>A day in the life</h2>
+    <p>Every day, in the background:</p>
+    <ol>
+      <li><strong>Reading.</strong> Your computer reads yesterday's sessions, notes and chats.</li>
+      <li><strong>Scrubbing.</strong> Secrets and personal details are removed before anything else happens.</li>
+      <li><strong>Pulling out facts.</strong> Each document becomes a handful of short, standalone statements.</li>
+      <li><strong>Your review.</strong> You see them grouped by document, accept the lot or reject single ones. Anything you ignore expires after two weeks.</li>
+      <li><strong>Joining the library.</strong> Approved facts travel to the team library, which checks for repeats and clashes before filing them.</li>
+      <li><strong>Starting fresh, informed.</strong> When you open an AI assistant on a project, it is handed a short brief: the recent decisions, the open questions, the live disputes.</li>
+    </ol>
+    <p>And whenever someone asks a question:</p>
+    <figure>
+      <div class="scroll">
+      <svg viewBox="0 0 760 440" role="img" aria-label="An unknown answer becomes a known one within a day">
+        <defs>
+          <marker id="arrow-question" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="arrowhead"/></marker>
+        </defs>
+        <text x="24" y="34" class="t-title">An unknown answer becomes a known one within a day</text>
+        <g class="edge">
+          <path d="M230 96H290" marker-end="url(#arrow-question)"/>
+          <path d="M470 96H530" marker-end="url(#arrow-question)"/>
+          <path d="M380 136V200" marker-end="url(#arrow-question)"/>
+          <path d="M480 236H530" marker-end="url(#arrow-question)"/>
+          <path d="M630 272V292H130V312" marker-end="url(#arrow-question)"/>
+          <path d="M230 348H280" marker-end="url(#arrow-question)"/>
+          <path d="M480 348H530" marker-end="url(#arrow-question)"/>
+        </g>
+        <rect x="30" y="60" width="200" height="72" rx="8" class="box"/>
+        <text x="130" y="84" text-anchor="middle" class="t-name">Someone asks</text>
+        <text x="130" y="102" text-anchor="middle" class="t-body">A teammate in chat, or an</text>
+        <text x="130" y="118" text-anchor="middle" class="t-body">AI assistant at work</text>
+
+        <polygon points="290,96 380,56 470,96 380,136" class="box"/>
+        <text x="380" y="100" text-anchor="middle" class="t-name">Is the answer known?</text>
+
+        <rect x="530" y="60" width="200" height="72" rx="8" class="box-accent"/>
+        <text x="630" y="84" text-anchor="middle" class="t-name">Answer with source</text>
+        <text x="630" y="102" text-anchor="middle" class="t-body">Both sides are shown</text>
+        <text x="630" y="118" text-anchor="middle" class="t-body">if people disagree</text>
+
+        <rect x="280" y="200" width="200" height="72" rx="8" class="box"/>
+        <text x="380" y="224" text-anchor="middle" class="t-name">Says it does not know</text>
+        <text x="380" y="242" text-anchor="middle" class="t-body">No guessing. It suggests</text>
+        <text x="380" y="258" text-anchor="middle" class="t-body">asking the team</text>
+
+        <rect x="530" y="200" width="200" height="72" rx="8" class="box"/>
+        <text x="630" y="224" text-anchor="middle" class="t-name">Asks the right person</text>
+        <text x="630" y="242" text-anchor="middle" class="t-body">The topic's owner, or</text>
+        <text x="630" y="258" text-anchor="middle" class="t-body">whoever knows it best</text>
+
+        <rect x="30" y="312" width="200" height="72" rx="8" class="box"/>
+        <text x="130" y="336" text-anchor="middle" class="t-name">They reply in the thread</text>
+        <text x="130" y="354" text-anchor="middle" class="t-body">A normal message, where</text>
+        <text x="130" y="370" text-anchor="middle" class="t-body">the question was asked</text>
+
+        <rect x="280" y="312" width="200" height="72" rx="8" class="box"/>
+        <text x="380" y="336" text-anchor="middle" class="t-name">Next harvest stores it</text>
+        <text x="380" y="354" text-anchor="middle" class="t-body">The reply becomes a fact</text>
+        <text x="380" y="370" text-anchor="middle" class="t-body">and the gap closes</text>
+
+        <rect x="530" y="312" width="200" height="72" rx="8" class="box"/>
+        <text x="630" y="336" text-anchor="middle" class="t-name">Asker is told</text>
+        <text x="630" y="354" text-anchor="middle" class="t-body">Next time, the answer</text>
+        <text x="630" y="370" text-anchor="middle" class="t-body">is instant</text>
+
+        <text x="500" y="88" text-anchor="middle" class="t-label">yes</text>
+        <text x="390" y="166" class="t-label">no</text>
+        <text x="380" y="284" text-anchor="middle" class="t-label">usually within a day</text>
+        <text x="24" y="418" class="t-label">The person who asked confirms the reply before it counts as the answer.</text>
+      </svg>
+      </div>
+      <figcaption>One question's journey. The top row is the normal case. The lower rows are what happens when the library has no answer yet: it says so, finds the right person, and turns their reply into a fact for next time.</figcaption>
+    </figure>
+  </section>
+
+  <section id="private">
+    <h2>What keeps your private material private</h2>
+    <ul>
+      <li><strong>Your raw notes and chats never leave your computer.</strong> Only the short facts pulled out of them travel, and only after you approve each one.</li>
+      <li><strong>Secrets are scrubbed first.</strong> Passwords, keys and personal details are removed before any AI model reads the text. If the scrubbing fails, nothing moves.</li>
+      <li><strong>Shared sources have an owner.</strong> A team channel or a recurring meeting is switched on by its owner, who approves its facts on behalf of the group.</li>
+      <li><strong>You see only what you are allowed to see.</strong> Your own private notes, your teams' knowledge and your organisation's. Nothing else, not even in search results.</li>
+      <li><strong>Assistants borrow a person's eyes.</strong> Every question an AI assistant asks is tied to a real person, so it can never see more than that person could.</li>
+      <li><strong>You choose where the AI models run.</strong> Keep them on your own machines and no text ever leaves the building. A status command lists every path by which text could leave.</li>
+    </ul>
+  </section>
+
+  <section id="disagree">
+    <h2>When two facts disagree</h2>
+    <p>Most clashes are not real arguments. Hivewise sorts each one into one of three cases and never quietly overwrites anything.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Case</th><th>Example</th><th>What Hivewise does</th></tr></thead>
+        <tbody>
+          <tr><td>Something changed</td><td>“Deploys are on Friday” in March, then “we moved deploys to Tuesday” in June</td><td>Keeps both and marks the older one as past. Ask what was true in April and it still answers.</td></tr>
+          <tr><td>Different places</td><td>“Retention is 30 days” for one team, “90 days” for finance</td><td>Keeps both, each labelled with where it applies.</td></tr>
+          <tr><td>A real disagreement</td><td>Two people state different current facts about the same thing</td><td>Marks both as disputed, shows both sides to anyone who asks, and sends it to the topic's owner to settle. The ruling becomes a new fact that replaces both.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="forgetting">
+    <h2>Forgetting things</h2>
+    <p>Deleting is designed to be real, not cosmetic.</p>
+    <ul>
+      <li><strong>One item.</strong> It disappears from the library, from search and from every link that pointed at it. If it had replaced an older fact, the older fact comes back.</li>
+      <li><strong>A block stays behind.</strong> The same statement from the same person cannot creep back in from an old transcript. Other people can still say it, because it is their knowledge too.</li>
+      <li><strong>A whole person.</strong> Everything they said is removed, including where they appeared only as a name in a meeting, along with their votes and the messages addressed to them.</li>
+      <li><strong>An honest report.</strong> Deletion tells you what it could not reach: copies someone exported, messages already sent, and text an outside AI provider may have kept under its own rules.</li>
+    </ul>
+  </section>
+
+  <section id="parts">
+    <h2>The parts, named</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Part</th><th>What it does</th><th>Think of it as</th></tr></thead>
+        <tbody>
+          <tr><td>Connectors</td><td>Read one kind of source each: AI sessions, meeting notes, chat channels</td><td>The intake trays</td></tr>
+          <tr><td>Harvester</td><td>Runs on your laptop. Scrubs secrets, pulls out facts, holds them for your review</td><td>A personal assistant with a shredder</td></tr>
+          <tr><td>Review queue</td><td>Where you say yes or no, one document at a time</td><td>The outbox you sign</td></tr>
+          <tr><td>Team server</td><td>Receives approved facts, spots repeats and clashes, routes questions to experts</td><td>The librarian</td></tr>
+          <tr><td>Store</td><td>Where facts live. A single file for one person, a database for a team</td><td>The shelves</td></tr>
+          <tr><td>Answer tools</td><td>How people and AI assistants search, ask, and get answers with sources</td><td>The front desk</td></tr>
+          <tr><td>Notifier</td><td>Tells askers, experts and owners when something needs them</td><td>The pager</td></tr>
+          <tr><td>Model layer</td><td>The AI models that do the reading and matching. You pick them, and they can run on your own machines</td><td>Interchangeable readers</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Each part can be swapped without touching the others. A new kind of source is a new connector. A new kind of storage is a new store. The rules in between stay the same.</p>
+  </section>
+
+  <section id="stages">
+    <h2>What gets built, in what order</h2>
+    <figure>
+      <div class="scroll">
+      <svg viewBox="0 0 760 432" role="img" aria-label="Five stages, each with a pass-or-fail finish line">
+        <defs>
+          <marker id="arrow-stage" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="arrowhead"/></marker>
+        </defs>
+        <text x="24" y="34" class="t-title">Five stages, each with a pass-or-fail finish line</text>
+
+        <rect x="24" y="64" width="688" height="56" rx="8" class="box-accent"/>
+        <text x="40" y="98" class="t-name">1. Core</text>
+        <text x="200" y="86" class="t-body" style="fill:var(--fg)">The storage, the record format and a basic command line.</text>
+        <text x="200" y="106" class="t-body">Done when: everything works offline on one laptop.</text>
+        <path d="M120 120V136" class="edge" marker-end="url(#arrow-stage)"/>
+
+        <rect x="24" y="136" width="688" height="56" rx="8" class="box"/>
+        <text x="40" y="170" class="t-name">2. Just you</text>
+        <text x="200" y="158" class="t-body" style="fill:var(--fg)">Your own AI sessions are read, scrubbed, reviewed and searchable.</text>
+        <text x="200" y="178" class="t-body">Done when: a new session starts already knowing your project.</text>
+        <path d="M120 192V208" class="edge" marker-end="url(#arrow-stage)"/>
+
+        <rect x="24" y="208" width="688" height="56" rx="8" class="box"/>
+        <text x="40" y="242" class="t-name">3. Your team</text>
+        <text x="200" y="230" class="t-body" style="fill:var(--fg)">A shared library with sign-in, who-sees-what rules and disputes.</text>
+        <text x="200" y="250" class="t-body">Done when: nothing leaks across teams in testing.</text>
+        <path d="M120 264V280" class="edge" marker-end="url(#arrow-stage)"/>
+
+        <rect x="24" y="280" width="688" height="56" rx="8" class="box"/>
+        <text x="40" y="314" class="t-name">4. Team sources</text>
+        <text x="200" y="302" class="t-body" style="fill:var(--fg)">Chat channels and meetings join in. Unanswered questions reach an expert.</text>
+        <text x="200" y="322" class="t-body">Done when: a Slack question is answered from a colleague's session within a day.</text>
+        <path d="M120 336V352" class="edge" marker-end="url(#arrow-stage)"/>
+
+        <rect x="24" y="352" width="688" height="56" rx="8" class="box"/>
+        <text x="40" y="386" class="t-name">5. Release</text>
+        <text x="200" y="374" class="t-body" style="fill:var(--fg)">Open source, export and import, a deployment kit, and the public repository.</text>
+        <text x="200" y="394" class="t-body">Done when: the same tests pass on every storage option.</text>
+      </svg>
+      </div>
+      <figcaption>The five build stages, in order. Stage 1 is being built now. Each stage has a test that must pass before the next one starts, so nothing is called done on a promise.</figcaption>
+    </figure>
+  </section>
+
+  <section id="words">
+    <h2>Words you will hear</h2>
+    <p>The design spec uses these terms. Here is what each one means in plain words.</p>
+    <div class="table-wrap">
+      <table class="glossary">
+        <thead><tr><th>Term</th><th>Plain meaning</th></tr></thead>
+        <tbody>
+          <tr><td>Item</td><td>One fact, decision, how-to, preference or question kept in the library</td></tr>
+          <tr><td>Claim</td><td>The one sentence an item states</td></tr>
+          <tr><td>Scope</td><td>Who an item is for: one person, one team, or the whole organisation</td></tr>
+          <tr><td>Candidate</td><td>A fact waiting for someone to approve it</td></tr>
+          <tr><td>Harvest</td><td>The daily reading of your sources</td></tr>
+          <tr><td>Ingest</td><td>The library's intake checks: repeats, clashes and open questions</td></tr>
+          <tr><td>Supersede</td><td>A newer fact replaces an older one, which is kept as history</td></tr>
+          <tr><td>Dispute</td><td>Two current facts contradict each other; the topic's owner settles it</td></tr>
+          <tr><td>Topic owner</td><td>The person named as the expert for a subject</td></tr>
+          <tr><td>Tombstone</td><td>The block left behind after a deletion, so the same statement cannot creep back</td></tr>
+          <tr><td>Withdrawal</td><td>Undoing a deleted or retracted item's effects on the items around it</td></tr>
+          <tr><td>Brief</td><td>The short summary an AI assistant receives when it starts work on a project</td></tr>
+          <tr><td>Connector</td><td>The piece that reads one kind of source</td></tr>
+          <tr><td>Adapter</td><td>The piece that talks to one kind of storage</td></tr>
+          <tr><td>MCP</td><td>The standard plug that lets AI assistants call the library's tools</td></tr>
+          <tr><td>Trust</td><td>A score that rises when others confirm a fact and falls with “wrong” votes</td></tr>
+          <tr><td>Golden corpus</td><td>A made-up team's data, seeded with planted secrets and traps, used to test the system</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    <p>Hivewise is open source under the Apache-2.0 licence. The full technical design is the file <code>docs/superpowers/specs/2026-10-10-hivewise-design.md</code> in the repository.</p>
+    <p>This page is self-contained: it needs no connection to anything except the fonts, and reads fine without them.</p>
+  </footer>
+</div>
