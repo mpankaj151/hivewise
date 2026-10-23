@@ -40,6 +40,9 @@ extend-exclude = ["docs"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["hivewise_core", "hivewise_sqlite", "hivewise_harvester", "hivewise_evals"]
+
 [tool.mypy]
 python_version = "3.12"
 strict = true

@@ -1,6 +1,8 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from pydantic import ValidationError
+
 from hivewise_core.schema import (
     EXCERPT_MAX,
     SCHEMA_VERSION,
@@ -22,7 +24,6 @@ from hivewise_core.schema import (
     new_item_id,
     normalise_claim,
 )
-from pydantic import ValidationError
 
 T0 = datetime(2026, 10, 1, 9, 0, tzinfo=UTC)
 
