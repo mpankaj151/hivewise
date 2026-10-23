@@ -170,6 +170,16 @@ class QuestionState(_Model):
     answered_by: str | None = None
     closed_at: datetime | None = None
 
+    @field_validator("escalations")
+    @classmethod
+    def _aware_escalations(cls, value: list[datetime]) -> list[datetime]:
+        return [_require_aware(each) for each in value]
+
+    @field_validator("closed_at")
+    @classmethod
+    def _aware_optional(cls, value: datetime | None) -> datetime | None:
+        return None if value is None else _require_aware(value)
+
 
 class Item(BaseModel):
     """A signed core plus the server-managed fields."""

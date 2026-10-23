@@ -11,6 +11,7 @@ from hivewise_core.schema import (
     Link,
     LinkType,
     QuestionCore,
+    QuestionState,
     Scope,
     SignedCore,
     Source,
@@ -133,6 +134,17 @@ def test_excerpt_is_capped() -> None:
 def test_datetimes_must_be_timezone_aware() -> None:
     with pytest.raises(ValidationError):
         core(valid_from=datetime(2026, 10, 1, 9, 0))
+
+
+def test_question_state_datetimes_must_be_timezone_aware() -> None:
+    naive = datetime(2026, 10, 1, 9, 0)
+    with pytest.raises(ValidationError):
+        QuestionState(escalations=[T0, naive])
+    with pytest.raises(ValidationError):
+        QuestionState(closed_at=naive)
+    state = QuestionState(escalations=[T0], closed_at=T0)
+    assert state.escalations == [T0] and state.closed_at == T0
+    assert QuestionState().closed_at is None
 
 
 def test_question_core_required_exactly_for_open_questions() -> None:
