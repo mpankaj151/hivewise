@@ -1,0 +1,164 @@
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from hivewise_core.schema import (
+    EXCERPT_MAX,
+    SCHEMA_VERSION,
+    Approval,
+    Author,
+    Item,
+    Kind,
+    Link,
+    LinkType,
+    QuestionCore,
+    Scope,
+    SignedCore,
+    Source,
+    Status,
+    canonical_signed_json,
+    content_hash,
+    item_json_schema,
+    new_item_id,
+    normalise_claim,
+)
+from pydantic import ValidationError
+
+T0 = datetime(2026, 10, 1, 9, 0, tzinfo=UTC)
+
+
+def core(**overrides: object) -> SignedCore:
+    base: dict[str, object] = dict(
+        id=new_item_id(),
+        schema_version=SCHEMA_VERSION,
+        kind=Kind.FACT,
+        claim="Deploys happen on Tuesday.",
+        topics=["deploys"],
+        project=None,
+        scope=Scope(kind="team", id="platform"),
+        author=Author(person_id="p1", display_name="Alice", harvester_id="h1"),
+        valid_from=T0,
+        valid_from_explicit=False,
+        sources=[
+            Source(type="session", link="s://1", excerpt="deploys on tuesday", captured_at=T0)
+        ],
+        extraction_confidence=0.9,
+        approval=Approval(approver="p1", approved_at=T0),
+        question=None,
+    )
+    base.update(overrides)
+    return SignedCore(**base)  # type: ignore[arg-type]
+
+
+def test_new_item_id_is_a_26_char_ulid() -> None:
+    a, b = new_item_id(), new_item_id()
+    assert len(a) == 26 and a != b
+
+
+def test_scope_round_trips_through_string() -> None:
+    s = Scope(kind="team", id="platform")
+    assert str(s) == "team:platform"
+    assert Scope.parse("team:platform") == s
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "deploys happen on tuesday",
+        "DEPLOYS HAPPEN ON TUESDAY.",
+        "  Deploys   happen on\tTuesday!  ",
+        "Deploys happen on Tuesday...",
+        "Deploys happen on Tuesday\u00a0.",
+    ],
+)
+def test_normalise_claim_collapses_case_whitespace_and_trailing_punctuation(variant: str) -> None:
+    assert normalise_claim(variant) == "deploys happen on tuesday"
+
+
+def test_normalise_claim_keeps_internal_punctuation() -> None:
+    assert normalise_claim("Retention is 30 days, not 90.") == "retention is 30 days, not 90"
+
+
+def test_content_hash_depends_on_scope() -> None:
+    a = content_hash("Deploys happen on Tuesday.", Scope(kind="team", id="platform"))
+    b = content_hash("deploys happen on tuesday", Scope(kind="team", id="platform"))
+    c = content_hash("Deploys happen on Tuesday.", Scope(kind="team", id="finance"))
+    assert a == b
+    assert a != c
+    assert len(a) == 64
+
+
+def test_item_content_hash_is_computed_and_serialised() -> None:
+    item = Item(core=core(), status=Status.CANDIDATE)
+    assert item.content_hash == content_hash(item.core.claim, item.core.scope)
+    assert item.model_dump(mode="json")["content_hash"] == item.content_hash
+
+
+def test_canonical_json_is_stable_under_key_order_and_whitespace() -> None:
+    c = core()
+    first = canonical_signed_json(c)
+    second = canonical_signed_json(SignedCore.model_validate_json(c.model_dump_json(indent=2)))
+    assert first == second
+    assert first.startswith(b'{"approval":')
+
+
+def test_canonical_json_changes_when_a_signed_field_changes() -> None:
+    c = core()
+    assert canonical_signed_json(c) != canonical_signed_json(c.model_copy(update={"claim": "x"}))
+
+
+def test_managed_fields_default_and_trust_is_bounded() -> None:
+    item = Item(core=core(), status=Status.CANDIDATE)
+    assert item.trust == 0.5 and item.links == [] and item.flags == [] and item.ingested_at is None
+    with pytest.raises(ValidationError):
+        Item(core=core(), status=Status.ACTIVE, trust=1.5)
+
+
+def test_valid_to_must_not_precede_valid_from() -> None:
+    with pytest.raises(ValidationError):
+        Item(core=core(), status=Status.SUPERSEDED, valid_to=T0 - timedelta(days=1))
+    Item(core=core(), status=Status.SUPERSEDED, valid_to=T0)
+
+
+def test_item_cannot_supersede_itself() -> None:
+    c = core()
+    with pytest.raises(ValidationError):
+        Item(core=c, status=Status.ACTIVE, links=[Link(type=LinkType.SUPERSEDES, to_id=c.id)])
+
+
+def test_excerpt_is_capped() -> None:
+    with pytest.raises(ValidationError):
+        Source(type="session", link="s://1", excerpt="x" * (EXCERPT_MAX + 1), captured_at=T0)
+
+
+def test_datetimes_must_be_timezone_aware() -> None:
+    with pytest.raises(ValidationError):
+        core(valid_from=datetime(2026, 10, 1, 9, 0))
+
+
+def test_question_core_required_exactly_for_open_questions() -> None:
+    with pytest.raises(ValidationError):
+        core(kind=Kind.OPEN_QUESTION)
+    with pytest.raises(ValidationError):
+        core(question=QuestionCore(asked_by="p1", asked_at=T0, origin_link="slack://t/1"))
+    core(
+        kind=Kind.OPEN_QUESTION,
+        question=QuestionCore(asked_by="p1", asked_at=T0, origin_link="slack://t/1"),
+    )
+
+
+def test_json_schema_names_every_signed_field() -> None:
+    schema = item_json_schema()
+    assert schema["title"] == "SignedCore"
+    assert set(schema["required"]) >= {
+        "id",
+        "schema_version",
+        "kind",
+        "claim",
+        "topics",
+        "scope",
+        "author",
+        "valid_from",
+        "valid_from_explicit",
+        "sources",
+        "extraction_confidence",
+    }
