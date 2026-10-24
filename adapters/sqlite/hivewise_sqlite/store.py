@@ -60,7 +60,9 @@ from hivewise_core.store import (
 from hivewise_sqlite.connection import apply_migrations, ensure_meta, open_connection
 from hivewise_sqlite.rows import dt_to_s, item_to_params, row_to_item, s_to_dt
 
-_KNN_CAP = 4096
+# Ids per IN list: with the query vector's parameter this stays under the 999-variable limit
+# of older SQLite builds.
+_IN_CHUNK = 900
 
 _INSERT_ITEM = """
 INSERT INTO items (id, core_json, canonical, content_hash, signature, signer_key_id, status, kind,
@@ -78,15 +80,6 @@ ON CONFLICT(id) DO UPDATE SET
   valid_from = excluded.valid_from, valid_to = excluded.valid_to, trust = excluded.trust,
   flags_json = excluded.flags_json, ingested_at = excluded.ingested_at,
   question_state_json = excluded.question_state_json
-"""
-
-# vec0 accepts only a bare `ORDER BY distance` on a KNN query, so the ascending-id tiebreak
-# sorts the materialised neighbour set instead.
-_KNN = """
-WITH knn AS MATERIALIZED (
-  SELECT id, distance FROM items_vec WHERE embedding MATCH ? AND k = ?
-)
-SELECT id, distance FROM knn ORDER BY distance, id
 """
 
 
@@ -224,10 +217,16 @@ class SqliteStore:
         self._conn.execute(_INSERT_ITEM, item_to_params(item))
         if vector is None:
             return
+        # Indexed text goes through the same normalise_claim as query text, so characters NFKC
+        # or casefold rewrite (a ligature, "ß") match on both sides.
         self._conn.execute("DELETE FROM items_fts WHERE id = ?", (item.core.id,))
         self._conn.execute(
             "INSERT INTO items_fts(id, claim, topics) VALUES (?, ?, ?)",
-            (item.core.id, item.core.claim, " ".join(item.core.topics)),
+            (
+                item.core.id,
+                normalise_claim(item.core.claim),
+                " ".join(normalise_claim(t) for t in item.core.topics),
+            ),
         )
         self._conn.execute("DELETE FROM items_vec WHERE id = ?", (item.core.id,))
         self._conn.execute(
@@ -483,18 +482,24 @@ class SqliteStore:
     def _vector_ranking(
         self, vector: Sequence[float], allowed: dict[str, sqlite3.Row]
     ) -> list[str]:
-        total = self._conn.execute("SELECT count(*) AS n FROM items_vec").fetchone()["n"]
-        if not total:
-            return []
-        k = min(int(total), _KNN_CAP)
-        rows = self._conn.execute(_KNN, (bytes(sqlite_vec.serialize_float32(list(vector))), k))
-        # Cosine distance is 1 - cosine, so this keeps exactly the positively similar rows. A
-        # zero-norm query has no cosine and vec0 reports NULL; like a zero cosine, it never hits.
-        return [
-            r["id"]
-            for r in rows
-            if r["id"] in allowed and r["distance"] is not None and float(r["distance"]) < 1.0
-        ]
+        """Rank only the allowed ids by cosine distance; nothing outside the filter is scored."""
+        blob = bytes(sqlite_vec.serialize_float32(list(vector)))
+        ids = list(allowed)
+        scored: list[tuple[float, str]] = []
+        for start in range(0, len(ids), _IN_CHUNK):
+            chunk = ids[start : start + _IN_CHUNK]
+            rows = self._conn.execute(
+                "SELECT id, vec_distance_cosine(embedding, ?) AS d FROM items_vec "
+                f"WHERE id IN ({_marks(len(chunk))})",
+                (blob, *chunk),
+            )
+            # Cosine distance is 1 - cosine, so d < 1.0 keeps exactly the positively similar
+            # rows. A zero-norm query has no cosine and d is NULL; like a zero cosine, no hit.
+            scored.extend((r["d"], r["id"]) for r in rows if r["d"] is not None and r["d"] < 1.0)
+        # One sort over every chunk gives the (distance, id) order that ORDER BY d, id gives
+        # within a single chunk.
+        scored.sort()
+        return [item_id for _, item_id in scored]
 
     def _hits(
         self,

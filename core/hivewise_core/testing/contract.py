@@ -532,6 +532,17 @@ class StoreContract:
             june.core.id
         ]
 
+    def test_keyword_search_matches_through_unicode_normalisation(self, store: Store) -> None:
+        # Index and query text must share normalise_claim: casefold maps "ß" to "ss" and NFKC
+        # expands the U+FB01 "fi" ligature.
+        street = make_item(claim="Die Straße ist lang.")
+        cache = make_item(claim="We use the \ufb01le cache.")
+        store.insert([street, cache], actor="ingest")
+        for text, target in (("strasse", street), ("straße", street), ("file", cache)):
+            hits = store.search(SearchQuery(text=text), SOLO)
+            assert hits and hits[0].item.core.id == target.core.id, text
+            assert hits[0].keyword_rank == 1, text
+
     def test_k_limits_results(self, store: Store) -> None:
         self._seed(store)
         assert len(store.search(SearchQuery(text="the", k=4), SOLO)) <= 4
