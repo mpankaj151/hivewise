@@ -64,12 +64,13 @@ class MemoryStore:
     def _embed(self, item: Item) -> list[float]:
         return self._embedder.embed([item.core.claim])[0]
 
-    def _audit_write(self, actor: str, action: str, item_id: str | None) -> None:
-        self._audit.append(
-            AuditEvent(
-                time=self._clock(), actor=actor, on_behalf_of=None, action=action, item_id=item_id
-            )
+    def _audit_event(self, actor: str, action: str, item_id: str | None) -> AuditEvent:
+        return AuditEvent(
+            time=self._clock(), actor=actor, on_behalf_of=None, action=action, item_id=item_id
         )
+
+    def _audit_write(self, actor: str, action: str, item_id: str | None) -> None:
+        self._audit.append(self._audit_event(actor, action, item_id))
 
     def _row(self, item_id: str) -> _Row:
         try:
@@ -97,6 +98,8 @@ class MemoryStore:
             raise CandidateError("only unapproved candidates can be edited")
         if core.id != item_id:
             raise CandidateError("edit_candidate cannot change the id")
+        if core.approval is not None:
+            raise CandidateError("edit_candidate cannot set an approval; use approve")
         row.item = row.item.model_copy(update={"core": core})
         row.vector = self._embed(row.item)
         self._audit_write(
@@ -135,33 +138,46 @@ class MemoryStore:
         for item in items:
             if item.status == Status.CANDIDATE:
                 raise CandidateError("insert takes items whose status ingest already decided")
-        staged: list[tuple[Item, InsertOutcome]] = []
-        results: list[InsertResult] = []
-        for item in items:
-            existing = self._rows.get(item.core.id)
-            if existing is None:
-                staged.append((item, InsertOutcome.CREATED))
-                results.append(InsertResult(id=item.core.id, outcome=InsertOutcome.CREATED))
-                continue
-            same = canonical_signed_json(existing.item.core) == canonical_signed_json(item.core)
-            if existing.item.status == Status.CANDIDATE and same:
-                staged.append((item, InsertOutcome.PROMOTED))
-                results.append(InsertResult(id=item.core.id, outcome=InsertOutcome.PROMOTED))
-            elif same:
-                results.append(InsertResult(id=item.core.id, outcome=InsertOutcome.NOOP))
-            else:
-                results.append(
-                    InsertResult(
-                        id=item.core.id, outcome=InsertOutcome.REJECTED, reason="id_conflict"
-                    )
-                )
-                self._audit_write(actor, "reject_id_conflict", item.core.id)
         now = self._clock()
-        for item, _outcome in staged:
-            written = item.model_copy(update={"ingested_at": now})
-            self._rows[item.core.id] = _Row(item=written, vector=self._embed(written))
-            self._audit_write(actor, "insert", item.core.id)
+        staged: dict[str, Item] = {}
+        results: list[InsertResult] = []
+        actions: list[tuple[str, str]] = []
+        for item in items:
+            outcome, reason = self._insert_outcome(item, staged)
+            results.append(InsertResult(id=item.core.id, outcome=outcome, reason=reason))
+            if outcome in (InsertOutcome.CREATED, InsertOutcome.PROMOTED):
+                staged[item.core.id] = item.model_copy(update={"ingested_at": now})
+                actions.append(("insert", item.core.id))
+            elif outcome == InsertOutcome.REJECTED:
+                actions.append((f"reject_{reason}", item.core.id))
+        # Everything that can fail (embedding, event validation) runs before any write.
+        rows = {
+            item_id: _Row(item=item, vector=self._embed(item)) for item_id, item in staged.items()
+        }
+        events = [self._audit_event(actor, action, item_id) for action, item_id in actions]
+        self._rows.update(rows)
+        self._audit.extend(events)
         return results
+
+    def _insert_outcome(
+        self, item: Item, staged: dict[str, Item]
+    ) -> tuple[InsertOutcome, str | None]:
+        incoming = canonical_signed_json(item.core)
+        earlier = staged.get(item.core.id)
+        if earlier is not None:
+            if canonical_signed_json(earlier.core) == incoming:
+                return InsertOutcome.NOOP, None
+            return InsertOutcome.REJECTED, "id_conflict"
+        existing = self._rows.get(item.core.id)
+        if existing is None:
+            return InsertOutcome.CREATED, None
+        if canonical_signed_json(existing.item.core) != incoming:
+            return InsertOutcome.REJECTED, "id_conflict"
+        if existing.item.status != Status.CANDIDATE:
+            return InsertOutcome.NOOP, None
+        if existing.item.core.approval is None:
+            return InsertOutcome.REJECTED, "unapproved_candidate"
+        return InsertOutcome.PROMOTED, None
 
     # --- reads ---------------------------------------------------------------------
 
@@ -241,7 +257,7 @@ class MemoryStore:
         keyword: list[str] = []
         if text is not None:
             tokens = set(normalise_claim(text).split())
-            scored = []
+            scored: list[tuple[float, int, str]] = []
             for row in rows:
                 words = set(normalise_claim(row.item.core.claim).split()) | {
                     normalise_claim(t) for t in row.item.core.topics
@@ -249,11 +265,15 @@ class MemoryStore:
                 overlap = len(tokens & words)
                 if overlap:
                     scored.append((overlap / max(len(words), 1), overlap, row.item.core.id))
-            keyword = [i for _, _, i in sorted(scored, reverse=True)]
+            # Best first; exact ties fall back to ascending id, matching the final hit order.
+            scored.sort(key=lambda s: (-s[0], -s[1], s[2]))
+            keyword = [i for _, _, i in scored]
         vec: list[str] = []
         if text is not None or vector is not None:
             q = vector if vector is not None else self._embedder.embed([text or ""])[0]
-            sims = sorted(((cosine(q, r.vector), r.item.core.id) for r in rows), reverse=True)
+            sims = sorted(
+                ((cosine(q, r.vector), r.item.core.id) for r in rows), key=lambda s: (-s[0], s[1])
+            )
             vec = [i for s, i in sims if s > 0.0]
         fused = reciprocal_rank_fusion([keyword, vec])
         now = self._clock()

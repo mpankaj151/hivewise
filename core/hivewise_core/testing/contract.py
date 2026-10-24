@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import pytest
 
 from hivewise_core.errors import CandidateError, NotFound
@@ -60,6 +62,17 @@ class StoreContract:
         store.approve(cand.core.id, "p1")
         with pytest.raises(CandidateError):
             store.edit_candidate(cand.core.id, cand.core.model_copy(update={"claim": "changed"}))
+
+    def test_edit_candidate_refuses_a_core_carrying_an_approval(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        cand = make_item(Status.CANDIDATE)
+        store.put_candidate(cand)
+        approval = Approval(approver="p1", approved_at=clock.now)
+        with pytest.raises(CandidateError):
+            store.edit_candidate(cand.core.id, cand.core.model_copy(update={"approval": approval}))
+        stored = store.get(cand.core.id, SOLO)
+        assert stored is not None and stored.core == cand.core
 
     def test_discard_candidate_removes_it_and_audits(self, store: Store) -> None:
         cand = make_item(Status.CANDIDATE)
@@ -127,6 +140,30 @@ class StoreContract:
         assert rejected.outcome == InsertOutcome.REJECTED and rejected.reason == "id_conflict"
         assert store.get(item.core.id, PLATFORM) == first
 
+    def test_insert_repeated_id_in_one_batch_never_overwrites(self, store: Store) -> None:
+        a = make_item()
+        results = store.insert([a, a], actor="ingest")
+        assert [r.outcome for r in results] == [InsertOutcome.CREATED, InsertOutcome.NOOP]
+        b = make_item()
+        b_changed = b.model_copy(
+            update={"core": b.core.model_copy(update={"claim": "Deploys happen on Friday."})}
+        )
+        results = store.insert([b, b_changed], actor="ingest")
+        assert [r.outcome for r in results] == [InsertOutcome.CREATED, InsertOutcome.REJECTED]
+        assert results[1].reason == "id_conflict"
+        stored = store.get(b.core.id, SOLO)
+        assert stored is not None and stored.core == b.core
+
+    def test_insert_does_not_promote_an_unapproved_candidate(self, store: Store) -> None:
+        cand = make_item(Status.CANDIDATE)
+        store.put_candidate(cand)
+        [result] = store.insert([cand.model_copy(update={"status": Status.ACTIVE})], actor="ingest")
+        assert result.outcome == InsertOutcome.REJECTED
+        assert result.reason == "unapproved_candidate"
+        stored = store.get(cand.core.id, SOLO)
+        assert stored is not None
+        assert stored.status == Status.CANDIDATE and stored.core.approval is None
+
     def test_insert_refuses_candidate_status(self, store: Store) -> None:
         with pytest.raises(CandidateError):
             store.insert([make_item(Status.CANDIDATE)], actor="ingest")
@@ -136,6 +173,34 @@ class StoreContract:
         results = store.insert([a, b], actor="ingest")
         assert [r.outcome for r in results] == [InsertOutcome.CREATED, InsertOutcome.CREATED]
         assert [e.action for e in store.query_audit(item_id=a.core.id)] == ["insert"]
+        active, cand = make_item(claim="Backups run nightly."), make_item(Status.CANDIDATE)
+        with pytest.raises(CandidateError):
+            store.insert([active, cand], actor="ingest")
+        assert store.get(active.core.id, SOLO) is None
+        assert store.query_audit(item_id=active.core.id) == []
+
+    def test_insert_writes_nothing_when_embedding_fails(
+        self, store: Store, embedder: FakeEmbedder, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Patch the instance the store was built with. Counting texts, not calls, makes the
+        # failure fire on the second item whether an adapter embeds per item or per batch.
+        real_embed = embedder.embed
+        embedded = 0
+
+        def embed_then_fail(texts: Sequence[str]) -> list[list[float]]:
+            nonlocal embedded
+            embedded += len(texts)
+            if embedded >= 2:
+                raise RuntimeError("embedder unavailable")
+            return real_embed(texts)
+
+        monkeypatch.setattr(embedder, "embed", embed_then_fail)
+        a, b = make_item(), make_item(claim="Retention is 30 days.")
+        with pytest.raises(RuntimeError):
+            store.insert([a, b], actor="ingest")
+        for item in (a, b):
+            assert store.get(item.core.id, SOLO) is None
+            assert store.query_audit(item_id=item.core.id) == []
 
     # --- get and scope isolation --------------------------------------------------
 
@@ -156,6 +221,13 @@ class StoreContract:
             h.item.core.id for h in store.search(SearchQuery(text=item.core.claim), PLATFORM)
         ] == [item.core.id]
         assert store.search(SearchQuery(text=item.core.claim), FINANCE) == []
+
+    def test_exact_ties_rank_in_ascending_id_order(self, store: Store) -> None:
+        low, high = sorted([make_item(), make_item()], key=lambda i: i.core.id)
+        store.insert([high, low], actor="ingest")
+        hits = store.search(SearchQuery(text=low.core.claim), SOLO)
+        assert [h.item.core.id for h in hits] == [low.core.id, high.core.id]
+        assert hits[0].keyword_rank == 1 and hits[0].vector_rank == 1
 
     def test_search_default_statuses_are_servable_only(self, store: Store) -> None:
         shown = [make_item(Status.ACTIVE), make_item(Status.CONTESTED), make_item(Status.DISPUTED)]
