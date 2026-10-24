@@ -9,7 +9,16 @@ import pytest
 
 from hivewise_core.errors import CandidateError, NotFound, StoreError
 from hivewise_core.models import FakeEmbedder
-from hivewise_core.schema import Approval, Item, Kind, Link, LinkType, Scope, Status
+from hivewise_core.schema import (
+    Approval,
+    Item,
+    Kind,
+    Link,
+    LinkType,
+    Scope,
+    Status,
+    new_item_id,
+)
 from hivewise_core.store import InsertOutcome, Reader, SearchQuery, Store
 from hivewise_core.testing.factories import BOB, FINANCE, PLATFORM, SOLO, FakeClock, make_item
 
@@ -531,13 +540,57 @@ class StoreContract:
             claim="Deploys happen on Tuesday.", scope=Scope(kind="team", id="finance"), author=BOB
         )
         d = make_item(Status.SUPERSEDED, claim="Deploys happen on Tuesday, superseded.")
-        store.insert([a, b, c, d], actor="ingest")
+        e = make_item(Status.DISPUTED, claim="Deploys happen on Tuesday, disputed.")
+        store.insert([a, b, c, d, e], actor="ingest")
         ids = [h.item.core.id for h in store.neighbours(a, 10, ["team:platform"])]
         assert a.core.id not in ids and c.core.id not in ids and d.core.id not in ids
-        assert ids[0] == b.core.id
-        assert [h.item.core.id for h in store.neighbours(a, 10, ["team:platform", "team:finance"])][
-            0
-        ] in {b.core.id, c.core.id}
+        assert set(ids) == {b.core.id, e.core.id}
+        ids = [h.item.core.id for h in store.neighbours(a, 10, ["team:platform", "team:finance"])]
+        assert ids[0] == c.core.id
+        assert set(ids) == {b.core.id, c.core.id, e.core.id}
+
+    def test_browse_respects_scopes_statuses_and_k(self, store: Store, clock: FakeClock) -> None:
+        platform = [
+            make_item(claim="Deploys happen on Tuesday."),
+            make_item(claim="Retention is 30 days."),
+            make_item(claim="Backups run nightly."),
+        ]
+        store.insert(platform, actor="ingest")
+        # The excluded items are newest, so a store that cuts to k before filtering comes up short.
+        clock.tick(hours=1)
+        finance = make_item(
+            scope=Scope(kind="team", id="finance"), author=BOB, claim="Invoices go out monthly."
+        )
+        superseded = make_item(Status.SUPERSEDED, claim="Deploys happen on Friday.")
+        store.insert([finance, superseded], actor="ingest")
+        platform_ids = sorted(i.core.id for i in platform)
+        hits = store.search(SearchQuery(k=2), PLATFORM)
+        assert [h.item.core.id for h in hits] == platform_ids[:2]
+        assert all(
+            str(h.item.core.scope) == "team:platform" and h.item.status == Status.ACTIVE
+            for h in hits
+        )
+        assert [h.item.core.id for h in store.search(SearchQuery(k=10), PLATFORM)] == platform_ids
+        assert {h.item.core.id for h in store.search(SearchQuery(k=10), SOLO)} == {
+            *platform_ids,
+            finance.core.id,
+        }
+
+    def test_scope_filter_runs_before_top_k(self, store: Store) -> None:
+        # Every hit ties, so ascending id decides; the platform item gets the highest id and
+        # would fall outside a top-1 cut taken before the scope filter.
+        ids = sorted(new_item_id() for _ in range(7))
+        claim = "Retention is 90 days."
+        finance = [
+            make_item(id=i, scope=Scope(kind="team", id="finance"), author=BOB, claim=claim)
+            for i in ids[:6]
+        ]
+        platform = make_item(id=ids[6], claim=claim)
+        store.insert([*finance, platform], actor="ingest")
+        query = SearchQuery(text=claim, k=1)
+        assert [h.item.core.id for h in store.search(query, PLATFORM)] == [platform.core.id]
+        [finance_hit] = store.search(query, FINANCE)
+        assert finance_hit.item.core.id in {i.core.id for i in finance}
 
     def test_search_hides_unreadable_link_ends(self, store: Store) -> None:
         org = make_item(scope=Scope(kind="org", id="acme"), claim="Retention is 90 days.")
