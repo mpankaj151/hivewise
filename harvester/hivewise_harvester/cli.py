@@ -129,11 +129,12 @@ def add(
             [approved.model_copy(update={"status": Status.ACTIVE})],
             actor=solo.author.person_id or "solo",
         )
-        # The store calls inserting an approved candidate a promotion; to the person running
-        # kb add it is a new item.
-        verb = "created" if result.outcome == InsertOutcome.PROMOTED else result.outcome.value
-        typer.echo(f"{verb} {core.id}")
-        return 0
+        if result.outcome in (InsertOutcome.CREATED, InsertOutcome.PROMOTED):
+            typer.echo(f"added {core.id}")
+            return 0
+        rejected = result.outcome == InsertOutcome.REJECTED
+        typer.echo(f"{result.outcome.value} {core.id}", err=rejected)
+        return 1 if rejected else 0
 
     _with_solo(directory, body)
 

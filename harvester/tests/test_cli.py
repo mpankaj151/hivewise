@@ -20,7 +20,7 @@ def test_init_add_search_status_forget_round_trip(tmp_path: Path) -> None:
     assert code == 0 and (tmp_path / "kb.toml").exists() and (tmp_path / "kb.sqlite").exists()
 
     code, out = run("add", "Deploys happen on Tuesday.", "--topic", "deploys", "--dir", d)
-    assert code == 0 and out.startswith("created "), out
+    assert code == 0 and out.startswith("added "), out
     item_id = out.split()[1]
 
     code, out = run("add", "deploys happen on tuesday", "--dir", d)
