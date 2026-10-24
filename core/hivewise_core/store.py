@@ -9,6 +9,7 @@ from typing import Literal, Protocol
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
+from hivewise_core.errors import StoreError
 from hivewise_core.records import AuditEvent, ConnectorState, KBMeta, Tombstone, TombstoneKind
 from hivewise_core.schema import Author, Item, Kind, LinkType, Scope, SignedCore, Source, Status
 
@@ -93,7 +94,8 @@ class Store(Protocol):
     M3 extends it with keys, tokens, disputes, votes and questions.
     """
 
-    # Items and candidates
+    # Items and candidates. insert and put_candidate refuse an item carrying links,
+    # merged_sources or corroborated_by: those arrive only through link() and merge().
     def put_candidate(self, item: Item) -> None: ...
     def edit_candidate(self, item_id: str, core: SignedCore) -> Item: ...
     def list_candidates(self, reviewer: str) -> list[Item]: ...
@@ -151,3 +153,21 @@ class Store(Protocol):
 
     @property
     def capabilities(self) -> Capabilities: ...
+
+
+def refuse_managed_collections(item: Item, operation: str) -> None:
+    """Raise StoreError when an incoming item carries a collection only the store may fill."""
+    carried = [
+        name
+        for name, entries in (
+            ("links", item.links),
+            ("merged_sources", item.merged_sources),
+            ("corroborated_by", item.corroborated_by),
+        )
+        if entries
+    ]
+    if carried:
+        raise StoreError(
+            f"{operation} refuses {item.core.id}: it carries {', '.join(carried)}, "
+            "which only link() and merge() may write"
+        )

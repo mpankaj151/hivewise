@@ -62,3 +62,29 @@ def test_zero_norm_query_has_no_vector_hits() -> None:
     store.insert([make_item()], actor="ingest")
     assert store.search(SearchQuery(vector=[0.0] * 16), SOLO) == []
     assert store.search(SearchQuery(text="..."), SOLO) == []
+
+
+def _file_bytes(path: Path) -> bytes:
+    """The database file plus any WAL sidecar left behind, as one byte string."""
+    wal = path.with_name(path.name + "-wal")
+    return path.read_bytes() + (wal.read_bytes() if wal.exists() else b"")
+
+
+def test_forget_leaves_no_claim_text_in_the_file(tmp_path: Path) -> None:
+    from hivewise_core.testing.factories import make_item
+
+    path = tmp_path / "kb.sqlite"
+    token = "zebrafish-quantum-7731"
+    item = make_item(claim=f"The {token} cluster deploys on Tuesday.")
+    store = SqliteStore(path, FakeEmbedder(16))
+    store.insert([item], actor="ingest")
+    store.close()
+    before = _file_bytes(path)
+    # The whole token proves the row text is there; "zebrafish" alone is an FTS5 index term.
+    assert token.encode() in before and b"zebrafish" in before
+    store = SqliteStore(path, FakeEmbedder(16))
+    store.forget(item.core.id, actor="p1")
+    store.close()
+    after = _file_bytes(path)
+    assert token.encode() not in after
+    assert b"zebrafish" not in after

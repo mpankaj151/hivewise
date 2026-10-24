@@ -49,6 +49,7 @@ from hivewise_core.store import (
     SearchHit,
     SearchQuery,
     Store,
+    refuse_managed_collections,
 )
 
 
@@ -106,6 +107,7 @@ class MemoryStore:
     def put_candidate(self, item: Item) -> None:
         if item.status != Status.CANDIDATE or item.core.approval is not None:
             raise CandidateError("put_candidate takes an unapproved item with status candidate")
+        refuse_managed_collections(item, "put_candidate")
         if item.core.id in self._rows:
             raise CandidateError(f"{item.core.id} already exists")
         self._rows[item.core.id] = _Row(item=item, vector=self._embed(item))
@@ -162,6 +164,7 @@ class MemoryStore:
         for item in items:
             if item.status == Status.CANDIDATE:
                 raise CandidateError("insert takes items whose status ingest already decided")
+            refuse_managed_collections(item, "insert")
         now = self._clock()
         staged: dict[str, Item] = {}
         results: list[InsertResult] = []

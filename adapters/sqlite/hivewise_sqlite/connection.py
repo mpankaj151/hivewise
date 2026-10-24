@@ -25,6 +25,9 @@ def open_connection(path: str | Path) -> sqlite3.Connection:
     sqlite_vec.load(conn)
     conn.enable_load_extension(False)
     conn.execute("PRAGMA foreign_keys = ON")
+    # Overwrite deleted content with zeros, so a forgotten claim's text does not linger in
+    # freed pages or in the free space of pages still in use.
+    conn.execute("PRAGMA secure_delete = ON")
     if str(path) != ":memory:":
         conn.execute("PRAGMA journal_mode = WAL")
     return conn

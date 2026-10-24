@@ -13,17 +13,27 @@ from hivewise_core.records import TombstoneKind, author_keys, keyed_hash
 from hivewise_core.schema import (
     Approval,
     Author,
+    Corroboration,
     Item,
     Kind,
     Link,
     LinkType,
+    MergedSource,
     Scope,
     Source,
     Status,
     new_item_id,
 )
 from hivewise_core.store import InsertOutcome, Reader, SearchQuery, Store
-from hivewise_core.testing.factories import BOB, FINANCE, PLATFORM, SOLO, FakeClock, make_item
+from hivewise_core.testing.factories import (
+    BOB,
+    FINANCE,
+    PLATFORM,
+    SOLO,
+    T0,
+    FakeClock,
+    make_item,
+)
 
 
 class StoreContract:
@@ -214,6 +224,43 @@ class StoreContract:
         for item in (a, b):
             assert store.get(item.core.id, SOLO) is None
             assert store.query_audit(item_id=item.core.id) == []
+
+    def test_insert_and_put_candidate_refuse_managed_collections(self, store: Store) -> None:
+        # Links arrive only through link(), merges and corroborations only through merge().
+        other = make_item(author=BOB, claim="Retention is 30 days.")
+        managed: list[dict[str, object]] = [
+            {"links": [Link(type=LinkType.RELATED, to_id=other.core.id)]},
+            {
+                "merged_sources": [
+                    MergedSource(
+                        entry_id="m1",
+                        item_id=other.core.id,
+                        author=BOB,
+                        content_hash=other.content_hash,
+                        signer_key_id=None,
+                        ingested_at=T0,
+                        source=other.core.sources[0],
+                    )
+                ]
+            },
+            {
+                "corroborated_by": [
+                    Corroboration(entry_id="c1", person_id="p2", signer_key_id=None, ingested_at=T0)
+                ]
+            },
+        ]
+        for update in managed:
+            fine = make_item(claim="Backups run nightly.")
+            carrying = make_item().replace(**update)
+            with pytest.raises(StoreError):
+                store.insert([fine, carrying], actor="ingest")
+            candidate = make_item(Status.CANDIDATE).replace(**update)
+            with pytest.raises(StoreError):
+                store.put_candidate(candidate)
+            for item in (fine, carrying, candidate):
+                assert store.get(item.core.id, SOLO) is None
+                assert store.query_audit(item_id=item.core.id) == []
+        assert store.list_candidates("p1") == []
 
     # --- get and scope isolation --------------------------------------------------
 
@@ -745,7 +792,10 @@ class StoreContract:
         assert report.restored == [a.core.id] and report.co_contributors == ["p2"]
         assert report.unlinked == 2 and report.tombstones == len(author_keys(b.core.author))
         assert store.get(b.core.id, SOLO) is None
-        assert store.search(SearchQuery(text=b.core.claim, k=5), SOLO)[0].item.core.id != b.core.id
+        assert all(
+            h.item.core.id != b.core.id
+            for h in store.search(SearchQuery(text=b.core.claim, k=5), SOLO)
+        )
         [vec] = embedder.embed([b.core.claim])
         assert all(
             h.item.core.id != b.core.id for h in store.search(SearchQuery(vector=vec, k=5), SOLO)

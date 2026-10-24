@@ -22,6 +22,15 @@ def test_open_loads_vec_and_fts(tmp_path: Path) -> None:
     assert conn.execute("pragma foreign_keys").fetchone()[0] == 1
 
 
+@pytest.mark.parametrize("where", ["file", "memory"])
+def test_open_turns_on_secure_delete(tmp_path: Path, where: str) -> None:
+    conn = open_connection(tmp_path / "kb.sqlite" if where == "file" else ":memory:")
+    assert conn.execute("pragma secure_delete").fetchone()[0] == 1
+    apply_migrations(conn)
+    row = conn.execute("select v from items_fts_config where k = 'secure-delete'").fetchone()
+    assert row is not None and row[0] == 1
+
+
 def test_migrations_create_tables_and_are_idempotent(tmp_path: Path) -> None:
     conn = open_connection(tmp_path / "kb.sqlite")
     assert apply_migrations(conn) == 1

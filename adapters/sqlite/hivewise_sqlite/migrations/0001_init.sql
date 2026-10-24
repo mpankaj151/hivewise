@@ -91,3 +91,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
   topics,
   tokenize = 'unicode61'
 );
+-- Persistent FTS5 option: a delete removes the row's terms from the index segments instead of
+-- appending a delete marker, so erased words do not stay in items_fts_data.
+INSERT INTO items_fts(items_fts, rank) VALUES('secure-delete', 1);

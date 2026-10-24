@@ -56,6 +56,7 @@ from hivewise_core.store import (
     SearchHit,
     SearchQuery,
     Store,
+    refuse_managed_collections,
 )
 from hivewise_sqlite.connection import apply_migrations, ensure_meta, open_connection
 from hivewise_sqlite.rows import dt_to_s, item_to_params, row_to_item, s_to_dt
@@ -246,6 +247,7 @@ class SqliteStore:
     def put_candidate(self, item: Item) -> None:
         if item.status != Status.CANDIDATE or item.core.approval is not None:
             raise CandidateError("put_candidate takes an unapproved item with status candidate")
+        refuse_managed_collections(item, "put_candidate")
         if self._fetch(item.core.id) is not None:
             raise CandidateError(f"{item.core.id} already exists")
         [vector] = self._vectors([item.core.claim])
@@ -312,6 +314,7 @@ class SqliteStore:
         for item in items:
             if item.status == Status.CANDIDATE:
                 raise CandidateError("insert takes items whose status ingest already decided")
+            refuse_managed_collections(item, "insert")
         now = self._now()
         staged: dict[str, Item] = {}
         results: list[InsertResult] = []
