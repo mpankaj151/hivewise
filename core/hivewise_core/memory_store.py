@@ -8,16 +8,18 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal  # noqa: F401
 
-from hivewise_core.errors import CandidateError, NotFound
+from hivewise_core.errors import CandidateError, NotFound, StoreError
 from hivewise_core.models import Embedder
 from hivewise_core.ranking import boost, cosine, reciprocal_rank_fusion
 from hivewise_core.records import AuditEvent, ConnectorState, KBMeta, Tombstone, TombstoneKind  # noqa: F401
 from hivewise_core.schema import (  # noqa: F401
+    LIVE_STATUSES,
     SCHEMA_VERSION,
     SERVABLE_STATUSES,
     Approval,
     Author,
     Item,
+    Link,
     LinkType,
     SignedCore,
     Source,
@@ -100,8 +102,9 @@ class MemoryStore:
             raise CandidateError("edit_candidate cannot change the id")
         if core.approval is not None:
             raise CandidateError("edit_candidate cannot set an approval; use approve")
-        row.item = row.item.model_copy(update={"core": core})
-        row.vector = self._embed(row.item)
+        edited = row.item.model_copy(update={"core": core})
+        vector = self._embed(edited)
+        row.item, row.vector = edited, vector
         self._audit_write(
             core.author.person_id or core.author.harvester_id, "edit_candidate", item_id
         )
@@ -290,6 +293,93 @@ class MemoryStore:
             )
         hits.sort(key=lambda h: (-h.score, h.item.core.id))
         return hits[:k]
+
+    # --- links and state -----------------------------------------------------------
+
+    def link(self, from_id: str, type: LinkType, to_id: str, *, actor: str) -> None:
+        source = self._row(from_id)
+        self._row(to_id)
+        if from_id == to_id:
+            raise StoreError("an item cannot link to itself")
+        new = Link(type=type, to_id=to_id)
+        if new in source.item.links:
+            return
+        source.item = source.item.replace(links=[*source.item.links, new])
+        self._audit_write(actor, f"link:{type}", from_id)
+
+    def unlink(self, from_id: str, type: LinkType, to_id: str, *, actor: str) -> None:
+        source = self._row(from_id)
+        target = Link(type=type, to_id=to_id)
+        if target not in source.item.links:
+            return
+        source.item = source.item.replace(
+            links=[link for link in source.item.links if link != target]
+        )
+        self._audit_write(actor, f"unlink:{type}", from_id)
+
+    def update_state(
+        self,
+        item_id: str,
+        *,
+        status: Status | None = None,
+        valid_to: datetime | None | Literal["clear"] = None,
+        trust: float | None = None,
+        flags: Sequence[str] | None = None,
+        actor: str,
+    ) -> Item:
+        row = self._row(item_id)
+        update: dict[str, object] = {}
+        if status is not None:
+            update["status"] = status
+        if valid_to == "clear":
+            update["valid_to"] = None
+        elif valid_to is not None:
+            update["valid_to"] = valid_to
+        if trust is not None:
+            update["trust"] = trust
+        if flags is not None:
+            update["flags"] = list(flags)
+        row.item = row.item.replace(**update)
+        self._audit_write(actor, "update_state", item_id)
+        return row.item
+
+    # --- history -------------------------------------------------------------------
+
+    def history(self, item_id: str, reader: Reader) -> list[HistoryEntry]:
+        row = self._row(item_id)
+        if not reader.can_read(row.item.core.scope):
+            raise NotFound(item_id)
+        entries: list[HistoryEntry] = []
+        own_time = row.item.ingested_at or row.item.core.valid_from
+        for link in row.item.links:
+            if link.type != LinkType.SUPERSEDES:
+                continue
+            target = self._rows.get(link.to_id)
+            if target is not None and reader.can_read(target.item.core.scope):
+                entries.append(HistoryEntry(time=own_time, kind="supersedes", item_id=link.to_id))
+        for other in self._rows.values():
+            if other.item.core.id == item_id or not reader.can_read(other.item.core.scope):
+                continue
+            if any(
+                link.type == LinkType.SUPERSEDES and link.to_id == item_id
+                for link in other.item.links
+            ):
+                entries.append(
+                    HistoryEntry(
+                        time=other.item.ingested_at or other.item.core.valid_from,
+                        kind="superseded_by",
+                        item_id=other.item.core.id,
+                    )
+                )
+        for event in self._audit:
+            if event.item_id == item_id:
+                entries.append(
+                    HistoryEntry(
+                        time=event.time, kind="audit", item_id=item_id, action=event.action
+                    )
+                )
+        entries.sort(key=lambda e: (e.time, e.kind))
+        return entries
 
     # --- supporting records (Task 7 adds the rest) -----------------------------------
 

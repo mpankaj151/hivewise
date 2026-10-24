@@ -6,11 +6,11 @@ from collections.abc import Sequence
 
 import pytest
 
-from hivewise_core.errors import CandidateError, NotFound
+from hivewise_core.errors import CandidateError, NotFound, StoreError
 from hivewise_core.models import FakeEmbedder
-from hivewise_core.schema import Approval, Status
+from hivewise_core.schema import Approval, Link, LinkType, Scope, Status
 from hivewise_core.store import InsertOutcome, SearchQuery, Store
-from hivewise_core.testing.factories import FINANCE, PLATFORM, SOLO, FakeClock, make_item
+from hivewise_core.testing.factories import BOB, FINANCE, PLATFORM, SOLO, FakeClock, make_item
 
 
 class StoreContract:
@@ -241,3 +241,97 @@ class StoreContract:
             SearchQuery(text="deploys", statuses={Status.RETRACTED}, k=50), SOLO
         )
         assert {h.item.core.id for h in explicit} == {hidden[1].core.id}
+
+    # --- links, state and history -------------------------------------------------
+
+    def test_link_and_unlink(self, store: Store) -> None:
+        a, b = make_item(), make_item(claim="Deploys moved to Wednesday.")
+        store.insert([a, b], actor="ingest")
+        store.link(b.core.id, LinkType.SUPERSEDES, a.core.id, actor="ingest")
+        store.link(b.core.id, LinkType.SUPERSEDES, a.core.id, actor="ingest")
+        got = store.get(b.core.id, PLATFORM)
+        assert got is not None and got.links == [Link(type=LinkType.SUPERSEDES, to_id=a.core.id)]
+        store.unlink(b.core.id, LinkType.SUPERSEDES, a.core.id, actor="withdrawal")
+        store.unlink(b.core.id, LinkType.SUPERSEDES, a.core.id, actor="withdrawal")
+        got = store.get(b.core.id, PLATFORM)
+        assert got is not None and got.links == []
+
+    def test_link_rejects_unknown_end_and_self(self, store: Store) -> None:
+        a = make_item()
+        store.insert([a], actor="ingest")
+        with pytest.raises(NotFound):
+            store.link(a.core.id, LinkType.RELATED, "01ARZ3NDEKTSV4RRFFQ69G5FAV", actor="x")
+        with pytest.raises(StoreError):
+            store.link(a.core.id, LinkType.SUPERSEDES, a.core.id, actor="x")
+
+    def test_update_state_changes_only_managed_fields(self, store: Store, clock: FakeClock) -> None:
+        a = make_item()
+        store.insert([a], actor="ingest")
+        later = clock.tick(days=30)
+        updated = store.update_state(
+            a.core.id,
+            status=Status.SUPERSEDED,
+            valid_to=later,
+            trust=0.9,
+            flags=["wider_conflict"],
+            actor="ingest",
+        )
+        assert (updated.status, updated.valid_to, updated.trust, updated.flags) == (
+            Status.SUPERSEDED,
+            later,
+            0.9,
+            ["wider_conflict"],
+        )
+        assert updated.core == a.core
+        cleared = store.update_state(a.core.id, valid_to="clear", actor="withdrawal")
+        assert cleared.valid_to is None and cleared.status == Status.SUPERSEDED
+        with pytest.raises(StoreError):
+            store.update_state(a.core.id, trust=1.5, actor="x")
+        with pytest.raises(StoreError):
+            store.update_state(a.core.id, valid_to=a.core.valid_from.replace(year=2020), actor="x")
+        assert [e.action for e in store.query_audit(item_id=a.core.id)] == [
+            "insert",
+            "update_state",
+            "update_state",
+        ]
+
+    def test_history_walks_the_supersede_chain_both_ways(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        a = make_item(claim="Deploys happen on Friday.")
+        store.insert([a], actor="ingest")
+        clock.tick(days=1)
+        b = make_item(claim="Deploys happen on Tuesday.")
+        store.insert([b], actor="ingest")
+        store.link(b.core.id, LinkType.SUPERSEDES, a.core.id, actor="ingest")
+        store.update_state(a.core.id, status=Status.SUPERSEDED, valid_to=clock.now, actor="ingest")
+        clock.tick(days=1)
+        c = make_item(claim="Deploys happen on Wednesday.")
+        store.insert([c], actor="ingest")
+        store.link(c.core.id, LinkType.SUPERSEDES, b.core.id, actor="ingest")
+        entries = store.history(b.core.id, PLATFORM)
+        kinds = [(e.kind, e.item_id) for e in entries if e.kind != "audit"]
+        assert kinds == [("supersedes", a.core.id), ("superseded_by", c.core.id)]
+        assert [e.time for e in entries] == sorted(e.time for e in entries)
+        assert {e.action for e in entries if e.kind == "audit"} >= {"insert", "link:supersedes"}
+
+    def test_history_and_get_hide_unreadable_link_ends(self, store: Store) -> None:
+        org = make_item(scope=Scope(kind="org", id="acme"), claim="Retention is 90 days.")
+        team = make_item(
+            scope=Scope(kind="team", id="finance"),
+            author=BOB,
+            claim="Retention is 90 days for finance.",
+        )
+        store.insert([org, team], actor="ingest")
+        store.link(team.core.id, LinkType.REFINES, org.core.id, actor="ingest")
+        store.link(org.core.id, LinkType.SUPERSEDES, team.core.id, actor="ingest")
+        seen_by_platform = store.get(org.core.id, PLATFORM)
+        assert seen_by_platform is not None and seen_by_platform.links == []
+        seen_by_finance = store.get(org.core.id, FINANCE)
+        assert seen_by_finance is not None and len(seen_by_finance.links) == 1
+        assert [e for e in store.history(org.core.id, PLATFORM) if e.kind != "audit"] == []
+        assert [e.item_id for e in store.history(org.core.id, FINANCE) if e.kind != "audit"] == [
+            team.core.id
+        ]
+        with pytest.raises(NotFound):
+            store.history(team.core.id, PLATFORM)

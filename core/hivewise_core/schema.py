@@ -10,8 +10,18 @@ from enum import StrEnum
 from typing import Any, Literal
 
 import rfc8785
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 from ulid import ULID
+
+from hivewise_core.errors import StoreError
 
 SCHEMA_VERSION = 1
 EXCERPT_MAX = 280
@@ -217,6 +227,15 @@ class Item(BaseModel):
             if link.to_id == self.core.id:
                 raise ValueError("an item cannot link to itself")
         return self
+
+    def replace(self, **update: Any) -> Item:
+        """A revalidated copy with managed fields changed. Signed fields are never touched here."""
+        data = self.model_dump(exclude={"content_hash"})
+        data.update(update)
+        try:
+            return Item.model_validate(data)
+        except ValidationError as exc:
+            raise StoreError(str(exc)) from exc
 
 
 def normalise_claim(claim: str) -> str:
