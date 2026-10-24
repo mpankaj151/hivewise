@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from hivewise_core.errors import CandidateError, NotFound, StoreError
 from hivewise_core.models import Embedder
@@ -48,6 +48,7 @@ from hivewise_core.store import (
     Reader,
     SearchHit,
     SearchQuery,
+    Store,
 )
 
 
@@ -568,3 +569,7 @@ class MemoryStore:
         return sorted(
             (t for t in self._tombstones.values() if t.time >= since), key=lambda t: t.time
         )
+
+
+if TYPE_CHECKING:
+    _conforms: type[Store] = MemoryStore
