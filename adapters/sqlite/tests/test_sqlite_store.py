@@ -38,6 +38,21 @@ def test_reopen_sees_the_same_items(tmp_path: Path) -> None:
     assert second.get_meta() == first.get_meta()
 
 
+def test_find_by_content_hash_returns_live_items_in_the_scope_only() -> None:
+    from hivewise_core.schema import Scope, Status
+    from hivewise_core.testing.factories import make_item
+
+    store = SqliteStore(":memory:", FakeEmbedder(16))
+    platform = Scope(kind="team", id="platform")
+    live = make_item(scope=platform)
+    elsewhere = make_item(scope=Scope(kind="team", id="finance"))
+    superseded = make_item(Status.SUPERSEDED, scope=platform)
+    store.insert([live, elsewhere, superseded], actor="ingest")
+    assert live.content_hash == superseded.content_hash
+    found = store.find_by_content_hash(live.content_hash, str(platform))
+    assert [item.core.id for item in found] == [live.core.id]
+
+
 def test_zero_norm_query_has_no_vector_hits() -> None:
     # vec0 reports a NULL cosine distance for a zero vector; the memory store's cosine is 0.
     from hivewise_core.store import SearchQuery

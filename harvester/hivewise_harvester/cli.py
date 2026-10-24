@@ -109,12 +109,10 @@ def add(
             extraction_confidence=1.0,
         )
         item = Item(core=core, status=Status.CANDIDATE)
-        for hit in solo.store.search(
-            SearchQuery(text=claim, k=5, scopes={str(solo.scope)}), solo.reader
-        ):
-            if hit.item.content_hash == item.content_hash:
-                typer.echo(f"already present: {hit.item.core.id}")
-                return 0
+        existing = solo.store.find_by_content_hash(item.content_hash, str(solo.scope))
+        if existing:
+            typer.echo(f"already present: {existing[0].core.id}")
+            return 0
         secret = solo.store.get_meta().secret
         for key in [*author_keys(solo.author), None]:
             if solo.store.has_tombstone(keyed_hash(secret, item.content_hash, key)) is not None:

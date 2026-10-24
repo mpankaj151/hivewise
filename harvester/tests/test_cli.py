@@ -82,6 +82,31 @@ def test_forget_unknown_id_is_a_clean_error(tmp_path: Path) -> None:
     assert code == 1 and "not found" in out.lower()
 
 
+def _rewrite_config(directory: Path, old: str, new: str) -> None:
+    path = directory / "kb.toml"
+    text = path.read_text()
+    assert old in text
+    path.write_text(text.replace(old, new))
+
+
+def test_malformed_solo_scope_is_a_clean_config_error(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, 'scope = "person:solo"', 'scope = "bogus-scope"')
+    code, out = run("status", "--dir", d)
+    assert code == 1 and "scope" in out, out
+    assert "bogus-scope" not in out and "Traceback" not in out
+
+
+def test_empty_display_name_is_a_clean_config_error(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, 'display_name = "Me"', 'display_name = ""')
+    code, out = run("status", "--dir", d)
+    assert code == 1 and "display_name" in out, out
+    assert "input_value" not in out and "Traceback" not in out
+
+
 def test_kb_and_hive_scripts_are_registered() -> None:
     names = {
         ep.name
