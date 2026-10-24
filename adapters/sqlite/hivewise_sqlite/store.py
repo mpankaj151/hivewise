@@ -314,7 +314,6 @@ class SqliteStore:
         for item in items:
             if item.status == Status.CANDIDATE:
                 raise CandidateError("insert takes items whose status ingest already decided")
-            refuse_managed_collections(item, "insert")
         now = self._now()
         staged: dict[str, Item] = {}
         results: list[InsertResult] = []
@@ -322,12 +321,17 @@ class SqliteStore:
         for item in items:
             outcome, reason = self._insert_outcome(item, staged)
             results.append(InsertResult(id=item.core.id, outcome=outcome, reason=reason))
+            if outcome == InsertOutcome.CREATED:
+                refuse_managed_collections(item, "insert")
             if outcome in (InsertOutcome.CREATED, InsertOutcome.PROMOTED):
+                # A promoted row keeps its stored collections: _write touches only the item
+                # row, so the incoming copy's links, merges and corroborations are ignored.
                 staged[item.core.id] = item.model_copy(update={"ingested_at": now})
                 actions.append(("insert", item.core.id))
             elif outcome == InsertOutcome.REJECTED:
                 actions.append((f"reject_{reason}", item.core.id))
-        # Everything that can fail (embedding, event validation) runs before any write.
+        # Everything that can fail (managed collections, embedding, event validation) runs
+        # before any write.
         writes = list(staged.values())
         rows = list(zip(writes, self._vectors([i.core.claim for i in writes]), strict=True))
         events = [self._audit_event(actor, action, item_id) for action, item_id in actions]

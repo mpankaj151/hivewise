@@ -227,6 +227,8 @@ class StoreContract:
 
     def test_insert_and_put_candidate_refuse_managed_collections(self, store: Store) -> None:
         # Links arrive only through link(), merges and corroborations only through merge().
+        # The refusal covers put_candidate and rows insert would create; for an existing row
+        # the incoming copy's collections are ignored and the stored ones stand.
         other = make_item(author=BOB, claim="Retention is 30 days.")
         managed: list[dict[str, object]] = [
             {"links": [Link(type=LinkType.RELATED, to_id=other.core.id)]},
@@ -261,6 +263,39 @@ class StoreContract:
                 assert store.get(item.core.id, SOLO) is None
                 assert store.query_audit(item_id=item.core.id) == []
         assert store.list_candidates("p1") == []
+
+        # A stored item read back with its links and resent is a no-op, not a refusal.
+        stored, target, stray = (
+            make_item(claim="Backups run nightly."),
+            make_item(claim="Restores are tested monthly."),
+            make_item(claim="Snapshots are kept for a week."),
+        )
+        store.insert([stored, target, stray], actor="ingest")
+        store.link(stored.core.id, LinkType.RELATED, target.core.id, actor="ingest")
+        read_back = store.get(stored.core.id, SOLO)
+        assert read_back is not None and read_back.links
+        [resent] = store.insert([read_back], actor="ingest")
+        assert resent.outcome == InsertOutcome.NOOP
+        again = store.get(stored.core.id, SOLO)
+        assert again is not None and again.links == read_back.links
+
+        # A candidate linked before promotion is promoted with its stored links intact, and a
+        # link only the incoming copy carries is ignored.
+        cand = make_item(Status.CANDIDATE, claim="Deploys freeze in December.")
+        store.put_candidate(cand)
+        store.approve(cand.core.id, "p1")
+        store.link(cand.core.id, LinkType.RELATED, target.core.id, actor="ingest")
+        linked = store.get(cand.core.id, SOLO)
+        assert linked is not None
+        incoming = linked.replace(
+            status=Status.ACTIVE,
+            links=[*linked.links, Link(type=LinkType.RELATED, to_id=stray.core.id)],
+        )
+        [promoted] = store.insert([incoming], actor="ingest")
+        assert promoted.outcome == InsertOutcome.PROMOTED
+        after = store.get(cand.core.id, SOLO)
+        assert after is not None and after.status == Status.ACTIVE
+        assert after.links == [Link(type=LinkType.RELATED, to_id=target.core.id)]
 
     # --- get and scope isolation --------------------------------------------------
 

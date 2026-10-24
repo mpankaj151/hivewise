@@ -94,8 +94,10 @@ class Store(Protocol):
     M3 extends it with keys, tokens, disputes, votes and questions.
     """
 
-    # Items and candidates. insert and put_candidate refuse an item carrying links,
-    # merged_sources or corroborated_by: those arrive only through link() and merge().
+    # Items and candidates. put_candidate, and insert for a row it would create, refuse an
+    # item carrying links, merged_sources or corroborated_by: those arrive only through link()
+    # and merge(). For an id that already has a row, insert ignores the incoming collections
+    # and the stored ones stand.
     def put_candidate(self, item: Item) -> None: ...
     def edit_candidate(self, item_id: str, core: SignedCore) -> Item: ...
     def list_candidates(self, reviewer: str) -> list[Item]: ...

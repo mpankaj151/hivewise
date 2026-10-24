@@ -164,7 +164,6 @@ class MemoryStore:
         for item in items:
             if item.status == Status.CANDIDATE:
                 raise CandidateError("insert takes items whose status ingest already decided")
-            refuse_managed_collections(item, "insert")
         now = self._clock()
         staged: dict[str, Item] = {}
         results: list[InsertResult] = []
@@ -172,12 +171,26 @@ class MemoryStore:
         for item in items:
             outcome, reason = self._insert_outcome(item, staged)
             results.append(InsertResult(id=item.core.id, outcome=outcome, reason=reason))
-            if outcome in (InsertOutcome.CREATED, InsertOutcome.PROMOTED):
+            if outcome == InsertOutcome.CREATED:
+                refuse_managed_collections(item, "insert")
                 staged[item.core.id] = item.model_copy(update={"ingested_at": now})
+                actions.append(("insert", item.core.id))
+            elif outcome == InsertOutcome.PROMOTED:
+                # The stored row's collections stand; the incoming copy's are ignored.
+                kept = self._rows[item.core.id].item
+                staged[item.core.id] = item.model_copy(
+                    update={
+                        "ingested_at": now,
+                        "links": kept.links,
+                        "merged_sources": kept.merged_sources,
+                        "corroborated_by": kept.corroborated_by,
+                    }
+                )
                 actions.append(("insert", item.core.id))
             elif outcome == InsertOutcome.REJECTED:
                 actions.append((f"reject_{reason}", item.core.id))
-        # Everything that can fail (embedding, event validation) runs before any write.
+        # Everything that can fail (managed collections, embedding, event validation) runs
+        # before any write.
         rows = {
             item_id: _Row(item=item, vector=self._embed(item)) for item_id, item in staged.items()
         }
