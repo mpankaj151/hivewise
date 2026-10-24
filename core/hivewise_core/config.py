@@ -80,8 +80,15 @@ def load_config(directory: Path) -> Config:
     try:
         data = tomllib.loads(path.read_text())
         return Config.model_validate(data)
-    except (tomllib.TOMLDecodeError, ValidationError) as exc:
+    except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{path}: {exc}") from exc
+    except ValidationError as exc:
+        # Never echo input values: a misplaced API key would end up in logs and terminals.
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+            for error in exc.errors(include_input=False)
+        )
+        raise ConfigError(f"{path}: {problems}") from exc
 
 
 def build_embedder(config: EmbedConfig) -> Embedder:

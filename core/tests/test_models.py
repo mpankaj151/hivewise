@@ -95,3 +95,30 @@ def test_openai_compatible_embedder_rejects_bad_status_and_dimension() -> None:
     )
     with pytest.raises(HivewiseError):
         short.embed(["a"])
+
+
+def test_openai_compatible_embedder_wraps_transport_failures() -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    e = OpenAICompatibleEmbedder(
+        base_url="http://llm.local/v1",
+        model="m",
+        dimension=3,
+        client=httpx.Client(transport=httpx.MockTransport(refuse)),
+    )
+    with pytest.raises(HivewiseError):
+        e.embed(["a"])
+
+
+def test_openai_compatible_embedder_wraps_unparseable_responses() -> None:
+    e = OpenAICompatibleEmbedder(
+        base_url="http://llm.local/v1",
+        model="m",
+        dimension=3,
+        client=httpx.Client(
+            transport=httpx.MockTransport(lambda r: httpx.Response(200, text="not json"))
+        ),
+    )
+    with pytest.raises(HivewiseError):
+        e.embed(["a"])

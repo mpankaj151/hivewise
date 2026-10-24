@@ -83,13 +83,21 @@ class OpenAICompatibleEmbedder:
             self._client.headers["authorization"] = f"Bearer {api_key}"
 
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
-        response = self._client.post(self._url, json={"model": self.model_id, "input": list(texts)})
+        try:
+            response = self._client.post(
+                self._url, json={"model": self.model_id, "input": list(texts)}
+            )
+        except httpx.HTTPError as exc:
+            raise HivewiseError(f"embedding request failed: {exc}") from exc
         if response.status_code // 100 != 2:
             raise HivewiseError(
                 f"embedding request failed: {response.status_code} {response.text[:200]}"
             )
-        rows = sorted(response.json()["data"], key=lambda row: int(row["index"]))
-        vectors = [[float(x) for x in row["embedding"]] for row in rows]
+        try:
+            rows = sorted(response.json()["data"], key=lambda row: int(row["index"]))
+            vectors = [[float(x) for x in row["embedding"]] for row in rows]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HivewiseError("embedding response could not be parsed") from exc
         if len(vectors) != len(texts) or any(len(v) != self.dimension for v in vectors):
             raise HivewiseError(
                 "embedding response has the wrong shape for the configured dimension"

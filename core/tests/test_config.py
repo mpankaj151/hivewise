@@ -45,3 +45,10 @@ def test_build_embedder_by_provider(monkeypatch: pytest.MonkeyPatch) -> None:
         and live.model_id == "nomic-embed-text"
         and live.dimension == 768
     )
+
+
+def test_config_errors_never_echo_input_values(tmp_path: Path) -> None:
+    (tmp_path / CONFIG_FILENAME).write_text('[models.embed]\napi_key = "sk-proj-SECRET"\n')
+    with pytest.raises(ConfigError) as info:
+        load_config(tmp_path)
+    assert "SECRET" not in str(info.value)
