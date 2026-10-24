@@ -1,0 +1,826 @@
+"""SQLite implementation of the Hivewise Store: FTS5 keywords, sqlite-vec vectors, RRF fusion.
+
+Transactions: Python's sqlite3 commits at the exit of every `with self._conn:` block, nested
+or not. So each public mutating method opens exactly one such block, and every write it makes
+goes through a helper (`_write`, `_delete_rows`, `_audit_row`, `_put_tombstone_row`) that
+never commits on its own.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import uuid
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+import sqlite_vec
+
+from hivewise_core.errors import CandidateError, NotFound, StoreError
+from hivewise_core.models import Embedder
+from hivewise_core.ranking import boost, reciprocal_rank_fusion
+from hivewise_core.records import (
+    AuditEvent,
+    ConnectorState,
+    KBMeta,
+    Tombstone,
+    TombstoneKind,
+    author_keys,
+    keyed_hash,
+)
+from hivewise_core.schema import (
+    LIVE_STATUSES,
+    SERVABLE_STATUSES,
+    Approval,
+    Author,
+    Corroboration,
+    Item,
+    Link,
+    LinkType,
+    MergedSource,
+    SignedCore,
+    Source,
+    Status,
+    canonical_signed_json,
+    normalise_claim,
+)
+from hivewise_core.store import (
+    Capabilities,
+    Clock,
+    ErasureReport,
+    HistoryEntry,
+    InsertOutcome,
+    InsertResult,
+    Reader,
+    SearchHit,
+    SearchQuery,
+    Store,
+)
+from hivewise_sqlite.connection import apply_migrations, ensure_meta, open_connection
+from hivewise_sqlite.rows import dt_to_s, item_to_params, row_to_item, s_to_dt
+
+_KNN_CAP = 4096
+
+_INSERT_ITEM = """
+INSERT INTO items (id, core_json, canonical, content_hash, signature, signer_key_id, status, kind,
+  scope, project, claim, topics_json, author_person_id, valid_from, valid_to, trust, flags_json,
+  ingested_at, question_state_json)
+VALUES (:id, :core_json, :canonical, :content_hash, :signature, :signer_key_id, :status, :kind,
+  :scope, :project, :claim, :topics_json, :author_person_id, :valid_from, :valid_to, :trust,
+  :flags_json, :ingested_at, :question_state_json)
+ON CONFLICT(id) DO UPDATE SET
+  core_json = excluded.core_json, canonical = excluded.canonical,
+  content_hash = excluded.content_hash, signature = excluded.signature,
+  signer_key_id = excluded.signer_key_id, status = excluded.status, kind = excluded.kind,
+  scope = excluded.scope, project = excluded.project, claim = excluded.claim,
+  topics_json = excluded.topics_json, author_person_id = excluded.author_person_id,
+  valid_from = excluded.valid_from, valid_to = excluded.valid_to, trust = excluded.trust,
+  flags_json = excluded.flags_json, ingested_at = excluded.ingested_at,
+  question_state_json = excluded.question_state_json
+"""
+
+# vec0 accepts only a bare `ORDER BY distance` on a KNN query, so the ascending-id tiebreak
+# sorts the materialised neighbour set instead.
+_KNN = """
+WITH knn AS MATERIALIZED (
+  SELECT id, distance FROM items_vec WHERE embedding MATCH ? AND k = ?
+)
+SELECT id, distance FROM knn ORDER BY distance, id
+"""
+
+
+def _marks(count: int) -> str:
+    return ",".join("?" * count)
+
+
+class SqliteStore:
+    def __init__(self, path: str | Path, embedder: Embedder, *, clock: Clock | None = None) -> None:
+        self._conn = open_connection(path)
+        apply_migrations(self._conn)
+        self._meta = ensure_meta(self._conn, embedder)
+        self._embedder = embedder
+        self._clock: Clock = clock or (lambda: datetime.now(UTC))
+
+    def close(self) -> None:
+        self._conn.close()
+
+    # --- helpers -------------------------------------------------------------------
+
+    def _now(self) -> datetime:
+        return self._clock()
+
+    def _audit_event(
+        self, actor: str, action: str, item_id: str | None, related_id: str | None = None
+    ) -> AuditEvent:
+        return AuditEvent(
+            time=self._now(),
+            actor=actor,
+            on_behalf_of=None,
+            action=action,
+            item_id=item_id,
+            related_id=related_id,
+        )
+
+    def _audit_row(self, event: AuditEvent) -> None:
+        """Write one audit row. Never commits."""
+        self._conn.execute(
+            "INSERT INTO audit(time, actor, on_behalf_of, action, item_id, related_id) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                dt_to_s(event.time),
+                event.actor,
+                event.on_behalf_of,
+                event.action,
+                event.item_id,
+                event.related_id,
+            ),
+        )
+
+    def _audit_write(
+        self, actor: str, action: str, item_id: str | None, related_id: str | None = None
+    ) -> None:
+        """Audit an action inside the caller's transaction. Never commits."""
+        self._audit_row(self._audit_event(actor, action, item_id, related_id))
+
+    def _fetch(self, item_id: str) -> sqlite3.Row | None:
+        row: sqlite3.Row | None = self._conn.execute(
+            "SELECT * FROM items WHERE id = ?", (item_id,)
+        ).fetchone()
+        return row
+
+    def _require(self, item_id: str) -> sqlite3.Row:
+        row = self._fetch(item_id)
+        if row is None:
+            raise NotFound(item_id)
+        return row
+
+    def _links(self, item_id: str, reader: Reader | None) -> list[Link]:
+        """Outgoing links whose other end exists and, given a reader, is readable by it."""
+        rows = self._conn.execute(
+            "SELECT l.type, l.to_id, i.scope FROM links l JOIN items i ON i.id = l.to_id "
+            "WHERE l.from_id = ? ORDER BY l.rowid",
+            (item_id,),
+        )
+        return [
+            Link(type=LinkType(r["type"]), to_id=r["to_id"])
+            for r in rows
+            if reader is None or reader.can_read(str(r["scope"]))
+        ]
+
+    def _merged(self, item_id: str) -> list[MergedSource]:
+        rows = self._conn.execute(
+            "SELECT * FROM merged_sources WHERE target_id = ? ORDER BY rowid", (item_id,)
+        )
+        return [
+            MergedSource(
+                entry_id=r["entry_id"],
+                item_id=r["item_id"],
+                author=Author.model_validate_json(r["author_json"]),
+                content_hash=r["content_hash"],
+                signer_key_id=r["signer_key_id"],
+                ingested_at=datetime.fromisoformat(r["ingested_at"]),
+                source=Source.model_validate_json(r["source_json"]),
+            )
+            for r in rows
+        ]
+
+    def _corroborations(self, item_id: str) -> list[Corroboration]:
+        rows = self._conn.execute(
+            "SELECT * FROM corroborations WHERE target_id = ? ORDER BY rowid", (item_id,)
+        )
+        return [
+            Corroboration(
+                entry_id=r["entry_id"],
+                person_id=r["person_id"],
+                signer_key_id=r["signer_key_id"],
+                ingested_at=datetime.fromisoformat(r["ingested_at"]),
+            )
+            for r in rows
+        ]
+
+    def _scope_of(self, item_id: str) -> str | None:
+        row = self._conn.execute("SELECT scope FROM items WHERE id = ?", (item_id,)).fetchone()
+        return None if row is None else str(row["scope"])
+
+    def _load(self, row: sqlite3.Row, reader: Reader | None) -> Item:
+        item_id = row["id"]
+        return row_to_item(
+            row, self._links(item_id, reader), self._merged(item_id), self._corroborations(item_id)
+        )
+
+    def _vectors(self, texts: Sequence[str]) -> list[bytes]:
+        if not texts:
+            return []
+        return [bytes(sqlite_vec.serialize_float32(v)) for v in self._embedder.embed(list(texts))]
+
+    def _write(self, item: Item, vector: bytes | None = None) -> None:
+        """Upsert the item row. Never commits; links live in their own table.
+
+        Pass the claim's vector whenever the claim or topics are new or changed, and the FTS
+        and vector entries are replaced too. A managed-field update passes none and leaves
+        both indexes alone, so it never calls the embedder.
+        """
+        self._conn.execute(_INSERT_ITEM, item_to_params(item))
+        if vector is None:
+            return
+        self._conn.execute("DELETE FROM items_fts WHERE id = ?", (item.core.id,))
+        self._conn.execute(
+            "INSERT INTO items_fts(id, claim, topics) VALUES (?, ?, ?)",
+            (item.core.id, item.core.claim, " ".join(item.core.topics)),
+        )
+        self._conn.execute("DELETE FROM items_vec WHERE id = ?", (item.core.id,))
+        self._conn.execute(
+            "INSERT INTO items_vec(id, embedding) VALUES (?, ?)", (item.core.id, vector)
+        )
+
+    def _delete_rows(self, item_id: str) -> None:
+        """Remove the item, its index entries, outgoing links and merge entries. Never commits."""
+        for table in ("items_fts", "items_vec", "items"):
+            self._conn.execute(f"DELETE FROM {table} WHERE id = ?", (item_id,))
+        self._conn.execute("DELETE FROM links WHERE from_id = ?", (item_id,))
+        self._conn.execute("DELETE FROM merged_sources WHERE target_id = ?", (item_id,))
+        self._conn.execute("DELETE FROM corroborations WHERE target_id = ?", (item_id,))
+
+    # --- candidates ----------------------------------------------------------------
+
+    def put_candidate(self, item: Item) -> None:
+        if item.status != Status.CANDIDATE or item.core.approval is not None:
+            raise CandidateError("put_candidate takes an unapproved item with status candidate")
+        if self._fetch(item.core.id) is not None:
+            raise CandidateError(f"{item.core.id} already exists")
+        [vector] = self._vectors([item.core.claim])
+        with self._conn:
+            self._write(item, vector)
+            self._audit_write(
+                item.core.author.person_id or item.core.author.harvester_id,
+                "put_candidate",
+                item.core.id,
+            )
+
+    def _candidate(self, item_id: str) -> Item:
+        item = self._load(self._require(item_id), None)
+        if item.status != Status.CANDIDATE:
+            raise CandidateError(f"{item_id} is not a candidate")
+        return item
+
+    def edit_candidate(self, item_id: str, core: SignedCore) -> Item:
+        item = self._candidate(item_id)
+        if item.core.approval is not None:
+            raise CandidateError("only unapproved candidates can be edited")
+        if core.id != item_id:
+            raise CandidateError("edit_candidate cannot change the id")
+        if core.approval is not None:
+            raise CandidateError("edit_candidate cannot set an approval; use approve")
+        edited = item.model_copy(update={"core": core})
+        [vector] = self._vectors([core.claim])
+        with self._conn:
+            self._write(edited, vector)
+            self._audit_write(
+                core.author.person_id or core.author.harvester_id, "edit_candidate", item_id
+            )
+        return edited
+
+    def list_candidates(self, reviewer: str) -> list[Item]:
+        rows = self._conn.execute(
+            "SELECT * FROM items WHERE status = ? AND author_person_id = ? ORDER BY id",
+            (Status.CANDIDATE.value, reviewer),
+        ).fetchall()
+        return [self._load(r, None) for r in rows]
+
+    def discard_candidate(self, item_id: str, *, actor: str) -> None:
+        self._candidate(item_id)
+        with self._conn:
+            self._delete_rows(item_id)
+            self._audit_write(actor, "discard_candidate", item_id)
+
+    def approve(self, item_id: str, approver: str) -> Item:
+        item = self._candidate(item_id)
+        if item.core.approval is not None:
+            raise CandidateError("approve takes an unapproved candidate")
+        core = item.core.model_copy(
+            update={"approval": Approval(approver=approver, approved_at=self._now())}
+        )
+        approved = item.model_copy(update={"core": core})
+        with self._conn:
+            self._write(approved)
+            self._audit_write(approver, "approve", item_id)
+        return approved
+
+    # --- insert --------------------------------------------------------------------
+
+    def insert(self, items: Sequence[Item], *, actor: str) -> list[InsertResult]:
+        for item in items:
+            if item.status == Status.CANDIDATE:
+                raise CandidateError("insert takes items whose status ingest already decided")
+        now = self._now()
+        staged: dict[str, Item] = {}
+        results: list[InsertResult] = []
+        actions: list[tuple[str, str]] = []
+        for item in items:
+            outcome, reason = self._insert_outcome(item, staged)
+            results.append(InsertResult(id=item.core.id, outcome=outcome, reason=reason))
+            if outcome in (InsertOutcome.CREATED, InsertOutcome.PROMOTED):
+                staged[item.core.id] = item.model_copy(update={"ingested_at": now})
+                actions.append(("insert", item.core.id))
+            elif outcome == InsertOutcome.REJECTED:
+                actions.append((f"reject_{reason}", item.core.id))
+        # Everything that can fail (embedding, event validation) runs before any write.
+        writes = list(staged.values())
+        rows = list(zip(writes, self._vectors([i.core.claim for i in writes]), strict=True))
+        events = [self._audit_event(actor, action, item_id) for action, item_id in actions]
+        with self._conn:
+            for staged_item, vector in rows:
+                self._write(staged_item, vector)
+            for event in events:
+                self._audit_row(event)
+        return results
+
+    def _insert_outcome(
+        self, item: Item, staged: dict[str, Item]
+    ) -> tuple[InsertOutcome, str | None]:
+        incoming = canonical_signed_json(item.core)
+        earlier = staged.get(item.core.id)
+        if earlier is not None:
+            if canonical_signed_json(earlier.core) == incoming:
+                return InsertOutcome.NOOP, None
+            return InsertOutcome.REJECTED, "id_conflict"
+        row = self._fetch(item.core.id)
+        if row is None:
+            return InsertOutcome.CREATED, None
+        if bytes(row["canonical"]) != incoming:
+            return InsertOutcome.REJECTED, "id_conflict"
+        if row["status"] != Status.CANDIDATE.value:
+            return InsertOutcome.NOOP, None
+        if SignedCore.model_validate_json(row["core_json"]).approval is None:
+            return InsertOutcome.REJECTED, "unapproved_candidate"
+        return InsertOutcome.PROMOTED, None
+
+    # --- links and state -----------------------------------------------------------
+
+    def link(self, from_id: str, type: LinkType, to_id: str, *, actor: str) -> None:
+        self._require(from_id)
+        self._require(to_id)
+        if from_id == to_id:
+            raise StoreError("an item cannot link to itself")
+        with self._conn:
+            cursor = self._conn.execute(
+                "INSERT OR IGNORE INTO links(from_id, type, to_id) VALUES (?, ?, ?)",
+                (from_id, type.value, to_id),
+            )
+            if cursor.rowcount:
+                self._audit_write(actor, f"link:{type}", from_id, related_id=to_id)
+
+    def unlink(self, from_id: str, type: LinkType, to_id: str, *, actor: str) -> None:
+        self._require(from_id)
+        with self._conn:
+            cursor = self._conn.execute(
+                "DELETE FROM links WHERE from_id = ? AND type = ? AND to_id = ?",
+                (from_id, type.value, to_id),
+            )
+            if cursor.rowcount:
+                self._audit_write(actor, f"unlink:{type}", from_id, related_id=to_id)
+
+    def update_state(
+        self,
+        item_id: str,
+        *,
+        status: Status | None = None,
+        valid_to: datetime | None | Literal["clear"] = None,
+        trust: float | None = None,
+        flags: Sequence[str] | None = None,
+        actor: str,
+    ) -> Item:
+        item = self._load(self._require(item_id), None)
+        update: dict[str, object] = {}
+        if status is not None:
+            update["status"] = status
+        if valid_to == "clear":
+            update["valid_to"] = None
+        elif valid_to is not None:
+            update["valid_to"] = valid_to
+        if trust is not None:
+            update["trust"] = trust
+        if flags is not None:
+            update["flags"] = list(flags)
+        changed = item.replace(**update)
+        with self._conn:
+            self._write(changed)
+            self._audit_write(actor, "update_state", item_id)
+        return changed
+
+    # --- reads ---------------------------------------------------------------------
+
+    def get(self, item_id: str, reader: Reader) -> Item | None:
+        row = self._fetch(item_id)
+        if row is None or not reader.can_read(str(row["scope"])):
+            return None
+        return self._load(row, reader)
+
+    def _filtered(self, query: SearchQuery, reader: Reader) -> list[sqlite3.Row]:
+        """Every row the query's filters and the reader's scopes allow, in browse order."""
+        statuses = query.statuses
+        if statuses is None:
+            statuses = set(SERVABLE_STATUSES) | ({Status.SUPERSEDED} if query.as_of else set())
+        where: list[str] = [f"status IN ({_marks(len(statuses))})"]
+        params: list[Any] = sorted(s.value for s in statuses)
+        scopes: set[str] | None = None
+        if reader.scopes is not None:
+            scopes = set(reader.scopes)
+        if query.scopes is not None:
+            scopes = set(query.scopes) if scopes is None else scopes & set(query.scopes)
+        if scopes is not None:
+            if not scopes:
+                return []
+            where.append(f"scope IN ({_marks(len(scopes))})")
+            params.extend(sorted(scopes))
+        if query.kinds is not None:
+            where.append(f"kind IN ({_marks(len(query.kinds))})")
+            params.extend(sorted(k.value for k in query.kinds))
+        if query.project is not None:
+            where.append("project = ?")
+            params.append(query.project)
+        if query.topics is not None:
+            where.append(
+                "EXISTS (SELECT 1 FROM json_each(items.topics_json) "
+                f"WHERE value IN ({_marks(len(query.topics))}))"
+            )
+            params.extend(sorted(query.topics))
+        if query.valid_from is not None:
+            where.append("valid_from >= ?")
+            params.append(dt_to_s(query.valid_from))
+        if query.valid_to is not None:
+            where.append("valid_from <= ?")
+            params.append(dt_to_s(query.valid_to))
+        if query.ingested_from is not None:
+            where.append("ingested_at IS NOT NULL AND ingested_at >= ?")
+            params.append(dt_to_s(query.ingested_from))
+        if query.ingested_to is not None:
+            where.append("ingested_at IS NOT NULL AND ingested_at <= ?")
+            params.append(dt_to_s(query.ingested_to))
+        if query.as_of is not None:
+            as_of = dt_to_s(query.as_of)
+            where.append("valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)")
+            params.extend([as_of, as_of])
+        sql = (
+            f"SELECT id, trust, ingested_at FROM items WHERE {' AND '.join(where)} "
+            "ORDER BY ingested_at DESC, id"
+        )
+        return self._conn.execute(sql, params).fetchall()
+
+    def _keyword_ranking(self, text: str, allowed: dict[str, sqlite3.Row]) -> list[str]:
+        tokens = [t.replace('"', "") for t in normalise_claim(text).split()]
+        tokens = [t for t in tokens if t]
+        if not tokens:
+            return []
+        match = " OR ".join(f'"{t}"' for t in tokens)
+        rows = self._conn.execute(
+            "SELECT id FROM items_fts WHERE items_fts MATCH ? ORDER BY bm25(items_fts), id",
+            (match,),
+        )
+        return [r["id"] for r in rows if r["id"] in allowed]
+
+    def _vector_ranking(
+        self, vector: Sequence[float], allowed: dict[str, sqlite3.Row]
+    ) -> list[str]:
+        total = self._conn.execute("SELECT count(*) AS n FROM items_vec").fetchone()["n"]
+        if not total:
+            return []
+        k = min(int(total), _KNN_CAP)
+        rows = self._conn.execute(_KNN, (bytes(sqlite_vec.serialize_float32(list(vector))), k))
+        # Cosine distance is 1 - cosine, so this keeps exactly the positively similar rows. A
+        # zero-norm query has no cosine and vec0 reports NULL; like a zero cosine, it never hits.
+        return [
+            r["id"]
+            for r in rows
+            if r["id"] in allowed and r["distance"] is not None and float(r["distance"]) < 1.0
+        ]
+
+    def _hits(
+        self,
+        ordered: list[tuple[float, str]],
+        keyword: list[str],
+        vec: list[str],
+        reader: Reader | None,
+        k: int,
+    ) -> list[SearchHit]:
+        """Load up to k hits in the given (score, id) order."""
+        keyword_rank = {item_id: rank for rank, item_id in enumerate(keyword, start=1)}
+        vector_rank = {item_id: rank for rank, item_id in enumerate(vec, start=1)}
+        hits: list[SearchHit] = []
+        for score, item_id in ordered:
+            if len(hits) == k:
+                break
+            row = self._fetch(item_id)
+            if row is None:  # erased by another connection since the filter ran
+                continue
+            hits.append(
+                SearchHit(
+                    item=self._load(row, reader),
+                    score=score,
+                    keyword_rank=keyword_rank.get(item_id),
+                    vector_rank=vector_rank.get(item_id),
+                )
+            )
+        return hits
+
+    def _rank(
+        self,
+        candidates: list[sqlite3.Row],
+        text: str | None,
+        vector: Sequence[float] | None,
+        k: int,
+        reader: Reader | None,
+    ) -> list[SearchHit]:
+        if not candidates:
+            return []
+        if text is None and vector is None:
+            # Browse order in every adapter: newest ingested_at first, then ascending id.
+            return self._hits([(0.0, r["id"]) for r in candidates], [], [], reader, k)
+        allowed = {r["id"]: r for r in candidates}
+        keyword = self._keyword_ranking(text, allowed) if text is not None else []
+        query_vector = vector if vector is not None else self._embedder.embed([text or ""])[0]
+        vec = self._vector_ranking(query_vector, allowed)
+        now = self._now()
+        scored = sorted(
+            (
+                (
+                    boost(
+                        score,
+                        trust=allowed[item_id]["trust"],
+                        ingested_at=s_to_dt(allowed[item_id]["ingested_at"]),
+                        now=now,
+                    ),
+                    item_id,
+                )
+                for item_id, score in reciprocal_rank_fusion([keyword, vec]).items()
+            ),
+            key=lambda s: (-s[0], s[1]),
+        )
+        return self._hits(scored, keyword, vec, reader, k)
+
+    def search(self, query: SearchQuery, reader: Reader) -> list[SearchHit]:
+        return self._rank(self._filtered(query, reader), query.text, query.vector, query.k, reader)
+
+    def neighbours(self, item: Item, k: int, scopes: Sequence[str]) -> list[SearchHit]:
+        if not scopes:
+            return []
+        statuses = sorted(s.value for s in LIVE_STATUSES)
+        rows = self._conn.execute(
+            "SELECT id, trust, ingested_at FROM items WHERE id != ? "
+            f"AND status IN ({_marks(len(statuses))}) AND scope IN ({_marks(len(scopes))}) "
+            "ORDER BY ingested_at DESC, id",
+            [item.core.id, *statuses, *scopes],
+        ).fetchall()
+        vector = self._embedder.embed([item.core.claim])[0]
+        # Ingest-internal and never served, so the reader is unrestricted.
+        return self._rank(rows, item.core.claim, vector, k, None)
+
+    def history(self, item_id: str, reader: Reader) -> list[HistoryEntry]:
+        row = self._require(item_id)
+        if not reader.can_read(str(row["scope"])):
+            raise NotFound(item_id)
+        own_time = s_to_dt(row["ingested_at"]) or datetime.fromisoformat(row["valid_from"])
+        entries: list[HistoryEntry] = [
+            HistoryEntry(time=own_time, kind="supersedes", item_id=link.to_id)
+            for link in self._links(item_id, reader)
+            if link.type == LinkType.SUPERSEDES
+        ]
+        superseders = self._conn.execute(
+            "SELECT i.id, i.ingested_at, i.valid_from, i.scope FROM links l "
+            "JOIN items i ON i.id = l.from_id WHERE l.to_id = ? AND l.type = ? ORDER BY i.rowid",
+            (item_id, LinkType.SUPERSEDES.value),
+        )
+        for s in superseders:
+            if reader.can_read(str(s["scope"])):
+                when = s_to_dt(s["ingested_at"]) or datetime.fromisoformat(s["valid_from"])
+                entries.append(HistoryEntry(time=when, kind="superseded_by", item_id=s["id"]))
+        for event in self.query_audit(item_id=item_id):
+            if event.related_id is not None:
+                # A link event must not reveal an other end the reader cannot read.
+                scope = self._scope_of(event.related_id)
+                if scope is None or not reader.can_read(scope):
+                    continue
+            entries.append(
+                HistoryEntry(time=event.time, kind="audit", item_id=item_id, action=event.action)
+            )
+        entries.sort(key=lambda e: (e.time, e.kind))
+        return entries
+
+    # --- merge -----------------------------------------------------------------------
+
+    def merge(
+        self,
+        target_id: str,
+        item_id: str,
+        sources: Sequence[Source],
+        corroborator: str | None,
+        *,
+        author: Author,
+        content_hash: str,
+        signer_key_id: str | None = None,
+        actor: str,
+    ) -> list[str]:
+        self._require(target_id)
+        already = self._conn.execute(
+            "SELECT 1 FROM merged_sources WHERE target_id = ? AND item_id = ?",
+            (target_id, item_id),
+        ).fetchone()
+        if already:
+            return []
+        now = dt_to_s(self._now())
+        entry_ids: list[str] = []
+        with self._conn:
+            for source in sources:
+                entry_id = uuid.uuid4().hex
+                self._conn.execute(
+                    "INSERT INTO merged_sources(entry_id, target_id, item_id, author_json, "
+                    "content_hash, signer_key_id, ingested_at, source_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        entry_id,
+                        target_id,
+                        item_id,
+                        author.model_dump_json(),
+                        content_hash,
+                        signer_key_id,
+                        now,
+                        source.model_dump_json(),
+                    ),
+                )
+                entry_ids.append(entry_id)
+            if corroborator is not None:
+                entry_id = uuid.uuid4().hex
+                self._conn.execute(
+                    "INSERT INTO corroborations(entry_id, target_id, person_id, signer_key_id, "
+                    "ingested_at) VALUES (?, ?, ?, ?, ?)",
+                    (entry_id, target_id, corroborator, signer_key_id, now),
+                )
+                entry_ids.append(entry_id)
+            self._audit_write(actor, "merge", target_id)
+        return entry_ids
+
+    def unmerge(self, target_id: str, entry_ids: Sequence[str], *, actor: str) -> None:
+        self._require(target_id)
+        marks = _marks(len(entry_ids))
+        with self._conn:
+            if entry_ids:
+                self._conn.execute(
+                    f"DELETE FROM merged_sources WHERE target_id = ? AND entry_id IN ({marks})",
+                    (target_id, *entry_ids),
+                )
+                self._conn.execute(
+                    f"DELETE FROM corroborations WHERE target_id = ? AND entry_id IN ({marks})",
+                    (target_id, *entry_ids),
+                )
+            self._audit_write(actor, "unmerge", target_id)
+
+    # --- erasure -------------------------------------------------------------------
+
+    def forget(self, item_id: str, *, actor: str, everyone: bool = False) -> ErasureReport:
+        item = self._load(self._require(item_id), None)
+        predecessors = [link.to_id for link in item.links if link.type == LinkType.SUPERSEDES]
+        keys: list[str | None] = [*author_keys(item.core.author)]
+        if everyone:
+            keys.append(None)
+        live = sorted(s.value for s in LIVE_STATUSES)
+        restored: list[str] = []
+        with self._conn:
+            outgoing = self._conn.execute("DELETE FROM links WHERE from_id = ?", (item_id,))
+            incoming = self._conn.execute("DELETE FROM links WHERE to_id = ?", (item_id,))
+            unlinked = outgoing.rowcount + incoming.rowcount
+            self._delete_rows(item_id)
+            for predecessor_id in predecessors:
+                row = self._fetch(predecessor_id)
+                if row is None or row["status"] != Status.SUPERSEDED.value:
+                    continue
+                still_superseded = self._conn.execute(
+                    "SELECT 1 FROM links l JOIN items i ON i.id = l.from_id "
+                    f"WHERE l.to_id = ? AND l.type = ? AND i.status IN ({_marks(len(live))})",
+                    (predecessor_id, LinkType.SUPERSEDES.value, *live),
+                ).fetchone()
+                if still_superseded is None:
+                    predecessor = self._load(row, None).replace(status=Status.ACTIVE, valid_to=None)
+                    self._write(predecessor)
+                    restored.append(predecessor_id)
+            for key in keys:
+                self._put_tombstone_row(
+                    item_id,
+                    keyed_hash(self._meta.secret, item.content_hash, key),
+                    TombstoneKind.FORGET,
+                )
+            self._audit_write(actor, "forget", item_id)
+        return ErasureReport(
+            item_id=item_id,
+            removed=True,
+            tombstones=len(keys),
+            unlinked=unlinked,
+            restored=restored,
+            co_contributors=sorted({c.person_id for c in item.corroborated_by}),
+        )
+
+    # --- supporting records ----------------------------------------------------------
+
+    def get_cursor(self, connector: str, scope: str) -> ConnectorState | None:
+        row = self._conn.execute(
+            "SELECT * FROM cursors WHERE connector = ? AND scope = ?", (connector, scope)
+        ).fetchone()
+        if row is None:
+            return None
+        return ConnectorState(
+            connector=row["connector"],
+            scope=row["scope"],
+            cursor=row["cursor"],
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    def set_cursor(self, connector: str, scope: str, cursor: str) -> ConnectorState:
+        state = ConnectorState(
+            connector=connector, scope=scope, cursor=cursor, updated_at=self._now()
+        )
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO cursors(connector, scope, cursor, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(connector, scope) DO UPDATE SET cursor = excluded.cursor, "
+                "updated_at = excluded.updated_at",
+                (connector, scope, cursor, dt_to_s(state.updated_at)),
+            )
+        return state
+
+    def append_audit(self, event: AuditEvent) -> None:
+        with self._conn:
+            self._audit_row(event)
+
+    def query_audit(
+        self, *, item_id: str | None = None, since: datetime | None = None
+    ) -> list[AuditEvent]:
+        where: list[str] = ["1 = 1"]
+        params: list[Any] = []
+        if item_id is not None:
+            where.append("item_id = ?")
+            params.append(item_id)
+        if since is not None:
+            where.append("time >= ?")
+            params.append(dt_to_s(since))
+        rows = self._conn.execute(
+            f"SELECT * FROM audit WHERE {' AND '.join(where)} ORDER BY seq", params
+        )
+        return [
+            AuditEvent(
+                time=datetime.fromisoformat(r["time"]),
+                actor=r["actor"],
+                on_behalf_of=r["on_behalf_of"],
+                action=r["action"],
+                item_id=r["item_id"],
+                related_id=r["related_id"],
+            )
+            for r in rows
+        ]
+
+    def _put_tombstone_row(self, item_id: str, hashed: str, kind: TombstoneKind) -> Tombstone:
+        """Upsert one tombstone. Never commits."""
+        stone = Tombstone(item_id=item_id, keyed_hash=hashed, kind=kind, time=self._now())
+        self._conn.execute(
+            "INSERT INTO tombstones(keyed_hash, item_id, kind, time) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(keyed_hash) DO UPDATE SET item_id = excluded.item_id, "
+            "kind = excluded.kind, time = excluded.time",
+            (hashed, item_id, kind.value, dt_to_s(stone.time)),
+        )
+        return stone
+
+    def put_tombstone(self, item_id: str, keyed_hash: str, kind: TombstoneKind) -> Tombstone:
+        with self._conn:
+            return self._put_tombstone_row(item_id, keyed_hash, kind)
+
+    @staticmethod
+    def _tombstone(row: sqlite3.Row) -> Tombstone:
+        return Tombstone(
+            item_id=row["item_id"],
+            keyed_hash=row["keyed_hash"],
+            kind=TombstoneKind(row["kind"]),
+            time=datetime.fromisoformat(row["time"]),
+        )
+
+    def has_tombstone(self, keyed_hash: str) -> Tombstone | None:
+        row = self._conn.execute(
+            "SELECT * FROM tombstones WHERE keyed_hash = ?", (keyed_hash,)
+        ).fetchone()
+        return None if row is None else self._tombstone(row)
+
+    def tombstones_since(self, since: datetime) -> list[Tombstone]:
+        rows = self._conn.execute(
+            "SELECT * FROM tombstones WHERE time >= ? ORDER BY time, keyed_hash",
+            (dt_to_s(since),),
+        )
+        return [self._tombstone(r) for r in rows]
+
+    def get_meta(self) -> KBMeta:
+        return self._meta
+
+    @property
+    def capabilities(self) -> Capabilities:
+        return Capabilities(vector_search=True, row_level_security=False, history_rewrite=False)
+
+
+if TYPE_CHECKING:
+    _conforms: type[Store] = SqliteStore
