@@ -23,7 +23,7 @@ class AuditEvent(_Record):
     on_behalf_of: str | None
     action: str
     item_id: str | None
-    related_id: str | None = None  # the other end of a link, unlink or merge event
+    related_id: str | None = None  # the other end of a link or unlink event
 
 
 class TombstoneKind(StrEnum):

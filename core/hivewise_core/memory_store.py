@@ -484,7 +484,7 @@ class MemoryStore:
             merged_sources=[*row.item.merged_sources, *new_sources],
             corroborated_by=[*row.item.corroborated_by, *new_corroborations],
         )
-        self._audit_write(actor, "merge", target_id, related_id=item_id)
+        self._audit_write(actor, "merge", target_id)
         return [m.entry_id for m in new_sources] + [c.entry_id for c in new_corroborations]
 
     def unmerge(self, target_id: str, entry_ids: Sequence[str], *, actor: str) -> None:

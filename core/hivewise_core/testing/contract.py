@@ -686,6 +686,23 @@ class StoreContract:
         got = store.get(target.core.id, SOLO)
         assert got is not None and got.merged_sources == [] and got.corroborated_by == []
 
+    def test_merge_shows_in_history(self, store: Store) -> None:
+        # The merged duplicate never gets a row, so its merge event must not be filtered out.
+        target, dup = make_item(), make_item(author=BOB)
+        store.insert([target], actor="ingest")
+        store.merge(
+            target.core.id,
+            dup.core.id,
+            dup.core.sources,
+            "p2",
+            author=BOB,
+            content_hash=dup.content_hash,
+            actor="ingest",
+        )
+        assert "merge" in [
+            e.action for e in store.history(target.core.id, SOLO) if e.kind == "audit"
+        ]
+
     # --- erasure -----------------------------------------------------------------------
 
     def test_forget_removes_every_trace_and_tombstones_the_author(
