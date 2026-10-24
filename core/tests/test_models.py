@@ -1,6 +1,14 @@
+import httpx
 import pytest
 
-from hivewise_core.models import Embedder, FakeEmbedder
+from hivewise_core.errors import HivewiseError
+from hivewise_core.models import (
+    Completer,
+    Embedder,
+    FakeCompleter,
+    FakeEmbedder,
+    OpenAICompatibleEmbedder,
+)
 from hivewise_core.ranking import cosine
 
 
@@ -23,3 +31,67 @@ def test_fake_embedder_similarity_tracks_word_overlap() -> None:
         ]
     )
     assert cosine(q, same) > cosine(q, near) > cosine(q, far)
+
+
+def test_fake_completer_returns_responses_in_order_then_fails() -> None:
+    c: Completer = FakeCompleter([{"label": "duplicate"}, {"label": "contradicts"}])
+    assert c.complete_json("p1", {"type": "object"}) == {"label": "duplicate"}
+    assert c.complete_json("p2", {"type": "object"}) == {"label": "contradicts"}
+    assert isinstance(c, FakeCompleter) and c.prompts == ["p1", "p2"]
+    with pytest.raises(HivewiseError):
+        c.complete_json("p3", {})
+
+
+def test_openai_compatible_embedder_posts_and_orders_by_index() -> None:
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers.get("authorization")
+        seen["json"] = request.read()
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"index": 1, "embedding": [0.0, 1.0]},
+                    {"index": 0, "embedding": [1.0, 0.0]},
+                ]
+            },
+        )
+
+    e = OpenAICompatibleEmbedder(
+        base_url="http://llm.local/v1",
+        model="nomic-embed-text",
+        dimension=2,
+        api_key="k",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    assert e.embed(["a", "b"]) == [[1.0, 0.0], [0.0, 1.0]]
+    assert seen["url"] == "http://llm.local/v1/embeddings" and seen["auth"] == "Bearer k"
+    assert b'"input":["a","b"]' in bytes(seen["json"])  # type: ignore[arg-type]
+    assert e.model_id == "nomic-embed-text" and e.dimension == 2
+
+
+def test_openai_compatible_embedder_rejects_bad_status_and_dimension() -> None:
+    bad = OpenAICompatibleEmbedder(
+        base_url="http://llm.local/v1",
+        model="m",
+        dimension=3,
+        client=httpx.Client(
+            transport=httpx.MockTransport(lambda r: httpx.Response(500, text="boom"))
+        ),
+    )
+    with pytest.raises(HivewiseError):
+        bad.embed(["a"])
+    short = OpenAICompatibleEmbedder(
+        base_url="http://llm.local/v1",
+        model="m",
+        dimension=3,
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0]}]})
+            )
+        ),
+    )
+    with pytest.raises(HivewiseError):
+        short.embed(["a"])
