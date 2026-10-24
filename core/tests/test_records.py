@@ -26,13 +26,22 @@ def test_keyed_hash_is_secret_and_author_dependent() -> None:
 
 def test_audit_event_has_no_claim_field() -> None:
     assert "claim" not in AuditEvent.model_fields and "content_hash" not in AuditEvent.model_fields
-    AuditEvent(
+    plain = AuditEvent(
         time=datetime(2026, 1, 1, tzinfo=UTC),
         actor="p1",
         on_behalf_of=None,
         action="insert",
         item_id="x",
     )
+    related = AuditEvent(
+        time=datetime(2026, 1, 1, tzinfo=UTC),
+        actor="p1",
+        on_behalf_of=None,
+        action="link:supersedes",
+        item_id="x",
+        related_id="x",
+    )
+    assert plain.related_id is None and related.related_id == "x"
 
 
 def test_audit_event_rejects_naive_time() -> None:

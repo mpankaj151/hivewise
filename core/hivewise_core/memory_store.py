@@ -66,13 +66,22 @@ class MemoryStore:
     def _embed(self, item: Item) -> list[float]:
         return self._embedder.embed([item.core.claim])[0]
 
-    def _audit_event(self, actor: str, action: str, item_id: str | None) -> AuditEvent:
+    def _audit_event(
+        self, actor: str, action: str, item_id: str | None, related_id: str | None = None
+    ) -> AuditEvent:
         return AuditEvent(
-            time=self._clock(), actor=actor, on_behalf_of=None, action=action, item_id=item_id
+            time=self._clock(),
+            actor=actor,
+            on_behalf_of=None,
+            action=action,
+            item_id=item_id,
+            related_id=related_id,
         )
 
-    def _audit_write(self, actor: str, action: str, item_id: str | None) -> None:
-        self._audit.append(self._audit_event(actor, action, item_id))
+    def _audit_write(
+        self, actor: str, action: str, item_id: str | None, related_id: str | None = None
+    ) -> None:
+        self._audit.append(self._audit_event(actor, action, item_id, related_id))
 
     def _row(self, item_id: str) -> _Row:
         try:
@@ -305,7 +314,7 @@ class MemoryStore:
         if new in source.item.links:
             return
         source.item = source.item.replace(links=[*source.item.links, new])
-        self._audit_write(actor, f"link:{type}", from_id)
+        self._audit_write(actor, f"link:{type}", from_id, related_id=to_id)
 
     def unlink(self, from_id: str, type: LinkType, to_id: str, *, actor: str) -> None:
         source = self._row(from_id)
@@ -315,7 +324,7 @@ class MemoryStore:
         source.item = source.item.replace(
             links=[link for link in source.item.links if link != target]
         )
-        self._audit_write(actor, f"unlink:{type}", from_id)
+        self._audit_write(actor, f"unlink:{type}", from_id, related_id=to_id)
 
     def update_state(
         self,
@@ -372,12 +381,16 @@ class MemoryStore:
                     )
                 )
         for event in self._audit:
-            if event.item_id == item_id:
-                entries.append(
-                    HistoryEntry(
-                        time=event.time, kind="audit", item_id=item_id, action=event.action
-                    )
-                )
+            if event.item_id != item_id:
+                continue
+            if event.related_id is not None:
+                # A link event must not reveal an other end the reader cannot read.
+                related = self._rows.get(event.related_id)
+                if related is None or not reader.can_read(related.item.core.scope):
+                    continue
+            entries.append(
+                HistoryEntry(time=event.time, kind="audit", item_id=item_id, action=event.action)
+            )
         entries.sort(key=lambda e: (e.time, e.kind))
         return entries
 

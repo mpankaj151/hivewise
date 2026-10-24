@@ -9,7 +9,7 @@ import pytest
 from hivewise_core.errors import CandidateError, NotFound, StoreError
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.schema import Approval, Link, LinkType, Scope, Status
-from hivewise_core.store import InsertOutcome, SearchQuery, Store
+from hivewise_core.store import InsertOutcome, Reader, SearchQuery, Store
 from hivewise_core.testing.factories import BOB, FINANCE, PLATFORM, SOLO, FakeClock, make_item
 
 
@@ -335,3 +335,29 @@ class StoreContract:
         ]
         with pytest.raises(NotFound):
             store.history(team.core.id, PLATFORM)
+
+    def test_history_hides_link_audit_entries_for_unreadable_ends(self, store: Store) -> None:
+        org = make_item(scope=Scope(kind="org", id="acme"), claim="Retention is 90 days.")
+        team = make_item(
+            scope=Scope(kind="team", id="finance"),
+            author=BOB,
+            claim="Retention is 90 days for finance.",
+        )
+        store.insert([org, team], actor="ingest")
+        store.link(team.core.id, LinkType.REFINES, org.core.id, actor="ingest")
+        store.link(org.core.id, LinkType.SUPERSEDES, team.core.id, actor="ingest")
+
+        def link_audit(reader: Reader) -> list[str]:
+            return [
+                e.action
+                for e in store.history(org.core.id, reader)
+                if e.kind == "audit"
+                and e.action is not None
+                and e.action.startswith(("link:", "unlink:"))
+            ]
+
+        assert link_audit(PLATFORM) == []
+        assert "link:supersedes" in link_audit(FINANCE)
+        store.unlink(org.core.id, LinkType.SUPERSEDES, team.core.id, actor="withdrawal")
+        assert link_audit(PLATFORM) == []
+        assert "unlink:supersedes" in link_audit(FINANCE)
