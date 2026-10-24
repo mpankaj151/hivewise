@@ -1,0 +1,245 @@
+"""The kb command line. M1 ships init, add, search, status and forget."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Any
+
+import typer
+
+from hivewise_core.config import CONFIG_FILENAME, default_config_toml
+from hivewise_core.errors import HivewiseError, NotFound
+from hivewise_core.records import author_keys, keyed_hash
+from hivewise_core.schema import EXCERPT_MAX, Item, Kind, SignedCore, Source, Status, new_item_id
+from hivewise_core.store import InsertOutcome, SearchQuery
+from hivewise_harvester.solo import Solo, open_solo
+
+app = typer.Typer(
+    help="Hivewise: a team knowledge base harvested from your own work.",
+    no_args_is_help=True,
+    pretty_exceptions_show_locals=False,
+)
+
+DirOption = Annotated[
+    Path, typer.Option("--dir", help="Directory holding kb.toml", show_default=False)
+]
+
+
+def _with_solo(directory: Path, body: Callable[[Solo], int]) -> None:
+    try:
+        solo = open_solo(directory)
+    except HivewiseError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    try:
+        code = body(solo)
+    except NotFound as exc:
+        typer.echo(f"not found: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    except HivewiseError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        solo.store.close()
+    if code:
+        raise typer.Exit(code)
+
+
+@app.command()
+def init(directory: DirOption = Path(".")) -> None:
+    """Create kb.toml and an empty SQLite store in DIRECTORY."""
+    path = directory / CONFIG_FILENAME
+    if path.exists():
+        typer.echo(f"{path} already exists; refusing to overwrite", err=True)
+        raise typer.Exit(1)
+    directory.mkdir(parents=True, exist_ok=True)
+    path.write_text(default_config_toml())
+
+    def body(solo: Solo) -> int:
+        typer.echo(f"initialised {path} and {directory / solo.config.store.path}")
+        return 0
+
+    _with_solo(directory, body)
+
+
+@app.command()
+def add(
+    claim: str,
+    kind: Annotated[Kind, typer.Option(help="fact, decision, how-to or preference")] = Kind.FACT,
+    topic: Annotated[list[str] | None, typer.Option(help="Repeatable topic tag")] = None,
+    project: Annotated[
+        str | None, typer.Option(help="Normalised git remote URL or folder name")
+    ] = None,
+    source_link: Annotated[
+        str, typer.Option(help="Where this claim came from")
+    ] = "manual://kb-add",
+    valid_from: Annotated[
+        datetime | None, typer.Option(help="When the claim started to hold, e.g. 2026-09-01")
+    ] = None,
+    directory: DirOption = Path("."),
+) -> None:
+    """Add one claim by hand. It is approved by you and written immediately."""
+
+    def body(solo: Solo) -> int:
+        now = datetime.now(UTC)
+        explicit = valid_from is not None
+        starts = (
+            valid_from.replace(tzinfo=UTC)
+            if valid_from and valid_from.tzinfo is None
+            else valid_from
+        ) or now
+        core = SignedCore(
+            id=new_item_id(),
+            kind=kind,
+            claim=claim,
+            topics=topic or [],
+            project=project,
+            scope=solo.scope,
+            author=solo.author,
+            valid_from=starts,
+            valid_from_explicit=explicit,
+            sources=[
+                Source(
+                    type="manual", link=source_link, excerpt=claim[:EXCERPT_MAX], captured_at=now
+                )
+            ],
+            extraction_confidence=1.0,
+        )
+        item = Item(core=core, status=Status.CANDIDATE)
+        existing = solo.store.find_by_content_hash(item.content_hash, str(solo.scope))
+        if existing:
+            typer.echo(f"already present: {existing[0].core.id}")
+            return 0
+        secret = solo.store.get_meta().secret
+        for key in [*author_keys(solo.author), None]:
+            if solo.store.has_tombstone(keyed_hash(secret, item.content_hash, key)) is not None:
+                typer.echo(
+                    "blocked: this claim was forgotten and cannot be re-added by this author",
+                    err=True,
+                )
+                return 2
+        solo.store.put_candidate(item)
+        approved = solo.store.approve(core.id, solo.author.person_id or solo.author.harvester_id)
+        [result] = solo.store.insert(
+            [approved.model_copy(update={"status": Status.ACTIVE})],
+            actor=solo.author.person_id or "solo",
+        )
+        if result.outcome in (InsertOutcome.CREATED, InsertOutcome.PROMOTED):
+            typer.echo(f"added {core.id}")
+            return 0
+        rejected = result.outcome == InsertOutcome.REJECTED
+        typer.echo(f"{result.outcome.value} {core.id}", err=rejected)
+        return 1 if rejected else 0
+
+    _with_solo(directory, body)
+
+
+def _hit_dict(hit: Any) -> dict[str, Any]:
+    item = hit.item
+    return {
+        "id": item.core.id,
+        "score": round(hit.score, 4),
+        "status": item.status.value,
+        "kind": item.core.kind.value,
+        "scope": str(item.core.scope),
+        "project": item.core.project,
+        "topics": item.core.topics,
+        "claim": item.core.claim,
+        "valid_from": item.core.valid_from.isoformat(),
+        "valid_from_explicit": item.core.valid_from_explicit,
+        "valid_to": item.valid_to.isoformat() if item.valid_to else None,
+        "sources": [s.model_dump(mode="json") for s in item.core.sources],
+    }
+
+
+@app.command()
+def search(
+    text: str,
+    k: Annotated[int, typer.Option(help="How many results")] = 5,
+    as_of: Annotated[datetime | None, typer.Option(help="Show what was true on this date")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
+    directory: DirOption = Path("."),
+) -> None:
+    """Search the knowledge base by keyword and meaning."""
+
+    def body(solo: Solo) -> int:
+        when = as_of.replace(tzinfo=UTC) if as_of and as_of.tzinfo is None else as_of
+        hits = solo.store.search(SearchQuery(text=text, k=k, as_of=when), solo.reader)
+        if as_json:
+            typer.echo(json.dumps([_hit_dict(h) for h in hits], indent=2))
+            return 0
+        if not hits:
+            typer.echo("no results")
+            return 0
+        for hit in hits:
+            typer.echo(
+                f"{hit.score:6.3f}  {hit.item.status.value:<10} "
+                f"{hit.item.core.id}  {hit.item.core.claim}"
+            )
+        return 0
+
+    _with_solo(directory, body)
+
+
+@app.command()
+def status(
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
+    directory: DirOption = Path("."),
+) -> None:
+    """Show the store, the embedding model, item counts and where text leaves this machine."""
+
+    def body(solo: Solo) -> int:
+        meta = solo.store.get_meta()
+        embed = solo.config.models.embed
+        leaves = (
+            []
+            if embed.provider == "fake"
+            else [f"claims are sent to {embed.base_url} for embedding"]
+        )
+        audit = solo.store.query_audit()
+        report: dict[str, Any] = {
+            "store": str(directory / solo.config.store.path),
+            "embedding": {"model": meta.embedding_model, "dimension": meta.embedding_dimension},
+            "counts": solo.store.counts_by_status(),
+            "pending_candidates": len(solo.store.list_candidates(solo.reader.person_id)),
+            "last_activity": audit[-1].time.isoformat() if audit else None,
+            "text_leaves_machine": leaves,
+        }
+        if as_json:
+            typer.echo(json.dumps(report, indent=2))
+            return 0
+        typer.echo(f"store: {report['store']}")
+        typer.echo(f"embedding: {meta.embedding_model} ({meta.embedding_dimension} dims)")
+        for status_name, count in report["counts"].items():
+            typer.echo(f"  {status_name}: {count}")
+        typer.echo(f"pending candidates: {report['pending_candidates']}")
+        typer.echo("text leaves this machine: " + ("; ".join(leaves) if leaves else "no"))
+        return 0
+
+    _with_solo(directory, body)
+
+
+@app.command()
+def forget(
+    item_id: str,
+    everyone: Annotated[
+        bool, typer.Option("--everyone", help="Also block this claim for every author")
+    ] = False,
+    directory: DirOption = Path("."),
+) -> None:
+    """Erase one item and block its author from re-adding it."""
+
+    def body(solo: Solo) -> int:
+        report = solo.store.forget(
+            item_id, actor=solo.author.person_id or "solo", everyone=everyone
+        )
+        typer.echo(
+            f"forgot {item_id}: {report.tombstones} tombstones, {report.unlinked} links removed, "
+            f"restored {report.restored or 'nothing'}"
+        )
+        return 0
+
+    _with_solo(directory, body)

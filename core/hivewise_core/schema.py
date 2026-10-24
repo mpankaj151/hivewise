@@ -1,0 +1,262 @@
+"""The Hivewise item schema: signed core, managed fields, and the hashing rules."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import unicodedata
+from datetime import datetime
+from enum import StrEnum
+from typing import Any, Literal
+
+import rfc8785
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    computed_field,
+    field_validator,
+    model_validator,
+)
+from ulid import ULID
+
+from hivewise_core.errors import StoreError
+
+SCHEMA_VERSION = 1
+EXCERPT_MAX = 280
+_TRAILING_PUNCTUATION = ".!?;:,"
+_WHITESPACE = re.compile(r"\s+")
+
+
+class Kind(StrEnum):
+    FACT = "fact"
+    DECISION = "decision"
+    HOW_TO = "how-to"
+    PREFERENCE = "preference"
+    OPEN_QUESTION = "open_question"
+
+
+class Status(StrEnum):
+    CANDIDATE = "candidate"
+    EXPIRED = "expired"
+    REMOVED = "removed"
+    ACTIVE = "active"
+    CONTESTED = "contested"
+    DISPUTED = "disputed"
+    SUPERSEDED = "superseded"
+    RETRACTED = "retracted"
+    HELD = "held"
+    ANSWERED = "answered"
+
+
+LIVE_STATUSES: frozenset[Status] = frozenset({Status.ACTIVE, Status.CONTESTED, Status.DISPUTED})
+SERVABLE_STATUSES: frozenset[Status] = LIVE_STATUSES
+
+
+class LinkType(StrEnum):
+    SUPERSEDES = "supersedes"
+    REFINES = "refines"
+    DISPUTES = "disputes"
+    ANSWERS = "answers"
+    DUPLICATE_OF = "duplicate_of"
+    RELATED = "related"
+
+
+def _require_aware(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("datetimes must be timezone-aware")
+    return value
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class Scope(_Model):
+    kind: Literal["person", "team", "org"]
+    id: str = Field(min_length=1)
+
+    def __str__(self) -> str:
+        return f"{self.kind}:{self.id}"
+
+    @classmethod
+    def parse(cls, text: str) -> Scope:
+        kind, sep, ident = text.partition(":")
+        if not sep or kind not in ("person", "team", "org"):
+            raise ValueError(f"not a scope: {text!r}")
+        return cls(kind=kind, id=ident)  # type: ignore[arg-type]
+
+
+class Author(_Model):
+    person_id: str | None
+    display_name: str = Field(min_length=1)
+    harvester_id: str = Field(min_length=1)
+
+
+class Source(_Model):
+    type: str = Field(min_length=1)
+    link: str = Field(min_length=1)
+    excerpt: str | None = Field(default=None, max_length=EXCERPT_MAX)
+    captured_at: datetime
+
+    _aware = field_validator("captured_at")(_require_aware)
+
+
+class Approval(_Model):
+    approver: str = Field(min_length=1)
+    approved_at: datetime
+
+    _aware = field_validator("approved_at")(_require_aware)
+
+
+class QuestionCore(_Model):
+    asked_by: str = Field(min_length=1)
+    asked_at: datetime
+    origin_link: str = Field(min_length=1)
+
+    _aware = field_validator("asked_at")(_require_aware)
+
+
+class SignedCore(_Model):
+    """The fields a harvester signs. Immutable after approval."""
+
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
+    id: str = Field(min_length=26, max_length=26)
+    schema_version: int = SCHEMA_VERSION
+    kind: Kind
+    claim: str = Field(min_length=1)
+    topics: list[str] = Field(default_factory=list)
+    project: str | None = None
+    scope: Scope
+    author: Author
+    valid_from: datetime
+    valid_from_explicit: bool
+    sources: list[Source] = Field(min_length=1)
+    extraction_confidence: float = Field(ge=0.0, le=1.0)
+    approval: Approval | None = None
+    question: QuestionCore | None = None
+
+    _aware = field_validator("valid_from")(_require_aware)
+
+    @model_validator(mode="after")
+    def _question_matches_kind(self) -> SignedCore:
+        if (self.kind == Kind.OPEN_QUESTION) != (self.question is not None):
+            raise ValueError("question is required exactly when kind is open_question")
+        return self
+
+
+class Link(_Model):
+    type: LinkType
+    to_id: str = Field(min_length=26, max_length=26)
+
+
+class MergedSource(_Model):
+    entry_id: str
+    item_id: str
+    author: Author
+    content_hash: str
+    signer_key_id: str | None
+    ingested_at: datetime
+    source: Source
+
+    _aware = field_validator("ingested_at")(_require_aware)
+
+
+class Corroboration(_Model):
+    entry_id: str
+    person_id: str
+    signer_key_id: str | None
+    ingested_at: datetime
+
+    _aware = field_validator("ingested_at")(_require_aware)
+
+
+class QuestionState(_Model):
+    assigned_expert: str | None = None
+    escalations: list[datetime] = Field(default_factory=list)
+    proposed_answers: list[str] = Field(default_factory=list)
+    answered_by: str | None = None
+    closed_at: datetime | None = None
+
+    @field_validator("escalations")
+    @classmethod
+    def _aware_escalations(cls, value: list[datetime]) -> list[datetime]:
+        return [_require_aware(each) for each in value]
+
+    @field_validator("closed_at")
+    @classmethod
+    def _aware_optional(cls, value: datetime | None) -> datetime | None:
+        return None if value is None else _require_aware(value)
+
+
+class Item(BaseModel):
+    """A signed core plus the server-managed fields."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    core: SignedCore
+    signature: str | None = None
+    signer_key_id: str | None = None
+    status: Status
+    valid_to: datetime | None = None
+    links: list[Link] = Field(default_factory=list)
+    merged_sources: list[MergedSource] = Field(default_factory=list)
+    corroborated_by: list[Corroboration] = Field(default_factory=list)
+    trust: float = Field(default=0.5, ge=0.0, le=1.0)
+    flags: list[str] = Field(default_factory=list)
+    ingested_at: datetime | None = None
+    question_state: QuestionState | None = None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def content_hash(self) -> str:
+        return content_hash(self.core.claim, self.core.scope)
+
+    @field_validator("valid_to", "ingested_at")
+    @classmethod
+    def _aware_optional(cls, value: datetime | None) -> datetime | None:
+        return None if value is None else _require_aware(value)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Item:
+        if self.valid_to is not None and self.valid_to < self.core.valid_from:
+            raise ValueError("valid_to must not precede valid_from")
+        for link in self.links:
+            if link.to_id == self.core.id:
+                raise ValueError("an item cannot link to itself")
+        return self
+
+    def replace(self, **update: Any) -> Item:
+        """A revalidated copy with managed fields changed. Signed fields are never touched here."""
+        data = self.model_dump(exclude={"content_hash"})
+        data.update(update)
+        try:
+            return Item.model_validate(data)
+        except ValidationError as exc:
+            raise StoreError(str(exc)) from exc
+
+
+def normalise_claim(claim: str) -> str:
+    text = unicodedata.normalize("NFKC", claim).casefold()
+    text = _WHITESPACE.sub(" ", text).strip()
+    return text.rstrip(_TRAILING_PUNCTUATION).rstrip()
+
+
+def content_hash(claim: str, scope: Scope) -> str:
+    payload = f"{normalise_claim(claim)}\n{scope}".encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def canonical_signed_json(core: SignedCore) -> bytes:
+    data: bytes = rfc8785.dumps(core.model_dump(mode="json"))
+    return data
+
+
+def new_item_id() -> str:
+    return str(ULID())
+
+
+def item_json_schema() -> dict[str, Any]:
+    return SignedCore.model_json_schema(mode="serialization")

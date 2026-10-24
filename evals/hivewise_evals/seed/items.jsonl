@@ -1,0 +1,20 @@
+{"claim": "The production database runs PostgreSQL 16 in the eu-west-1 region.", "kind": "fact", "topics": ["database", "infrastructure"], "project": null}
+{"claim": "Pull requests need one approving review from a code owner before merge.", "kind": "how-to", "topics": ["process", "review"], "project": null}
+{"claim": "The on-call rotation hands over every Monday at 10:00 UTC.", "kind": "fact", "topics": ["on-call"], "project": null}
+{"claim": "Customer data exports are encrypted with the tenant's own key.", "kind": "fact", "topics": ["security", "exports"], "project": null}
+{"claim": "The billing service retries failed card charges after one, three and seven days.", "kind": "fact", "topics": ["billing"], "project": "git@github.com:acme/billing"}
+{"claim": "Feature branches are deleted automatically thirty days after merge.", "kind": "fact", "topics": ["git", "process"], "project": null}
+{"claim": "The mobile app supports the two most recent major iOS versions.", "kind": "decision", "topics": ["mobile", "support"], "project": "git@github.com:acme/mobile"}
+{"claim": "Staging mirrors production data with personal fields replaced by synthetic values.", "kind": "fact", "topics": ["staging", "privacy"], "project": null}
+{"claim": "The search service indexes new documents within five minutes of upload.", "kind": "fact", "topics": ["search", "sla"], "project": "git@github.com:acme/search"}
+{"claim": "Alerts below severity two are batched into a daily digest.", "kind": "decision", "topics": ["alerts"], "project": null}
+{"claim": "The design system package is published to the internal registry on every tagged release.", "kind": "how-to", "topics": ["design-system", "release"], "project": "git@github.com:acme/design-system"}
+{"claim": "API keys expire after ninety days and must be rotated by the owning team.", "kind": "fact", "topics": ["security", "api"], "project": null}
+{"claim": "Each team owns a cost budget reviewed at the start of every quarter.", "kind": "decision", "topics": ["finance", "cost"], "project": null}
+{"claim": "The data warehouse refreshes dashboards at 06:00 UTC daily.", "kind": "fact", "topics": ["data", "dashboards"], "project": null}
+{"claim": "Incident commanders are drawn from the senior engineer pool.", "kind": "decision", "topics": ["incidents"], "project": null}
+{"claim": "The web client bundles are capped at 250 kilobytes gzipped per route.", "kind": "decision", "topics": ["web", "performance"], "project": "git@github.com:acme/web"}
+{"claim": "Vendor contracts above fifty thousand dollars need legal review.", "kind": "fact", "topics": ["legal", "procurement"], "project": null}
+{"claim": "The recommendation model is retrained every Sunday on the previous week's events.", "kind": "fact", "topics": ["ml", "recommendations"], "project": null}
+{"claim": "Support escalations to engineering go through the triage channel, never direct messages.", "kind": "how-to", "topics": ["support", "process"], "project": null}
+{"claim": "Database migrations run in a separate deploy step before application pods roll.", "kind": "how-to", "topics": ["database", "deploys"], "project": null}

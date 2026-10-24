@@ -1,0 +1,911 @@
+"""The adapter contract. Subclass, provide a `store` fixture, and every test runs against it."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import timedelta
+
+import pytest
+
+from hivewise_core.errors import CandidateError, NotFound, StoreError
+from hivewise_core.models import FakeEmbedder
+from hivewise_core.records import TombstoneKind, author_keys, keyed_hash
+from hivewise_core.schema import (
+    Approval,
+    Author,
+    Corroboration,
+    Item,
+    Kind,
+    Link,
+    LinkType,
+    MergedSource,
+    Scope,
+    Source,
+    Status,
+    new_item_id,
+)
+from hivewise_core.store import InsertOutcome, Reader, SearchQuery, Store
+from hivewise_core.testing.factories import (
+    BOB,
+    FINANCE,
+    PLATFORM,
+    SOLO,
+    T0,
+    FakeClock,
+    make_item,
+)
+
+
+class StoreContract:
+    @pytest.fixture
+    def embedder(self) -> FakeEmbedder:
+        return FakeEmbedder(dimension=64)
+
+    @pytest.fixture
+    def clock(self) -> FakeClock:
+        return FakeClock()
+
+    @pytest.fixture
+    def store(
+        self, embedder: FakeEmbedder, clock: FakeClock
+    ) -> Store:  # pragma: no cover - overridden
+        raise NotImplementedError("adapter test module must override the store fixture")
+
+    # --- candidates and approval -------------------------------------------------
+
+    def test_candidate_round_trip_edit_and_approve(self, store: Store, clock: FakeClock) -> None:
+        cand = make_item(Status.CANDIDATE)
+        store.put_candidate(cand)
+        assert [c.core.id for c in store.list_candidates("p1")] == [cand.core.id]
+        edited = store.edit_candidate(
+            cand.core.id, cand.core.model_copy(update={"claim": "Deploys happen on Wednesday."})
+        )
+        assert edited.core.claim == "Deploys happen on Wednesday."
+        assert edited.core.id == cand.core.id
+        clock.tick(minutes=5)
+        approved = store.approve(cand.core.id, "p1")
+        assert approved.core.approval == Approval(approver="p1", approved_at=clock.now)
+        assert approved.status == Status.CANDIDATE
+        assert store.get(cand.core.id, PLATFORM) is not None
+
+    def test_put_candidate_rejects_non_candidates_and_approved_cores(self, store: Store) -> None:
+        with pytest.raises(CandidateError):
+            store.put_candidate(make_item(Status.ACTIVE))
+        with pytest.raises(CandidateError):
+            store.put_candidate(
+                make_item(
+                    Status.CANDIDATE,
+                    approval=Approval(approver="p1", approved_at=make_item().core.valid_from),
+                )
+            )
+
+    def test_edit_after_approve_is_refused(self, store: Store) -> None:
+        cand = make_item(Status.CANDIDATE)
+        store.put_candidate(cand)
+        store.approve(cand.core.id, "p1")
+        with pytest.raises(CandidateError):
+            store.edit_candidate(cand.core.id, cand.core.model_copy(update={"claim": "changed"}))
+
+    def test_edit_candidate_refuses_a_core_carrying_an_approval(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        cand = make_item(Status.CANDIDATE)
+        store.put_candidate(cand)
+        approval = Approval(approver="p1", approved_at=clock.now)
+        with pytest.raises(CandidateError):
+            store.edit_candidate(cand.core.id, cand.core.model_copy(update={"approval": approval}))
+        stored = store.get(cand.core.id, SOLO)
+        assert stored is not None and stored.core == cand.core
+
+    def test_discard_candidate_removes_it_and_audits(self, store: Store) -> None:
+        cand = make_item(Status.CANDIDATE)
+        store.put_candidate(cand)
+        store.discard_candidate(cand.core.id, actor="p1")
+        assert store.list_candidates("p1") == []
+        assert store.get(cand.core.id, SOLO) is None
+        assert [e.action for e in store.query_audit(item_id=cand.core.id)] == [
+            "put_candidate",
+            "discard_candidate",
+        ]
+        with pytest.raises(NotFound):
+            store.discard_candidate(cand.core.id, actor="p1")
+
+    def test_candidates_are_not_searchable(self, store: Store) -> None:
+        cand = make_item(Status.CANDIDATE)
+        store.put_candidate(cand)
+        assert store.search(SearchQuery(text="deploys"), SOLO) == []
+
+    # --- insert ------------------------------------------------------------------
+
+    def test_insert_creates_and_stamps_ingested_at(self, store: Store, clock: FakeClock) -> None:
+        item = make_item()
+        [result] = store.insert([item], actor="ingest")
+        assert result.outcome == InsertOutcome.CREATED
+        stored = store.get(item.core.id, PLATFORM)
+        assert (
+            stored is not None
+            and stored.ingested_at == clock.now
+            and stored.status == Status.ACTIVE
+        )
+
+    def test_insert_promotes_an_approved_candidate_in_place(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        cand = make_item(Status.CANDIDATE)
+        store.put_candidate(cand)
+        approved = store.approve(cand.core.id, "p1")
+        clock.tick(hours=1)
+        [result] = store.insert(
+            [approved.model_copy(update={"status": Status.ACTIVE})], actor="ingest"
+        )
+        assert result.outcome == InsertOutcome.PROMOTED
+        stored = store.get(cand.core.id, PLATFORM)
+        assert (
+            stored is not None
+            and stored.status == Status.ACTIVE
+            and stored.ingested_at == clock.now
+        )
+        assert store.list_candidates("p1") == []
+
+    def test_insert_resend_is_noop_and_changed_core_is_rejected(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        item = make_item()
+        store.insert([item], actor="ingest")
+        first = store.get(item.core.id, PLATFORM)
+        clock.tick(days=1)
+        [again] = store.insert([item], actor="ingest")
+        assert again.outcome == InsertOutcome.NOOP
+        changed = item.model_copy(
+            update={"core": item.core.model_copy(update={"claim": "Deploys happen on Friday."})}
+        )
+        [rejected] = store.insert([changed], actor="ingest")
+        assert rejected.outcome == InsertOutcome.REJECTED and rejected.reason == "id_conflict"
+        assert store.get(item.core.id, PLATFORM) == first
+
+    def test_insert_repeated_id_in_one_batch_never_overwrites(self, store: Store) -> None:
+        a = make_item()
+        results = store.insert([a, a], actor="ingest")
+        assert [r.outcome for r in results] == [InsertOutcome.CREATED, InsertOutcome.NOOP]
+        b = make_item()
+        b_changed = b.model_copy(
+            update={"core": b.core.model_copy(update={"claim": "Deploys happen on Friday."})}
+        )
+        results = store.insert([b, b_changed], actor="ingest")
+        assert [r.outcome for r in results] == [InsertOutcome.CREATED, InsertOutcome.REJECTED]
+        assert results[1].reason == "id_conflict"
+        stored = store.get(b.core.id, SOLO)
+        assert stored is not None and stored.core == b.core
+
+    def test_insert_does_not_promote_an_unapproved_candidate(self, store: Store) -> None:
+        cand = make_item(Status.CANDIDATE)
+        store.put_candidate(cand)
+        [result] = store.insert([cand.model_copy(update={"status": Status.ACTIVE})], actor="ingest")
+        assert result.outcome == InsertOutcome.REJECTED
+        assert result.reason == "unapproved_candidate"
+        stored = store.get(cand.core.id, SOLO)
+        assert stored is not None
+        assert stored.status == Status.CANDIDATE and stored.core.approval is None
+
+    def test_insert_refuses_candidate_status(self, store: Store) -> None:
+        with pytest.raises(CandidateError):
+            store.insert([make_item(Status.CANDIDATE)], actor="ingest")
+
+    def test_insert_batch_is_atomic_for_writes(self, store: Store) -> None:
+        a, b = make_item(), make_item(claim="Retention is 30 days.")
+        results = store.insert([a, b], actor="ingest")
+        assert [r.outcome for r in results] == [InsertOutcome.CREATED, InsertOutcome.CREATED]
+        assert [e.action for e in store.query_audit(item_id=a.core.id)] == ["insert"]
+        active, cand = make_item(claim="Backups run nightly."), make_item(Status.CANDIDATE)
+        with pytest.raises(CandidateError):
+            store.insert([active, cand], actor="ingest")
+        assert store.get(active.core.id, SOLO) is None
+        assert store.query_audit(item_id=active.core.id) == []
+
+    def test_insert_writes_nothing_when_embedding_fails(
+        self, store: Store, embedder: FakeEmbedder, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Patch the instance the store was built with. Counting texts, not calls, makes the
+        # failure fire on the second item whether an adapter embeds per item or per batch.
+        real_embed = embedder.embed
+        embedded = 0
+
+        def embed_then_fail(texts: Sequence[str]) -> list[list[float]]:
+            nonlocal embedded
+            embedded += len(texts)
+            if embedded >= 2:
+                raise RuntimeError("embedder unavailable")
+            return real_embed(texts)
+
+        monkeypatch.setattr(embedder, "embed", embed_then_fail)
+        a, b = make_item(), make_item(claim="Retention is 30 days.")
+        with pytest.raises(RuntimeError):
+            store.insert([a, b], actor="ingest")
+        for item in (a, b):
+            assert store.get(item.core.id, SOLO) is None
+            assert store.query_audit(item_id=item.core.id) == []
+
+    def test_insert_and_put_candidate_refuse_managed_collections(self, store: Store) -> None:
+        # Links arrive only through link(), merges and corroborations only through merge().
+        # The refusal covers put_candidate and rows insert would create; for an existing row
+        # the incoming copy's collections are ignored and the stored ones stand.
+        other = make_item(author=BOB, claim="Retention is 30 days.")
+        managed: list[dict[str, object]] = [
+            {"links": [Link(type=LinkType.RELATED, to_id=other.core.id)]},
+            {
+                "merged_sources": [
+                    MergedSource(
+                        entry_id="m1",
+                        item_id=other.core.id,
+                        author=BOB,
+                        content_hash=other.content_hash,
+                        signer_key_id=None,
+                        ingested_at=T0,
+                        source=other.core.sources[0],
+                    )
+                ]
+            },
+            {
+                "corroborated_by": [
+                    Corroboration(entry_id="c1", person_id="p2", signer_key_id=None, ingested_at=T0)
+                ]
+            },
+        ]
+        for update in managed:
+            fine = make_item(claim="Backups run nightly.")
+            carrying = make_item().replace(**update)
+            with pytest.raises(StoreError):
+                store.insert([fine, carrying], actor="ingest")
+            candidate = make_item(Status.CANDIDATE).replace(**update)
+            with pytest.raises(StoreError):
+                store.put_candidate(candidate)
+            for item in (fine, carrying, candidate):
+                assert store.get(item.core.id, SOLO) is None
+                assert store.query_audit(item_id=item.core.id) == []
+        assert store.list_candidates("p1") == []
+
+        # A stored item read back with its links and resent is a no-op, not a refusal.
+        stored, target, stray = (
+            make_item(claim="Backups run nightly."),
+            make_item(claim="Restores are tested monthly."),
+            make_item(claim="Snapshots are kept for a week."),
+        )
+        store.insert([stored, target, stray], actor="ingest")
+        store.link(stored.core.id, LinkType.RELATED, target.core.id, actor="ingest")
+        read_back = store.get(stored.core.id, SOLO)
+        assert read_back is not None and read_back.links
+        [resent] = store.insert([read_back], actor="ingest")
+        assert resent.outcome == InsertOutcome.NOOP
+        again = store.get(stored.core.id, SOLO)
+        assert again is not None and again.links == read_back.links
+
+        # A candidate linked before promotion is promoted with its stored links intact, and a
+        # link only the incoming copy carries is ignored.
+        cand = make_item(Status.CANDIDATE, claim="Deploys freeze in December.")
+        store.put_candidate(cand)
+        store.approve(cand.core.id, "p1")
+        store.link(cand.core.id, LinkType.RELATED, target.core.id, actor="ingest")
+        linked = store.get(cand.core.id, SOLO)
+        assert linked is not None
+        incoming = linked.replace(
+            status=Status.ACTIVE,
+            links=[*linked.links, Link(type=LinkType.RELATED, to_id=stray.core.id)],
+        )
+        [promoted] = store.insert([incoming], actor="ingest")
+        assert promoted.outcome == InsertOutcome.PROMOTED
+        after = store.get(cand.core.id, SOLO)
+        assert after is not None and after.status == Status.ACTIVE
+        assert after.links == [Link(type=LinkType.RELATED, to_id=target.core.id)]
+
+    # --- get and scope isolation --------------------------------------------------
+
+    def test_get_respects_reader_scopes(self, store: Store) -> None:
+        item = make_item()
+        store.insert([item], actor="ingest")
+        assert store.get(item.core.id, PLATFORM) is not None
+        assert store.get(item.core.id, FINANCE) is None
+        assert store.get(item.core.id, SOLO) is not None
+
+    def test_get_unknown_id_is_none(self, store: Store) -> None:
+        assert store.get("01ARZ3NDEKTSV4RRFFQ69G5FAV", SOLO) is None
+
+    def test_search_respects_reader_scopes_even_on_exact_match(self, store: Store) -> None:
+        item = make_item()
+        store.insert([item], actor="ingest")
+        assert [
+            h.item.core.id for h in store.search(SearchQuery(text=item.core.claim), PLATFORM)
+        ] == [item.core.id]
+        assert store.search(SearchQuery(text=item.core.claim), FINANCE) == []
+
+    def test_exact_ties_rank_in_ascending_id_order(self, store: Store) -> None:
+        low, high = sorted([make_item(), make_item()], key=lambda i: i.core.id)
+        store.insert([high, low], actor="ingest")
+        hits = store.search(SearchQuery(text=low.core.claim), SOLO)
+        assert [h.item.core.id for h in hits] == [low.core.id, high.core.id]
+        assert hits[0].keyword_rank == 1 and hits[0].vector_rank == 1
+
+    def test_search_default_statuses_are_servable_only(self, store: Store) -> None:
+        shown = [make_item(Status.ACTIVE), make_item(Status.CONTESTED), make_item(Status.DISPUTED)]
+        hidden = [
+            make_item(s) for s in (Status.SUPERSEDED, Status.RETRACTED, Status.HELD, Status.EXPIRED)
+        ]
+        store.insert(shown + hidden, actor="ingest")
+        ids = {h.item.core.id for h in store.search(SearchQuery(text="deploys", k=50), SOLO)}
+        assert ids == {i.core.id for i in shown}
+        explicit = store.search(
+            SearchQuery(text="deploys", statuses={Status.RETRACTED}, k=50), SOLO
+        )
+        assert {h.item.core.id for h in explicit} == {hidden[1].core.id}
+
+    # --- links, state and history -------------------------------------------------
+
+    def test_link_and_unlink(self, store: Store) -> None:
+        a, b = make_item(), make_item(claim="Deploys moved to Wednesday.")
+        store.insert([a, b], actor="ingest")
+        store.link(b.core.id, LinkType.SUPERSEDES, a.core.id, actor="ingest")
+        store.link(b.core.id, LinkType.SUPERSEDES, a.core.id, actor="ingest")
+        got = store.get(b.core.id, PLATFORM)
+        assert got is not None and got.links == [Link(type=LinkType.SUPERSEDES, to_id=a.core.id)]
+        store.unlink(b.core.id, LinkType.SUPERSEDES, a.core.id, actor="withdrawal")
+        store.unlink(b.core.id, LinkType.SUPERSEDES, a.core.id, actor="withdrawal")
+        got = store.get(b.core.id, PLATFORM)
+        assert got is not None and got.links == []
+
+    def test_link_rejects_unknown_end_and_self(self, store: Store) -> None:
+        a = make_item()
+        store.insert([a], actor="ingest")
+        with pytest.raises(NotFound):
+            store.link(a.core.id, LinkType.RELATED, "01ARZ3NDEKTSV4RRFFQ69G5FAV", actor="x")
+        with pytest.raises(StoreError):
+            store.link(a.core.id, LinkType.SUPERSEDES, a.core.id, actor="x")
+
+    def test_update_state_changes_only_managed_fields(self, store: Store, clock: FakeClock) -> None:
+        a = make_item()
+        store.insert([a], actor="ingest")
+        later = clock.tick(days=30)
+        updated = store.update_state(
+            a.core.id,
+            status=Status.SUPERSEDED,
+            valid_to=later,
+            trust=0.9,
+            flags=["wider_conflict"],
+            actor="ingest",
+        )
+        assert (updated.status, updated.valid_to, updated.trust, updated.flags) == (
+            Status.SUPERSEDED,
+            later,
+            0.9,
+            ["wider_conflict"],
+        )
+        assert updated.core == a.core
+        cleared = store.update_state(a.core.id, valid_to="clear", actor="withdrawal")
+        assert cleared.valid_to is None and cleared.status == Status.SUPERSEDED
+        with pytest.raises(StoreError):
+            store.update_state(a.core.id, trust=1.5, actor="x")
+        with pytest.raises(StoreError):
+            store.update_state(a.core.id, valid_to=a.core.valid_from.replace(year=2020), actor="x")
+        assert [e.action for e in store.query_audit(item_id=a.core.id)] == [
+            "insert",
+            "update_state",
+            "update_state",
+        ]
+
+    def test_history_walks_the_supersede_chain_both_ways(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        a = make_item(claim="Deploys happen on Friday.")
+        store.insert([a], actor="ingest")
+        clock.tick(days=1)
+        b = make_item(claim="Deploys happen on Tuesday.")
+        store.insert([b], actor="ingest")
+        store.link(b.core.id, LinkType.SUPERSEDES, a.core.id, actor="ingest")
+        store.update_state(a.core.id, status=Status.SUPERSEDED, valid_to=clock.now, actor="ingest")
+        clock.tick(days=1)
+        c = make_item(claim="Deploys happen on Wednesday.")
+        store.insert([c], actor="ingest")
+        store.link(c.core.id, LinkType.SUPERSEDES, b.core.id, actor="ingest")
+        entries = store.history(b.core.id, PLATFORM)
+        kinds = [(e.kind, e.item_id) for e in entries if e.kind != "audit"]
+        assert kinds == [("supersedes", a.core.id), ("superseded_by", c.core.id)]
+        assert [e.time for e in entries] == sorted(e.time for e in entries)
+        assert {e.action for e in entries if e.kind == "audit"} >= {"insert", "link:supersedes"}
+
+    def test_history_and_get_hide_unreadable_link_ends(self, store: Store) -> None:
+        org = make_item(scope=Scope(kind="org", id="acme"), claim="Retention is 90 days.")
+        team = make_item(
+            scope=Scope(kind="team", id="finance"),
+            author=BOB,
+            claim="Retention is 90 days for finance.",
+        )
+        store.insert([org, team], actor="ingest")
+        store.link(team.core.id, LinkType.REFINES, org.core.id, actor="ingest")
+        store.link(org.core.id, LinkType.SUPERSEDES, team.core.id, actor="ingest")
+        seen_by_platform = store.get(org.core.id, PLATFORM)
+        assert seen_by_platform is not None and seen_by_platform.links == []
+        seen_by_finance = store.get(org.core.id, FINANCE)
+        assert seen_by_finance is not None and len(seen_by_finance.links) == 1
+        assert [e for e in store.history(org.core.id, PLATFORM) if e.kind != "audit"] == []
+        assert [e.item_id for e in store.history(org.core.id, FINANCE) if e.kind != "audit"] == [
+            team.core.id
+        ]
+        with pytest.raises(NotFound):
+            store.history(team.core.id, PLATFORM)
+
+    def test_history_hides_link_audit_entries_for_unreadable_ends(self, store: Store) -> None:
+        org = make_item(scope=Scope(kind="org", id="acme"), claim="Retention is 90 days.")
+        team = make_item(
+            scope=Scope(kind="team", id="finance"),
+            author=BOB,
+            claim="Retention is 90 days for finance.",
+        )
+        store.insert([org, team], actor="ingest")
+        store.link(team.core.id, LinkType.REFINES, org.core.id, actor="ingest")
+        store.link(org.core.id, LinkType.SUPERSEDES, team.core.id, actor="ingest")
+
+        def link_audit(reader: Reader) -> list[str]:
+            return [
+                e.action
+                for e in store.history(org.core.id, reader)
+                if e.kind == "audit"
+                and e.action is not None
+                and e.action.startswith(("link:", "unlink:"))
+            ]
+
+        assert link_audit(PLATFORM) == []
+        assert "link:supersedes" in link_audit(FINANCE)
+        store.unlink(org.core.id, LinkType.SUPERSEDES, team.core.id, actor="withdrawal")
+        assert link_audit(PLATFORM) == []
+        assert "unlink:supersedes" in link_audit(FINANCE)
+
+    # --- search ----------------------------------------------------------------------
+
+    CLAIMS = [
+        "Deploys happen on Tuesday.",
+        "Retention for finance tables is 90 days.",
+        "The staging database is refreshed every Sunday night.",
+        "Use the shared VPN profile for warehouse access.",
+        "Alerts page the on-call engineer through the primary channel.",
+        "Feature flags are cleaned up within two sprints of launch.",
+        "The design review happens on Thursday afternoons.",
+        "Secrets rotate every ninety days.",
+        "Customer exports are rate limited to one per hour.",
+        "Backups are verified by a restore drill each quarter.",
+        "The mobile team owns the push notification service.",
+        "Invoices are generated on the first business day of the month.",
+        "Load tests run against the canary cluster only.",
+        "New hires get repository access on their first day.",
+        "Incident reviews are blameless and published internally.",
+        "The search index rebuilds nightly at two in the morning.",
+        "Payment retries stop after three attempts.",
+        "Translations are frozen one week before release.",
+        "The data warehouse uses UTC for every timestamp.",
+        "Support tickets older than thirty days are archived.",
+    ]
+
+    def _seed(self, store: Store) -> list[Item]:
+        items = [make_item(claim=c, topics=[c.split()[0].lower()]) for c in self.CLAIMS]
+        store.insert(items, actor="ingest")
+        return items
+
+    def test_exact_text_query_ranks_the_item_first(self, store: Store) -> None:
+        items = self._seed(store)
+        for target in items:
+            hits = store.search(SearchQuery(text=target.core.claim, k=5), SOLO)
+            ids = [h.item.core.id for h in hits]
+            assert ids.index(target.core.id) < 3, target.core.claim
+            assert ids[0] == target.core.id, target.core.claim
+            assert hits[0].keyword_rank == 1 and hits[0].vector_rank == 1
+
+    def test_vector_only_query(self, store: Store, embedder: FakeEmbedder) -> None:
+        items = self._seed(store)
+        [vector] = embedder.embed(["secrets rotate every ninety days"])
+        hits = store.search(SearchQuery(vector=vector, k=3), SOLO)
+        assert hits[0].item.core.id == items[7].core.id
+        assert hits[0].keyword_rank is None and hits[0].vector_rank == 1
+
+    def test_no_query_returns_newest_first(self, store: Store, clock: FakeClock) -> None:
+        a = make_item(claim="First.")
+        store.insert([a], actor="ingest")
+        clock.tick(hours=1)
+        b = make_item(claim="Second.")
+        store.insert([b], actor="ingest")
+        assert [h.item.core.id for h in store.search(SearchQuery(k=2), SOLO)] == [
+            b.core.id,
+            a.core.id,
+        ]
+        # One batch shares an ingested_at; browse order then falls back to ascending id.
+        clock.tick(hours=1)
+        low, high = sorted(
+            [make_item(claim="Third."), make_item(claim="Fourth.")], key=lambda i: i.core.id
+        )
+        store.insert([high, low], actor="ingest")
+        assert [h.item.core.id for h in store.search(SearchQuery(k=4), SOLO)] == [
+            low.core.id,
+            high.core.id,
+            b.core.id,
+            a.core.id,
+        ]
+
+    def test_filters_are_conjunctive(self, store: Store) -> None:
+        a = make_item(
+            kind=Kind.DECISION, project="git@github.com:acme/api", topics=["deploys", "release"]
+        )
+        b = make_item(
+            kind=Kind.FACT,
+            project="git@github.com:acme/api",
+            topics=["deploys"],
+            claim="Deploys need two approvals.",
+        )
+        c = make_item(
+            kind=Kind.DECISION,
+            project="git@github.com:acme/web",
+            topics=["release"],
+            claim="Deploys ship on Tuesday for web.",
+        )
+        store.insert([a, b, c], actor="ingest")
+        q = SearchQuery(
+            text="deploys", kinds={Kind.DECISION}, project="git@github.com:acme/api", k=10
+        )
+        assert [h.item.core.id for h in store.search(q, SOLO)] == [a.core.id]
+        assert {
+            h.item.core.id
+            for h in store.search(SearchQuery(text="deploys", topics={"release"}, k=10), SOLO)
+        } == {a.core.id, c.core.id}
+        assert {
+            h.item.core.id
+            for h in store.search(SearchQuery(text="deploys", scopes={"team:platform"}, k=10), SOLO)
+        } == {a.core.id, b.core.id, c.core.id}
+        assert store.search(SearchQuery(text="deploys", scopes={"team:finance"}, k=10), SOLO) == []
+
+    def test_date_filters(self, store: Store, clock: FakeClock) -> None:
+        early = make_item(
+            valid_from=clock.now - timedelta(days=100), claim="Deploys were on Friday."
+        )
+        store.insert([early], actor="ingest")
+        clock.tick(days=10)
+        late = make_item(valid_from=clock.now, claim="Deploys are on Tuesday.")
+        store.insert([late], actor="ingest")
+        assert [
+            h.item.core.id
+            for h in store.search(
+                SearchQuery(text="deploys", valid_from=clock.now - timedelta(days=1)), SOLO
+            )
+        ] == [late.core.id]
+        assert [
+            h.item.core.id
+            for h in store.search(
+                SearchQuery(text="deploys", valid_to=clock.now - timedelta(days=50)), SOLO
+            )
+        ] == [early.core.id]
+        assert [
+            h.item.core.id
+            for h in store.search(SearchQuery(text="deploys", ingested_from=clock.now), SOLO)
+        ] == [late.core.id]
+        assert [
+            h.item.core.id
+            for h in store.search(
+                SearchQuery(text="deploys", ingested_to=clock.now - timedelta(days=1)), SOLO
+            )
+        ] == [early.core.id]
+
+    def test_as_of_returns_what_was_true_then(self, store: Store) -> None:
+        march = make_item(
+            valid_from=make_item().core.valid_from.replace(month=3),
+            claim="Deploys happen on Friday.",
+        )
+        june = make_item(
+            valid_from=make_item().core.valid_from.replace(month=6),
+            claim="Deploys happen on Tuesday.",
+        )
+        store.insert([march, june], actor="ingest")
+        store.link(june.core.id, LinkType.SUPERSEDES, march.core.id, actor="ingest")
+        store.update_state(
+            march.core.id, status=Status.SUPERSEDED, valid_to=june.core.valid_from, actor="ingest"
+        )
+        may = june.core.valid_from.replace(month=5)
+        july = june.core.valid_from.replace(month=7)
+        assert [
+            h.item.core.id for h in store.search(SearchQuery(text="deploys", as_of=may), SOLO)
+        ] == [march.core.id]
+        assert [
+            h.item.core.id for h in store.search(SearchQuery(text="deploys", as_of=july), SOLO)
+        ] == [june.core.id]
+        assert [h.item.core.id for h in store.search(SearchQuery(text="deploys"), SOLO)] == [
+            june.core.id
+        ]
+
+    def test_keyword_search_matches_through_unicode_normalisation(self, store: Store) -> None:
+        # Index and query text must share normalise_claim: casefold maps "ß" to "ss" and NFKC
+        # expands the U+FB01 "fi" ligature.
+        street = make_item(claim="Die Straße ist lang.")
+        cache = make_item(claim="We use the \ufb01le cache.")
+        store.insert([street, cache], actor="ingest")
+        for text, target in (("strasse", street), ("straße", street), ("file", cache)):
+            hits = store.search(SearchQuery(text=text), SOLO)
+            assert hits and hits[0].item.core.id == target.core.id, text
+            assert hits[0].keyword_rank == 1, text
+
+    def test_k_limits_results(self, store: Store) -> None:
+        self._seed(store)
+        assert len(store.search(SearchQuery(text="the", k=4), SOLO)) <= 4
+
+    def test_neighbours_exclude_self_and_respect_scopes_and_status(self, store: Store) -> None:
+        a = make_item(claim="Deploys happen on Tuesday.")
+        b = make_item(claim="Deploys happen on Tuesday for the platform team.")
+        c = make_item(
+            claim="Deploys happen on Tuesday.", scope=Scope(kind="team", id="finance"), author=BOB
+        )
+        d = make_item(Status.SUPERSEDED, claim="Deploys happen on Tuesday, superseded.")
+        e = make_item(Status.DISPUTED, claim="Deploys happen on Tuesday, disputed.")
+        store.insert([a, b, c, d, e], actor="ingest")
+        ids = [h.item.core.id for h in store.neighbours(a, 10, ["team:platform"])]
+        assert a.core.id not in ids and c.core.id not in ids and d.core.id not in ids
+        assert set(ids) == {b.core.id, e.core.id}
+        ids = [h.item.core.id for h in store.neighbours(a, 10, ["team:platform", "team:finance"])]
+        assert ids[0] == c.core.id
+        assert set(ids) == {b.core.id, c.core.id, e.core.id}
+
+    def test_browse_respects_scopes_statuses_and_k(self, store: Store, clock: FakeClock) -> None:
+        platform = [
+            make_item(claim="Deploys happen on Tuesday."),
+            make_item(claim="Retention is 30 days."),
+            make_item(claim="Backups run nightly."),
+        ]
+        store.insert(platform, actor="ingest")
+        # The excluded items are newest, so a store that cuts to k before filtering comes up short.
+        clock.tick(hours=1)
+        finance = make_item(
+            scope=Scope(kind="team", id="finance"), author=BOB, claim="Invoices go out monthly."
+        )
+        superseded = make_item(Status.SUPERSEDED, claim="Deploys happen on Friday.")
+        store.insert([finance, superseded], actor="ingest")
+        platform_ids = sorted(i.core.id for i in platform)
+        hits = store.search(SearchQuery(k=2), PLATFORM)
+        assert [h.item.core.id for h in hits] == platform_ids[:2]
+        assert all(
+            str(h.item.core.scope) == "team:platform" and h.item.status == Status.ACTIVE
+            for h in hits
+        )
+        assert [h.item.core.id for h in store.search(SearchQuery(k=10), PLATFORM)] == platform_ids
+        assert {h.item.core.id for h in store.search(SearchQuery(k=10), SOLO)} == {
+            *platform_ids,
+            finance.core.id,
+        }
+
+    def test_scope_filter_runs_before_top_k(self, store: Store) -> None:
+        # Every hit ties, so ascending id decides; the platform item gets the highest id and
+        # would fall outside a top-1 cut taken before the scope filter.
+        ids = sorted(new_item_id() for _ in range(7))
+        claim = "Retention is 90 days."
+        finance = [
+            make_item(id=i, scope=Scope(kind="team", id="finance"), author=BOB, claim=claim)
+            for i in ids[:6]
+        ]
+        platform = make_item(id=ids[6], claim=claim)
+        store.insert([*finance, platform], actor="ingest")
+        query = SearchQuery(text=claim, k=1)
+        assert [h.item.core.id for h in store.search(query, PLATFORM)] == [platform.core.id]
+        [finance_hit] = store.search(query, FINANCE)
+        assert finance_hit.item.core.id in {i.core.id for i in finance}
+
+    def test_search_hides_unreadable_link_ends(self, store: Store) -> None:
+        org = make_item(scope=Scope(kind="org", id="acme"), claim="Retention is 90 days.")
+        team = make_item(
+            scope=Scope(kind="team", id="finance"),
+            author=BOB,
+            claim="Retention is 90 days for finance.",
+        )
+        store.insert([org, team], actor="ingest")
+        store.link(org.core.id, LinkType.RELATED, team.core.id, actor="ingest")
+        query = SearchQuery(text=org.core.claim)
+        [platform_hit] = [h for h in store.search(query, PLATFORM) if h.item.core.id == org.core.id]
+        assert platform_hit.item.links == []
+        [finance_hit] = [h for h in store.search(query, FINANCE) if h.item.core.id == org.core.id]
+        assert finance_hit.item.links == [Link(type=LinkType.RELATED, to_id=team.core.id)]
+
+    # --- merge -----------------------------------------------------------------------
+
+    def test_merge_appends_once_per_item_id(self, store: Store, clock: FakeClock) -> None:
+        target = make_item()
+        dup = make_item(
+            author=BOB,
+            sources=[
+                Source(
+                    type="slack",
+                    link="slack://m/9",
+                    excerpt="deploys tuesday",
+                    captured_at=clock.now,
+                )
+            ],
+        )
+        store.insert([target], actor="ingest")
+        clock.tick(minutes=1)
+        entries = store.merge(
+            target.core.id,
+            dup.core.id,
+            dup.core.sources,
+            "p2",
+            author=dup.core.author,
+            content_hash=dup.content_hash,
+            actor="ingest",
+        )
+        assert len(entries) == 2
+        got = store.get(target.core.id, SOLO)
+        assert got is not None
+        assert [m.item_id for m in got.merged_sources] == [dup.core.id]
+        assert (
+            got.merged_sources[0].author == BOB
+            and got.merged_sources[0].content_hash == dup.content_hash
+        )
+        assert (
+            got.merged_sources[0].ingested_at == clock.now
+            and got.merged_sources[0].source == dup.core.sources[0]
+        )
+        assert [c.person_id for c in got.corroborated_by] == ["p2"]
+        assert (
+            store.merge(
+                target.core.id,
+                dup.core.id,
+                dup.core.sources,
+                "p2",
+                author=dup.core.author,
+                content_hash=dup.content_hash,
+                actor="ingest",
+            )
+            == []
+        )
+        again = store.get(target.core.id, SOLO)
+        assert (
+            again is not None and len(again.merged_sources) == 1 and len(again.corroborated_by) == 1
+        )
+
+    def test_merge_without_corroborator_and_unmerge(self, store: Store) -> None:
+        target, dup = (
+            make_item(),
+            make_item(author=Author(person_id=None, display_name="Carol", harvester_id="h3")),
+        )
+        store.insert([target], actor="ingest")
+        entries = store.merge(
+            target.core.id,
+            dup.core.id,
+            dup.core.sources,
+            None,
+            author=dup.core.author,
+            content_hash=dup.content_hash,
+            actor="ingest",
+        )
+        assert len(entries) == 1
+        store.unmerge(target.core.id, entries, actor="erasure")
+        got = store.get(target.core.id, SOLO)
+        assert got is not None and got.merged_sources == [] and got.corroborated_by == []
+
+    def test_merge_shows_in_history(self, store: Store) -> None:
+        # The merged duplicate never gets a row, so its merge event must not be filtered out.
+        target, dup = make_item(), make_item(author=BOB)
+        store.insert([target], actor="ingest")
+        store.merge(
+            target.core.id,
+            dup.core.id,
+            dup.core.sources,
+            "p2",
+            author=BOB,
+            content_hash=dup.content_hash,
+            actor="ingest",
+        )
+        assert "merge" in [
+            e.action for e in store.history(target.core.id, SOLO) if e.kind == "audit"
+        ]
+
+    # --- erasure -----------------------------------------------------------------------
+
+    def test_forget_removes_every_trace_and_tombstones_the_author(
+        self, store: Store, embedder: FakeEmbedder
+    ) -> None:
+        a = make_item(claim="Deploys happen on Friday.")
+        b = make_item(claim="Deploys happen on Tuesday.")
+        other = make_item(claim="Unrelated fact about retention.")
+        store.insert([a, b, other], actor="ingest")
+        store.link(b.core.id, LinkType.SUPERSEDES, a.core.id, actor="ingest")
+        store.link(other.core.id, LinkType.RELATED, b.core.id, actor="ingest")
+        store.update_state(
+            a.core.id, status=Status.SUPERSEDED, valid_to=b.core.valid_from, actor="ingest"
+        )
+        dup = make_item(author=BOB, claim="Deploys happen on Tuesday.")
+        store.merge(
+            b.core.id,
+            dup.core.id,
+            dup.core.sources,
+            "p2",
+            author=BOB,
+            content_hash=dup.content_hash,
+            actor="ingest",
+        )
+
+        report = store.forget(b.core.id, actor="p1")
+
+        assert report.removed and report.item_id == b.core.id
+        assert report.restored == [a.core.id] and report.co_contributors == ["p2"]
+        assert report.unlinked == 2 and report.tombstones == len(author_keys(b.core.author))
+        assert store.get(b.core.id, SOLO) is None
+        assert all(
+            h.item.core.id != b.core.id
+            for h in store.search(SearchQuery(text=b.core.claim, k=5), SOLO)
+        )
+        [vec] = embedder.embed([b.core.claim])
+        assert all(
+            h.item.core.id != b.core.id for h in store.search(SearchQuery(vector=vec, k=5), SOLO)
+        )
+        restored = store.get(a.core.id, SOLO)
+        assert (
+            restored is not None and restored.status == Status.ACTIVE and restored.valid_to is None
+        )
+        still = store.get(other.core.id, SOLO)
+        assert still is not None and still.links == []
+        secret = store.get_meta().secret
+        assert store.has_tombstone(keyed_hash(secret, b.content_hash, "person:p1")) is not None
+        assert store.has_tombstone(keyed_hash(secret, b.content_hash, "name:alice")) is not None
+        assert store.has_tombstone(keyed_hash(secret, b.content_hash, "person:p2")) is None
+        assert store.has_tombstone(keyed_hash(secret, b.content_hash, None)) is None
+        assert [e.action for e in store.query_audit(item_id=b.core.id)][-1] == "forget"
+        with pytest.raises(NotFound):
+            store.forget(b.core.id, actor="p1")
+
+    def test_forget_everyone_writes_the_author_free_tombstone(self, store: Store) -> None:
+        a = make_item()
+        store.insert([a], actor="ingest")
+        report = store.forget(a.core.id, actor="admin", everyone=True)
+        assert report.tombstones == len(author_keys(a.core.author)) + 1
+        assert (
+            store.has_tombstone(keyed_hash(store.get_meta().secret, a.content_hash, None))
+            is not None
+        )
+
+    def test_forget_keeps_a_predecessor_superseded_when_another_live_item_supersedes_it(
+        self, store: Store
+    ) -> None:
+        a, b, c = (
+            make_item(claim="Friday."),
+            make_item(claim="Tuesday."),
+            make_item(claim="Wednesday."),
+        )
+        store.insert([a, b, c], actor="ingest")
+        store.link(b.core.id, LinkType.SUPERSEDES, a.core.id, actor="ingest")
+        store.link(c.core.id, LinkType.SUPERSEDES, a.core.id, actor="ingest")
+        store.update_state(
+            a.core.id, status=Status.SUPERSEDED, valid_to=b.core.valid_from, actor="ingest"
+        )
+        report = store.forget(b.core.id, actor="p1")
+        assert report.restored == []
+        kept = store.get(a.core.id, SOLO)
+        assert kept is not None and kept.status == Status.SUPERSEDED
+
+    # --- supporting records ------------------------------------------------------------
+
+    def test_cursors_round_trip(self, store: Store, clock: FakeClock) -> None:
+        assert store.get_cursor("sessions", "person:p1") is None
+        state = store.set_cursor("sessions", "person:p1", "2026-10-01T09:00:00Z|abc")
+        assert state.cursor == "2026-10-01T09:00:00Z|abc" and state.updated_at == clock.now
+        clock.tick(hours=1)
+        store.set_cursor("sessions", "person:p1", "next")
+        got = store.get_cursor("sessions", "person:p1")
+        assert got is not None and got.cursor == "next" and got.updated_at == clock.now
+
+    def test_tombstones_api(self, store: Store, clock: FakeClock) -> None:
+        t0 = clock.now
+        first = store.put_tombstone("01ARZ3NDEKTSV4RRFFQ69G5FAV", "k1", TombstoneKind.RETRACTION)
+        clock.tick(days=1)
+        store.put_tombstone("01ARZ3NDEKTSV4RRFFQ69G5FAW", "k2", TombstoneKind.FORGET)
+        assert store.has_tombstone("k1") == first
+        assert [t.keyed_hash for t in store.tombstones_since(t0 + timedelta(hours=1))] == ["k2"]
+
+    def test_meta_reports_embedder_and_secret(self, store: Store, embedder: FakeEmbedder) -> None:
+        meta = store.get_meta()
+        assert (
+            meta.embedding_model == embedder.model_id
+            and meta.embedding_dimension == embedder.dimension
+        )
+        assert meta.schema_version == 1 and len(meta.secret) >= 32
+
+    def test_capabilities_are_reported(self, store: Store) -> None:
+        caps = store.capabilities
+        assert isinstance(caps.vector_search, bool)

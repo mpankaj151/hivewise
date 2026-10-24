@@ -1,0 +1,20 @@
+{"query": "The production database runs PostgreSQL 16 in the eu-west-1 region.", "expect_claim": "The production database runs PostgreSQL 16 in the eu-west-1 region."}
+{"query": "Pull requests need one approving review from a code owner before merge.", "expect_claim": "Pull requests need one approving review from a code owner before merge."}
+{"query": "The on-call rotation hands over every Monday at 10:00 UTC.", "expect_claim": "The on-call rotation hands over every Monday at 10:00 UTC."}
+{"query": "Customer data exports are encrypted with the tenant's own key.", "expect_claim": "Customer data exports are encrypted with the tenant's own key."}
+{"query": "The billing service retries failed card charges after one, three and seven days.", "expect_claim": "The billing service retries failed card charges after one, three and seven days."}
+{"query": "Feature branches are deleted automatically thirty days after merge.", "expect_claim": "Feature branches are deleted automatically thirty days after merge."}
+{"query": "The mobile app supports the two most recent major iOS versions.", "expect_claim": "The mobile app supports the two most recent major iOS versions."}
+{"query": "Staging mirrors production data with personal fields replaced by synthetic values.", "expect_claim": "Staging mirrors production data with personal fields replaced by synthetic values."}
+{"query": "The search service indexes new documents within five minutes of upload.", "expect_claim": "The search service indexes new documents within five minutes of upload."}
+{"query": "Alerts below severity two are batched into a daily digest.", "expect_claim": "Alerts below severity two are batched into a daily digest."}
+{"query": "The design system package is published to the internal registry on every tagged release.", "expect_claim": "The design system package is published to the internal registry on every tagged release."}
+{"query": "API keys expire after ninety days and must be rotated by the owning team.", "expect_claim": "API keys expire after ninety days and must be rotated by the owning team."}
+{"query": "Each team owns a cost budget reviewed at the start of every quarter.", "expect_claim": "Each team owns a cost budget reviewed at the start of every quarter."}
+{"query": "The data warehouse refreshes dashboards at 06:00 UTC daily.", "expect_claim": "The data warehouse refreshes dashboards at 06:00 UTC daily."}
+{"query": "Incident commanders are drawn from the senior engineer pool.", "expect_claim": "Incident commanders are drawn from the senior engineer pool."}
+{"query": "The web client bundles are capped at 250 kilobytes gzipped per route.", "expect_claim": "The web client bundles are capped at 250 kilobytes gzipped per route."}
+{"query": "Vendor contracts above fifty thousand dollars need legal review.", "expect_claim": "Vendor contracts above fifty thousand dollars need legal review."}
+{"query": "The recommendation model is retrained every Sunday on the previous week's events.", "expect_claim": "The recommendation model is retrained every Sunday on the previous week's events."}
+{"query": "Support escalations to engineering go through the triage channel, never direct messages.", "expect_claim": "Support escalations to engineering go through the triage channel, never direct messages."}
+{"query": "Database migrations run in a separate deploy step before application pods roll.", "expect_claim": "Database migrations run in a separate deploy step before application pods roll."}
