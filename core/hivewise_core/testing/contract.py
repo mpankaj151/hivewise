@@ -9,13 +9,16 @@ import pytest
 
 from hivewise_core.errors import CandidateError, NotFound, StoreError
 from hivewise_core.models import FakeEmbedder
+from hivewise_core.records import TombstoneKind, author_keys, keyed_hash
 from hivewise_core.schema import (
     Approval,
+    Author,
     Item,
     Kind,
     Link,
     LinkType,
     Scope,
+    Source,
     Status,
     new_item_id,
 )
@@ -606,3 +609,190 @@ class StoreContract:
         assert platform_hit.item.links == []
         [finance_hit] = [h for h in store.search(query, FINANCE) if h.item.core.id == org.core.id]
         assert finance_hit.item.links == [Link(type=LinkType.RELATED, to_id=team.core.id)]
+
+    # --- merge -----------------------------------------------------------------------
+
+    def test_merge_appends_once_per_item_id(self, store: Store, clock: FakeClock) -> None:
+        target = make_item()
+        dup = make_item(
+            author=BOB,
+            sources=[
+                Source(
+                    type="slack",
+                    link="slack://m/9",
+                    excerpt="deploys tuesday",
+                    captured_at=clock.now,
+                )
+            ],
+        )
+        store.insert([target], actor="ingest")
+        clock.tick(minutes=1)
+        entries = store.merge(
+            target.core.id,
+            dup.core.id,
+            dup.core.sources,
+            "p2",
+            author=dup.core.author,
+            content_hash=dup.content_hash,
+            actor="ingest",
+        )
+        assert len(entries) == 2
+        got = store.get(target.core.id, SOLO)
+        assert got is not None
+        assert [m.item_id for m in got.merged_sources] == [dup.core.id]
+        assert (
+            got.merged_sources[0].author == BOB
+            and got.merged_sources[0].content_hash == dup.content_hash
+        )
+        assert (
+            got.merged_sources[0].ingested_at == clock.now
+            and got.merged_sources[0].source == dup.core.sources[0]
+        )
+        assert [c.person_id for c in got.corroborated_by] == ["p2"]
+        assert (
+            store.merge(
+                target.core.id,
+                dup.core.id,
+                dup.core.sources,
+                "p2",
+                author=dup.core.author,
+                content_hash=dup.content_hash,
+                actor="ingest",
+            )
+            == []
+        )
+        again = store.get(target.core.id, SOLO)
+        assert (
+            again is not None and len(again.merged_sources) == 1 and len(again.corroborated_by) == 1
+        )
+
+    def test_merge_without_corroborator_and_unmerge(self, store: Store) -> None:
+        target, dup = (
+            make_item(),
+            make_item(author=Author(person_id=None, display_name="Carol", harvester_id="h3")),
+        )
+        store.insert([target], actor="ingest")
+        entries = store.merge(
+            target.core.id,
+            dup.core.id,
+            dup.core.sources,
+            None,
+            author=dup.core.author,
+            content_hash=dup.content_hash,
+            actor="ingest",
+        )
+        assert len(entries) == 1
+        store.unmerge(target.core.id, entries, actor="erasure")
+        got = store.get(target.core.id, SOLO)
+        assert got is not None and got.merged_sources == [] and got.corroborated_by == []
+
+    # --- erasure -----------------------------------------------------------------------
+
+    def test_forget_removes_every_trace_and_tombstones_the_author(
+        self, store: Store, embedder: FakeEmbedder
+    ) -> None:
+        a = make_item(claim="Deploys happen on Friday.")
+        b = make_item(claim="Deploys happen on Tuesday.")
+        other = make_item(claim="Unrelated fact about retention.")
+        store.insert([a, b, other], actor="ingest")
+        store.link(b.core.id, LinkType.SUPERSEDES, a.core.id, actor="ingest")
+        store.link(other.core.id, LinkType.RELATED, b.core.id, actor="ingest")
+        store.update_state(
+            a.core.id, status=Status.SUPERSEDED, valid_to=b.core.valid_from, actor="ingest"
+        )
+        dup = make_item(author=BOB, claim="Deploys happen on Tuesday.")
+        store.merge(
+            b.core.id,
+            dup.core.id,
+            dup.core.sources,
+            "p2",
+            author=BOB,
+            content_hash=dup.content_hash,
+            actor="ingest",
+        )
+
+        report = store.forget(b.core.id, actor="p1")
+
+        assert report.removed and report.item_id == b.core.id
+        assert report.restored == [a.core.id] and report.co_contributors == ["p2"]
+        assert report.unlinked == 2 and report.tombstones == len(author_keys(b.core.author))
+        assert store.get(b.core.id, SOLO) is None
+        assert store.search(SearchQuery(text=b.core.claim, k=5), SOLO)[0].item.core.id != b.core.id
+        [vec] = embedder.embed([b.core.claim])
+        assert all(
+            h.item.core.id != b.core.id for h in store.search(SearchQuery(vector=vec, k=5), SOLO)
+        )
+        restored = store.get(a.core.id, SOLO)
+        assert (
+            restored is not None and restored.status == Status.ACTIVE and restored.valid_to is None
+        )
+        still = store.get(other.core.id, SOLO)
+        assert still is not None and still.links == []
+        secret = store.get_meta().secret
+        assert store.has_tombstone(keyed_hash(secret, b.content_hash, "person:p1")) is not None
+        assert store.has_tombstone(keyed_hash(secret, b.content_hash, "name:alice")) is not None
+        assert store.has_tombstone(keyed_hash(secret, b.content_hash, "person:p2")) is None
+        assert store.has_tombstone(keyed_hash(secret, b.content_hash, None)) is None
+        assert [e.action for e in store.query_audit(item_id=b.core.id)][-1] == "forget"
+        with pytest.raises(NotFound):
+            store.forget(b.core.id, actor="p1")
+
+    def test_forget_everyone_writes_the_author_free_tombstone(self, store: Store) -> None:
+        a = make_item()
+        store.insert([a], actor="ingest")
+        report = store.forget(a.core.id, actor="admin", everyone=True)
+        assert report.tombstones == len(author_keys(a.core.author)) + 1
+        assert (
+            store.has_tombstone(keyed_hash(store.get_meta().secret, a.content_hash, None))
+            is not None
+        )
+
+    def test_forget_keeps_a_predecessor_superseded_when_another_live_item_supersedes_it(
+        self, store: Store
+    ) -> None:
+        a, b, c = (
+            make_item(claim="Friday."),
+            make_item(claim="Tuesday."),
+            make_item(claim="Wednesday."),
+        )
+        store.insert([a, b, c], actor="ingest")
+        store.link(b.core.id, LinkType.SUPERSEDES, a.core.id, actor="ingest")
+        store.link(c.core.id, LinkType.SUPERSEDES, a.core.id, actor="ingest")
+        store.update_state(
+            a.core.id, status=Status.SUPERSEDED, valid_to=b.core.valid_from, actor="ingest"
+        )
+        report = store.forget(b.core.id, actor="p1")
+        assert report.restored == []
+        kept = store.get(a.core.id, SOLO)
+        assert kept is not None and kept.status == Status.SUPERSEDED
+
+    # --- supporting records ------------------------------------------------------------
+
+    def test_cursors_round_trip(self, store: Store, clock: FakeClock) -> None:
+        assert store.get_cursor("sessions", "person:p1") is None
+        state = store.set_cursor("sessions", "person:p1", "2026-10-01T09:00:00Z|abc")
+        assert state.cursor == "2026-10-01T09:00:00Z|abc" and state.updated_at == clock.now
+        clock.tick(hours=1)
+        store.set_cursor("sessions", "person:p1", "next")
+        got = store.get_cursor("sessions", "person:p1")
+        assert got is not None and got.cursor == "next" and got.updated_at == clock.now
+
+    def test_tombstones_api(self, store: Store, clock: FakeClock) -> None:
+        t0 = clock.now
+        first = store.put_tombstone("01ARZ3NDEKTSV4RRFFQ69G5FAV", "k1", TombstoneKind.RETRACTION)
+        clock.tick(days=1)
+        store.put_tombstone("01ARZ3NDEKTSV4RRFFQ69G5FAW", "k2", TombstoneKind.FORGET)
+        assert store.has_tombstone("k1") == first
+        assert [t.keyed_hash for t in store.tombstones_since(t0 + timedelta(hours=1))] == ["k2"]
+
+    def test_meta_reports_embedder_and_secret(self, store: Store, embedder: FakeEmbedder) -> None:
+        meta = store.get_meta()
+        assert (
+            meta.embedding_model == embedder.model_id
+            and meta.embedding_dimension == embedder.dimension
+        )
+        assert meta.schema_version == 1 and len(meta.secret) >= 32
+
+    def test_capabilities_are_reported(self, store: Store) -> None:
+        caps = store.capabilities
+        assert isinstance(caps.vector_search, bool)

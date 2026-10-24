@@ -3,31 +3,42 @@
 from __future__ import annotations
 
 import secrets
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Literal  # noqa: F401
+from typing import Literal
 
 from hivewise_core.errors import CandidateError, NotFound, StoreError
 from hivewise_core.models import Embedder
 from hivewise_core.ranking import boost, cosine, reciprocal_rank_fusion
-from hivewise_core.records import AuditEvent, ConnectorState, KBMeta, Tombstone, TombstoneKind  # noqa: F401
-from hivewise_core.schema import (  # noqa: F401
+from hivewise_core.records import (
+    AuditEvent,
+    ConnectorState,
+    KBMeta,
+    Tombstone,
+    TombstoneKind,
+    author_keys,
+    keyed_hash,
+)
+from hivewise_core.schema import (
     LIVE_STATUSES,
     SCHEMA_VERSION,
     SERVABLE_STATUSES,
     Approval,
     Author,
+    Corroboration,
     Item,
     Link,
     LinkType,
+    MergedSource,
     SignedCore,
     Source,
     Status,
     canonical_signed_json,
     normalise_claim,
 )
-from hivewise_core.store import (  # noqa: F401
+from hivewise_core.store import (
     Capabilities,
     Clock,
     ErasureReport,
@@ -406,7 +417,7 @@ class MemoryStore:
         entries.sort(key=lambda e: (e.time, e.kind))
         return entries
 
-    # --- supporting records (Task 7 adds the rest) -----------------------------------
+    # --- supporting records --------------------------------------------------------
 
     def append_audit(self, event: AuditEvent) -> None:
         self._audit.append(event)
@@ -426,3 +437,134 @@ class MemoryStore:
     @property
     def capabilities(self) -> Capabilities:
         return Capabilities(vector_search=True, row_level_security=False, history_rewrite=False)
+
+    # --- merge -----------------------------------------------------------------------
+
+    def merge(
+        self,
+        target_id: str,
+        item_id: str,
+        sources: Sequence[Source],
+        corroborator: str | None,
+        *,
+        author: Author,
+        content_hash: str,
+        signer_key_id: str | None = None,
+        actor: str,
+    ) -> list[str]:
+        row = self._row(target_id)
+        if any(m.item_id == item_id for m in row.item.merged_sources):
+            return []
+        now = self._clock()
+        new_sources = [
+            MergedSource(
+                entry_id=uuid.uuid4().hex,
+                item_id=item_id,
+                author=author,
+                content_hash=content_hash,
+                signer_key_id=signer_key_id,
+                ingested_at=now,
+                source=source,
+            )
+            for source in sources
+        ]
+        new_corroborations = (
+            [
+                Corroboration(
+                    entry_id=uuid.uuid4().hex,
+                    person_id=corroborator,
+                    signer_key_id=signer_key_id,
+                    ingested_at=now,
+                )
+            ]
+            if corroborator is not None
+            else []
+        )
+        row.item = row.item.replace(
+            merged_sources=[*row.item.merged_sources, *new_sources],
+            corroborated_by=[*row.item.corroborated_by, *new_corroborations],
+        )
+        self._audit_write(actor, "merge", target_id, related_id=item_id)
+        return [m.entry_id for m in new_sources] + [c.entry_id for c in new_corroborations]
+
+    def unmerge(self, target_id: str, entry_ids: Sequence[str], *, actor: str) -> None:
+        row = self._row(target_id)
+        drop = set(entry_ids)
+        row.item = row.item.replace(
+            merged_sources=[m for m in row.item.merged_sources if m.entry_id not in drop],
+            corroborated_by=[c for c in row.item.corroborated_by if c.entry_id not in drop],
+        )
+        self._audit_write(actor, "unmerge", target_id)
+
+    # --- erasure -------------------------------------------------------------------
+
+    def forget(self, item_id: str, *, actor: str, everyone: bool = False) -> ErasureReport:
+        row = self._row(item_id)
+        item = row.item
+        unlinked = len(item.links)
+        predecessors = [link.to_id for link in item.links if link.type == LinkType.SUPERSEDES]
+        for other in self._rows.values():
+            if other.item.core.id == item_id:
+                continue
+            kept = [link for link in other.item.links if link.to_id != item_id]
+            if len(kept) != len(other.item.links):
+                unlinked += len(other.item.links) - len(kept)
+                other.item = other.item.replace(links=kept)
+        del self._rows[item_id]
+        restored: list[str] = []
+        for predecessor_id in predecessors:
+            predecessor = self._rows.get(predecessor_id)
+            if predecessor is None or predecessor.item.status != Status.SUPERSEDED:
+                continue
+            still_superseded = any(
+                r.item.status in LIVE_STATUSES
+                and any(
+                    link.type == LinkType.SUPERSEDES and link.to_id == predecessor_id
+                    for link in r.item.links
+                )
+                for r in self._rows.values()
+            )
+            if not still_superseded:
+                predecessor.item = predecessor.item.replace(status=Status.ACTIVE, valid_to=None)
+                restored.append(predecessor_id)
+        keys: list[str | None] = [*author_keys(item.core.author)]
+        if everyone:
+            keys.append(None)
+        for key in keys:
+            self.put_tombstone(
+                item_id, keyed_hash(self._meta.secret, item.content_hash, key), TombstoneKind.FORGET
+            )
+        self._audit_write(actor, "forget", item_id)
+        return ErasureReport(
+            item_id=item_id,
+            removed=True,
+            tombstones=len(keys),
+            unlinked=unlinked,
+            restored=restored,
+            co_contributors=sorted({c.person_id for c in item.corroborated_by}),
+        )
+
+    # --- cursors and tombstones --------------------------------------------------------
+
+    def get_cursor(self, connector: str, scope: str) -> ConnectorState | None:
+        return self._cursors.get((connector, scope))
+
+    def set_cursor(self, connector: str, scope: str, cursor: str) -> ConnectorState:
+        state = ConnectorState(
+            connector=connector, scope=scope, cursor=cursor, updated_at=self._clock()
+        )
+        self._cursors[(connector, scope)] = state
+        return state
+
+    def put_tombstone(self, item_id: str, keyed_hash: str, kind: TombstoneKind) -> Tombstone:
+        stone = Tombstone(item_id=item_id, keyed_hash=keyed_hash, kind=kind, time=self._clock())
+        self._tombstones[keyed_hash] = stone
+        return stone
+
+    def has_tombstone(self, keyed_hash: str) -> Tombstone | None:
+        return self._tombstones.get(keyed_hash)
+
+    def tombstones_since(self, since: datetime) -> list[Tombstone]:
+        return sorted(
+            (t for t in self._tombstones.values() if t.time >= since), key=lambda t: t.time
+        )
