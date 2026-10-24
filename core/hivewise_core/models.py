@@ -77,6 +77,11 @@ class OpenAICompatibleEmbedder:
         self.model_id = model
         self.dimension = dimension
         self._url = base_url.rstrip("/") + "/embeddings"
+        if api_key is not None:
+            # Secret files and CRLF .env files often leave a trailing newline or \r.
+            api_key = api_key.strip()
+            if any(c.isspace() or ord(c) < 32 for c in api_key):
+                raise HivewiseError("api key contains whitespace or control characters")
         headers = {"authorization": f"Bearer {api_key}"} if api_key else {}
         self._client = client or httpx.Client(timeout=60.0, headers=headers)
         if client is not None and api_key:
@@ -88,7 +93,8 @@ class OpenAICompatibleEmbedder:
                 self._url, json={"model": self.model_id, "input": list(texts)}
             )
         except httpx.HTTPError as exc:
-            raise HivewiseError(f"embedding request failed: {exc}") from exc
+            # Only the exception type: httpx messages can quote the Authorization header.
+            raise HivewiseError(f"embedding request failed: {type(exc).__name__}") from exc
         if response.status_code // 100 != 2:
             raise HivewiseError(
                 f"embedding request failed: {response.status_code} {response.text[:200]}"

@@ -122,3 +122,44 @@ def test_openai_compatible_embedder_wraps_unparseable_responses() -> None:
     )
     with pytest.raises(HivewiseError):
         e.embed(["a"])
+
+
+def test_openai_compatible_embedder_strips_surrounding_whitespace_from_api_key() -> None:
+    seen: dict[str, str | None] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["auth"] = request.headers.get("authorization")
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0, 0.0]}]})
+
+    e = OpenAICompatibleEmbedder(
+        base_url="http://llm.local/v1",
+        model="m",
+        dimension=2,
+        api_key="sk-proj-SECRET\n",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    e.embed(["a"])
+    assert seen["auth"] == "Bearer sk-proj-SECRET"
+
+
+def test_openai_compatible_embedder_rejects_control_characters_in_api_key() -> None:
+    with pytest.raises(HivewiseError) as info:
+        OpenAICompatibleEmbedder(
+            base_url="http://llm.local/v1", model="m", dimension=2, api_key="sk-proj\x01SECRET"
+        )
+    assert "SECRET" not in str(info.value)
+
+
+def test_openai_compatible_embedder_transport_errors_never_echo_the_key() -> None:
+    def reject(request: httpx.Request) -> httpx.Response:
+        raise httpx.LocalProtocolError("Illegal header value b'Bearer sk-proj-SECRET'")
+
+    e = OpenAICompatibleEmbedder(
+        base_url="http://llm.local/v1",
+        model="m",
+        dimension=2,
+        client=httpx.Client(transport=httpx.MockTransport(reject)),
+    )
+    with pytest.raises(HivewiseError) as info:
+        e.embed(["a"])
+    assert "SECRET" not in str(info.value)
