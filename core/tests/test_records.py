@@ -1,5 +1,8 @@
 from datetime import UTC, datetime
 
+import pytest
+from pydantic import ValidationError
+
 from hivewise_core.records import AuditEvent, author_keys, keyed_hash
 from hivewise_core.schema import Author
 
@@ -30,3 +33,14 @@ def test_audit_event_has_no_claim_field() -> None:
         action="insert",
         item_id="x",
     )
+
+
+def test_audit_event_rejects_naive_time() -> None:
+    with pytest.raises(ValidationError, match="timezone"):
+        AuditEvent(
+            time=datetime(2026, 1, 1),
+            actor="p1",
+            on_behalf_of=None,
+            action="insert",
+            item_id="x",
+        )

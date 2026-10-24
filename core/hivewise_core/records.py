@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-from datetime import datetime
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 from hivewise_core.schema import Author, normalise_claim
 
@@ -19,7 +18,7 @@ class _Record(BaseModel):
 class AuditEvent(_Record):
     """Who did what to which item. Never carries claim text or hashes."""
 
-    time: datetime
+    time: AwareDatetime
     actor: str
     on_behalf_of: str | None
     action: str
@@ -35,14 +34,14 @@ class Tombstone(_Record):
     item_id: str
     keyed_hash: str
     kind: TombstoneKind
-    time: datetime
+    time: AwareDatetime
 
 
 class ConnectorState(_Record):
     connector: str
     scope: str
     cursor: str
-    updated_at: datetime
+    updated_at: AwareDatetime
 
 
 class KBMeta(_Record):

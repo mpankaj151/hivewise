@@ -7,7 +7,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from hivewise_core.records import AuditEvent, ConnectorState, KBMeta, Tombstone, TombstoneKind
 from hivewise_core.schema import Author, Item, Kind, LinkType, Scope, SignedCore, Source, Status
@@ -37,11 +37,11 @@ class SearchQuery(BaseModel):
     kinds: set[Kind] | None = None
     project: str | None = None
     topics: set[str] | None = None
-    valid_from: datetime | None = None
-    valid_to: datetime | None = None
-    ingested_from: datetime | None = None
-    ingested_to: datetime | None = None
-    as_of: datetime | None = None
+    valid_from: AwareDatetime | None = None
+    valid_to: AwareDatetime | None = None
+    ingested_from: AwareDatetime | None = None
+    ingested_to: AwareDatetime | None = None
+    as_of: AwareDatetime | None = None
     k: int = Field(default=10, ge=1, le=1000)
 
 
@@ -53,7 +53,7 @@ class SearchHit(BaseModel):
 
 
 class HistoryEntry(BaseModel):
-    time: datetime
+    time: AwareDatetime
     kind: Literal["supersedes", "superseded_by", "audit"]
     item_id: str
     action: str | None = None
