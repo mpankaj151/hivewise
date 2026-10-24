@@ -826,6 +826,12 @@ class SqliteStore:
     def capabilities(self) -> Capabilities:
         return Capabilities(vector_search=True, row_level_security=False, history_rewrite=False)
 
+    def counts_by_status(self) -> dict[str, int]:
+        rows = self._conn.execute(
+            "SELECT status, count(*) AS n FROM items GROUP BY status ORDER BY status"
+        )
+        return {str(r["status"]): int(r["n"]) for r in rows}
+
 
 if TYPE_CHECKING:
     _conforms: type[Store] = SqliteStore
