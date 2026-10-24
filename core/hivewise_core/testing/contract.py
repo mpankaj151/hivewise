@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import timedelta
 
 import pytest
 
 from hivewise_core.errors import CandidateError, NotFound, StoreError
 from hivewise_core.models import FakeEmbedder
-from hivewise_core.schema import Approval, Link, LinkType, Scope, Status
+from hivewise_core.schema import Approval, Item, Kind, Link, LinkType, Scope, Status
 from hivewise_core.store import InsertOutcome, Reader, SearchQuery, Store
 from hivewise_core.testing.factories import BOB, FINANCE, PLATFORM, SOLO, FakeClock, make_item
 
@@ -361,3 +362,194 @@ class StoreContract:
         store.unlink(org.core.id, LinkType.SUPERSEDES, team.core.id, actor="withdrawal")
         assert link_audit(PLATFORM) == []
         assert "unlink:supersedes" in link_audit(FINANCE)
+
+    # --- search ----------------------------------------------------------------------
+
+    CLAIMS = [
+        "Deploys happen on Tuesday.",
+        "Retention for finance tables is 90 days.",
+        "The staging database is refreshed every Sunday night.",
+        "Use the shared VPN profile for warehouse access.",
+        "Alerts page the on-call engineer through the primary channel.",
+        "Feature flags are cleaned up within two sprints of launch.",
+        "The design review happens on Thursday afternoons.",
+        "Secrets rotate every ninety days.",
+        "Customer exports are rate limited to one per hour.",
+        "Backups are verified by a restore drill each quarter.",
+        "The mobile team owns the push notification service.",
+        "Invoices are generated on the first business day of the month.",
+        "Load tests run against the canary cluster only.",
+        "New hires get repository access on their first day.",
+        "Incident reviews are blameless and published internally.",
+        "The search index rebuilds nightly at two in the morning.",
+        "Payment retries stop after three attempts.",
+        "Translations are frozen one week before release.",
+        "The data warehouse uses UTC for every timestamp.",
+        "Support tickets older than thirty days are archived.",
+    ]
+
+    def _seed(self, store: Store) -> list[Item]:
+        items = [make_item(claim=c, topics=[c.split()[0].lower()]) for c in self.CLAIMS]
+        store.insert(items, actor="ingest")
+        return items
+
+    def test_exact_text_query_ranks_the_item_first(self, store: Store) -> None:
+        items = self._seed(store)
+        for target in items:
+            hits = store.search(SearchQuery(text=target.core.claim, k=5), SOLO)
+            ids = [h.item.core.id for h in hits]
+            assert ids.index(target.core.id) < 3, target.core.claim
+            assert ids[0] == target.core.id, target.core.claim
+            assert hits[0].keyword_rank == 1 and hits[0].vector_rank == 1
+
+    def test_vector_only_query(self, store: Store, embedder: FakeEmbedder) -> None:
+        items = self._seed(store)
+        [vector] = embedder.embed(["secrets rotate every ninety days"])
+        hits = store.search(SearchQuery(vector=vector, k=3), SOLO)
+        assert hits[0].item.core.id == items[7].core.id
+        assert hits[0].keyword_rank is None and hits[0].vector_rank == 1
+
+    def test_no_query_returns_newest_first(self, store: Store, clock: FakeClock) -> None:
+        a = make_item(claim="First.")
+        store.insert([a], actor="ingest")
+        clock.tick(hours=1)
+        b = make_item(claim="Second.")
+        store.insert([b], actor="ingest")
+        assert [h.item.core.id for h in store.search(SearchQuery(k=2), SOLO)] == [
+            b.core.id,
+            a.core.id,
+        ]
+        # One batch shares an ingested_at; browse order then falls back to ascending id.
+        clock.tick(hours=1)
+        low, high = sorted(
+            [make_item(claim="Third."), make_item(claim="Fourth.")], key=lambda i: i.core.id
+        )
+        store.insert([high, low], actor="ingest")
+        assert [h.item.core.id for h in store.search(SearchQuery(k=4), SOLO)] == [
+            low.core.id,
+            high.core.id,
+            b.core.id,
+            a.core.id,
+        ]
+
+    def test_filters_are_conjunctive(self, store: Store) -> None:
+        a = make_item(
+            kind=Kind.DECISION, project="git@github.com:acme/api", topics=["deploys", "release"]
+        )
+        b = make_item(
+            kind=Kind.FACT,
+            project="git@github.com:acme/api",
+            topics=["deploys"],
+            claim="Deploys need two approvals.",
+        )
+        c = make_item(
+            kind=Kind.DECISION,
+            project="git@github.com:acme/web",
+            topics=["release"],
+            claim="Deploys ship on Tuesday for web.",
+        )
+        store.insert([a, b, c], actor="ingest")
+        q = SearchQuery(
+            text="deploys", kinds={Kind.DECISION}, project="git@github.com:acme/api", k=10
+        )
+        assert [h.item.core.id for h in store.search(q, SOLO)] == [a.core.id]
+        assert {
+            h.item.core.id
+            for h in store.search(SearchQuery(text="deploys", topics={"release"}, k=10), SOLO)
+        } == {a.core.id, c.core.id}
+        assert {
+            h.item.core.id
+            for h in store.search(SearchQuery(text="deploys", scopes={"team:platform"}, k=10), SOLO)
+        } == {a.core.id, b.core.id, c.core.id}
+        assert store.search(SearchQuery(text="deploys", scopes={"team:finance"}, k=10), SOLO) == []
+
+    def test_date_filters(self, store: Store, clock: FakeClock) -> None:
+        early = make_item(
+            valid_from=clock.now - timedelta(days=100), claim="Deploys were on Friday."
+        )
+        store.insert([early], actor="ingest")
+        clock.tick(days=10)
+        late = make_item(valid_from=clock.now, claim="Deploys are on Tuesday.")
+        store.insert([late], actor="ingest")
+        assert [
+            h.item.core.id
+            for h in store.search(
+                SearchQuery(text="deploys", valid_from=clock.now - timedelta(days=1)), SOLO
+            )
+        ] == [late.core.id]
+        assert [
+            h.item.core.id
+            for h in store.search(
+                SearchQuery(text="deploys", valid_to=clock.now - timedelta(days=50)), SOLO
+            )
+        ] == [early.core.id]
+        assert [
+            h.item.core.id
+            for h in store.search(SearchQuery(text="deploys", ingested_from=clock.now), SOLO)
+        ] == [late.core.id]
+        assert [
+            h.item.core.id
+            for h in store.search(
+                SearchQuery(text="deploys", ingested_to=clock.now - timedelta(days=1)), SOLO
+            )
+        ] == [early.core.id]
+
+    def test_as_of_returns_what_was_true_then(self, store: Store) -> None:
+        march = make_item(
+            valid_from=make_item().core.valid_from.replace(month=3),
+            claim="Deploys happen on Friday.",
+        )
+        june = make_item(
+            valid_from=make_item().core.valid_from.replace(month=6),
+            claim="Deploys happen on Tuesday.",
+        )
+        store.insert([march, june], actor="ingest")
+        store.link(june.core.id, LinkType.SUPERSEDES, march.core.id, actor="ingest")
+        store.update_state(
+            march.core.id, status=Status.SUPERSEDED, valid_to=june.core.valid_from, actor="ingest"
+        )
+        may = june.core.valid_from.replace(month=5)
+        july = june.core.valid_from.replace(month=7)
+        assert [
+            h.item.core.id for h in store.search(SearchQuery(text="deploys", as_of=may), SOLO)
+        ] == [march.core.id]
+        assert [
+            h.item.core.id for h in store.search(SearchQuery(text="deploys", as_of=july), SOLO)
+        ] == [june.core.id]
+        assert [h.item.core.id for h in store.search(SearchQuery(text="deploys"), SOLO)] == [
+            june.core.id
+        ]
+
+    def test_k_limits_results(self, store: Store) -> None:
+        self._seed(store)
+        assert len(store.search(SearchQuery(text="the", k=4), SOLO)) <= 4
+
+    def test_neighbours_exclude_self_and_respect_scopes_and_status(self, store: Store) -> None:
+        a = make_item(claim="Deploys happen on Tuesday.")
+        b = make_item(claim="Deploys happen on Tuesday for the platform team.")
+        c = make_item(
+            claim="Deploys happen on Tuesday.", scope=Scope(kind="team", id="finance"), author=BOB
+        )
+        d = make_item(Status.SUPERSEDED, claim="Deploys happen on Tuesday, superseded.")
+        store.insert([a, b, c, d], actor="ingest")
+        ids = [h.item.core.id for h in store.neighbours(a, 10, ["team:platform"])]
+        assert a.core.id not in ids and c.core.id not in ids and d.core.id not in ids
+        assert ids[0] == b.core.id
+        assert [h.item.core.id for h in store.neighbours(a, 10, ["team:platform", "team:finance"])][
+            0
+        ] in {b.core.id, c.core.id}
+
+    def test_search_hides_unreadable_link_ends(self, store: Store) -> None:
+        org = make_item(scope=Scope(kind="org", id="acme"), claim="Retention is 90 days.")
+        team = make_item(
+            scope=Scope(kind="team", id="finance"),
+            author=BOB,
+            claim="Retention is 90 days for finance.",
+        )
+        store.insert([org, team], actor="ingest")
+        store.link(org.core.id, LinkType.RELATED, team.core.id, actor="ingest")
+        query = SearchQuery(text=org.core.claim)
+        [platform_hit] = [h for h in store.search(query, PLATFORM) if h.item.core.id == org.core.id]
+        assert platform_hit.item.links == []
+        [finance_hit] = [h for h in store.search(query, FINANCE) if h.item.core.id == org.core.id]
+        assert finance_hit.item.links == [Link(type=LinkType.RELATED, to_id=team.core.id)]

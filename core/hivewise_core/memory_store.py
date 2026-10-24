@@ -252,10 +252,10 @@ class MemoryStore:
         self, rows: list[_Row], text: str | None, vector: list[float] | None, k: int, reader: Reader
     ) -> list[SearchHit]:
         if text is None and vector is None:
+            never = datetime.min.replace(tzinfo=UTC)
+            # Browse order in every adapter: newest ingested_at first, then ascending id.
             ordered = sorted(
-                rows,
-                key=lambda r: r.item.ingested_at or datetime.min.replace(tzinfo=UTC),
-                reverse=True,
+                rows, key=lambda r: (never - (r.item.ingested_at or never), r.item.core.id)
             )
             return [
                 SearchHit(
@@ -302,6 +302,18 @@ class MemoryStore:
             )
         hits.sort(key=lambda h: (-h.score, h.item.core.id))
         return hits[:k]
+
+    def neighbours(self, item: Item, k: int, scopes: Sequence[str]) -> list[SearchHit]:
+        wanted = set(scopes)
+        rows = [
+            r
+            for r in self._rows.values()
+            if r.item.core.id != item.core.id
+            and r.item.status in LIVE_STATUSES
+            and str(r.item.core.scope) in wanted
+        ]
+        vector = self._embedder.embed([item.core.claim])[0]
+        return self._rank(rows, item.core.claim, vector, k, Reader(person_id="ingest", scopes=None))
 
     # --- links and state -----------------------------------------------------------
 
