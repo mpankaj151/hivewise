@@ -188,6 +188,7 @@ name = "hivewise-harvester"
 version = "0.1.0"
 source = { editable = "harvester" }
 dependencies = [
+    { name = "hivewise-connectors" },
     { name = "hivewise-core" },
     { name = "hivewise-sqlite" },
     { name = "typer" },
@@ -195,6 +196,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "hivewise-connectors", editable = "connectors" },
     { name = "hivewise-core", editable = "core" },
     { name = "hivewise-sqlite", editable = "adapters/sqlite" },
     { name = "typer", specifier = ">=0.15,<1" },

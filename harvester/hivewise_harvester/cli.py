@@ -1,4 +1,4 @@
-"""The kb command line. M1 ships init, add, search, status and forget."""
+"""The kb command line: init, add, search, status, forget and harvest."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ from hivewise_core.errors import HivewiseError, NotFound
 from hivewise_core.ingest import WriteOutcome, tombstoned, write_approved
 from hivewise_core.schema import EXCERPT_MAX, Item, Kind, SignedCore, Source, Status, new_item_id
 from hivewise_core.store import SearchQuery
+from hivewise_harvester.harvest import build_connectors, build_roles
+from hivewise_harvester.harvest import harvest as run_harvest
 from hivewise_harvester.solo import Solo, open_solo
 
 app = typer.Typer(
@@ -244,5 +246,47 @@ def forget(
             f"restored {report.restored or 'nothing'}"
         )
         return 0
+
+    _with_solo(directory, body)
+
+
+@app.command(name="harvest")
+def harvest_command(
+    source: Annotated[
+        list[str] | None,
+        typer.Option("--source", help="Harvest only this source, sessions or memory; repeatable"),
+    ] = None,
+    limit: Annotated[int, typer.Option(min=1, help="Documents per connector batch")] = 20,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Run the pipeline and count, but write nothing")
+    ] = False,
+    directory: DirOption = Path("."),
+) -> None:
+    """Harvest sessions and memory files into the review queue."""
+
+    def body(solo: Solo) -> int:
+        result = run_harvest(
+            solo,
+            connectors=build_connectors(solo.config, only=source or ()),
+            roles=build_roles(solo.config),
+            now=datetime.now(UTC),
+            limit=limit,
+            dry_run=dry_run,
+            log=lambda line: typer.echo(line, err=True),
+        )
+        for name, counts in result.sources.items():
+            typer.echo(
+                f"{name}: {counts.documents} documents, {counts.queued} candidates queued, "
+                f"{counts.skipped_known} already known, {counts.waiting} waiting"
+            )
+            if counts.needs_review:
+                typer.echo(f"  needs review: {counts.needs_review}")
+        if result.stopped_early is not None:
+            typer.echo(f"stopped early: {result.stopped_early}")
+        if dry_run:
+            typer.echo("dry run: nothing written")
+        # A spent budget resumes next run on its own; a model outage needs attention.
+        outage = result.stopped_early is not None and result.stopped_early.startswith("model:")
+        return 1 if outage else 0
 
     _with_solo(directory, body)

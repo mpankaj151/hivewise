@@ -1,10 +1,18 @@
 import json
 from importlib.metadata import entry_points
 from pathlib import Path
+from typing import Any
 
+import pytest
 from typer.testing import CliRunner
 
+from hivewise_core.config import Config
+from hivewise_core.errors import HivewiseError
+from hivewise_core.models import Completion
+from hivewise_core.privacy.pipeline import Roles
+from hivewise_harvester import cli
 from hivewise_harvester.cli import app
+from hivewise_harvester.harvest import build_roles
 from hivewise_harvester.solo import open_solo
 
 runner = CliRunner()
@@ -140,3 +148,109 @@ def test_kb_and_hive_scripts_are_registered() -> None:
         if ep.value.startswith("hivewise_harvester")
     }
     assert {"kb", "hive"} <= names
+
+
+def _harvest(*args: str) -> tuple[int, list[str], str]:
+    result = runner.invoke(app, ["harvest", *args])
+    return result.exit_code, result.stdout.splitlines(), result.stderr
+
+
+def _harvest_dir(tmp_path: Path) -> Path:
+    """kb init, with sessions read from empty directories and memory from tmp_path/memory."""
+    run("init", "--dir", str(tmp_path))
+    _rewrite_config(
+        tmp_path,
+        'claude_projects_dir = "~/.claude/projects"',
+        f'claude_projects_dir = "{tmp_path / "claude"}"',
+    )
+    _rewrite_config(
+        tmp_path,
+        'codex_sessions_dir = "~/.codex/sessions"',
+        f'codex_sessions_dir = "{tmp_path / "codex"}"',
+    )
+    _rewrite_config(
+        tmp_path,
+        'session_browser_dir = "~/.session-browser"',
+        f'session_browser_dir = "{tmp_path / "session-browser"}"',
+    )
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    _rewrite_config(tmp_path, 'roots = ["~/.claude/projects/*/memory"]', f'roots = ["{memory}"]')
+    return memory
+
+
+def test_kb_harvest_with_memory_fixture_prints_counts(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    memory = _harvest_dir(tmp_path)
+    (memory / "deploys.md").write_text("---\nname: deploys\n---\nDeploys run on Tuesday. Ask ops.")
+    (memory / "releases.md").write_text("Releases ship from main. Tag them first.\n")
+
+    code, lines, _ = _harvest("--dir", d)
+    assert code == 0, lines
+    assert lines == [
+        "sessions: 0 documents, 0 candidates queued, 0 already known, 0 waiting",
+        "memory: 2 documents, 2 candidates queued, 0 already known, 0 waiting",
+    ]
+    status_file = tmp_path / "harvest-status.json"
+    status = json.loads(status_file.read_text())
+    assert status["sources"]["memory"]["candidates"] == 2
+    assert set(status["spend"]) == {"extract", "redact", "screen"}
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["pending_candidates"] == 2
+
+    # The cursor moved, so a second run finds nothing new.
+    code, lines, _ = _harvest("--dir", d)
+    assert code == 0
+    assert lines[1] == "memory: 0 documents, 0 candidates queued, 0 already known, 0 waiting"
+
+    (memory / "oncall.md").write_text("On-call rotates every Monday. Swap in the channel.\n")
+    before = status_file.read_bytes()
+    code, lines, _ = _harvest("--source", "memory", "--dry-run", "--dir", d)
+    assert code == 0
+    assert lines == [
+        "memory: 1 documents, 1 candidates queued, 0 already known, 0 waiting",
+        "dry run: nothing written",
+    ]
+    assert status_file.read_bytes() == before
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["pending_candidates"] == 2
+
+
+def test_kb_harvest_stops_on_budget_and_exits_1_on_a_model_outage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    memory = _harvest_dir(tmp_path)
+    (memory / "deploys.md").write_text("Deploys run on Tuesday. Ask ops.\n")
+
+    code, lines, err = _harvest("--source", "nope", "--dir", d)
+    assert code == 1 and "nope" in err and lines == []
+
+    _rewrite_config(tmp_path, "extract = 200000", "extract = 0")
+    code, lines, _ = _harvest("--source", "memory", "--dir", d)
+    assert code == 0
+    assert lines == [
+        "memory: 0 documents, 0 candidates queued, 0 already known, 0 waiting",
+        "stopped early: budget:extract",
+    ]
+    _rewrite_config(tmp_path, "extract = 0", "extract = 200000")
+
+    class Down:
+        model_id = "down"
+
+        def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+            raise HivewiseError("completion request failed: 503")
+
+    def down_roles(config: Config) -> Roles:
+        built = build_roles(config)
+        built.screen = Down()
+        return built
+
+    monkeypatch.setattr(cli, "build_roles", down_roles)
+    code, lines, err = _harvest("--source", "memory", "--dir", d)
+    assert code == 1
+    assert lines == [
+        "memory: 0 documents, 0 candidates queued, 0 already known, 0 waiting",
+        "stopped early: model:HivewiseError",
+    ]
+    assert "503" not in err and "Traceback" not in err

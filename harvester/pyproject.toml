@@ -5,6 +5,7 @@ description = "Hivewise member-side harvester and kb CLI"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 dependencies = [
+  "hivewise-connectors",
   "hivewise-core",
   "hivewise-sqlite",
   "typer>=0.15,<1",
