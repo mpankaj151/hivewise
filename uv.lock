@@ -8,6 +8,7 @@ resolution-markers = [
 
 [manifest]
 members = [
+    "hivewise-connectors",
     "hivewise-core",
     "hivewise-evals",
     "hivewise-harvester",
@@ -138,6 +139,17 @@ wheels = [
 ]
 
 [[package]]
+name = "hivewise-connectors"
+version = "0.1.0"
+source = { editable = "connectors" }
+dependencies = [
+    { name = "hivewise-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "hivewise-core", editable = "core" }]
+
+[[package]]
 name = "hivewise-core"
 version = "0.1.0"
 source = { editable = "core" }
@@ -210,6 +222,7 @@ source = { virtual = "." }
 
 [package.dev-dependencies]
 dev = [
+    { name = "hivewise-connectors" },
     { name = "hivewise-core" },
     { name = "hivewise-evals" },
     { name = "hivewise-harvester" },
@@ -223,6 +236,7 @@ dev = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "hivewise-connectors", editable = "connectors" },
     { name = "hivewise-core", editable = "core" },
     { name = "hivewise-evals", editable = "evals" },
     { name = "hivewise-harvester", editable = "harvester" },

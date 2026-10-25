@@ -9,11 +9,12 @@ dependencies = []
 package = false
 
 [tool.uv.workspace]
-members = ["core", "adapters/sqlite", "harvester", "evals"]
+members = ["core", "adapters/sqlite", "connectors", "harvester", "evals"]
 
 [tool.uv.sources]
 hivewise-core = { workspace = true }
 hivewise-sqlite = { workspace = true }
+hivewise-connectors = { workspace = true }
 hivewise-harvester = { workspace = true }
 hivewise-evals = { workspace = true }
 
@@ -24,12 +25,19 @@ dev = [
   "mypy>=1.14",
   "hivewise-core",
   "hivewise-sqlite",
+  "hivewise-connectors",
   "hivewise-harvester",
   "hivewise-evals",
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["core/tests", "adapters/sqlite/tests", "harvester/tests", "evals/tests"]
+testpaths = [
+  "core/tests",
+  "adapters/sqlite/tests",
+  "connectors/tests",
+  "harvester/tests",
+  "evals/tests",
+]
 addopts = "-q"
 
 [tool.ruff]
@@ -41,13 +49,25 @@ extend-exclude = ["docs"]
 select = ["E", "F", "I", "B", "UP", "SIM"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["hivewise_core", "hivewise_sqlite", "hivewise_harvester", "hivewise_evals"]
+known-first-party = [
+  "hivewise_core",
+  "hivewise_sqlite",
+  "hivewise_connectors",
+  "hivewise_harvester",
+  "hivewise_evals",
+]
 
 [tool.mypy]
 python_version = "3.12"
 strict = true
-packages = ["hivewise_core", "hivewise_sqlite", "hivewise_harvester", "hivewise_evals"]
-mypy_path = "core:adapters/sqlite:harvester:evals"
+packages = [
+  "hivewise_core",
+  "hivewise_sqlite",
+  "hivewise_connectors",
+  "hivewise_harvester",
+  "hivewise_evals",
+]
+mypy_path = "core:adapters/sqlite:connectors:harvester:evals"
 
 [[tool.mypy.overrides]]
 module = ["sqlite_vec", "rfc8785"]
