@@ -177,6 +177,11 @@ class TokenBudget:
         if self.limit is not None and self.spent > self.limit:
             raise BudgetExhausted(self.role)
 
+    @property
+    def exhausted(self) -> bool:
+        """True once spend has reached the limit, so nothing is left for another call."""
+        return self.limit is not None and self.spent >= self.limit
+
 
 def _http_client(
     api_key: str | None, client: httpx.Client | None, *, timeout: float

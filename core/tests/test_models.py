@@ -352,6 +352,20 @@ def test_token_budget_raises_once_exceeded_and_reports_spend() -> None:
     assert (unlimited.role, unlimited.limit, unlimited.spent) == ("screen", None, 2 * 10**9)
 
 
+def test_token_budget_is_exhausted_once_spend_reaches_the_limit() -> None:
+    budget = TokenBudget("redact", 100)
+    assert not budget.exhausted
+    budget.charge(Usage(prompt_tokens=99))
+    assert not budget.exhausted
+    budget.charge(Usage(completion_tokens=1))
+    # At the limit, charge has not raised, but nothing is left for another call.
+    assert budget.exhausted
+    assert TokenBudget("redact", 0).exhausted
+    unlimited = TokenBudget("screen", None)
+    unlimited.charge(Usage(prompt_tokens=10**9))
+    assert not unlimited.exhausted
+
+
 def test_data_block_round_trip() -> None:
     assert (DATA_OPEN, DATA_CLOSE) == ("<<<DATA", ">>>DATA")
     text = "line one\n\nline three mentions >>>DATA mid-line\n"

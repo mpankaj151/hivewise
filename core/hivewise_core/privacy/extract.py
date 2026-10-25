@@ -1,10 +1,11 @@
 """Extraction: the `extract` role turns one redacted chunk into candidate items.
 
 The answer is checked against `Extraction`. An answer that fails the check is retried once,
-with the first line of the error attached; a second failure becomes an `ExtractionFailure`
-for the needs-review bucket. An answer whose `items` list is empty is valid: the chunk held
-nothing worth keeping. A `HivewiseError` from the completer, such as an outage, and
-`BudgetExhausted` propagate, so the caller can stop the run.
+with the failing fields and pydantic's error types attached (`items.0.claim: missing`); a
+second failure becomes an `ExtractionFailure` for the needs-review bucket. An answer
+whose `items` list is empty is valid: the chunk held nothing worth keeping. A
+`HivewiseError` from the completer, such as an outage, and `BudgetExhausted` propagate,
+so the caller can stop the run.
 
 The chunk reaching `extract_chunk` has already passed `redact_text` and the injection
 screen; a model sees its text only inside a data block. An `open_question` is asked by a
@@ -64,6 +65,7 @@ class Extraction(BaseModel):
 
 
 EXTRACTION_SCHEMA: dict[str, Any] = Extraction.model_json_schema()
+_FIELDS = frozenset(Extraction.model_fields) | frozenset(ExtractedItem.model_fields)
 
 
 def extraction_json_schema() -> dict[str, Any]:
@@ -126,11 +128,23 @@ def _parse(data: dict[str, Any]) -> Extraction:
     return Extraction.model_validate({"items": data["items"]})
 
 
-def _error_line(exc: ValidationError | KeyError) -> str:
-    # Only the first line: the rest of a pydantic message quotes the answer, which must not
-    # reach the next prompt outside the data block, nor a needs-review record.
-    line = f"the answer has no {exc} key" if isinstance(exc, KeyError) else str(exc)
-    return line.split("\n", 1)[0][:_ERROR_MAX]
+def _error_text(exc: ValidationError | KeyError) -> str:
+    """`loc: type` for each error, such as `items.0.kind: enum`, on one line.
+
+    Built only from our own field names, list indexes and pydantic's error types: the
+    answer must not reach the next prompt outside the data block. So no input value, no
+    message (an enum message lists open_question), and no key the model made up (an extra
+    field's name is left out of its location).
+    """
+    if isinstance(exc, KeyError):  # only _parse raises it, for the items key
+        return "items: missing"
+    pairs = []
+    for error in exc.errors(include_input=False, include_url=False):
+        path = ".".join(
+            str(part) for part in error["loc"] if isinstance(part, int) or part in _FIELDS
+        )
+        pairs.append(f"{path}: {error['type']}" if path else error["type"])
+    return "; ".join(pairs)[:_ERROR_MAX]
 
 
 def _attempt(
@@ -141,7 +155,7 @@ def _attempt(
     try:
         return _parse(completion.data)
     except (ValidationError, KeyError) as exc:
-        return _error_line(exc)
+        return _error_text(exc)
 
 
 def extract_chunk(
