@@ -53,8 +53,10 @@ def tombstoned(store: Store, item: Item) -> bool:
 def write_approved(store: Store, items: Sequence[Item], *, actor: str) -> list[WriteResult]:
     """Write approved candidates in order: block tombstoned claims, merge exact duplicates.
 
-    Every item is checked before the store is touched. A failure while writing one item
-    propagates and leaves it, and every item after it, approved but unwritten.
+    Every item is checked before the store is touched. A blocked or merged candidate is
+    discarded, and so is one that insert rejects: a rejection is final, so the candidate never
+    shows as pending write. A failure while writing one item propagates and leaves it, and
+    every item after it, approved but unwritten, to be retried.
     """
     for item in items:
         if item.status != Status.CANDIDATE or item.core.approval is None:
@@ -91,5 +93,7 @@ def _write_one(store: Store, item: Item, *, actor: str) -> WriteResult:
         return WriteResult(id=item_id, outcome=WriteOutcome.MERGED, target_id=target.core.id)
     [result] = store.insert([item.model_copy(update={"status": Status.ACTIVE})], actor=actor)
     outcome = _INSERT_OUTCOMES[result.outcome]
-    reason = result.reason if outcome == WriteOutcome.REJECTED else None
-    return WriteResult(id=item_id, outcome=outcome, reason=reason)
+    if outcome == WriteOutcome.REJECTED:
+        store.discard_candidate(item_id, actor=actor)
+        return WriteResult(id=item_id, outcome=outcome, reason=result.reason)
+    return WriteResult(id=item_id, outcome=outcome)

@@ -136,8 +136,9 @@ def test_write_approved_reports_an_insert_rejection(store: Store) -> None:
     assert write_approved(store, [changed], actor="p1") == [
         WriteResult(id=item.core.id, outcome=WriteOutcome.REJECTED, reason="id_conflict")
     ]
-    [pending] = store.list_candidates("p1")
-    assert pending.core == item.core
+    # A rejection is final, so the candidate is discarded and never shows as pending write.
+    assert store.list_candidates("p1") == []
+    assert store.get(item.core.id, PLATFORM) is None
 
 
 def test_insert_failure_leaves_the_candidate_approved(

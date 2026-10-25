@@ -12,7 +12,7 @@ import typer
 
 from hivewise_core.config import CONFIG_FILENAME, default_config_toml
 from hivewise_core.errors import HivewiseError, NotFound
-from hivewise_core.ingest import WriteOutcome, write_approved
+from hivewise_core.ingest import WriteOutcome, tombstoned, write_approved
 from hivewise_core.schema import EXCERPT_MAX, Item, Kind, SignedCore, Source, Status, new_item_id
 from hivewise_core.store import SearchQuery
 from hivewise_harvester.solo import Solo, open_solo
@@ -26,6 +26,8 @@ app = typer.Typer(
 DirOption = Annotated[
     Path, typer.Option("--dir", help="Directory holding kb.toml", show_default=False)
 ]
+
+_BLOCKED = "blocked: this claim was forgotten and cannot be re-added by this author"
 
 
 def _with_solo(directory: Path, body: Callable[[Solo], int]) -> None:
@@ -113,15 +115,16 @@ def add(
         if existing:
             typer.echo(f"already present: {existing[0].core.id}")
             return 0
+        # Checked before put_candidate so a forgotten claim is never written, even briefly.
+        if tombstoned(solo.store, item):
+            typer.echo(_BLOCKED, err=True)
+            return 2
         solo.store.put_candidate(item)
         approved = solo.store.approve(core.id, solo.author.person_id or solo.author.harvester_id)
         [result] = write_approved(solo.store, [approved], actor=solo.author.person_id or "solo")
         match result.outcome:
             case WriteOutcome.BLOCKED:
-                typer.echo(
-                    "blocked: this claim was forgotten and cannot be re-added by this author",
-                    err=True,
-                )
+                typer.echo(_BLOCKED, err=True)
                 return 2
             case WriteOutcome.REJECTED:
                 typer.echo(f"rejected {core.id}: {result.reason}", err=True)

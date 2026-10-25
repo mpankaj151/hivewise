@@ -5,6 +5,7 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from hivewise_harvester.cli import app
+from hivewise_harvester.solo import open_solo
 
 runner = CliRunner()
 
@@ -45,18 +46,29 @@ def test_init_add_search_status_forget_round_trip(tmp_path: Path) -> None:
     assert code == 2 and "blocked" in out
 
 
-def test_blocked_add_leaves_no_candidate_behind(tmp_path: Path) -> None:
+def _snapshot(directory: Path) -> tuple[dict[str, int], list[tuple[str, str | None]]]:
+    solo = open_solo(directory)
+    try:
+        audit = [(e.action, e.item_id) for e in solo.store.query_audit()]
+        return solo.store.counts_by_status(), audit
+    finally:
+        solo.store.close()
+
+
+def test_blocked_add_writes_nothing(tmp_path: Path) -> None:
     d = str(tmp_path)
     run("init", "--dir", d)
     code, out = run("add", "Deploys happen on Tuesday.", "--dir", d)
     item_id = out.split()[1]
     run("forget", item_id, "--everyone", "--dir", d)
+    before = _snapshot(tmp_path)
+    assert ("put_candidate", item_id) in before[1]
 
     code, out = run("add", "deploys happen on tuesday", "--dir", d)
     assert code == 2
     assert out.strip() == "blocked: this claim was forgotten and cannot be re-added by this author"
-    data = json.loads(run("status", "--json", "--dir", d)[1])
-    assert data["counts"] == {} and data["pending_candidates"] == 0
+    # No candidate row and no put_candidate, approve or discard event for the blocked claim.
+    assert _snapshot(tmp_path) == before
 
 
 def test_add_accepts_kind_project_and_explicit_valid_from(tmp_path: Path) -> None:
