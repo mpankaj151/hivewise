@@ -1,4 +1,9 @@
 import json
+import os
+import shutil
+import socket
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -238,6 +243,9 @@ def test_kb_harvest_stops_on_budget_and_exits_1_on_a_model_outage(
         "memory: 0 documents, 0 candidates queued, 0 already known, 0 waiting",
         "stopped early: budget:extract",
     ]
+    code, out = run("status", "--dir", d)
+    paused = "  memory: 0 documents, 0 candidates, 0 failures, waiting 0, paused budget:extract"
+    assert paused in out.splitlines()
     _rewrite_config(tmp_path, "extract = 0", "extract = 200000")
 
     class Down:
@@ -468,3 +476,177 @@ def test_add_refuses_open_question_and_empty_claim(tmp_path: Path) -> None:
         assert result.exit_code == 1, result.output
         assert (result.stdout, result.stderr.splitlines()) == ("", [message])
     assert _snapshot(tmp_path) == before
+
+
+E2E_FIXTURES = Path(__file__).parent / "fixtures" / "e2e"
+E2E_SESSION = "7d2e9c41-5a6b-4c8d-9e0f-1a2b3c4d5e6f"
+# Synthetic values planted in the e2e fixtures. None may reach the store, a file or any output.
+PLANTED = ("alice@example.com", "sk-ant-api03-", "attacker@example.com")
+
+
+def _no_network(*args: object, **kwargs: object) -> None:
+    raise AssertionError("the offline loop opened a network connection")
+
+
+def test_harvest_review_search_round_trip_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(socket.socket, "connect", _no_network)
+    d = str(tmp_path)
+    memory = _harvest_dir(tmp_path)
+    shutil.copytree(E2E_FIXTURES / "claude", tmp_path / "claude")
+    shutil.copytree(E2E_FIXTURES / "memory", memory, dirs_exist_ok=True)
+    (tmp_path / "codex").mkdir()
+    # Older than the two-hour settle window, so the transcript is harvested on this run.
+    settled = (datetime.now(UTC) - timedelta(hours=3)).timestamp()
+    for path in [*(tmp_path / "claude").rglob("*"), *memory.rglob("*")]:
+        os.utime(path, (settled, settled))
+    outputs: list[str] = []
+
+    code, lines, err = _harvest("--dir", d)
+    outputs += [*lines, err]
+    assert (code, lines) == (
+        0,
+        [
+            "sessions: 1 documents, 1 candidates queued, 0 already known, 0 waiting",
+            "memory: 2 documents, 2 candidates queued, 0 already known, 0 waiting",
+        ],
+    )
+
+    code, lines, err = _review("list", "--dir", d)
+    outputs += [*lines, err]
+    assert code == 0 and len(lines) == 3, lines
+    code, out, _ = _review("list", "--json", "--dir", d)
+    outputs += out
+    by_name = {doc["link"].rsplit("/", 1)[-1]: doc for doc in json.loads("\n".join(out))}
+    assert set(by_name) == {E2E_SESSION, "billing.md", "injected.md"}
+    session, injected = by_name[E2E_SESSION], by_name["injected.md"]
+    assert session["source_type"] == "session" and session["flagged"] == []
+    assert injected["items"] and injected["flagged"] == [i["core"]["id"] for i in injected["items"]]
+    # The planted email and key were masked before extraction saw the text.
+    [claim] = [item["core"]["claim"] for item in session["items"]]
+    assert "[REDACTED:email]" in claim and "[REDACTED:anthropic-key]" in claim
+
+    code, lines, _ = _review("accept", session["key"], "--dir", d)
+    outputs += lines
+    [session_id] = [item["core"]["id"] for item in session["items"]]
+    assert (code, lines) == (0, [f"written {session_id}"])
+
+    code, out = run("search", "nightly ledger export report", "--json", "--dir", d)
+    outputs.append(out)
+    assert code == 0
+    assert [(hit["id"], hit["claim"]) for hit in json.loads(out)] == [(session_id, claim)]
+
+    code, lines, _ = _review("accept", injected["key"], "--dir", d)
+    outputs += lines
+    assert (code, lines) == (
+        0,
+        [
+            f"skipped 1 injection-suspect candidates: {injected['flagged'][0]}; "
+            "pass --include-flagged to accept them deliberately"
+        ],
+    )
+
+    code, out = run("status", "--json", "--dir", d)
+    outputs.append(out)
+    status = json.loads(out)
+    assert code == 0 and status["counts"] == {"active": 1, "candidate": 2}
+    health = {
+        name: (source["documents"], source["candidates"], source["failures"], source["paused"])
+        for name, source in status["sources"].items()
+    }
+    assert health == {"sessions": (1, 1, 0, None), "memory": (2, 2, 0, None)}
+    spend = status["spend"]
+    assert list(spend) == ["extract", "redact", "screen"] and spend["extract"] > 0
+    assert status["needs_review"] == 0
+    assert status["queue"] == {
+        "documents": 2,
+        "candidates": 2,
+        "flagged": 1,
+        "pending_write": 0,
+        "expired": 0,
+    }
+    assert status["text_leaves_machine"] == []
+
+    code, out = run("status", "--dir", d)
+    outputs.append(out)
+    lines = out.splitlines()
+    assert code == 0 and lines[lines.index("pending candidates: 2") :] == [
+        "pending candidates: 2",
+        "sources:",
+        "  sessions: 1 documents, 1 candidates, 0 failures, waiting 0",
+        "  memory: 2 documents, 2 candidates, 0 failures, waiting 0",
+        "spend:",
+        f"  extract: {spend['extract']} tokens",
+        f"  redact: {spend['redact']} tokens",
+        f"  screen: {spend['screen']} tokens",
+        "needs review: 0",
+        "queue: 2 documents, 2 candidates (1 flagged, 0 pending write), 0 expired",
+        "text leaves this machine: no",
+    ]
+
+    # Every command closed the store. Fold the WAL into kb.sqlite, then read every byte.
+    with closing(sqlite3.connect(tmp_path / "kb.sqlite")) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    needs_review = tmp_path / "needs-review"
+    assert not needs_review.exists() or not any(needs_review.iterdir())
+    written = [
+        b"".join(path.read_bytes() for path in tmp_path.glob("kb.sqlite*")),
+        (tmp_path / "harvest-status.json").read_bytes(),
+        *(path.read_bytes() for path in needs_review.rglob("*") if path.is_file()),
+    ]
+    for planted in PLANTED:
+        assert all(planted.encode() not in blob for blob in written), planted
+        assert all(planted not in text for text in outputs), planted
+
+
+def test_status_lists_every_path_text_leaves_the_machine(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    browser = tmp_path / "session-browser"
+    (browser / "facets").mkdir(parents=True)
+    (browser / "registry.db").touch()
+    older, newer = browser / "facets" / "s1.json", browser / "facets" / "s2.json"
+    older.write_text(json.dumps({"_meta": {"provider": "openai-api", "model": "gpt-old"}}))
+    newer.write_text(
+        json.dumps({"_meta": {"provider": "claude-headless", "model": "claude-haiku-4-5"}})
+    )
+    os.utime(older, (1_700_000_000, 1_700_000_000))  # written long before the newer one
+    facets_line = "session-browser facets are summaries written by the model configured in "
+
+    def status_with(models: str) -> tuple[list[str], str]:
+        sessions = f'[harvest.sessions]\nsession_browser_dir = "{browser}"\n'
+        (tmp_path / "kb.toml").write_text(models + sessions)
+        code, out = run("status", "--json", "--dir", d)
+        assert code == 0, out
+        code, text = run("status", "--dir", d)
+        [line] = [each for each in text.splitlines() if each.startswith("text leaves")]
+        return json.loads(out)["text_leaves_machine"], line
+
+    leaves, line = status_with(
+        '[models.extract]\nprovider = "openai"\n'
+        'base_url = "https://ops-user:hunter2@LLM.example.com:8443/v1/llm-path"\n'
+        '[models.screen]\nprovider = "openai"\nbase_url = "http://10.0.0.5:11434/v1"\n'
+    )
+    assert leaves == [
+        "redacted text is sent to llm.example.com for extract",
+        "redacted text is sent to 10.0.0.5 for screen",
+        facets_line + "session-browser (claude-headless/claude-haiku-4-5)",
+    ]
+    assert line == "text leaves this machine: " + "; ".join(leaves)
+    for hidden in ("ops-user", "hunter2", "8443", "llm-path", "11434"):
+        assert hidden not in line
+
+    older.unlink()
+    newer.unlink()
+    leaves, line = status_with(
+        '[models.embed]\nprovider = "openai"\n'
+        'base_url = "https://ops-user:hunter2@embed.example.net:9443/v1"\n'
+        '[models.redact]\nprovider = "openai"\nbase_url = "not a url"\n'
+    )
+    assert leaves == [
+        "claims are sent to embed.example.net for embedding",
+        "redacted text is sent to an unknown host for redact",
+        facets_line + "session-browser (model unknown)",
+    ]
+    for hidden in ("ops-user", "hunter2", "9443", "not a url"):
+        assert hidden not in line

@@ -7,16 +7,18 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlparse
 
 import typer
 
-from hivewise_core.config import CONFIG_FILENAME, default_config_toml
+from hivewise_connectors.sessions.facets import FACETS_DIR, load_facet, session_browser_present
+from hivewise_core.config import CONFIG_FILENAME, Config, default_config_toml
 from hivewise_core.errors import HivewiseError, NotFound
 from hivewise_core.ingest import WriteOutcome, WriteResult, tombstoned, write_approved
 from hivewise_core.schema import EXCERPT_MAX, Item, Kind, SignedCore, Source, Status, new_item_id
 from hivewise_core.store import SearchQuery
 from hivewise_harvester import review
-from hivewise_harvester.harvest import build_connectors, build_roles
+from hivewise_harvester.harvest import build_connectors, build_roles, load_status
 from hivewise_harvester.harvest import harvest as run_harvest
 from hivewise_harvester.solo import Solo, open_solo
 
@@ -204,28 +206,84 @@ def search(
     _with_solo(directory, body)
 
 
+def _host(url: str) -> str:
+    """The host a URL names, without its user info, port or path; never the URL itself."""
+    try:
+        host = urlparse(url).hostname
+    except ValueError:  # an unclosed IPv6 bracket, say
+        host = None
+    return host or "an unknown host"
+
+
+def _facet_model(browser: Path) -> str:
+    """`provider/model` from the most recently written facet, or "model unknown"."""
+    try:
+        newest = max(
+            (browser / FACETS_DIR).glob("*.json"),
+            key=lambda path: (path.stat().st_mtime, path.name),
+            default=None,
+        )
+    except OSError:
+        newest = None
+    facet = None if newest is None else load_facet(browser, newest.stem)
+    parts = () if facet is None else (facet.provider, facet.model)
+    return "/".join(part for part in parts if part) or "model unknown"
+
+
+def _text_leaves_machine(config: Config) -> list[str]:
+    """Every path by which text leaves this machine, naming hosts only."""
+    models = config.models
+    leaves: list[str] = []
+    if models.embed.provider != "fake":
+        leaves.append(f"claims are sent to {_host(models.embed.base_url)} for embedding")
+    for role, settings in (
+        ("extract", models.extract),
+        ("redact", models.redact),
+        ("screen", models.screen),
+    ):
+        if settings.provider != "fake":
+            leaves.append(f"redacted text is sent to {_host(settings.base_url)} for {role}")
+    browser = Path(config.harvest.sessions.session_browser_dir).expanduser()
+    if session_browser_present(browser):
+        leaves.append(
+            "session-browser facets are summaries written by the model configured in "
+            f"session-browser ({_facet_model(browser)})"
+        )
+    return leaves
+
+
 @app.command()
 def status(
     as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Show the store, the embedding model, item counts and where text leaves this machine."""
+    """Show item counts, source health, spend, the queue and where text leaves this machine."""
 
     def body(solo: Solo) -> int:
         meta = solo.store.get_meta()
-        embed = solo.config.models.embed
-        leaves = (
-            []
-            if embed.provider == "fake"
-            else [f"claims are sent to {embed.base_url} for embedding"]
-        )
+        leaves = _text_leaves_machine(solo.config)
         audit = solo.store.query_audit()
+        harvested = load_status(solo.directory)
+        documents = review.queue(solo.store, reviewer=solo.reader.person_id)
+        queue = {
+            "documents": len(documents),
+            "candidates": sum(len(doc.items) for doc in documents),
+            "flagged": sum(len(doc.flagged) for doc in documents),
+            "pending_write": sum(len(doc.pending_write) for doc in documents),
+            "expired": len(review.expired_documents(solo.store, reader=solo.reader)),
+        }
         report: dict[str, Any] = {
             "store": str(directory / solo.config.store.path),
             "embedding": {"model": meta.embedding_model, "dimension": meta.embedding_dimension},
             "counts": solo.store.counts_by_status(),
-            "pending_candidates": len(solo.store.list_candidates(solo.reader.person_id)),
+            "pending_candidates": queue["candidates"],
             "last_activity": audit[-1].time.isoformat() if audit else None,
+            "sources": {
+                name: health.model_dump(mode="json") for name, health in harvested.sources.items()
+            },
+            "spend": harvested.spend,
+            "needs_review": harvested.needs_review,
+            "queue": queue,
             "text_leaves_machine": leaves,
         }
         if as_json:
@@ -236,6 +294,22 @@ def status(
         for status_name, count in report["counts"].items():
             typer.echo(f"  {status_name}: {count}")
         typer.echo(f"pending candidates: {report['pending_candidates']}")
+        typer.echo("sources:")
+        for name, health in harvested.sources.items():
+            paused = f", paused {health.paused}" if health.paused else ""
+            typer.echo(
+                f"  {name}: {health.documents} documents, {health.candidates} candidates, "
+                f"{health.failures} failures, waiting {health.waiting}{paused}"
+            )
+        typer.echo("spend:")
+        for role, tokens in harvested.spend.items():
+            typer.echo(f"  {role}: {tokens} tokens")
+        typer.echo(f"needs review: {harvested.needs_review}")
+        typer.echo(
+            f"queue: {queue['documents']} documents, {queue['candidates']} candidates "
+            f"({queue['flagged']} flagged, {queue['pending_write']} pending write), "
+            f"{queue['expired']} expired"
+        )
         typer.echo("text leaves this machine: " + ("; ".join(leaves) if leaves else "no"))
         return 0
 
