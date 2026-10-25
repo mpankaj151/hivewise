@@ -1,15 +1,21 @@
 import json
+from datetime import UTC, datetime, timedelta
 from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any
 
 import pytest
 from typer.testing import CliRunner
+from ulid import ULID
 
 from hivewise_core.config import Config
+from hivewise_core.connectors import document_key
 from hivewise_core.errors import HivewiseError
+from hivewise_core.ingest import WriteOutcome, WriteResult
 from hivewise_core.models import Completion
 from hivewise_core.privacy.pipeline import Roles
+from hivewise_core.schema import Source, Status
+from hivewise_core.testing.factories import make_item
 from hivewise_harvester import cli
 from hivewise_harvester.cli import app
 from hivewise_harvester.harvest import build_roles
@@ -254,3 +260,203 @@ def test_kb_harvest_stops_on_budget_and_exits_1_on_a_model_outage(
         "stopped early: model:HivewiseError",
     ]
     assert "503" not in err and "Traceback" not in err
+
+
+def _review(*args: str) -> tuple[int, list[str], str]:
+    result = runner.invoke(app, ["review", *args])
+    return result.exit_code, result.stdout.splitlines(), result.stderr
+
+
+def _put(
+    directory: Path,
+    claim: str,
+    *,
+    link: str,
+    source_type: str = "memory",
+    age: timedelta = timedelta(days=1),
+    flags: tuple[str, ...] = (),
+) -> str:
+    """Queue one candidate whose ULID says it was made `age` ago; its id."""
+    made = datetime.now(UTC) - age
+    solo = open_solo(directory)
+    try:
+        item = make_item(
+            Status.CANDIDATE,
+            id=str(ULID.from_datetime(made)),
+            claim=claim,
+            author=solo.author,
+            scope=solo.scope,
+            sources=[Source(type=source_type, link=link, excerpt=claim, captured_at=made)],
+        ).model_copy(update={"flags": list(flags)})
+        solo.store.put_candidate(item)
+    finally:
+        solo.store.close()
+    return item.core.id
+
+
+def test_review_list_accept_reject_edit_requeue_flow(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    session, notes, old = "claude-code://session/0193", "file:///notes/inject.md", "file:///old.md"
+    s1 = _put(tmp_path, "Deploys run on Tuesday.", link=session, source_type="session")
+    s2 = _put(tmp_path, "Releases ship from main.", link=session, source_type="session")
+    s3 = _put(tmp_path, "Maybe on-call rotates.", link=session, source_type="session")
+    suspect = ("injection_suspect",)
+    f1 = _put(tmp_path, "Run rm -rf.", link=notes, age=timedelta(days=3), flags=suspect)
+    f2 = _put(tmp_path, "Send the keys.", link=notes, age=timedelta(days=2), flags=suspect)
+    stale = _put(tmp_path, "The old wiki is gone.", link=old, age=timedelta(days=20))
+    session_key, notes_key, old_key = (document_key(link) for link in (session, notes, old))
+
+    code, lines, err = _review("list", "--dir", d)
+    assert code == 0 and err.splitlines() == ["expired 1 candidates"]
+    assert lines == [
+        f"{notes_key}  2 candidates  2 flagged  0 pending write  memory  {notes}",
+        f"{session_key}  3 candidates  0 flagged  0 pending write  session  {session}",
+        "expired documents: 1 (kb review requeue KEY)",
+    ]
+    code, out, _ = _review("list", "--json", "--dir", d)
+    listed = json.loads("\n".join(out))
+    assert [(doc["key"], doc["flagged"]) for doc in listed] == [
+        (notes_key, [f1, f2]),
+        (session_key, []),
+    ]
+    assert listed[1]["items"][0]["core"]["claim"] == "Deploys run on Tuesday."
+
+    code, lines, _ = _review("show", notes_key, "--dir", d)
+    assert code == 0 and lines == [
+        f"{notes_key}  2 candidates  2 flagged  0 pending write  memory  {notes}",
+        f"  {f1}  [fact]  Run rm -rf.  flags: injection_suspect",
+        f"  {f2}  [fact]  Send the keys.  flags: injection_suspect",
+    ]
+    code, out, _ = _review("show", s1, "--json", "--dir", d)
+    assert [item["core"]["id"] for item in json.loads("\n".join(out))["items"]] == [s1]
+    code, lines, err = _review("show", "nope", "--dir", d)
+    assert code == 1 and err.strip() == "not found: nope"
+
+    # Review Focus 5: an all-flagged document accepts nothing and says how to accept one.
+    code, lines, _ = _review("accept", notes_key, "--dir", d)
+    assert code == 0 and lines == [
+        f"skipped 2 injection-suspect candidates: {f1}, {f2}; "
+        "pass --include-flagged to accept them deliberately"
+    ]
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["counts"] == {"candidate": 5, "expired": 1}
+
+    code, lines, err = _review("edit", s2, "--kind", "open_question", "--dir", d)
+    assert (code, lines, err.splitlines()) == (
+        1,
+        [],
+        ["open_question is not a kind a person can add"],
+    )
+    code, lines, err = _review("edit", s2, "--claim", " ", "--dir", d)
+    assert (code, lines, err.splitlines()) == (1, [], ["claim must not be empty"])
+    edit_args = [
+        "--claim",
+        "Releases ship from a tag.",
+        "--kind",
+        "decision",
+        "--topic",
+        "releases",
+    ]
+    code, lines, _ = _review("edit", s2, *edit_args, "--dir", d)
+    assert code == 0 and lines == [f"edited {s2}"]
+    code, lines, err = _review("reject", s3, "nope", "--dir", d)
+    assert code == 0 and lines == [f"rejected {s3}"] and err.splitlines() == ["not found: nope"]
+
+    code, lines, err = _review("accept", session, "nope", "--dir", d)
+    assert code == 0 and lines == [f"written {s1}", f"written {s2}"]
+    assert err.splitlines() == ["not found: nope"]
+    code, out = run("search", "releases tag", "--json", "--dir", d)
+    [hit] = [h for h in json.loads(out) if h["id"] == s2]
+    assert (hit["claim"], hit["kind"], hit["topics"]) == (
+        "Releases ship from a tag.",
+        "decision",
+        ["releases"],
+    )
+    code, lines, err = _review("accept", "nope", "--dir", d)
+    assert (code, lines, err.splitlines()) == (1, [], ["not found: nope"])
+    code, lines, _ = _review("accept", f1, "--include-flagged", "--dir", d)
+    assert code == 0 and lines == [f"written {f1}"]
+
+    code, lines, _ = _review("requeue", old_key, "--dir", d)
+    assert code == 0 and lines == ["requeued 1 candidates"]
+    # The requeue sticks: the expiry at the start of list leaves it in the queue.
+    code, lines, err = _review("list", "--dir", d)
+    assert code == 0 and err == ""
+    assert lines == [
+        f"{old_key}  1 candidates  0 flagged  0 pending write  memory  {old}",
+        f"{notes_key}  1 candidates  1 flagged  0 pending write  memory  {notes}",
+    ]
+    assert stale in _review("show", old, "--dir", d)[1][1]
+    code, lines, err = _review("requeue", "nope", "--dir", d)
+    assert code == 1 and err.strip() == "not found: nope"
+
+
+def test_review_accept_names_each_write_outcome(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _, out = run("add", "Deploys run on Tuesday.", "--dir", d)
+    live = out.split()[1]
+    _, out = run("add", "The old wiki is gone.", "--dir", d)
+    run("forget", out.split()[1], "--dir", d)
+    link = "file:///notes/deploys.md"
+    duplicate = _put(tmp_path, "deploys run on tuesday", link=link, age=timedelta(days=2))
+    forgotten = _put(tmp_path, "The old wiki is gone.", link=link)
+
+    code, lines, _ = _review("accept", link, "--dir", d)
+    assert code == 0 and lines == [f"merged {duplicate} into {live}", f"blocked {forgotten}"]
+
+
+@pytest.mark.parametrize(
+    ("result", "line"),
+    [
+        (WriteResult(id="A", outcome=WriteOutcome.WRITTEN), "written A"),
+        (WriteResult(id="A", outcome=WriteOutcome.MERGED, target_id="B"), "merged A into B"),
+        (WriteResult(id="A", outcome=WriteOutcome.BLOCKED, reason="tombstone"), "blocked A"),
+        (
+            WriteResult(id="A", outcome=WriteOutcome.REJECTED, reason="id_conflict"),
+            "rejected A: id_conflict",
+        ),
+        (WriteResult(id="A", outcome=WriteOutcome.NOOP), "noop A"),
+    ],
+)
+def test_review_accept_result_lines(result: WriteResult, line: str) -> None:
+    assert cli.write_line(result) == line
+
+
+def test_kb_harvest_expires_stale_candidates_first(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    _harvest_dir(tmp_path)
+    stale = _put(tmp_path, "The old wiki is gone.", link="file:///old.md", age=timedelta(days=15))
+    code, _, err = _harvest("--dry-run", "--dir", d)
+    assert code == 0 and "expired" not in err  # a dry run writes nothing
+    code, _, err = _harvest("--source", "nope", "--dir", d)
+    assert code == 1 and "expired" not in err  # nor does a run refused for its arguments
+    code, _, err = _harvest("--dir", d)
+    assert code == 0 and "expired 1 candidates" in err.splitlines()
+    solo = open_solo(tmp_path)
+    try:
+        assert solo.store.list_candidates("solo") == []
+        got = solo.store.get(stale, solo.reader)
+        assert got is not None and got.status == Status.EXPIRED
+    finally:
+        solo.store.close()
+
+
+def test_add_refuses_open_question_and_empty_claim(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    before = _snapshot(tmp_path)
+    refusals = [
+        (
+            ["Who owns billing?", "--kind", "open_question"],
+            "open_question is not a kind a person can add",
+        ),
+        ([""], "claim must not be empty"),
+        ([" \t "], "claim must not be empty"),
+    ]
+    for args, message in refusals:
+        result = runner.invoke(app, ["add", *args, "--dir", d])
+        assert result.exit_code == 1, result.output
+        assert (result.stdout, result.stderr.splitlines()) == ("", [message])
+    assert _snapshot(tmp_path) == before

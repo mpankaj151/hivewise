@@ -192,9 +192,8 @@ def harvest(
 
     The status, with this run's spend added, is saved however the run ends. `dry_run` runs
     the pipeline and counts as usual, but writes no candidate, needs-review record, cursor or
-    status file.
+    status file. `kb harvest` expires stale candidates before calling this (R1).
     """
-    # Task 13: expire_candidates runs here, before any source.
     run = HarvestRun(status=load_status(solo.directory), stopped_early=None, queued=0)
     pipeline = PipelineConfig(
         chunk_chars=solo.config.harvest.chunk_chars,
