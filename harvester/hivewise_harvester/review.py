@@ -121,6 +121,19 @@ def expired_documents(store: Store, *, reader: Reader) -> list[QueueDocument]:
     return _documents(hit.item for hit in hits)
 
 
+def find_document(store: Store, target: str, *, reviewer: str, reader: Reader) -> QueueDocument:
+    """What `target` names in the queue, else among the expired documents (R37).
+
+    Raises `NotFound` when it names neither.
+    """
+    document = resolve(queue(store, reviewer=reviewer), target)
+    if document is None:
+        document = resolve(expired_documents(store, reader=reader), target)
+    if document is None:
+        raise NotFound(target)
+    return document
+
+
 def requeue(store: Store, target: str, *, reader: Reader, actor: str) -> list[str]:
     """Move every expired item `target` names back to CANDIDATE; the ids moved.
 

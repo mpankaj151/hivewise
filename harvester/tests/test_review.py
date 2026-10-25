@@ -22,6 +22,7 @@ from hivewise_harvester.review import (
     edit,
     expire_candidates,
     expired_documents,
+    find_document,
     queue,
     reject,
     requeue,
@@ -313,6 +314,32 @@ def test_accept_retries_pending_write(store: SqliteStore) -> None:
     ]
     assert report.skipped_flagged == []
     assert queue(store, reviewer="solo") == []
+
+
+def test_find_document_tries_the_queue_then_the_expired_documents(
+    store: SqliteStore, clock: FakeClock
+) -> None:
+    live, old_note, old_session = queued(
+        store,
+        candidate("Deploys run on Tuesday.", age=timedelta(days=1)),
+        candidate("The old wiki is gone.", age=timedelta(days=20)),
+        candidate("On-call used to rotate.", age=timedelta(days=30), link=SESSION),
+    )
+    expire_candidates(store, reviewer="solo", now=clock.now, window=WINDOW, actor="review")
+
+    def found(target: str) -> tuple[str, list[str], list[Status]]:
+        doc = find_document(store, target, reviewer="solo", reader=READER)
+        return doc.key, [i.core.id for i in doc.items], [i.status for i in doc.items]
+
+    # A document with live candidates is shown from the queue, without its expired ones.
+    assert found(document_key(NOTES)) == (document_key(NOTES), [live], [Status.CANDIDATE])
+    # A document only the expired list holds is found there, by key, link or item id (R37).
+    expired_session = (document_key(SESSION), [old_session], [Status.EXPIRED])
+    assert found(document_key(SESSION)) == expired_session
+    assert found(SESSION) == expired_session
+    assert found(old_note) == (document_key(NOTES), [old_note], [Status.EXPIRED])
+    with pytest.raises(NotFound):
+        find_document(store, "nope", reviewer="solo", reader=READER)
 
 
 def test_reject_discards_and_edit_revalidates(store: SqliteStore) -> None:

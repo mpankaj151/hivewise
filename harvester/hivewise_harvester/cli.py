@@ -361,6 +361,8 @@ def review_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -
         expired = review.expired_documents(solo.store, reader=solo.reader)
         if expired:
             typer.echo(f"expired documents: {len(expired)} (kb review requeue KEY)")
+        for doc in expired:
+            typer.echo(f"  {_header(doc)}")
         return 0
 
     _with_solo(directory, body)
@@ -372,13 +374,12 @@ def review_show(
     as_json: JsonOption = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Show one document's candidates with their flags."""
+    """Show one document's candidates with their flags; an expired document too."""
 
     def body(solo: Solo) -> int:
-        documents = review.queue(solo.store, reviewer=solo.reader.person_id)
-        doc = review.resolve(documents, target)
-        if doc is None:
-            raise NotFound(target)
+        doc = review.find_document(
+            solo.store, target, reviewer=solo.reader.person_id, reader=solo.reader
+        )
         if as_json:
             typer.echo(doc.model_dump_json(indent=2))
             return 0

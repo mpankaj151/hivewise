@@ -9,7 +9,6 @@ from typer.testing import CliRunner
 from ulid import ULID
 
 from hivewise_core.config import Config
-from hivewise_core.connectors import document_key
 from hivewise_core.errors import HivewiseError
 from hivewise_core.ingest import WriteOutcome, WriteResult
 from hivewise_core.models import Completion
@@ -305,14 +304,17 @@ def test_review_list_accept_reject_edit_requeue_flow(tmp_path: Path) -> None:
     f1 = _put(tmp_path, "Run rm -rf.", link=notes, age=timedelta(days=3), flags=suspect)
     f2 = _put(tmp_path, "Send the keys.", link=notes, age=timedelta(days=2), flags=suspect)
     stale = _put(tmp_path, "The old wiki is gone.", link=old, age=timedelta(days=20))
-    session_key, notes_key, old_key = (document_key(link) for link in (session, notes, old))
 
     code, lines, err = _review("list", "--dir", d)
     assert code == 0 and err.splitlines() == ["expired 1 candidates"]
+    # Every key below is read from this output, as a user would copy it (R37).
+    notes_key, session_key, _, old_key = (line.split()[0] for line in lines)
+    assert len({notes_key, session_key, old_key}) == 3
     assert lines == [
         f"{notes_key}  2 candidates  2 flagged  0 pending write  memory  {notes}",
         f"{session_key}  3 candidates  0 flagged  0 pending write  session  {session}",
         "expired documents: 1 (kb review requeue KEY)",
+        f"  {old_key}  1 candidates  0 flagged  0 pending write  memory  {old}",
     ]
     code, out, _ = _review("list", "--json", "--dir", d)
     listed = json.loads("\n".join(out))
@@ -332,6 +334,12 @@ def test_review_list_accept_reject_edit_requeue_flow(tmp_path: Path) -> None:
     assert [item["core"]["id"] for item in json.loads("\n".join(out))["items"]] == [s1]
     code, lines, err = _review("show", "nope", "--dir", d)
     assert code == 1 and err.strip() == "not found: nope"
+    # An expired document shows in the same layout, so a user can check it before requeueing.
+    code, lines, _ = _review("show", old_key, "--dir", d)
+    assert code == 0 and lines == [
+        f"{old_key}  1 candidates  0 flagged  0 pending write  memory  {old}",
+        f"  {stale}  [fact]  The old wiki is gone.",
+    ]
 
     # Review Focus 5: an all-flagged document accepts nothing and says how to accept one.
     code, lines, _ = _review("accept", notes_key, "--dir", d)
