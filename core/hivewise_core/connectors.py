@@ -29,9 +29,9 @@ class Document(BaseModel):
 class FetchResult(BaseModel):
     """One batch from a connector.
 
-    ``next_cursor`` describes exactly the last returned document, so a harvester that stores it
-    after queuing the batch resumes with the next one. With no documents it is the cursor the
-    call was given.
+    ``next_cursor`` describes the source just after the last returned document, so a harvester
+    that stores it after queuing the batch resumes with the next one. A batch with no documents
+    never moves it past a document it did not return.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
