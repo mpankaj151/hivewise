@@ -15,4 +15,8 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["hivewise_evals"]
-include = ["hivewise_evals/**/*.py", "hivewise_evals/seed/*.jsonl"]
+include = [
+  "hivewise_evals/**/*.py",
+  "hivewise_evals/seed/*.jsonl",
+  "hivewise_evals/privacy/*.jsonl",
+]
