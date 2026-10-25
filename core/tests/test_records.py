@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import ValidationError
 
-from hivewise_core.records import AuditEvent, author_keys, keyed_hash
+from hivewise_core.records import AuditEvent, KBMeta, author_keys, keyed_hash
 from hivewise_core.schema import Author
 
 
@@ -53,3 +53,9 @@ def test_audit_event_rejects_naive_time() -> None:
             action="insert",
             item_id="x",
         )
+
+
+def test_kbmeta_secret_is_hidden_from_repr_and_str() -> None:
+    meta = KBMeta(embedding_model="m", embedding_dimension=4, schema_version=1, secret="s3cret")
+    assert "s3cret" not in repr(meta) and "s3cret" not in str(meta)
+    assert meta.secret == "s3cret"

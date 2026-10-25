@@ -14,6 +14,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ModelWrapValidatorHandler,
     ValidationError,
     computed_field,
     field_validator,
@@ -218,6 +219,19 @@ class Item(BaseModel):
     @classmethod
     def _aware_optional(cls, value: datetime | None) -> datetime | None:
         return None if value is None else _require_aware(value)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _claimed_content_hash(cls, data: Any, handler: ModelWrapValidatorHandler[Item]) -> Item:
+        """Accept the computed content_hash a dump carries, and refuse one that does not match."""
+        if not (isinstance(data, dict) and "content_hash" in data):
+            return handler(data)
+        rest = dict(data)
+        claimed = rest.pop("content_hash")
+        item = handler(rest)
+        if claimed != item.content_hash:
+            raise ValueError("content_hash does not match the claim and scope")
+        return item
 
     @model_validator(mode="after")
     def _consistent(self) -> Item:

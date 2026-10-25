@@ -343,6 +343,16 @@ class MemoryStore:
         vector = self._embedder.embed([item.core.claim])[0]
         return self._rank(rows, item.core.claim, vector, k, Reader(person_id="ingest", scopes=None))
 
+    def find_by_content_hash(self, content_hash: str, scope: str) -> list[Item]:
+        unrestricted = Reader(person_id="ingest", scopes=None)
+        return [
+            self._visible(r.item, unrestricted)
+            for r in sorted(self._rows.values(), key=lambda r: r.item.core.id)
+            if r.item.status in LIVE_STATUSES
+            and str(r.item.core.scope) == scope
+            and r.item.content_hash == content_hash
+        ]
+
     # --- links and state -----------------------------------------------------------
 
     def link(self, from_id: str, type: LinkType, to_id: str, *, actor: str) -> None:

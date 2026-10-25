@@ -840,7 +840,7 @@ class SqliteStore:
         return {str(r["status"]): int(r["n"]) for r in rows}
 
     def find_by_content_hash(self, content_hash: str, scope: str) -> list[Item]:
-        """Live items in `scope` whose content_hash matches, by id. Adapter-specific."""
+        """Live items in `scope` whose content_hash matches, ascending id."""
         live = sorted(s.value for s in LIVE_STATUSES)
         rows = self._conn.execute(
             "SELECT * FROM items WHERE content_hash = ? AND scope = ? "
