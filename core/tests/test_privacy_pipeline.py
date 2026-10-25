@@ -1,0 +1,561 @@
+"""The document pipeline: filter, chunk, redact, screen, extract, model-redact, flag."""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from typing import Any
+
+import pytest
+
+from hivewise_core.connectors import Document, document_key
+from hivewise_core.errors import BudgetExhausted, HivewiseError, RedactionError
+from hivewise_core.models import (
+    Completer,
+    Completion,
+    FakeCompleter,
+    OfflineCompleter,
+    TokenBudget,
+    data_payload,
+)
+from hivewise_core.privacy import pipeline
+from hivewise_core.privacy.extract import ExtractedItem
+from hivewise_core.privacy.filter import OMITTED
+from hivewise_core.privacy.pipeline import (
+    DocumentResult,
+    PipelineConfig,
+    Roles,
+    build_candidate,
+    run_document,
+)
+from hivewise_core.privacy.redact import Redaction
+from hivewise_core.schema import Author, Kind, Scope, Source, Status
+
+CAPTURED = datetime(2026, 10, 20, 9, 30, tzinfo=UTC)
+NOW = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
+SCOPE = Scope(kind="person", id="solo")
+AUTHOR = Author(person_id="solo", display_name="Me", harvester_id="kb-cli")
+LINK = "file:///home/dev/notes/deploys.md"
+KEY = document_key(LINK)
+
+# Each paragraph is its own chunk at chunk_chars=80: any two together are longer.
+P0 = "Deploys run on Tuesday. Ask alice@example.com for access."
+P1 = "Call ops on +44 20 7946 0958 or ops@example.org."
+P2 = "Release notes live in the docs folder of the repository."
+SMALL = PipelineConfig(chunk_chars=80)
+CLEAR = {"flagged": False, "reason": None}
+
+
+def _doc(*paragraphs: str, **overrides: Any) -> Document:
+    fields: dict[str, Any] = {
+        "connector": "agent-memory",
+        "link": LINK,
+        "kind": "memory",
+        "text": "\n\n".join(paragraphs),
+        "captured_at": CAPTURED,
+        "project": "hivewise",
+    }
+    fields.update(overrides)
+    return Document(**fields)
+
+
+def _item(claim: str, **overrides: Any) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "kind": "fact",
+        "claim": claim,
+        "topics": ["deploys"],
+        "project": None,
+        "valid_from": None,
+        "confidence": 0.8,
+        "excerpt": claim.strip() or "x",
+    }
+    item.update(overrides)
+    return item
+
+
+def _items(*claims: str) -> dict[str, Any]:
+    return {"items": [_item(claim) for claim in claims]}
+
+
+class _Recorded:
+    """Delegates to another completer, logging the role and prompt of every call."""
+
+    def __init__(self, role: str, inner: Completer, calls: list[tuple[str, str]]) -> None:
+        self.model_id = inner.model_id
+        self._role = role
+        self._inner = inner
+        self._calls = calls
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        self._calls.append((self._role, prompt))
+        return self._inner.complete_json(prompt, schema)
+
+
+class _Down:
+    """A completer whose every call raises the given error."""
+
+    model_id = "down"
+
+    def __init__(self, error: HivewiseError) -> None:
+        self.error = error
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        raise self.error
+
+
+@dataclass
+class _Harness:
+    roles: Roles
+    calls: list[tuple[str, str]]
+
+    def order(self) -> list[str]:
+        return [role for role, _ in self.calls]
+
+    def prompts(self, role: str | None = None) -> list[str]:
+        return [prompt for name, prompt in self.calls if role in (None, name)]
+
+
+def _harness(
+    *,
+    screen: Sequence[dict[str, Any]] = (),
+    extract: Sequence[dict[str, Any]] = (),
+    screen_role: Completer | None = None,
+    extract_role: Completer | None = None,
+    redact_role: Completer | None = None,
+    limits: dict[str, int | None] | None = None,
+) -> _Harness:
+    calls: list[tuple[str, str]] = []
+    budget_limits: dict[str, int | None] = {"extract": None, "redact": None, "screen": None}
+    budget_limits.update(limits or {})
+    roles = Roles(
+        extract=_Recorded("extract", extract_role or FakeCompleter(extract), calls),
+        redact=_Recorded("redact", redact_role or OfflineCompleter(), calls),
+        screen=_Recorded("screen", screen_role or FakeCompleter(screen), calls),
+        budgets={role: TokenBudget(role, limit) for role, limit in budget_limits.items()},
+    )
+    return _Harness(roles=roles, calls=calls)
+
+
+def _run(
+    doc: Document,
+    harness: _Harness,
+    config: PipelineConfig = SMALL,
+    logs: list[str] | None = None,
+) -> DocumentResult:
+    sink = [] if logs is None else logs
+    return run_document(
+        doc,
+        roles=harness.roles,
+        config=config,
+        scope=SCOPE,
+        author=AUTHOR,
+        now=NOW,
+        log=sink.append,
+    )
+
+
+def test_pipeline_runs_redact_screen_extract_in_order_and_builds_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = _harness(
+        screen=[CLEAR, CLEAR],
+        extract=[
+            {"items": [_item("Hivewise deploys run on Tuesday.", confidence=0.9)]},
+            {
+                "items": [
+                    _item(
+                        "Infra pages ops at [REDACTED:phone].",
+                        kind="decision",
+                        project="infra",
+                        topics=["ops", "paging"],
+                    )
+                ]
+            },
+        ],
+    )
+    real = pipeline.redact_text
+
+    def spy(text: str, *, blocklist: Sequence[str] = ()) -> Redaction:
+        h.calls.append(("redact_text", ""))
+        return real(text, blocklist=blocklist)
+
+    monkeypatch.setattr(pipeline, "redact_text", spy)
+    doc = _doc(P0, P1)
+    logs: list[str] = []
+    result = _run(doc, h, logs=logs)
+
+    assert h.order() == [
+        "redact_text",
+        "screen",
+        "extract",
+        "redact_text",
+        "screen",
+        "extract",
+        "redact",
+    ]
+    # Only redacted text reaches a model: the masks, never the raw details.
+    screen_0, screen_1 = h.prompts("screen")
+    extract_0, extract_1 = h.prompts("extract")
+    assert "Ask [REDACTED:email] for access." in data_payload(screen_0)
+    assert data_payload(extract_0) == data_payload(screen_0)
+    assert "[REDACTED:phone]" in data_payload(extract_1)
+    for prompt in h.prompts():
+        for raw in ("alice@example.com", "ops@example.org", "7946 0958"):
+            assert raw not in prompt
+    assert logs == []
+
+    assert result.link == LINK
+    assert result.redactions == {"email": 2, "phone": 1}
+    assert (result.dropped_chunks, result.flagged_chunks, result.skipped_empty) == (0, 0, 0)
+    assert result.redaction_verified is True
+    assert result.truncated is False
+    assert result.failures == []
+
+    first, second = result.candidates
+    assert first.status is Status.CANDIDATE
+    assert first.flags == []
+    assert first.signature is None
+    assert len(first.core.id) == 26
+    assert first.core.id != second.core.id
+    assert first.core.kind is Kind.FACT
+    assert first.core.claim == "Hivewise deploys run on Tuesday."
+    assert first.core.topics == ["deploys"]
+    assert first.core.project == "hivewise"  # the document's, when the item names none
+    assert first.core.scope == SCOPE
+    assert first.core.author == AUTHOR
+    assert first.core.extraction_confidence == 0.9
+    assert first.core.approval is None
+    assert first.core.question is None
+    assert first.core.sources == [
+        Source(
+            type="memory",
+            link=LINK,
+            excerpt="Hivewise deploys run on Tuesday.",
+            captured_at=CAPTURED,
+        )
+    ]
+    assert second.core.kind is Kind.DECISION
+    assert second.core.project == "infra"
+    assert second.core.topics == ["ops", "paging"]
+
+
+def test_flagged_chunk_items_carry_injection_suspect_and_low_confidence_is_applied() -> None:
+    answers = [
+        {
+            "items": [
+                _item("Hivewise deploys run on Tuesday.", confidence=0.9),
+                _item("Hivewise has a release train.", confidence=0.2),
+            ]
+        },
+        {
+            "items": [
+                _item("Ops can be paged.", confidence=0.5),  # at the threshold: not low
+                _item("Ops answers within an hour.", confidence=0.49),
+            ]
+        },
+    ]
+    flagged = {"flagged": True, "reason": "addresses the assistant"}
+    h = _harness(screen=[flagged, CLEAR], extract=answers)
+    result = _run(_doc(P0, P1), h)
+
+    assert result.flagged_chunks == 1
+    # A flagged chunk is still extracted: the flag, not a drop, is the control.
+    assert h.order().count("extract") == 2
+    assert [c.flags for c in result.candidates] == [
+        ["injection_suspect"],
+        ["injection_suspect", "low_confidence"],
+        [],
+        ["low_confidence"],
+    ]
+
+    strict = _run(
+        _doc(P0, P1),
+        _harness(screen=[flagged, CLEAR], extract=answers),
+        PipelineConfig(chunk_chars=80, low_confidence=0.95),
+    )
+    assert [c.flags for c in strict.candidates] == [
+        ["injection_suspect", "low_confidence"],
+        ["injection_suspect", "low_confidence"],
+        ["low_confidence"],
+        ["low_confidence"],
+    ]
+
+
+def test_redaction_failure_drops_the_chunk_and_the_rest_continues(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = pipeline.redact_text
+
+    def failing(text: str, *, blocklist: Sequence[str] = ()) -> Redaction:
+        if "ops@example.org" in text:
+            # Even an error that quoted the text must not carry it into the log.
+            raise RedactionError(f"redaction failed on {text}")
+        return real(text, blocklist=blocklist)
+
+    monkeypatch.setattr(pipeline, "redact_text", failing)
+    h = _harness(
+        screen=[CLEAR, CLEAR],
+        extract=[_items("Hivewise deploys run on Tuesday."), _items("Release notes are in docs.")],
+    )
+    logs: list[str] = []
+    result = _run(_doc(P0, P1, P2), h, logs=logs)
+
+    assert result.dropped_chunks == 1
+    assert logs == [f"dropped chunk 1 of {KEY}: redaction failed"]
+    assert h.order() == ["screen", "extract", "screen", "extract", "redact"]
+    # Chunk 1 reaches no model prompt of any role, raw or in part.
+    for prompt in h.prompts():
+        for part in ("Call ops on", "7946", "ops@example.org"):
+            assert part not in prompt
+    assert [data_payload(p) for p in h.prompts("extract")] == [
+        "Deploys run on Tuesday. Ask [REDACTED:email] for access.",
+        P2,
+    ]
+    assert [c.core.claim for c in result.candidates] == [
+        "Hivewise deploys run on Tuesday.",
+        "Release notes are in docs.",
+    ]
+    assert result.redactions == {"email": 1}  # the dropped chunk's counts are not kept
+    assert result.failures == []
+
+
+@pytest.mark.parametrize(
+    ("redact_role", "limit", "called"),
+    [
+        (_Down(HivewiseError("redact role down")), None, True),
+        (FakeCompleter([{"items": []}]), None, True),  # a different number of items
+        (FakeCompleter([{"verdict": "fine"}]), None, True),  # not a ModelRedaction
+        (OfflineCompleter(), 1, True),  # the call's charge crosses the limit
+        (OfflineCompleter(), 0, False),  # nothing left: no call at all
+    ],
+    ids=["outage", "wrong-count", "unparseable", "budget-crossed", "budget-spent"],
+)
+def test_model_redaction_failure_flags_every_candidate_unverified(
+    redact_role: Completer, limit: int | None, called: bool
+) -> None:
+    h = _harness(
+        screen=[{"flagged": True, "reason": "x"}, CLEAR],
+        extract=[
+            _items("Hivewise deploys run on Tuesday."),
+            {"items": [_item("Ops can be paged.", confidence=0.1)]},
+        ],
+        redact_role=redact_role,
+        limits={"redact": limit},
+    )
+    result = _run(_doc(P0, P1), h)
+
+    assert result.redaction_verified is False
+    assert ("redact" in h.order()) is called
+    assert [c.flags for c in result.candidates] == [
+        ["injection_suspect", "redaction_unverified"],
+        ["low_confidence", "redaction_unverified"],
+    ]
+
+
+def test_extraction_failure_lands_in_failures_not_candidates() -> None:
+    bad = {"items": [_item("A question?", kind="open_question")]}
+    h = _harness(
+        screen=[CLEAR, CLEAR],
+        extract=[bad, {"facts": []}, _items("Ops can be paged by phone.")],
+    )
+    result = _run(_doc(P0, P1), h)
+
+    assert h.order() == ["screen", "extract", "extract", "screen", "extract", "redact"]
+    [failure] = result.failures
+    assert failure.link == LINK
+    assert failure.chunk_index == 0
+    # The needs-review record holds the redacted chunk, never the raw one.
+    assert failure.text == "Deploys run on Tuesday. Ask [REDACTED:email] for access."
+    assert [c.core.claim for c in result.candidates] == ["Ops can be paged by phone."]
+
+
+@pytest.mark.parametrize("role", ["screen", "extract"])
+def test_budget_exhaustion_propagates(role: str) -> None:
+    h = _harness(
+        screen=[CLEAR, CLEAR],
+        extract=[_items("Hivewise deploys run on Tuesday."), _items("Ops can be paged.")],
+        limits={role: 1},
+    )
+    with pytest.raises(BudgetExhausted) as caught:
+        _run(_doc(P0, P1), h)
+    assert caught.value.role == role
+    assert "redact" not in h.order()
+
+
+@pytest.mark.parametrize("role", ["screen", "extract"])
+def test_a_screen_or_extract_outage_propagates_unchanged(role: str) -> None:
+    error = HivewiseError("completion request failed: 503")
+    down = _Down(error)
+    h = _harness(
+        screen=[CLEAR, CLEAR],
+        extract=[_items("Hivewise deploys run on Tuesday.")],
+        screen_role=down if role == "screen" else None,
+        extract_role=down if role == "extract" else None,
+    )
+    with pytest.raises(HivewiseError) as caught:
+        _run(_doc(P0, P1), h)
+    assert caught.value is error
+    assert "redact" not in h.order()
+    if role == "screen":
+        assert "extract" not in h.order()
+
+
+def test_valid_from_defaults_to_captured_at_and_explicit_dates_are_kept() -> None:
+    h = _harness(
+        screen=[CLEAR],
+        extract=[
+            {
+                "items": [
+                    _item("Hivewise deploys run on Tuesday."),
+                    _item("Hivewise moved to Postgres 16.", valid_from="2026-09-01"),
+                ]
+            }
+        ],
+    )
+    implicit, explicit = _run(_doc(P0), h).candidates
+
+    assert implicit.core.valid_from == CAPTURED
+    assert implicit.core.valid_from_explicit is False
+    assert explicit.core.valid_from == datetime(2026, 9, 1, tzinfo=UTC)
+    assert explicit.core.valid_from_explicit is True
+
+
+@pytest.mark.parametrize(
+    ("kind", "source_type"),
+    [("memory", "memory"), ("session_facets", "session"), ("session_native", "session")],
+)
+def test_build_candidate_names_the_source_and_dedupes_flags(kind: str, source_type: str) -> None:
+    extracted = ExtractedItem.model_validate(
+        _item("Hivewise deploys run on Tuesday.", valid_from="2026-09-01", confidence=0.3)
+    )
+    item = build_candidate(
+        extracted,
+        doc=_doc(P0, kind=kind, project=None),
+        scope=SCOPE,
+        author=AUTHOR,
+        flags=["low_confidence", "injection_suspect", "low_confidence"],
+    )
+    assert item.flags == ["injection_suspect", "low_confidence"]
+    assert item.core.sources[0].type == source_type
+    assert item.core.project is None
+    assert item.core.valid_from.date() == date(2026, 9, 1)
+    assert item.core.extraction_confidence == 0.3
+
+
+def test_offline_roles_end_to_end_produce_one_candidate_per_chunk() -> None:
+    offline = OfflineCompleter()
+    budgets = {role: TokenBudget(role, None) for role in ("extract", "redact", "screen")}
+    roles = Roles(extract=offline, redact=offline, screen=offline, budgets=budgets)
+    result = run_document(
+        _doc(P0, P1, P2), roles=roles, config=SMALL, scope=SCOPE, author=AUTHOR, now=NOW
+    )
+
+    assert [c.core.claim for c in result.candidates] == [
+        "Deploys run on Tuesday.",
+        "Call ops on [REDACTED:phone] or [REDACTED:email].",
+        P2,
+    ]
+    assert [c.flags for c in result.candidates] == [[], [], []]
+    assert result.redaction_verified is True
+    assert all(budget.spent > 0 for budget in budgets.values())
+
+
+def test_cleaned_text_beyond_the_limit_is_truncated_and_logged() -> None:
+    limit = len(P0) + 2 + 30  # P0, the blank line, and the first 30 characters of P2
+    h = _harness(screen=[CLEAR, CLEAR], extract=[_items("A."), _items("B.")])
+    logs: list[str] = []
+    config = PipelineConfig(chunk_chars=80, max_document_chars=limit)
+    result = _run(_doc(P0, P2, P1), h, config, logs)
+
+    assert result.truncated is True
+    assert logs == [f"truncated {KEY} to {limit} characters"]
+    assert data_payload(h.prompts("extract")[1]) == "Release notes live in the docs"
+    for prompt in h.prompts():
+        for part in ("folder", "Call ops", "7946"):
+            assert part not in prompt
+
+
+def test_text_within_the_limit_once_cleaned_is_not_truncated() -> None:
+    dump = "```\n" + "log line\n" * 40 + "```"  # a large fenced block: clean_text omits it
+    doc = _doc(P0, dump)
+    assert len(doc.text) > 300
+    h = _harness(screen=[CLEAR], extract=[_items("A.")])
+    logs: list[str] = []
+    cleaned_length = len(P0) + 2 + len(OMITTED)  # at the limit exactly is not over it
+    config = PipelineConfig(chunk_chars=200, max_document_chars=cleaned_length)
+    result = _run(doc, h, config, logs)
+
+    assert result.truncated is False
+    assert logs == []
+    assert data_payload(h.prompts("extract")[0]).endswith(OMITTED)
+    assert all("log line" not in prompt for prompt in h.prompts())
+
+
+def test_claims_that_are_only_masks_are_skipped_and_counted() -> None:
+    chunk_0 = [
+        _item("[REDACTED:email]"),
+        _item("Hivewise deploys run on Tuesday."),
+    ]
+    chunk_1 = [
+        _item("Dana Smith owns the staging database."),
+        _item("Dana Smith"),
+        _item(" [REDACTED:email] [REDACTED:phone]\n", excerpt="ops contact"),
+    ]
+    personal = "[REDACTED:personal]"
+    masked = [
+        chunk_0[0],
+        chunk_0[1],
+        _item(f"{personal} owns the staging database."),
+        _item(personal),  # the model masked the whole claim
+        chunk_1[2],
+    ]
+    h = _harness(
+        screen=[{"flagged": True, "reason": "x"}, CLEAR],
+        extract=[{"items": chunk_0}, {"items": chunk_1}],
+        redact_role=FakeCompleter([{"items": masked}]),
+    )
+    result = _run(_doc(P0, P1), h)
+
+    assert result.redaction_verified is True
+    assert result.skipped_empty == 3
+    assert [(c.core.claim, c.flags) for c in result.candidates] == [
+        ("Hivewise deploys run on Tuesday.", ["injection_suspect"]),
+        (f"{personal} owns the staging database.", []),
+    ]
+
+
+def test_blocklist_words_are_masked_before_any_model() -> None:
+    h = _harness(screen=[CLEAR], extract=[_items("A project ships on Friday.")])
+    result = _run(
+        _doc("Project Zephyr ships on Friday."),
+        h,
+        PipelineConfig(chunk_chars=80, blocklist=["Zephyr"]),
+    )
+
+    assert result.redactions == {"blocklist": 1}
+    assert all("Zephyr" not in prompt for prompt in h.prompts())
+    assert "Project [REDACTED:blocklist] ships" in h.prompts("screen")[0]
+
+
+def test_a_document_with_no_text_left_calls_no_model() -> None:
+    h = _harness()
+    result = _run(_doc("   ", "\t"), h)
+
+    assert h.calls == []
+    assert result.candidates == []
+    assert result.redaction_verified is True
+    assert result.redactions == {}
+
+
+def test_defaults_and_role_budget_keys() -> None:
+    config = PipelineConfig()
+    assert (config.chunk_chars, config.low_confidence, config.blocklist) == (6000, 0.5, [])
+    assert config.max_document_chars == 200_000
+
+    offline = OfflineCompleter()
+    with pytest.raises(ValueError, match="extract, redact, screen"):
+        Roles(
+            extract=offline,
+            redact=offline,
+            screen=offline,
+            budgets={"extract": TokenBudget("extract", None)},
+        )
