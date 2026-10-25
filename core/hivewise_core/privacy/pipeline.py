@@ -1,9 +1,10 @@
 """The document pipeline: one connector `Document` in, flagged candidate `Item`s out.
 
 `run_document` cleans the whole text with `clean_text`, keeps at most
-`max_document_chars` of it, and cuts it into chunks. Each chunk then goes through
-`redact_text`, `screen_chunk` and `extract_chunk`, in that order, and one `model_redact`
-call covers every item extracted from the document.
+`max_document_chars` of it, and cuts it into chunks. The cut falls back to a whitespace,
+so it never leaves a word or a secret as a prefix that redaction no longer recognises.
+Each chunk then goes through `redact_text`, `screen_chunk` and `extract_chunk`, in that
+order, and one `model_redact` call covers every item extracted from the document.
 
 Deterministic before model: a chunk reaches the `screen` and `extract` roles, and its
 items the `redact` role, only as the text `redact_text` returned for it. A `RedactionError`
@@ -44,6 +45,8 @@ REDACTION_UNVERIFIED = "redaction_unverified"
 
 _ROLES = frozenset({"extract", "redact", "screen"})
 _MASK = re.compile(r"\[REDACTED:[a-z0-9-]+\]")
+# Greedy, so the match ends just after the last whitespace character in its range.
+_UP_TO_LAST_SPACE = re.compile(r".*\s", re.S)
 
 
 @dataclass
@@ -77,6 +80,15 @@ class DocumentResult(BaseModel):
     redaction_verified: bool
     truncated: bool = False
     skipped_empty: int = 0
+
+
+def _truncate(text: str, limit: int) -> str:
+    """The text before its last whitespace character at or before index `limit`.
+
+    A hard cut at `limit` only when the kept range holds no whitespace at all.
+    """
+    up_to_space = _UP_TO_LAST_SPACE.match(text, 0, limit + 1)
+    return text[:limit] if up_to_space is None else text[: up_to_space.end() - 1]
 
 
 def _only_masks(claim: str) -> bool:
@@ -143,7 +155,7 @@ def run_document(
     text = clean_text(doc.text)
     truncated = len(text) > config.max_document_chars
     if truncated:
-        text = text[: config.max_document_chars]
+        text = _truncate(text, config.max_document_chars)
         log(f"truncated {key} to {config.max_document_chars} characters")
 
     redactions: Counter[str] = Counter()
