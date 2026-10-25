@@ -32,6 +32,7 @@ from hivewise_connectors.sessions import SessionsConnector
 from hivewise_core.config import Config, build_completer
 from hivewise_core.connectors import Connector, Document, document_key
 from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError
+from hivewise_core.ingest import tombstoned
 from hivewise_core.models import TokenBudget
 from hivewise_core.privacy.extract import ExtractionFailure
 from hivewise_core.privacy.pipeline import DocumentResult, PipelineConfig, Roles, run_document
@@ -49,8 +50,8 @@ class SourceHealth(BaseModel):
     last_ok: AwareDatetime | None = None  # when a run last ended with no fetch failing or pause
     documents: int = 0  # documents through the pipeline
     candidates: int = 0  # candidates queued
-    skipped_known: int = 0  # candidates whose claim was already live or queued
-    failures: int = 0  # chunks sent to needs-review, and fetches that failed
+    skipped_known: int = 0  # candidates whose claim was already live, queued or forgotten
+    failures: int = 0  # chunks sent to needs-review, and fetches that failed or stuck
     dropped_chunks: int = 0
     flagged_chunks: int = 0
     waiting: int = 0  # the latest run's count of documents not yet eligible
@@ -157,10 +158,14 @@ def build_connectors(config: Config, *, only: Sequence[str] = ()) -> list[Connec
             )
         )
     if memory.enabled and "memory" in wanted:
-        # A configured root names memory directories; the connector globs for files.
-        roots = [str(Path(root).expanduser() / "*.md") for root in memory.roots]
-        connectors.append(AgentMemoryConnector(roots))
+        connectors.append(AgentMemoryConnector([_memory_glob(root) for root in memory.roots]))
     return connectors
+
+
+def _memory_glob(root: str) -> str:
+    """A root ending in .md names memory files; any other names memory directories (R35)."""
+    path = Path(root).expanduser()
+    return str(path if root.endswith(".md") else path / "*.md")
 
 
 def harvest(
@@ -177,9 +182,16 @@ def harvest(
 
     A `BudgetExhausted`, or any other `HivewiseError`, from the pipeline pauses that source
     and ends the whole run, named in `stopped_early`. A fetch that raises `ValueError` (a
-    malformed cursor) or `OSError` pauses its source and the run goes on to the next. The
-    status, with this run's spend added, is saved however the run ends. `dry_run` runs the
-    pipeline and counts as usual, but writes no candidate, needs-review record, cursor or
+    malformed cursor) or `OSError`, or a batch of documents whose cursor did not move, pauses
+    its source and the run goes on to the next. A pause or stop reason reads
+    `<kind>:<detail>`, such as `budget:extract` or `cursor:ValidationError` (R34).
+
+    A candidate is skipped as known when its claim is live, queued or forgotten (R33). A
+    candidate discarded in review is not remembered, so one refetched after a stop is queued
+    again, by design.
+
+    The status, with this run's spend added, is saved however the run ends. `dry_run` runs
+    the pipeline and counts as usual, but writes no candidate, needs-review record, cursor or
     status file.
     """
     # Task 13: expire_candidates runs here, before any source.
@@ -238,9 +250,7 @@ class _Harvest:
                 batch = connector.fetch_since(cursor, now=self.now, limit=self.limit)
             except (ValueError, OSError) as exc:
                 kind = "cursor" if isinstance(exc, ValueError) else "source"
-                health.failures += 1
-                health.paused = f"{kind}: {type(exc).__name__}"
-                self.log(f"{name}: skipped, {health.paused}")
+                self._fail(name, health, f"{kind}:{type(exc).__name__}")
                 return None
             tally.waiting = health.waiting = batch.waiting
             for doc in batch.documents:
@@ -249,8 +259,12 @@ class _Harvest:
                     health.paused = reason
                     self.log(f"{name}: stopped at {document_key(doc.link)}, {reason}")
                     return reason
-            # A batch with no documents can still move a cursor, as a memory retry list does.
             next_cursor = batch.next_cursor
+            if batch.documents and next_cursor in (None, cursor):
+                # Fetching again would serve the same documents, for ever.
+                self._fail(name, health, "source:cursor-did-not-move")
+                return None
+            # A batch with no documents can still move a cursor, as a memory retry list does.
             if next_cursor is not None and next_cursor != cursor and not self.dry_run:
                 self.solo.store.set_cursor(name, scope, next_cursor)
             cursor = next_cursor
@@ -258,6 +272,12 @@ class _Harvest:
                 break
         health.last_ok = self.now
         return None
+
+    def _fail(self, name: str, health: SourceHealth, reason: str) -> None:
+        """Count a failure of the source itself and pause it; its cursor stays where it is."""
+        health.failures += 1
+        health.paused = reason
+        self.log(f"{name}: skipped, {reason}")
 
     def _document(self, doc: Document, health: SourceHealth, tally: SourceRun) -> str | None:
         """Run one document and queue what it gives. A reason to stop the run, or None."""
@@ -294,14 +314,18 @@ class _Harvest:
         return None
 
     def _queue(self, result: DocumentResult) -> tuple[int, int]:
-        """Queue each candidate whose claim is neither live nor queued: (queued, skipped)."""
+        """Queue each candidate whose claim is not live, queued or forgotten: (queued, skipped)."""
         store, scope = self.solo.store, str(self.solo.scope)
         known = {item.content_hash for item in store.list_candidates(self.solo.reader.person_id)}
         known |= self.queued_hashes
         queued = skipped = 0
         for candidate in result.candidates:
             content_hash = candidate.content_hash
-            if content_hash in known or store.find_by_content_hash(content_hash, scope):
+            if (
+                content_hash in known
+                or store.find_by_content_hash(content_hash, scope)
+                or tombstoned(store, candidate)
+            ):
                 skipped += 1
                 continue
             if not self.dry_run:

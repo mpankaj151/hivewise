@@ -148,6 +148,16 @@ def candidate(solo: Solo, text: str) -> Item:
     )
 
 
+def write_live(solo: Solo, text: str) -> Item:
+    """An active item with this claim, approved and written as `kb add` does."""
+    pending = candidate(solo, text)
+    solo.store.put_candidate(pending)
+    approved = solo.store.approve(pending.core.id, "solo")
+    [written] = write_approved(solo.store, [approved], actor="solo")
+    assert written.outcome is WriteOutcome.WRITTEN
+    return pending
+
+
 def quiet(_: str) -> None:
     pass
 
@@ -194,11 +204,7 @@ def test_harvest_queues_candidates_and_advances_the_cursor(solo: Solo) -> None:
 
 
 def test_known_claims_are_skipped_live_and_queued(solo: Solo) -> None:
-    live = candidate(solo, claim("alpha"))
-    solo.store.put_candidate(live)
-    approved = solo.store.approve(live.core.id, "solo")
-    [written] = write_approved(solo.store, [approved], actor="solo")
-    assert written.outcome is WriteOutcome.WRITTEN
+    live = write_live(solo, claim("alpha"))
     solo.store.put_candidate(candidate(solo, claim("bravo")))
     # charlie's extraction holds its claim twice, the second time in capitals.
     twice = Scripted(
@@ -223,6 +229,25 @@ def test_known_claims_are_skipped_live_and_queued(solo: Solo) -> None:
     assert [i.core.id for i in solo.store.find_by_content_hash(live.content_hash, SCOPE)] == [
         live.core.id
     ]
+
+
+def test_a_forgotten_claim_is_not_queued_again(solo: Solo) -> None:
+    forgotten = write_live(solo, claim("alpha"))
+    report = solo.store.forget(forgotten.core.id, actor="solo")  # what `kb forget` does
+    assert report.tombstones > 0
+    assert solo.store.find_by_content_hash(forgotten.content_hash, SCOPE) == []
+
+    result = harvest(
+        solo,
+        connectors=[StaticConnector("memory", [doc("alpha"), doc("bravo")])],
+        roles=roles(),
+        now=NOW,
+        log=quiet,
+    )
+
+    assert queued(solo) == [claim("bravo")]
+    assert (result.sources["memory"].queued, result.sources["memory"].skipped_known) == (1, 1)
+    assert result.status.sources["memory"].skipped_known == 1
 
 
 def test_failures_land_in_needs_review_files_and_are_counted(solo: Solo) -> None:
@@ -431,9 +456,9 @@ def test_a_failing_source_is_paused_and_the_rest_of_the_run_goes_on(solo: Solo) 
 
     assert result.stopped_early is None
     sources = result.status.sources
-    assert sources["sessions"].paused == "source: PermissionError"
-    assert sources["memory"].paused == "cursor: ValidationError"
-    assert sources["counted"].paused == "cursor: ValueError"
+    assert sources["sessions"].paused == "source:PermissionError"
+    assert sources["memory"].paused == "cursor:ValidationError"
+    assert sources["counted"].paused == "cursor:ValueError"
     for name in ("sessions", "memory", "counted"):
         assert sources[name].failures == 1 and sources[name].documents == 0
         assert sources[name].last_run == NOW and sources[name].last_ok is None
@@ -466,6 +491,46 @@ def test_an_empty_batch_that_moves_the_cursor_stores_it(solo: Solo) -> None:
     assert connector.cursors == ["retry-list-with-a-file"]  # an empty batch ends the source
     assert stored_cursor(solo, "memory") == "retry-list-cleared"
     assert result.status.sources["memory"].last_ok == NOW
+
+
+@pytest.mark.parametrize("stored", [None, "stuck-here"])
+def test_a_connector_whose_cursor_does_not_move_is_paused(solo: Solo, stored: str | None) -> None:
+    class Stuck:
+        """Serves the same document from any cursor and hands that cursor back (or None)."""
+
+        name = "stuck"
+
+        def __init__(self) -> None:
+            self.fetches = 0
+
+        def fetch_since(self, cursor: str | None, *, now: datetime, limit: int) -> FetchResult:
+            self.fetches += 1
+            if self.fetches > 3:  # fail fast instead of hanging if the guard regresses
+                raise AssertionError("the harvester kept fetching from a stuck cursor")
+            return FetchResult(documents=[doc("alpha", text="   \n  ")], next_cursor=cursor)
+
+    if stored is not None:
+        solo.store.set_cursor("stuck", SCOPE, stored)
+    stuck = Stuck()
+    lines: list[str] = []
+
+    result = harvest(
+        solo,
+        connectors=[stuck, StaticConnector("memory", [doc("bravo")])],
+        roles=roles(),
+        now=NOW,
+        log=lines.append,
+    )
+
+    assert stuck.fetches == 1
+    assert result.stopped_early is None
+    health = result.status.sources["stuck"]
+    assert health.paused == "source:cursor-did-not-move"
+    assert health.failures == 1 and health.last_ok is None
+    assert stored_cursor(solo, "stuck") == stored
+    assert result.status.sources["memory"].last_ok == NOW
+    assert queued(solo) == [claim("bravo")]
+    assert "stuck: skipped, source:cursor-did-not-move" in lines
 
 
 def test_dry_run_writes_nothing(solo: Solo) -> None:
@@ -590,3 +655,26 @@ def test_build_connectors_follows_the_config(
     assert [c.name for c in build_connectors(no_memory)] == ["sessions"]
     with pytest.raises(ConfigError, match="bogus"):
         build_connectors(Config(), only=["memory", "bogus"])
+
+
+def test_a_memory_root_names_files_when_it_ends_in_md_else_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    roots = ["~/notes/*.md", "~/team/memory", "~/one/memory/"]
+    config = Config.model_validate({"harvest": {"memory": {"roots": roots}}})
+
+    [memory] = build_connectors(config, only=["memory"])
+
+    assert isinstance(memory, AgentMemoryConnector)
+    assert memory.roots == [
+        str(tmp_path / "notes" / "*.md"),
+        str(tmp_path / "team" / "memory" / "*.md"),
+        str(tmp_path / "one" / "memory" / "*.md"),
+    ]
+    # Both forms reach the files: a file glob as written, a directory through its *.md.
+    for directory in ("notes", "team/memory", "one/memory"):
+        (tmp_path / directory).mkdir(parents=True)
+        (tmp_path / directory / "fact.md").write_text("Deploys run on Tuesday.")
+    fetched = memory.fetch_since(None, now=NOW, limit=10)
+    assert len(fetched.documents) == 3
