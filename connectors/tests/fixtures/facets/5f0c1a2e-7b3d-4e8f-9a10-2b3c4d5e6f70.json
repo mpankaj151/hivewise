@@ -1,0 +1,26 @@
+{
+  "brief_summary": "Added a CSV export with a header row to the monthly ledger report.",
+  "goal": "Export the monthly ledger report as CSV.",
+  "accomplishments": [
+    "Added a CSV export to the monthly ledger report.",
+    "Wrote a header row before the data rows."
+  ],
+  "key_decisions": [
+    "The header row is written before any data row."
+  ],
+  "explorations": [],
+  "open_threads": [
+    "ledger.csv now holds every account's full history and has grown large."
+  ],
+  "reusability": "medium",
+  "goal_categories": {"feature": 1},
+  "session_type": "feature",
+  "outcome": "achieved",
+  "files_touched": ["report.py"],
+  "_meta": {
+    "provider": "claude-headless",
+    "model": "claude-haiku-4-5",
+    "enriched_at": "2026-10-01T11:20:00.150897+00:00",
+    "turns_seen": 8
+  }
+}
