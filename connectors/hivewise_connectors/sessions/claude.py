@@ -22,7 +22,8 @@ from hivewise_connectors.sessions.transcript import (
 )
 
 # Lines Claude Code wraps around a message that the human never typed: slash commands, local
-# command output, ``!`` shell lines and injected reminders. Matched after leading whitespace.
+# command output, ``!`` shell lines, injected reminders and background task notices. Matched
+# after leading whitespace.
 _MACHINERY = (
     "<command-name>",
     "<command-message>",
@@ -32,6 +33,22 @@ _MACHINERY = (
     "<bash-stdout>",
     "<bash-stderr>",
     "<system-reminder>",
+    "<task-notification>",
+)
+# The machinery tags whose content can run over several lines. A line opening one is dropped
+# with every line up to and including the one that closes it, or to the end of the content
+# when nothing does. Opened and closed on one line, only that line goes.
+_BLOCKS = (
+    "bash-stdout",
+    "bash-stderr",
+    "bash-input",
+    "system-reminder",
+    "task-notification",
+    "local-command-stdout",
+    "local-command-stderr",
+    "command-name",
+    "command-message",
+    "command-args",
 )
 # A session that spawns subagents writes their sidechains under this directory.
 _SUBAGENTS = "subagents"
@@ -106,14 +123,35 @@ def _turn(record: dict[str, Any]) -> Turn | None:
 def _typed_text(record: dict[str, Any], content: object) -> str:
     """What the human typed, or "" for a record that is not a typed prompt.
 
-    An ``isMeta`` record is injected context, a ``promptSource`` other than ``typed`` (it is
-    absent in older transcripts) was written by the CLI, and list content is tool results.
+    An ``isMeta`` record is injected context, an ``isCompactSummary`` record is the model's
+    summary of the conversation before a compaction, a ``promptSource`` other than ``typed``
+    (it is absent in older transcripts) was written by the CLI, and list content is tool
+    results.
     """
-    if record.get("isMeta") or record.get("promptSource") not in (None, "typed"):
+    if record.get("isMeta") or record.get("isCompactSummary"):
         return ""
-    if not isinstance(content, str):
+    if record.get("promptSource") not in (None, "typed") or not isinstance(content, str):
         return ""
-    kept = [line for line in content.splitlines() if not line.lstrip().startswith(_MACHINERY)]
+    return _strip_machinery(content)
+
+
+def _strip_machinery(content: str) -> str:
+    """``content`` without its machinery lines and blocks, stripped."""
+    kept: list[str] = []
+    closing: str | None = None  # the closing tag of the block being dropped
+    for line in content.splitlines():
+        if closing is not None:
+            if closing in line:
+                closing = None
+            continue
+        opening = line.lstrip()
+        if not opening.startswith(_MACHINERY):
+            kept.append(line)
+            continue
+        for tag in _BLOCKS:
+            if opening.startswith(f"<{tag}>") and f"</{tag}>" not in opening:
+                closing = f"</{tag}>"
+                break
     return "\n".join(kept).strip()
 
 

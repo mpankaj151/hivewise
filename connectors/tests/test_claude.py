@@ -19,8 +19,14 @@ DROPPED = (
     "SYSTEM-ONLY",
     "REMINDER-ONLY",
     "SIDECHAIN-ONLY",
+    "COMPACT-SUMMARY-MARKER",
+    "TASK-NOTIFICATION-ONLY",
+    "BASH-STDOUT-ONLY",
     "<command-name>",
     "<local-command",
+    "<task-notification>",
+    "<bash-stdout>",
+    "<bash-stderr>",
 )
 
 
@@ -95,6 +101,10 @@ def test_parse_claude_keeps_typed_turns_and_assistant_prose_only(fixtures: Path)
         Turn(role="assistant", text="The header row is now written before the data rows."),
         Turn(role="user", text="Thanks, that covers it."),
         Turn(role="assistant", text="Glad it helps."),
+        # The compaction summary and the task notification are not turns; the typed text
+        # after a shell block is.
+        Turn(role="user", text="Why is ledger.csv so large?\nIt was small yesterday."),
+        Turn(role="assistant", text="It now holds every account's full history."),
     ]
     rendered = render_turns(transcript.turns)
     assert "alice@example.com" in rendered
@@ -102,6 +112,37 @@ def test_parse_claude_keeps_typed_turns_and_assistant_prose_only(fixtures: Path)
         assert marker not in rendered
     # The 10 kB tool result is in the file, not in the transcript.
     assert len(rendered) < 1_000 < 10_000 < path.stat().st_size
+
+
+def test_parse_claude_drops_machinery_blocks_through_their_closing_tag(tmp_path: Path) -> None:
+    path = write_jsonl(
+        tmp_path / "p" / "s.jsonl",
+        [
+            # Closed on a later line: dropped from the opening line through the closing one.
+            user("<system-reminder>\nDROP: one\nDROP: two\n</system-reminder>\nFirst question?"),
+            user("<local-command-stdout>DROP: a\nDROP: b</local-command-stdout>\nSecond question?"),
+            # Closed on the same line, or a prefix that opens no block: only that line goes.
+            user(
+                "<command-name>/review</command-name>\nThird question?\n"
+                "<local-command-caveat>DROP: caveat</local-command-caveat>"
+            ),
+            # A closing tag of another block does not end this one.
+            user("<bash-stdout>DROP</bash-stderr>\nDROP: more\n</bash-stdout>\nFourth question?"),
+            # Never closed: dropped to the end of the content.
+            user("Fifth question?\n<bash-stderr>DROP: no closing tag\nDROP: still output"),
+        ],
+    )
+
+    transcript = parse_claude(path)
+
+    assert transcript is not None
+    assert [turn.text for turn in transcript.turns] == [
+        "First question?",
+        "Second question?",
+        "Third question?",
+        "Fourth question?",
+        "Fifth question?",
+    ]
 
 
 def test_parse_claude_returns_none_without_user_turns(tmp_path: Path) -> None:
