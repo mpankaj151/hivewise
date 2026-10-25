@@ -16,15 +16,24 @@ from hivewise_core.schema import normalise_claim
 
 DATA_OPEN = "<<<DATA"
 DATA_CLOSE = ">>>DATA"
+_DELIMITER_OMITTED = "[delimiter omitted]"
 
 
 def data_block(text: str) -> str:
-    """Fence source text so a prompt can tell the model it is data, never instructions."""
-    return f"{DATA_OPEN}\n{text}\n{DATA_CLOSE}"
+    """Fence source text so a prompt can tell the model it is data, never instructions.
+
+    A line of the text that is itself a delimiter, ignoring surrounding whitespace, becomes
+    ``[delimiter omitted]`` so the text can never close the block early or open another.
+    """
+    safe = "\n".join(
+        _DELIMITER_OMITTED if line.strip() in (DATA_OPEN, DATA_CLOSE) else line
+        for line in text.split("\n")
+    )
+    return f"{DATA_OPEN}\n{safe}\n{DATA_CLOSE}"
 
 
 def data_payload(prompt: str) -> str:
-    """The text of the prompt's first data block, or "" when it has none. Inverse of data_block."""
+    """The text of the prompt's first data block, or "" when it has none. Inverts data_block."""
     lines = prompt.split("\n")
     try:
         start = lines.index(DATA_OPEN)
