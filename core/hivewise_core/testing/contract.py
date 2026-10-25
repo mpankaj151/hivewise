@@ -339,6 +339,7 @@ class StoreContract:
             b.core.id
         ]
         assert store.find_by_content_hash("f" * 64, "team:platform") == []
+        assert store.find_by_content_hash(a.content_hash, "team:finance") == []
 
     def test_search_respects_reader_scopes_even_on_exact_match(self, store: Store) -> None:
         item = make_item()
