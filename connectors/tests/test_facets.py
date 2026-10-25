@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -12,6 +13,8 @@ from hivewise_connectors.sessions.facets import (
 )
 
 SESSION = "5f0c1a2e-7b3d-4e8f-9a10-2b3c4d5e6f70"
+# The facet file's mtime: it dates a facet whose _meta gives no usable enrichment time.
+FILE_MTIME = datetime(2026, 10, 2, 8, 30, tzinfo=UTC)
 
 
 def write_facet(directory: Path, session_id: str, content: str | bytes) -> Path:
@@ -62,10 +65,10 @@ def test_load_facet_reads_meta_and_ignores_unknown_keys(fixtures: Path) -> None:
             None,
             datetime(2026, 10, 1, 11, 20, tzinfo=UTC),
         ),
-        ({"enriched_at": "yesterday", "provider": "codex"}, "codex", None, None),
-        ({"enriched_at": 1759317600, "model": "gpt-5"}, None, "gpt-5", None),
-        ({"provider": 7, "model": None}, None, None, None),
-        ("not a dict", None, None, None),
+        ({"enriched_at": "yesterday", "provider": "codex"}, "codex", None, FILE_MTIME),
+        ({"enriched_at": 1759317600, "model": "gpt-5"}, None, "gpt-5", FILE_MTIME),
+        ({"provider": 7, "model": None}, None, None, FILE_MTIME),
+        ("not a dict", None, None, FILE_MTIME),
     ],
 )
 def test_load_facet_reads_meta_leniently(
@@ -73,10 +76,15 @@ def test_load_facet_reads_meta_leniently(
     meta: object,
     provider: str | None,
     model: str | None,
-    enriched_at: datetime | None,
+    enriched_at: datetime,
 ) -> None:
-    """A missing or odd ``_meta`` value is unknown, never a reason to drop the summary."""
-    write_facet(tmp_path, SESSION, json.dumps({"brief_summary": "Kept.", "_meta": meta}))
+    """A missing or odd ``_meta`` value is unknown, never a reason to drop the summary.
+
+    Without a usable ``_meta.enriched_at``, the file's mtime dates the facet (ruling R31).
+    """
+    path = write_facet(tmp_path, SESSION, json.dumps({"brief_summary": "Kept.", "_meta": meta}))
+    ns = int(FILE_MTIME.timestamp()) * 10**9
+    os.utime(path, ns=(ns, ns))
 
     facet = load_facet(tmp_path, SESSION)
 

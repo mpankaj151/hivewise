@@ -8,10 +8,11 @@ with a later end time, and never otherwise.
 
 A session is harvested in facets mode when session-browser has summarised it. A summary
 enriched before the session's end, as for a resumed session that session-browser has not yet
-summarised again, counts as no summary (ruling R29). Without a summary a session waits while
-session-browser is installed and the session ended less than ``facet_grace`` ago, since one
-may still come. After that, or when session-browser is not installed, native mode harvests
-the transcript's own turns.
+summarised again, counts as no summary (rulings R29, R31: a facet without its own enrichment
+time is dated by its file's mtime), and so does one that renders blank (ruling R32). Without
+a summary a session waits while session-browser is installed and the session ended less than
+``facet_grace`` ago, since one may still come. After that, or when session-browser is not
+installed, native mode harvests the transcript's own turns.
 """
 
 from __future__ import annotations
@@ -50,6 +51,19 @@ def _key(transcript: Transcript) -> str:
 
 def _link(transcript: Transcript) -> str:
     return f"session://{transcript.cli}/{transcript.session_id}"
+
+
+def _current(facet: Facet | None, transcript: Transcript) -> Facet | None:
+    """``facet`` when it can stand for the session, else None.
+
+    A facet enriched before the session's end summarises an earlier end of a resumed session
+    (rulings R29, R31), and one that renders blank has nothing to harvest (ruling R32).
+    """
+    if facet is None or not render_facet(facet):
+        return None
+    if facet.enriched_at is not None and facet.enriched_at < transcript.ended_at:
+        return None
+    return facet
 
 
 class SessionsConnector:
@@ -98,8 +112,7 @@ class SessionsConnector:
             if key in done and done[key] >= transcript.ended_at:
                 continue
             facet = load_facet(browser, transcript.session_id) if browser is not None else None
-            if facet is not None and facet.enriched_at and facet.enriched_at < transcript.ended_at:
-                facet = None  # it summarises an earlier end of a resumed session
+            facet = _current(facet, transcript)
             if facet is None and installed and transcript.ended_at > now - self.facet_grace:
                 waiting += 1
                 continue

@@ -159,6 +159,43 @@ def test_a_session_resumed_while_it_is_read_is_not_harvested(
     assert result.waiting == 1  # it is being written again, so it waits to settle (R30)
 
 
+RESUMED_PROMPT = "Keep only the current month in ledger.csv."
+
+
+def resume_claude(src: Sources) -> tuple[str, datetime]:
+    """Resume the Claude session three days after it was harvested and let it settle.
+
+    Returns the cursor that holds every fixture session at its old end, and the Claude
+    session's new end.
+    """
+    old_end = ended(src.claude)
+    state = cursor(
+        {
+            f"claude:{CLAUDE_ID}": old_end,
+            f"codex:{LEGACY_ID}": ended(src.legacy),
+            f"codex:{PAGINATED_ID}": ended(src.paginated),
+        }
+    )
+    resumed_at = old_end + timedelta(days=3)
+    append_turn(src.claude, RESUMED_PROMPT, at=resumed_at)
+    settle_all(src, resumed_at)
+    assert ended(src.claude) == resumed_at
+    return state, resumed_at
+
+
+def assert_waits_then_goes_native(sessions: SessionsConnector, state: str, end: datetime) -> None:
+    """The resumed Claude session waits inside its facet grace and is native after it."""
+    inside = sessions.fetch_since(state, now=end + GRACE - timedelta(seconds=1), limit=10)
+    assert inside.documents == [] and inside.waiting == 1
+    assert inside.next_cursor == state
+
+    after = sessions.fetch_since(state, now=end + GRACE, limit=10)
+    [doc] = after.documents
+    assert doc.kind == "session_native" and doc.metadata["mode"] == "native"
+    assert doc.text.endswith(f"User: {RESUMED_PROMPT}\n\n")
+    assert done(after)[f"claude:{CLAUDE_ID}"] == end
+
+
 def test_a_stale_facet_for_a_resumed_session_counts_as_missing(
     src: Sources, fixtures: Path
 ) -> None:
@@ -166,32 +203,13 @@ def test_a_stale_facet_for_a_resumed_session_counts_as_missing(
     install(src.browser)
     facet_file = add_facet(src.browser, fixtures, CLAUDE_ID)
     old_end = ended(src.claude)
-    state = cursor(
-        {
-            f"claude:{CLAUDE_ID}": old_end,  # harvested before it was resumed
-            f"codex:{LEGACY_ID}": ended(src.legacy),
-            f"codex:{PAGINATED_ID}": ended(src.paginated),
-        }
-    )
-    resumed_at = old_end + timedelta(days=3)
-    append_turn(src.claude, "Keep only the current month in ledger.csv.", at=resumed_at)
-    settle_all(src, resumed_at)
-    new_end = ended(src.claude)
-    assert new_end == resumed_at
+    state, new_end = resume_claude(src)
     facet = json.loads(facet_file.read_text())
     stale_at = datetime.fromisoformat(facet["_meta"]["enriched_at"])
     assert old_end <= stale_at < new_end  # the summary predates the resumption
     sessions = connector(src, browser=src.browser)
 
-    inside = sessions.fetch_since(state, now=new_end + GRACE - timedelta(seconds=1), limit=10)
-    assert inside.documents == [] and inside.waiting == 1
-    assert inside.next_cursor == state
-
-    after = sessions.fetch_since(state, now=new_end + GRACE, limit=10)
-    [doc] = after.documents
-    assert doc.kind == "session_native" and doc.metadata["mode"] == "native"
-    assert doc.text.endswith("User: Keep only the current month in ledger.csv.\n\n")
-    assert done(after)[f"claude:{CLAUDE_ID}"] == new_end
+    assert_waits_then_goes_native(sessions, state, new_end)
 
     # Session-browser summarises it again: used only once enriched at or after the new end.
     now = new_end + SETTLE
@@ -205,6 +223,57 @@ def test_a_stale_facet_for_a_resumed_session_counts_as_missing(
         assert [d.kind for d in result.documents] == ([kind] if kind else [])
         assert result.waiting == (0 if kind else 1)
     assert result.documents[0].captured_at == new_end
+
+
+def test_a_facet_without_enriched_at_is_dated_by_its_file(src: Sources, fixtures: Path) -> None:
+    """Ruling R31: with no ``_meta.enriched_at``, the facet file's mtime is when it was
+    enriched, for staleness and for ``captured_at`` alike."""
+    install(src.browser)
+    facet_file = add_facet(src.browser, fixtures, CLAUDE_ID)
+    facet = json.loads(facet_file.read_text())
+    del facet["_meta"]["enriched_at"]
+    facet_file.write_text(json.dumps(facet))
+    state, new_end = resume_claude(src)
+    touch(facet_file, new_end - timedelta(seconds=1))  # written before the session resumed
+    sessions = connector(src, browser=src.browser)
+
+    assert_waits_then_goes_native(sessions, state, new_end)
+
+    rewritten = new_end + timedelta(hours=1)  # session-browser summarises it again
+    touch(facet_file, rewritten)
+    [doc] = sessions.fetch_since(state, now=new_end + SETTLE, limit=10).documents
+    assert doc.kind == "session_facets" and doc.captured_at == rewritten
+
+
+def test_a_blank_facet_counts_as_missing(src: Sources) -> None:
+    """Ruling R32: a facet with nothing to render is no summary, never an empty document."""
+    install(src.browser)
+    blank = {
+        "brief_summary": " ",
+        "goal": "",
+        "accomplishments": [],
+        "key_decisions": [""],
+        "explorations": [],
+        "open_threads": ["  "],
+        "_meta": {
+            "provider": "claude-headless",
+            "model": "claude-haiku-4-5",
+            "enriched_at": (ended(src.claude) + timedelta(hours=1)).isoformat(),
+        },
+    }
+    (src.browser / "facets").mkdir()
+    (src.browser / "facets" / f"{CLAUDE_ID}.json").write_text(json.dumps(blank))
+    settle_all(src, ended(src.paginated) + timedelta(minutes=1))
+    sessions = connector(src, browser=src.browser)
+
+    inside = sessions.fetch_since(None, now=ended(src.paginated) + timedelta(hours=3), limit=10)
+    assert inside.documents == [] and inside.waiting == 3
+    assert inside.next_cursor is None  # not marked done
+
+    after = sessions.fetch_since(None, now=ended(src.paginated) + GRACE, limit=10)
+    assert links(after) == [CLAUDE, LEGACY, PAGINATED]
+    assert {d.kind for d in after.documents} == {"session_native"}
+    assert after.documents[0].text == render_turns(transcript(src.claude).turns)
 
 
 def test_facets_mode_is_used_when_the_facet_exists(src: Sources, fixtures: Path) -> None:
@@ -232,13 +301,15 @@ def test_facets_mode_is_used_when_the_facet_exists(src: Sources, fixtures: Path)
     }
     assert done(result) == {f"claude:{CLAUDE_ID}": ended(src.claude)}  # the end, not enriched_at
 
-    # Without enriched_at the session's end is the capture time; a lone provider or model
-    # is still named.
+    # Without enriched_at the facet file's mtime is the capture time (R31); a lone provider
+    # or model is still named.
+    rewritten = ended(src.claude) + timedelta(hours=1)
     for meta, named in [({"model": "m-1"}, "m-1"), ({"provider": "p-1"}, "p-1")]:
         facet_file.write_text(json.dumps({"brief_summary": "Short.", "_meta": meta}))
+        touch(facet_file, rewritten)
         [doc] = sessions.fetch_since(None, now=now, limit=10).documents
         assert doc.text == "Summary: Short."
-        assert doc.captured_at == ended(src.claude)
+        assert doc.captured_at == rewritten
         assert doc.metadata["facet_model"] == named
 
     facet_file.write_text(json.dumps({"brief_summary": "Short."}))

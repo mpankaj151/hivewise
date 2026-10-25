@@ -14,7 +14,7 @@ from pathlib import Path
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError
 
-from hivewise_connectors.sessions.transcript import parse_timestamp
+from hivewise_connectors.sessions.transcript import file_mtime, parse_timestamp
 
 REGISTRY = "registry.db"
 FACETS_DIR = "facets"
@@ -47,12 +47,17 @@ def load_facet(directory: Path, session_id: str) -> Facet | None:
     its sections fail validation; also for a ``session_id`` holding a path separator, which
     would name a file outside the facets directory. ``session_id`` is the argument unless the
     file carries its own. A ``_meta`` value of the wrong type is unknown, never a reason to
-    drop the summary: ``enriched_at`` takes an ISO 8601 time, a naive one read as UTC.
+    drop the summary. ``enriched_at`` takes an ISO 8601 time, a naive one read as UTC; when
+    ``_meta.enriched_at`` is missing or does not parse, the file's mtime in UTC stands in, so
+    every loaded facet can be dated against the session's end (ruling R31).
     """
     if "/" in session_id or "\\" in session_id:
         return None
+    path = directory / FACETS_DIR / f"{session_id}.json"
     try:
-        raw = json.loads((directory / FACETS_DIR / f"{session_id}.json").read_text("utf-8"))
+        # Stat before reading: a summary rewritten in between is dated early, never late.
+        written = file_mtime(path)
+        raw = json.loads(path.read_text("utf-8"))
     except (OSError, ValueError):  # JSONDecodeError and UnicodeDecodeError are ValueErrors
         return None
     if not isinstance(raw, dict):
@@ -66,7 +71,7 @@ def load_facet(directory: Path, session_id: str) -> Facet | None:
             | {
                 "provider": _text(meta.get("provider")),
                 "model": _text(meta.get("model")),
-                "enriched_at": parse_timestamp(meta.get("enriched_at")),
+                "enriched_at": parse_timestamp(meta.get("enriched_at")) or written,
             }
         )
     except ValidationError:
