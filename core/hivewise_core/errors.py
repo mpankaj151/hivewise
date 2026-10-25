@@ -27,3 +27,15 @@ class EmbedderMismatch(StoreError):
 
 class ConfigError(HivewiseError):
     """kb.toml is missing, malformed, or names an unknown provider."""
+
+
+class BudgetExhausted(HivewiseError):
+    """A model role spent more tokens this run than its budget allows."""
+
+    def __init__(self, role: str) -> None:
+        super().__init__(f"token budget for the {role} role is exhausted")
+        self.role = role
+
+
+class RedactionError(HivewiseError):
+    """Deterministic redaction failed; the chunk is dropped and never reaches a model."""
