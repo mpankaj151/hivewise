@@ -3,22 +3,27 @@
 Transactions: each public mutating method runs in exactly one `with self._tx():` block, which
 issues BEGIN IMMEDIATE, commits on a clean exit and rolls back on any exception. BEGIN
 IMMEDIATE takes the database's write lock before the block's first read, so a mutator's
-existence checks (`_fetch`, `_require`, `_candidate`, insert's outcome pass) run inside the
-block and no other connection can write between the check and the write. Another process
-waits on the connection's busy_timeout instead of racing. Every write goes through a helper
-(`_write`, `_delete_rows`, `_audit_row`, `_put_tombstone_row`) that never commits on its own.
+existence checks (`_fetch`, `_require`, `_candidate`, insert's deciding outcome pass) run
+inside the block and no other connection can write between the check and the write. Another
+process waits on the connection's busy_timeout instead of racing; if the wait runs out, the
+BEGIN fails and `_tx()` raises StoreError naming only the exception type. Every write goes
+through a helper (`_write`, `_delete_rows`, `_audit_row`, `_put_tombstone_row`) that never
+commits on its own.
 
 The connection keeps sqlite3's legacy transaction control (isolation_level DEFERRED), under
 which the module opens a transaction implicitly only before an INSERT, UPDATE, DELETE or
 REPLACE that runs while none is open. Inside `_tx()` one is always open, so the module adds
 no BEGIN of its own, and `commit()` and `rollback()` end the transaction `_tx()` began.
 `_tx()` blocks do not nest, and a write outside one would leave an implicit transaction open,
-making the next `_tx()` fail with "cannot start a transaction within a transaction" rather
-than let the write go unnoticed.
+so the next `_tx()`'s BEGIN fails (sqlite3's "cannot start a transaction within a
+transaction", chained under the StoreError) rather than let the write go unnoticed.
 
-The embedder runs before `_tx()` when the vector depends only on the arguments
-(`put_candidate`, `edit_candidate`), so a slow embedding never holds the write lock. `insert`
-embeds inside it, because which items it writes depends on the stored rows.
+The embedder never runs while the write lock is held on the common path. `put_candidate` and
+`edit_candidate` embed before `_tx()`, since the vector depends only on the arguments.
+`insert` plans its batch once outside `_tx()` to embed the claims it would create, then
+plans again inside to decide; only an item created by the second pass and not the first
+(another writer removed its row in between) is embedded under the lock. A promoted row is
+never re-embedded: its canonical bytes equal the stored ones, so its vector still fits.
 """
 
 from __future__ import annotations
@@ -27,6 +32,7 @@ import sqlite3
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -104,6 +110,16 @@ def _marks(count: int) -> str:
     return ",".join("?" * count)
 
 
+@dataclass
+class _InsertPlan:
+    """What one pass of insert decided for its batch, before anything is written."""
+
+    results: list[InsertResult] = field(default_factory=list)
+    created: dict[str, Item] = field(default_factory=dict)
+    promoted: list[Item] = field(default_factory=list)
+    actions: list[tuple[str, str]] = field(default_factory=list)
+
+
 class SqliteStore:
     def __init__(self, path: str | Path, embedder: Embedder, *, clock: Clock | None = None) -> None:
         self._conn = open_connection(path)
@@ -123,7 +139,12 @@ class SqliteStore:
     @contextmanager
     def _tx(self) -> Iterator[None]:
         """One write transaction: BEGIN IMMEDIATE, commit on exit, roll back on any error."""
-        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            # Chiefly a lock wait that outlasted busy_timeout. Callers handle StoreError, not
+            # the driver's exception, and the message carries no SQL.
+            raise StoreError(f"knowledge base is busy: {type(exc).__name__}") from exc
         try:
             yield
         except BaseException:
@@ -342,32 +363,56 @@ class SqliteStore:
             if item.status == Status.CANDIDATE:
                 raise CandidateError("insert takes items whose status ingest already decided")
         now = self._now()
-        staged: dict[str, Item] = {}
-        results: list[InsertResult] = []
-        actions: list[tuple[str, str]] = []
+        # A planning pass outside the write lock embeds the claims it would create, so the
+        # embedder (an HTTP call for a real model) never runs while the lock is held. The pass
+        # inside _tx() decides. It embeds only an item it creates and the first pass did not,
+        # which happens when another writer removes a row in between.
+        vectors = self._vectors_by_id(self._plan_insert(items, now).created)
         with self._tx():
-            for item in items:
-                outcome, reason = self._insert_outcome(item, staged)
-                results.append(InsertResult(id=item.core.id, outcome=outcome, reason=reason))
-                if outcome == InsertOutcome.CREATED:
-                    refuse_managed_collections(item, "insert")
-                if outcome in (InsertOutcome.CREATED, InsertOutcome.PROMOTED):
-                    # A promoted row keeps its stored collections: _write touches only the item
-                    # row, so the incoming copy's links, merges and corroborations are ignored.
-                    staged[item.core.id] = item.model_copy(update={"ingested_at": now})
-                    actions.append(("insert", item.core.id))
-                elif outcome == InsertOutcome.REJECTED:
-                    actions.append((f"reject_{reason}", item.core.id))
-            # Everything that can fail (managed collections, embedding, event validation) runs
-            # before any write; a failure anywhere in the block rolls the batch back.
-            writes = list(staged.values())
-            rows = list(zip(writes, self._vectors([i.core.claim for i in writes]), strict=True))
-            events = [self._audit_event(actor, action, item_id) for action, item_id in actions]
-            for staged_item, vector in rows:
-                self._write(staged_item, vector)
+            plan = self._plan_insert(items, now)
+            missing = {k: item for k, item in plan.created.items() if k not in vectors}
+            vectors |= self._vectors_by_id(missing)
+            # Event validation runs before any write; a failure anywhere rolls the batch back.
+            events = [self._audit_event(actor, action, item_id) for action, item_id in plan.actions]
+            for item_id, created in plan.created.items():
+                self._write(created, vectors[item_id])
+            for promoted in plan.promoted:
+                # Its canonical bytes equal the stored row's, so the claim and topics are
+                # unchanged and the stored FTS and vector entries stay as they are.
+                self._write(promoted)
             for event in events:
                 self._audit_row(event)
-        return results
+        return plan.results
+
+    def _plan_insert(self, items: Sequence[Item], now: datetime) -> _InsertPlan:
+        """Each item's outcome against the stored rows. Reads only; never writes.
+
+        A created item is always the first item in the batch with its id, so a vector keyed by
+        id in one pass fits the same id in another.
+        """
+        plan = _InsertPlan()
+        staged: dict[str, Item] = {}
+        for item in items:
+            outcome, reason = self._insert_outcome(item, staged)
+            plan.results.append(InsertResult(id=item.core.id, outcome=outcome, reason=reason))
+            if outcome == InsertOutcome.CREATED:
+                refuse_managed_collections(item, "insert")
+            if outcome in (InsertOutcome.CREATED, InsertOutcome.PROMOTED):
+                # A promoted row keeps its stored collections: _write touches only the item
+                # row, so the incoming copy's links, merges and corroborations are ignored.
+                stamped = item.model_copy(update={"ingested_at": now})
+                staged[item.core.id] = stamped
+                if outcome == InsertOutcome.CREATED:
+                    plan.created[item.core.id] = stamped
+                else:
+                    plan.promoted.append(stamped)
+                plan.actions.append(("insert", item.core.id))
+            elif outcome == InsertOutcome.REJECTED:
+                plan.actions.append((f"reject_{reason}", item.core.id))
+        return plan
+
+    def _vectors_by_id(self, items: dict[str, Item]) -> dict[str, bytes]:
+        return dict(zip(items, self._vectors([i.core.claim for i in items.values()]), strict=True))
 
     def _insert_outcome(
         self, item: Item, staged: dict[str, Item]

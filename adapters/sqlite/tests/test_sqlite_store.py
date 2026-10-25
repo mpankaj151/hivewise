@@ -1,14 +1,17 @@
+import sqlite3
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from hivewise_core.errors import CandidateError
+from hivewise_core.errors import CandidateError, StoreError
 from hivewise_core.models import FakeEmbedder
-from hivewise_core.store import Store
+from hivewise_core.schema import Status
+from hivewise_core.store import InsertOutcome, SearchQuery, Store
 from hivewise_core.testing.contract import StoreContract
-from hivewise_core.testing.factories import FakeClock
+from hivewise_core.testing.factories import SOLO, FakeClock, make_item
 from hivewise_sqlite.store import SqliteStore
 
 
@@ -96,9 +99,6 @@ def test_forget_leaves_no_claim_text_in_the_file(tmp_path: Path) -> None:
 def test_concurrent_put_candidate_same_id_is_a_candidate_error_not_integrity_error(
     tmp_path: Path,
 ) -> None:
-    from hivewise_core.schema import Status
-    from hivewise_core.testing.factories import SOLO, make_item
-
     path = tmp_path / "kb.sqlite"
     # Opened first so the thread's open finds the schema and never races the migrations.
     second = SqliteStore(path, FakeEmbedder(16))
@@ -132,3 +132,80 @@ def test_concurrent_put_candidate_same_id_is_a_candidate_error_not_integrity_err
     t.join(5)
     assert not t.is_alive()
     assert second.get(item.core.id, SOLO) is not None
+
+
+class _OutsideTransactionEmbedder(FakeEmbedder):
+    """Counts the texts it embeds and fails if the store's connection is inside a transaction."""
+
+    def __init__(self, dimension: int) -> None:
+        super().__init__(dimension)
+        self.conn: sqlite3.Connection | None = None
+        self.texts = 0
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        assert self.conn is not None and not self.conn.in_transaction, "embedded under the lock"
+        self.texts += len(texts)
+        return super().embed(texts)
+
+
+def _vector_hits(store: SqliteStore, claim: str) -> list[str]:
+    [query] = FakeEmbedder(16).embed([claim])
+    return [h.item.core.id for h in store.search(SearchQuery(vector=query), SOLO)]
+
+
+def test_insert_embeds_outside_the_write_lock_and_never_for_a_promotion(tmp_path: Path) -> None:
+    embedder = _OutsideTransactionEmbedder(16)
+    store = SqliteStore(tmp_path / "kb.sqlite", embedder)
+    embedder.conn = store._conn
+    cand = make_item(Status.CANDIDATE, claim="Deploys freeze in December.")
+    store.put_candidate(cand)
+    approved = store.approve(cand.core.id, "p1")
+    created = make_item(claim="Releases ship on Thursday.")
+    before = embedder.texts
+    results = store.insert(
+        [approved.model_copy(update={"status": Status.ACTIVE}), created], actor="ingest"
+    )
+    assert [r.outcome for r in results] == [InsertOutcome.PROMOTED, InsertOutcome.CREATED]
+    # Only the created claim is embedded. The promoted row's canonical bytes equal the stored
+    # ones, so it keeps the vector put_candidate wrote.
+    assert embedder.texts == before + 1
+    assert cand.core.id in _vector_hits(store, cand.core.claim)
+    assert created.core.id in _vector_hits(store, created.core.claim)
+
+
+def test_insert_embeds_under_the_lock_only_a_row_another_writer_removed(tmp_path: Path) -> None:
+    path = tmp_path / "kb.sqlite"
+    store = SqliteStore(path, FakeEmbedder(16))
+    other = SqliteStore(path, FakeEmbedder(16))
+    item = make_item(claim="Releases ship on Thursday.")
+    store.insert([item], actor="ingest")
+    original_tx = store._tx
+
+    def forget_then_tx() -> Any:
+        # Between insert's planning pass and its transaction, another writer erases the row,
+        # so the first pass planned a no-op and embedded nothing.
+        other.forget(item.core.id, actor="p1")
+        return original_tx()
+
+    store._tx = forget_then_tx  # type: ignore[method-assign]
+    [result] = store.insert([item], actor="ingest")
+    assert result.outcome == InsertOutcome.CREATED
+    assert _vector_hits(store, item.core.claim) == [item.core.id]
+
+
+def test_a_lock_wait_that_runs_out_is_a_store_error(tmp_path: Path) -> None:
+    path = tmp_path / "kb.sqlite"
+    holder = SqliteStore(path, FakeEmbedder(16))
+    waiter = SqliteStore(path, FakeEmbedder(16))
+    waiter._conn.execute("PRAGMA busy_timeout = 100")
+    item = make_item(Status.CANDIDATE)
+    holder._conn.execute("BEGIN IMMEDIATE")
+    try:
+        # Anchored: the message names the exception type and carries no SQL.
+        with pytest.raises(StoreError, match=r"^knowledge base is busy: OperationalError$"):
+            waiter.put_candidate(item)
+    finally:
+        holder._conn.rollback()
+    # The refused call left no transaction open, so the next write goes through.
+    waiter.put_candidate(item)
+    assert waiter.get(item.core.id, SOLO) is not None
