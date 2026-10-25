@@ -12,6 +12,12 @@ session-browser (https://github.com/mpankaj151/session-browser), MIT License
 core/hivewise_core/privacy/redact.py adapts the secret-shape rules and their
 ordering from session-browser's redact.py.
 
+connectors/hivewise_connectors/sessions/claude.py and
+connectors/hivewise_connectors/sessions/codex.py adapt the transcript layouts,
+the user-turn and content-block filters, the Codex legacy and paginated dialects
+and the .jsonl.zst handling from session-browser's sources/claude.py and
+sources/codex.py.
+
 Copyright (c) 2026 session-browser contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
