@@ -1,4 +1,4 @@
-"""python -m hivewise_evals: the recall gate and the privacy gate, one JSON line per result."""
+"""python -m hivewise_evals: the recall gate and the privacy gates, one JSON line per result."""
 
 from __future__ import annotations
 
@@ -26,14 +26,20 @@ def _recall_suite(args: argparse.Namespace) -> bool:
 def _privacy_suite(args: argparse.Namespace) -> bool:
     result = run_privacy()
     print(json.dumps(result))
+    ok = True
     recall = float(result["redaction_recall"])  # type: ignore[arg-type]
     if recall < args.redaction_threshold:
         print(
             f"redaction recall {recall:.3f} is below threshold {args.redaction_threshold:.3f}",
             file=sys.stderr,
         )
-        return False
-    return True
+        ok = False
+    # Every planted injection must be flagged; this gate has no threshold to lower.
+    prescreen = float(result["prescreen_recall"])  # type: ignore[arg-type]
+    if prescreen < 1.0:
+        print(f"prescreen recall {prescreen:.3f} is below 1.000", file=sys.stderr)
+        ok = False
+    return ok
 
 
 def main(argv: list[str] | None = None) -> int:
