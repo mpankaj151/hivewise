@@ -164,6 +164,16 @@ def test_discover_codex_skips_zst_when_zstandard_is_missing(
     assert list(discover_codex(tmp_path / "absent")) == []
 
 
+def test_discover_codex_skips_symlinks(tmp_path: Path) -> None:
+    day = tmp_path / "2026" / "10" / "01"
+    day.mkdir(parents=True)
+    real = day / LEGACY
+    real.write_text("{}\n")
+    (day / f"rollout-2026-10-01T10-00-00-{PAGINATED_ID}.jsonl").symlink_to(real)
+
+    assert list(discover_codex(tmp_path)) == [real]
+
+
 def test_parse_codex_reads_zst_through_zstandard(
     monkeypatch: pytest.MonkeyPatch, fixtures: Path, tmp_path: Path
 ) -> None:

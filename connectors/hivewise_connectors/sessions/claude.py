@@ -60,14 +60,16 @@ def discover_claude(projects_dir: Path) -> Iterator[Path]:
     """Every session file directly inside a project directory, in path order.
 
     Nothing under a ``subagents`` directory and nothing in an ``-enrichment-cwd`` project is
-    a session. A missing ``projects_dir`` yields nothing.
+    a session. A symlink is skipped, so a linked transcript is not harvested twice. A missing
+    ``projects_dir`` yields nothing.
     """
     for path in sorted(projects_dir.glob("*/*.jsonl")):
         if _SUBAGENTS in path.relative_to(projects_dir).parts:
             continue
-        if path.parent.name.endswith(_ENRICHMENT_CWD) or not path.is_file():
+        if path.parent.name.endswith(_ENRICHMENT_CWD) or path.is_symlink():
             continue
-        yield path
+        if path.is_file():
+            yield path
 
 
 def parse_claude(path: Path) -> Transcript | None:
@@ -115,6 +117,11 @@ def _turn(record: dict[str, Any]) -> Turn | None:
         text = _typed_text(record, content)
         return Turn(role="user", text=text) if text else None
     if kind == "assistant":
+        # Notices Claude Code writes itself, such as an API error or "No response
+        # requested.", are assistant records too; no model wrote them.
+        model = message.get("model") if isinstance(message, dict) else None
+        if record.get("isApiErrorMessage") or model == "<synthetic>":
+            return None
         text = _prose(content)
         return Turn(role="assistant", text=text) if text else None
     return None
@@ -123,12 +130,16 @@ def _turn(record: dict[str, Any]) -> Turn | None:
 def _typed_text(record: dict[str, Any], content: object) -> str:
     """What the human typed, or "" for a record that is not a typed prompt.
 
-    An ``isMeta`` record is injected context, an ``isCompactSummary`` record is the model's
-    summary of the conversation before a compaction, a ``promptSource`` other than ``typed``
-    (it is absent in older transcripts) was written by the CLI, and list content is tool
-    results.
+    An ``isMeta`` record is injected context, and an ``isCompactSummary`` record is the
+    model's summary of the conversation before a compaction. An ``origin`` whose ``kind`` is
+    not ``human`` (a background task's notice, say) and a ``promptSource`` other than
+    ``typed`` both mark a record the CLI wrote; either may be absent in older transcripts.
+    List content is tool results.
     """
     if record.get("isMeta") or record.get("isCompactSummary"):
+        return ""
+    origin = record.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") != "human":
         return ""
     if record.get("promptSource") not in (None, "typed") or not isinstance(content, str):
         return ""
@@ -140,19 +151,33 @@ def _strip_machinery(content: str) -> str:
     kept: list[str] = []
     closing: str | None = None  # the closing tag of the block being dropped
     for line in content.splitlines():
-        if closing is not None:
-            if closing in line:
-                closing = None
-            continue
-        opening = line.lstrip()
-        if not opening.startswith(_MACHINERY):
+        if closing is None and not line.lstrip().startswith(_MACHINERY):
             kept.append(line)
             continue
-        for tag in _BLOCKS:
-            if opening.startswith(f"<{tag}>") and f"</{tag}>" not in opening:
-                closing = f"</{tag}>"
-                break
+        closing = _still_open(line, closing)
     return "\n".join(kept).strip()
+
+
+def _still_open(line: str, closing: str | None) -> str | None:
+    """The closing tag still awaited at the end of a dropped ``line``, or None.
+
+    ``closing`` is the tag awaited as the line starts, None on a line that opens machinery.
+    Whenever a block closes, the rest of the line is searched for the next block's opening
+    tag, so blocks that follow one another on a line are all dropped.
+    """
+    position = 0
+    while True:
+        if closing is not None:
+            end = line.find(closing, position)
+            if end == -1:
+                return closing
+            position = end + len(closing)
+        opened = [(at, tag) for tag in _BLOCKS if (at := line.find(f"<{tag}>", position)) >= 0]
+        if not opened:
+            return None
+        at, tag = min(opened)
+        closing = f"</{tag}>"
+        position = at + len(tag) + 2
 
 
 def _prose(content: object) -> str:

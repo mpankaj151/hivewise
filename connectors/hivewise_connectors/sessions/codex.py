@@ -43,14 +43,15 @@ _ITEM_ROLES: dict[str, _Role] = {"usermessage": "user", "agentmessage": "assista
 def discover_codex(sessions_dir: Path) -> Iterator[Path]:
     """Every rollout in a ``YYYY/MM/DD`` directory, in path order.
 
-    ``.jsonl.zst`` rollouts are included only when ``zstandard`` imports. A missing
-    ``sessions_dir`` yields nothing.
+    ``.jsonl.zst`` rollouts are included only when ``zstandard`` imports. A symlink is
+    skipped, so a linked rollout is not harvested twice. A missing ``sessions_dir`` yields
+    nothing.
     """
     patterns = [f"*/*/*/{_PREFIX}*{_JSONL}"]
     if _zstandard() is not None:
         patterns.append(f"*/*/*/{_PREFIX}*{_JSONL}{_ZST}")
     found = sorted(path for pattern in patterns for path in sessions_dir.glob(pattern))
-    yield from (path for path in found if path.is_file())
+    yield from (path for path in found if not path.is_symlink() and path.is_file())
 
 
 def parse_codex(path: Path) -> Transcript | None:

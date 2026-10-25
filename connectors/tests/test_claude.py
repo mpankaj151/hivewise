@@ -22,6 +22,10 @@ DROPPED = (
     "COMPACT-SUMMARY-MARKER",
     "TASK-NOTIFICATION-ONLY",
     "BASH-STDOUT-ONLY",
+    "BASH-STDERR-ONLY",
+    "SYNTHETIC-NOTICE-MARKER",
+    "API-ERROR-MARKER",
+    "ORIGIN-MARKER",
     "<command-name>",
     "<local-command",
     "<task-notification>",
@@ -43,8 +47,12 @@ def user(content: object, timestamp: str | None = None, **fields: object) -> dic
     return record | fields
 
 
-def assistant(*blocks: object, timestamp: str | None = None, **fields: object) -> dict[str, object]:
-    message = {"role": "assistant", "content": list(blocks)}
+def assistant(
+    *blocks: object, timestamp: str | None = None, model: str | None = None, **fields: object
+) -> dict[str, object]:
+    message: dict[str, object] = {"role": "assistant", "content": list(blocks)}
+    if model is not None:
+        message["model"] = model
     record: dict[str, object] = {"type": "assistant", "message": message}
     if timestamp is not None:
         record["timestamp"] = timestamp
@@ -66,6 +74,15 @@ def test_discover_claude_skips_sidechains_and_enrichment_dirs(fixtures: Path) ->
 
 def test_discover_claude_finds_nothing_in_a_missing_directory(tmp_path: Path) -> None:
     assert list(discover_claude(tmp_path / "absent")) == []
+
+
+def test_discover_claude_skips_symlinks_and_a_subagents_project(tmp_path: Path) -> None:
+    projects = tmp_path / "projects"
+    session = write_jsonl(projects / "-Users-dev-app" / "s.jsonl", [user("Hi.")])
+    (projects / "-Users-dev-app" / "link.jsonl").symlink_to(session)
+    write_jsonl(projects / "subagents" / "x.jsonl", [user("Hi.")])
+
+    assert list(discover_claude(projects)) == [session]
 
 
 def test_discover_claude_judges_only_the_path_inside_projects_dir(tmp_path: Path) -> None:
@@ -102,7 +119,7 @@ def test_parse_claude_keeps_typed_turns_and_assistant_prose_only(fixtures: Path)
         Turn(role="user", text="Thanks, that covers it."),
         Turn(role="assistant", text="Glad it helps."),
         # The compaction summary and the task notification are not turns; the typed text
-        # after a shell block is.
+        # after the shell blocks is. The CLI's own notices after it are not turns either.
         Turn(role="user", text="Why is ledger.csv so large?\nIt was small yesterday."),
         Turn(role="assistant", text="It now holds every account's full history."),
     ]
@@ -145,6 +162,28 @@ def test_parse_claude_drops_machinery_blocks_through_their_closing_tag(tmp_path:
     ]
 
 
+def test_parse_claude_rescans_a_line_after_a_block_closes(tmp_path: Path) -> None:
+    path = write_jsonl(
+        tmp_path / "p" / "s.jsonl",
+        [
+            # The first block opens and closes on the line where the second opens.
+            user("<bash-stdout></bash-stdout><bash-stderr>E1\nE2</bash-stderr>\nQ?"),
+            # The first block closes on the line where the second opens.
+            user("<bash-stdout>O1\nO2</bash-stdout><bash-stderr>E1\nE2</bash-stderr>\nQ2?"),
+            # Three blocks on one line, the last left open.
+            user(
+                "<command-name>/x</command-name><command-message>x</command-message>"
+                "<command-args>A1\nA2</command-args>\nQ3?"
+            ),
+        ],
+    )
+
+    transcript = parse_claude(path)
+
+    assert transcript is not None
+    assert [turn.text for turn in transcript.turns] == ["Q?", "Q2?", "Q3?"]
+
+
 def test_parse_claude_returns_none_without_user_turns(tmp_path: Path) -> None:
     path = write_jsonl(
         tmp_path / "p" / "s.jsonl",
@@ -154,6 +193,8 @@ def test_parse_claude_returns_none_without_user_turns(tmp_path: Path) -> None:
             user("<command-name>/clear</command-name>\n<command-args></command-args>"),
             user("A subagent prompt.", isSidechain=True),
             user("A prompt the CLI wrote.", promptSource="system"),
+            user("A task finished.", origin={"kind": "task-notification"}),
+            user("A summary of the conversation so far.", isCompactSummary=True),
             user("  \n\t\n"),
             assistant(text("A reply with no question before it.")),
         ],
