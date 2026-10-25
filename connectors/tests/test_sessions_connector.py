@@ -132,12 +132,11 @@ def test_live_session_waits_for_the_settle_window(src: Sources) -> None:
     live = sessions.fetch_since(None, now=now, limit=10)
     assert links(live) == [LEGACY, PAGINATED]
     assert done(live).keys() == {f"codex:{LEGACY_ID}", f"codex:{PAGINATED_ID}"}
-    # Only a session that has settled and waits for its facet is counted as waiting.
-    assert live.waiting == 0
+    assert live.waiting == 1  # a transcript inside the settle window is waiting (R30)
 
     touch(src.claude, now - SETTLE)  # settled: the window is "at or before now - settle"
     settled = sessions.fetch_since(live.next_cursor, now=now, limit=10)
-    assert links(settled) == [CLAUDE]
+    assert links(settled) == [CLAUDE] and settled.waiting == 0
 
 
 def test_a_session_resumed_while_it_is_read_is_not_harvested(
@@ -157,6 +156,55 @@ def test_a_session_resumed_while_it_is_read_is_not_harvested(
     result = connector(src, browser=None).fetch_since(None, now=now, limit=10)
     assert links(result) == [LEGACY, PAGINATED]
     assert f"claude:{CLAUDE_ID}" not in done(result)
+    assert result.waiting == 1  # it is being written again, so it waits to settle (R30)
+
+
+def test_a_stale_facet_for_a_resumed_session_counts_as_missing(
+    src: Sources, fixtures: Path
+) -> None:
+    """Ruling R29: a facet enriched before the session's end summarises an earlier end."""
+    install(src.browser)
+    facet_file = add_facet(src.browser, fixtures, CLAUDE_ID)
+    old_end = ended(src.claude)
+    state = cursor(
+        {
+            f"claude:{CLAUDE_ID}": old_end,  # harvested before it was resumed
+            f"codex:{LEGACY_ID}": ended(src.legacy),
+            f"codex:{PAGINATED_ID}": ended(src.paginated),
+        }
+    )
+    resumed_at = old_end + timedelta(days=3)
+    append_turn(src.claude, "Keep only the current month in ledger.csv.", at=resumed_at)
+    settle_all(src, resumed_at)
+    new_end = ended(src.claude)
+    assert new_end == resumed_at
+    facet = json.loads(facet_file.read_text())
+    stale_at = datetime.fromisoformat(facet["_meta"]["enriched_at"])
+    assert old_end <= stale_at < new_end  # the summary predates the resumption
+    sessions = connector(src, browser=src.browser)
+
+    inside = sessions.fetch_since(state, now=new_end + GRACE - timedelta(seconds=1), limit=10)
+    assert inside.documents == [] and inside.waiting == 1
+    assert inside.next_cursor == state
+
+    after = sessions.fetch_since(state, now=new_end + GRACE, limit=10)
+    [doc] = after.documents
+    assert doc.kind == "session_native" and doc.metadata["mode"] == "native"
+    assert doc.text.endswith("User: Keep only the current month in ledger.csv.\n\n")
+    assert done(after)[f"claude:{CLAUDE_ID}"] == new_end
+
+    # Session-browser summarises it again: used only once enriched at or after the new end.
+    now = new_end + SETTLE
+    for enriched_at, kind in [
+        (new_end - timedelta(microseconds=1), None),
+        (new_end, "session_facets"),
+    ]:
+        facet["_meta"]["enriched_at"] = enriched_at.isoformat()
+        facet_file.write_text(json.dumps(facet))
+        result = sessions.fetch_since(state, now=now, limit=10)
+        assert [d.kind for d in result.documents] == ([kind] if kind else [])
+        assert result.waiting == (0 if kind else 1)
+    assert result.documents[0].captured_at == new_end
 
 
 def test_facets_mode_is_used_when_the_facet_exists(src: Sources, fixtures: Path) -> None:
@@ -284,6 +332,7 @@ def test_cursor_skips_done_sessions_and_reharvests_a_resumed_one(src: Sources) -
         first.next_cursor, now=resumed_at + SETTLE - timedelta(seconds=1), limit=10
     )
     assert live.documents == [] and live.next_cursor == first.next_cursor
+    assert live.waiting == 1
 
     result = sessions.fetch_since(first.next_cursor, now=resumed_at + SETTLE, limit=10)
     assert links(result) == [CLAUDE]

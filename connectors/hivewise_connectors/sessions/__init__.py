@@ -6,16 +6,18 @@ is dropped for this run. A session is keyed ``<cli>:<session_id>``, and the curs
 the end time each was harvested at, so a resumed session is harvested again once it settles
 with a later end time, and never otherwise.
 
-A session is harvested in facets mode when session-browser has summarised it. Without a
-summary it waits while session-browser is installed and the session ended less than
-``facet_grace`` ago, since one may still come. After that, or when session-browser is not
-installed, native mode harvests the transcript's own turns.
+A session is harvested in facets mode when session-browser has summarised it. A summary
+enriched before the session's end, as for a resumed session that session-browser has not yet
+summarised again, counts as no summary (ruling R29). Without a summary a session waits while
+session-browser is installed and the session ended less than ``facet_grace`` ago, since one
+may still come. After that, or when session-browser is not installed, native mode harvests
+the transcript's own turns.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -53,7 +55,8 @@ def _link(transcript: Transcript) -> str:
 class SessionsConnector:
     """Serves each settled session once per end time, in order of end time and then link.
 
-    ``waiting`` counts the sessions held back for a session-browser summary. A file that
+    ``waiting`` counts the transcripts still inside the settle window, unparsed (ruling R30),
+    and the settled sessions held back for a session-browser summary. A file that
     cannot be read is skipped for this run and stays out of the cursor, so the next run tries
     it again. When one session is found in two files, as through a linked directory, the
     file with the later end time is served.
@@ -80,8 +83,9 @@ class SessionsConnector:
 
     def fetch_since(self, cursor: str | None, *, now: datetime, limit: int) -> FetchResult:
         done = _Cursor.model_validate_json(cursor).done if cursor is not None else {}
+        settled, waiting = self._scan(now - self.settle)
         latest: dict[str, Transcript] = {}
-        for transcript in self._settled(now - self.settle):
+        for transcript in settled:
             held = latest.get(_key(transcript))
             # Discovery is in path order, so an equal end time keeps the first path.
             if held is None or transcript.ended_at > held.ended_at:
@@ -90,11 +94,12 @@ class SessionsConnector:
         browser = self.session_browser_dir
         installed = browser is not None and session_browser_present(browser)
         ready: list[tuple[Transcript, Facet | None]] = []
-        waiting = 0
         for key, transcript in latest.items():
             if key in done and done[key] >= transcript.ended_at:
                 continue
             facet = load_facet(browser, transcript.session_id) if browser is not None else None
+            if facet is not None and facet.enriched_at and facet.enriched_at < transcript.ended_at:
+                facet = None  # it summarises an earlier end of a resumed session
             if facet is None and installed and transcript.ended_at > now - self.facet_grace:
                 waiting += 1
                 continue
@@ -119,29 +124,36 @@ class SessionsConnector:
             waiting=waiting,
         )
 
-    def _settled(self, cutoff: datetime) -> Iterator[Transcript]:
-        """Each session whose file was last written at or before ``cutoff``, parsed.
+    def _scan(self, cutoff: datetime) -> tuple[list[Transcript], int]:
+        """The sessions whose files were last written at or before ``cutoff``, parsed, and
+        how many files were written after it.
 
-        A file that vanishes, cannot be read, or is written to while it is parsed is
-        skipped; one with no user turn is not a session.
+        A file written after ``cutoff`` is not parsed, and one written to while it is parsed
+        counts as written after it. One that vanishes or cannot be read is skipped; one with
+        no user turn is not a session.
         """
         sources: list[tuple[Iterable[Path], Callable[[Path], Transcript | None]]] = [
             (discover_claude(self.claude_projects_dir), parse_claude),
             (discover_codex(self.codex_sessions_dir), parse_codex),
         ]
+        settled: list[Transcript] = []
+        live = 0
         for paths, parse in sources:
             for path in paths:
                 try:
                     written = file_mtime(path)
                     if written > cutoff:
-                        continue  # still being written, or only just finished
+                        live += 1  # still being written, or only just finished
+                        continue
                     transcript = parse(path)
                     if file_mtime(path) != written:
-                        continue  # resumed while it was read: it has not settled
+                        live += 1  # resumed while it was read: it has not settled
+                        continue
                 except OSError:
                     continue
                 if transcript is not None:
-                    yield transcript
+                    settled.append(transcript)
+        return settled, live
 
     def _document(self, transcript: Transcript, facet: Facet | None) -> Document:
         project = project_for_cwd(transcript.cwd)
