@@ -1,10 +1,10 @@
 """The filter and chunking: the first privacy step, run on a whole document before redaction.
 
-`clean_text` removes what a model must never be sent and could not use: long fenced blocks
-(file dumps, logs, pasted output), lines holding a base64 blob, and binary lines. It works
-line by line and never calls a model. `chunk_text` then cuts the cleaned text into chunks
-no longer than the configured size, so one oversized document can never become one
-oversized prompt.
+`clean_text` removes what a model must never be sent and could not use: long or large
+fenced blocks (file dumps, logs, pasted tool output), very long lines, base64 blobs on one
+line or wrapped over several, and binary lines. It never calls a model. `chunk_text` then
+cuts the cleaned text into chunks no longer than the configured size, so one oversized
+document can never become one oversized prompt.
 
 A chunk boundary never falls inside a `-----BEGIN ... -----END` block (a PEM key or
 certificate) unless that block alone is longer than a chunk. Redaction runs per chunk, and
@@ -14,14 +14,24 @@ its private-key rule needs the header and the body in the same chunk to mask the
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
+from itertools import groupby
 
 from pydantic import BaseModel, ConfigDict
 
 OMITTED = "[content omitted]"
 
-_FENCE_LINES = 30  # a fenced block with more lines than this between its fences is omitted
-# Anchored at the start of a run, so a long line of shorter runs is scanned once.
-_BASE64_RUN = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{200,}")
+# A fenced block with more lines than this between its fences, or more characters, is omitted.
+_FENCE_LINES = 30
+_FENCE_CHARS = 4000
+_LINE_CHARS = 4000  # a longer line is omitted, fenced or not
+# Base64 and base64url. Anchored at the start of a run, so a long line of shorter runs is
+# scanned once.
+_BASE64_RUN = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{200,}")
+# A wrapped blob (76 columns for GNU base64 and MIME, 64 for PEM): this many lines in a row,
+# each nothing but 40 or more base64 characters, become one OMITTED line.
+_BLOB_LINE = re.compile(r"[A-Za-z0-9+/=_-]{40,}\s*")
+_BLOB_RUN = 4
 _BINARY_SHARE = 0.02
 _BLANK_RUN = 2
 
@@ -51,7 +61,7 @@ def _is_closing_fence(line: str, fence: str) -> bool:
     return len(stripped) >= len(fence) and stripped == fence[0] * len(stripped)
 
 
-def _omit_long_fences(lines: list[str]) -> list[str]:
+def _omit_large_fences(lines: list[str]) -> list[str]:
     out: list[str] = []
     i = 0
     while i < len(lines):
@@ -65,10 +75,18 @@ def _omit_long_fences(lines: list[str]) -> list[str]:
         while end < len(lines) and not _is_closing_fence(lines[end], fence):
             end += 1
         # A fence that never closes runs to the end of the text.
-        block = lines[i : end + 1]
-        inner = end - i - 1
-        out.extend([OMITTED] if inner > _FENCE_LINES else block)
+        inner = lines[i + 1 : end]
+        large = len(inner) > _FENCE_LINES or len("\n".join(inner)) > _FENCE_CHARS
+        out.extend([OMITTED] if large else lines[i : end + 1])
         i = end + 1
+    return out
+
+
+def _omit_wrapped_blobs(lines: list[str]) -> list[str]:
+    out: list[str] = []
+    for is_blob, group in groupby(lines, key=lambda line: _BLOB_LINE.fullmatch(line) is not None):
+        run = list(group)
+        out.extend([OMITTED] if is_blob and len(run) >= _BLOB_RUN else run)
     return out
 
 
@@ -80,18 +98,21 @@ def _is_binary(line: str) -> bool:
 
 
 def clean_text(text: str) -> str:
-    """Text with long fenced blocks, base64 lines and binary lines removed.
+    """Text with large fenced blocks, long lines, base64 blobs and binary lines removed.
 
-    A fenced block (``` or ~~~) with more than 30 lines between its fences becomes the one
-    line `OMITTED`; a fence that never closes runs to the end of the text. A line holding a
-    run of 200 or more base64 characters becomes `OMITTED`. A line where more than 2% of the
-    characters are neither printable nor whitespace is dropped. Runs of more than two blank
-    lines are cut to their first two. Lines are rejoined with "\\n".
+    A fenced block (``` or ~~~) with more than 30 lines or more than 4000 characters between
+    its fences becomes the one line `OMITTED`; a fence that never closes runs to the end of
+    the text. Four or more lines in a row that each hold nothing but 40 or more base64 or
+    base64url characters (a wrapped blob) become one `OMITTED`. A line longer than 4000
+    characters, or holding a run of 200 or more base64 or base64url characters, becomes
+    `OMITTED`. A line where more than 2% of the characters are neither printable nor
+    whitespace is dropped. Runs of more than two blank lines are cut to their first two.
+    Lines are rejoined with "\\n".
     """
     out: list[str] = []
     blank = 0
-    for line in _omit_long_fences(text.splitlines()):
-        if _BASE64_RUN.search(line):
+    for line in _omit_wrapped_blobs(_omit_large_fences(text.splitlines())):
+        if len(line) > _LINE_CHARS or _BASE64_RUN.search(line):
             line = OMITTED
         elif _is_binary(line):
             continue
@@ -101,13 +122,31 @@ def clean_text(text: str) -> str:
     return "\n".join(out)
 
 
+class _Blocks:
+    """The BEGIN ... END blocks of a text, found by position.
+
+    `_BLOCK.finditer` gives them sorted and disjoint, so a binary search on their starts
+    finds the one holding a position without scanning them all.
+    """
+
+    def __init__(self, text: str) -> None:
+        self._spans = [match.span() for match in _BLOCK.finditer(text)]
+        self._starts = [begin for begin, _ in self._spans]
+
+    def at(self, pos: int) -> tuple[int, int] | None:
+        i = bisect_right(self._starts, pos) - 1
+        if i >= 0 and pos < self._spans[i][1]:
+            return self._spans[i]
+        return None
+
+
 def _paragraphs(text: str) -> list[str]:
     """Split on blank lines, except blank lines inside a BEGIN ... END block."""
-    blocks = [match.span() for match in _BLOCK.finditer(text)]
+    blocks = _Blocks(text)
     paragraphs: list[str] = []
     start = 0
     for match in _PARAGRAPH_BREAK.finditer(text):
-        if any(begin <= match.start() < end for begin, end in blocks):
+        if blocks.at(match.start()) is not None:
             continue
         paragraphs.append(text[start : match.start()])
         start = match.end()
@@ -115,27 +154,26 @@ def _paragraphs(text: str) -> list[str]:
     return [paragraph.rstrip() for paragraph in paragraphs if paragraph.strip()]
 
 
-def _cut(paragraph: str, start: int, limit: int, blocks: list[tuple[int, int]]) -> int:
+def _cut(paragraph: str, start: int, limit: int, blocks: _Blocks) -> int:
     """Where the piece starting at `start` ends; it may run up to `limit`."""
-    for begin, end in blocks:
-        if begin <= limit < end:
-            # Never inside a block: cut before its BEGIN marker, or hard when the piece
-            # already starts inside the block, which is then longer than a chunk.
-            return begin if begin > start else limit
+    around = blocks.at(limit)
+    if around is not None:
+        # Never inside a block: cut before its BEGIN marker, or hard when the piece
+        # already starts inside the block, which is then longer than a chunk.
+        begin = around[0]
+        return begin if begin > start else limit
     match = _UP_TO_LAST_SPACE.match(paragraph, start, limit + 1)
     if match is None:
         return limit
     space = match.end() - 1
-    for begin, end in blocks:
-        if begin <= space < end:
-            # The last whitespace is inside a block that ends before the limit, with no
-            # whitespace after it: cut right after its END marker.
-            return end
-    return space
+    # The last whitespace may be inside a block that ends before the limit with no
+    # whitespace after it: then cut right after its END marker.
+    holder = blocks.at(space)
+    return space if holder is None else holder[1]
 
 
 def _split_long(paragraph: str, max_chars: int) -> list[str]:
-    blocks = [match.span() for match in _BLOCK.finditer(paragraph)]
+    blocks = _Blocks(paragraph)
     pieces: list[str] = []
     start = 0
     while True:

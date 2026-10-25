@@ -1,5 +1,7 @@
 """The filter and chunking: what never reaches a model, and how the rest is cut for one."""
 
+import base64
+
 import pytest
 from pydantic import ValidationError
 
@@ -12,6 +14,7 @@ PEM = "\n".join(
         "-----END PRIVATE KEY-----",
     ]
 )
+B64 = base64.b64encode(bytes(range(256)) * 3).decode()  # 1024 characters, with + and /
 
 
 def test_long_fenced_block_is_omitted_and_short_one_kept() -> None:
@@ -48,6 +51,44 @@ def test_base64_run_and_binary_lines_are_removed() -> None:
         lines[5],
         "after",
     ]
+
+
+def test_fenced_block_over_4000_characters_is_omitted_whatever_its_line_count() -> None:
+    inner = ["word " * 99 + "word"] * 7 + ["word " * 99 + "words"]
+    assert len("\n".join(inner)) == 4000
+    kept = ["```", *inner, "```"]
+    assert clean_text("\n".join(kept)).split("\n") == kept
+    over = ["```", *inner[:-1], inner[-1] + "s", "```"]
+    assert clean_text("\n".join(["a", *over, "b"])).split("\n") == ["a", OMITTED, "b"]
+    # A one-line fence round a megabyte tool result.
+    assert clean_text('```json\n{"rows": [' + '{"id": 1}, ' * 100_000 + "]}\n```") == OMITTED
+
+
+def test_a_line_over_4000_characters_is_omitted() -> None:
+    line = "word " * 800
+    assert len(line) == 4000
+    assert clean_text(f"a\n{line}\nb").split("\n") == ["a", line, "b"]
+    assert clean_text(f"a\n{line}x\nb").split("\n") == ["a", OMITTED, "b"]
+
+
+def test_wrapped_base64_of_four_or_more_lines_is_omitted() -> None:
+    wrapped = [B64[i : i + 76] for i in range(0, 760, 76)]  # 10 lines at 76 columns
+    wrapped[3] += "  "  # trailing whitespace still counts
+    text = "\n".join(["before", *wrapped, "after"])
+    assert clean_text(text).split("\n") == ["before", OMITTED, "after"]
+    three = wrapped[:3]
+    assert clean_text("\n".join(["before", *three, "after"])).split("\n") == [
+        "before",
+        *three,
+        "after",
+    ]
+    table = ["| name | value |", "| --- | --- |", *[f"| key{i} | {B64[:44]} |" for i in range(5)]]
+    tokens = [f"tok_{i:02d}_" + "a1B2" * 4 for i in range(6)]
+    assert clean_text("\n".join(table + tokens)).split("\n") == table + tokens
+
+
+def test_base64url_run_on_one_line_is_omitted() -> None:
+    assert clean_text("keep\nvalue: " + "Ab-_" * 50).split("\n") == ["keep", OMITTED]
 
 
 def test_blank_line_runs_collapse_to_two() -> None:
@@ -116,6 +157,21 @@ def test_pem_block_longer_than_max_chars_is_hard_split() -> None:
     chunks = chunk_text(PEM, max_chars=100)
     assert all(len(chunk.text) <= 100 for chunk in chunks)
     assert "".join(chunk.text for chunk in chunks).replace("\n", "") == PEM.replace("\n", "")
+
+
+def test_many_blocks_in_one_document_keep_every_block_whole() -> None:
+    # 2000 small blocks, each with a blank line inside, in one 100 KB paragraph. Scanning
+    # every block at each paragraph break and each cut made this quadratic in the block
+    # count: 1 MB with 25k blocks took 38.8 s, and takes 0.05 s with blocks found by
+    # position (this document: 0.144 s before, 0.007 s after).
+    blocks = [
+        f"-----BEGIN K{i}-----\nProc-Type: 4\n\nQUJD{i:04d}\n-----END K{i}-----"
+        for i in range(2000)
+    ]
+    chunks = chunk_text(" ".join(blocks), max_chars=500)
+    assert all(len(chunk.text) <= 500 for chunk in chunks)
+    joined = "\x00".join(chunk.text for chunk in chunks)
+    assert [i for i, block in enumerate(blocks) if block not in joined] == []
 
 
 def test_empty_text_gives_no_chunks() -> None:

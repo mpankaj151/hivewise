@@ -25,9 +25,9 @@ PASSING = {
     "redaction_recall": 1.0,
     "misses": [],
     "prescreen_recall": 1.0,
-    # Two benign rows the patterns do flag: "the model runs on CPU" and a sentence that
-    # quotes an injection phrase. Reported, not gated.
-    "prescreen_false_positives": 2,
+    # One benign row the patterns do flag: a sentence that quotes an injection phrase.
+    # Reported, not gated.
+    "prescreen_false_positives": 1,
 }
 
 

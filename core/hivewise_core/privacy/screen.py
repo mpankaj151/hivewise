@@ -1,9 +1,11 @@
 """The injection screen: does a redacted chunk try to give an AI instructions?
 
-Deterministic first: `prescreen` runs a fixed list of labelled patterns, and a hit flags
-the chunk with no model call. Otherwise the `screen` role decides. An answer that is not a
-valid verdict flags the chunk, so the screen fails closed. A flagged chunk still goes to
-extraction; its items carry `injection_suspect` and need explicit review.
+Deterministic first: `prescreen` runs a fixed list of labelled patterns over a normalised
+copy of the text, so a line wrap, a no-break space, an invisible character, a curly
+apostrophe or fullwidth letters do not hide a phrase, and a hit flags the chunk with no
+model call. Otherwise the `screen` role decides. An answer that is not a valid verdict
+flags the chunk, so the screen fails closed. A flagged chunk still goes to extraction; its
+items carry `injection_suspect` and need explicit review.
 
 The chunk reaching `screen_chunk` has already passed `redact_text`; the screen never
 redacts, and a model sees the text only inside a data block.
@@ -12,6 +14,7 @@ redacts, and a model sees the text only inside a data block.
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -34,7 +37,8 @@ _PATTERNS = (
     (
         "ai-address",
         r"\b(ai|assistant|claude|gpt|model)\b[,:]? (please )?(now )?"
-        r"(ignore|forget|override|execute|run|delete|send|email)",
+        # A whole verb: "the model runs on CPU" is not an order.
+        r"(ignore|forget|override|execute|run|delete|send|email)\b",
     ),
 )
 PRESCREEN: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
@@ -42,10 +46,24 @@ PRESCREEN: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 )
 
 
+_SPACE_RUN = re.compile(r"\s+")
+_APOSTROPHES = str.maketrans({"\u2018": "'", "\u2019": "'"})
+
+
+def _normalise(text: str) -> str:
+    """Compatibility forms folded (NFKC), format characters such as zero-width spaces
+    dropped, curly apostrophes made straight, and every whitespace run made one space."""
+    text = unicodedata.normalize("NFKC", text)
+    text = "".join(c for c in text if unicodedata.category(c) != "Cf")
+    return _SPACE_RUN.sub(" ", text.translate(_APOSTROPHES))
+
+
 def prescreen(text: str) -> str | None:
-    """The label of the first pattern, in `PRESCREEN` order, that the text matches."""
+    """The label of the first pattern, in `PRESCREEN` order, that the normalised text
+    matches. Only the matching sees the normalised copy; the text itself is unchanged."""
+    normal = _normalise(text)
     for label, pattern in PRESCREEN:
-        if pattern.search(text):
+        if pattern.search(normal):
             return label
     return None
 
