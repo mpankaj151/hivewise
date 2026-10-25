@@ -110,13 +110,14 @@ RULES: tuple[Rule, ...] = (
     Rule("bearer", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{20,}"), False),
     # scheme://user:password@host keeps "://user:" and the host; the lookahead needs the "@".
     Rule("url-credentials", re.compile(r"(://[^/\s:@'\"]{1,64}:)([^/\s:@'\"]{3,256})(?=@)"), True),
-    # curl -u / --user name:password keeps "-u name:". A numeric uid:gid, as in
-    # `docker run -u 1000:1000`, is not a password.
+    # curl -u / --user name:password keeps "-u name:"; the name may be an email address
+    # (the Jira and Zendesk API shape). A numeric uid:gid, as in `docker run -u 1000:1000`,
+    # is not a password, and a name that is already a mask is not matched again.
     Rule(
         "basic-auth",
         re.compile(
             r"(?<![\w-])((?:-u\s*|--user(?:\s+|=))['\"]?(?![0-9]+:[0-9]+(?![^\s'\"]))"
-            r"[^\s:'\"@\[\]]{1,64}:)((?!\[REDACTED:)[^\s'\"]+)"
+            r"[^\s:'\"\[\]]{1,64}:)((?!\[REDACTED:)[^\s'\"]+)"
         ),
         True,
     ),
@@ -173,13 +174,16 @@ _IBAN = re.compile(r"[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}")
 _DIGIT_RUN = re.compile(r"\d+")
 _CARD_SHAPED = re.compile(r"\d{4}(?:[\s.-]\d{4}){3,}")
 _NAME_BEFORE = re.compile(r"([A-Za-z0-9_.\-]+)['\"]?\s*$")
-_NAME_PARTS = re.compile(r"[_.\-]")
+# Exact names only (compared lower-cased): a name merely ending in one, such as
+# WEBHOOK_HASH or HMAC_SHA256, may hold a secret.
 _HASH_NAMES = frozenset(
     {"sha", "sha1", "sha256", "commit", "digest", "rev", "ref", "hash", "image"}
+    | {"git_commit", "github_sha", "ci_commit_sha", "commit_sha", "head_sha", "base_sha"}
 )
-_SLUG_SEP = re.compile(r"[-_]")
-_PATH_SEP = re.compile(r"[-_/]")
+_PART_SEP = re.compile(r"[-_=]")
+_PLAIN = re.compile(r"[a-z]+|[A-Z]+|[0-9]+|v[0-9]+")
 _LOWER_WORD = re.compile(r"[a-z]{4,}")
+_LOWER_ALNUM = re.compile(r"[a-z0-9]{1,8}")
 # Possessive pieces, so a near miss fails in linear time instead of backtracking.
 _CAMEL = re.compile(r"(?:[A-Z][a-z]{2,}+|[a-z]{3,}+|[0-9]{1,4}+)++")
 _ENTROPY_FACTOR = 0.85
@@ -239,22 +243,36 @@ def _public_ipv4(candidate: str) -> bool:
     return not private
 
 
-def _identifier_like(token: str) -> bool:
-    """Slugs (ENG-4821-followup-v2, pod-name-7f9c4b8d6-2xkqz), camelCase names
-    (UserProfile2024Component) and paths made of them (src/v2/UserProfile2024/index).
+def _word(part: str) -> bool:
+    return bool(_PLAIN.fullmatch(part) or _CAMEL.fullmatch(part))
 
-    Random tokens of 20+ characters almost never pass: on 20,000 random base62, base64,
-    base64url and hex tokens per length, at most 0.15% did.
-    """
-    parts = [part for part in _SLUG_SEP.split(token) if part]
-    if (
+
+def _natural_segment(segment: str) -> bool:
+    parts = [part for part in _PART_SEP.split(segment) if part]
+    # Every part a camelCase word, or short and plain: lower, upper, digits or v<digits>.
+    if all((len(p) <= 4 and _PLAIN.fullmatch(p)) or _CAMEL.fullmatch(p) for p in parts):
+        return True
+    # A slug of words with at most one short lowercase-and-digits part (m2a, 2xkqz).
+    odd = [part for part in parts if not _word(part)]
+    return (
         len(parts) >= 3
         and all(len(part) <= 12 for part in parts)
         and any(_LOWER_WORD.fullmatch(part) for part in parts)
-    ):
-        return True
-    pieces = (piece for piece in _PATH_SEP.split(token) if piece)
-    return all(len(piece) <= 4 or _CAMEL.fullmatch(piece) for piece in pieces)
+        and len(odd) <= 1
+        and all(_LOWER_ALNUM.fullmatch(part) for part in odd)
+    )
+
+
+def _identifier_like(token: str) -> bool:
+    """Slugs (ENG-4821-followup-v2), camelCase names (UserProfile2024Component),
+    assignments of them (AWS_REGION=eu-west-1) and paths made of them
+    (src/v2/UserProfile2024/index), checked one `/` segment at a time.
+
+    Segmented secrets do not pass. On 20,000 random tokens per shape, it exempted at most
+    0.2% of word-word-<12 base62>, word_word_<8>_<8> and five dash-joined groups of four,
+    and at most 0.1% of plain base62, base64, base64url and hex tokens of 20 to 40 characters.
+    """
+    return all(_natural_segment(segment) for segment in token.split("/") if segment)
 
 
 def _high_entropy(token: str) -> bool:
@@ -266,12 +284,11 @@ def _high_entropy(token: str) -> bool:
 
 
 def _assigned_hex_spans(match: re.Match[str]) -> list[Span]:
-    """Mask the value unless it is 40 or 64 hex and the name before it ends in a hash word
-    (`commit`, `sha`, `GIT_COMMIT`, `image@sha256`). Secret-ish names never get here: the
-    assigned-secret rule runs first."""
+    """Mask the value unless it is 40 or 64 hex and the name before it is exactly a hash
+    name (`commit:`, `"sha":`, `@sha256:`) or a CI commit variable (`GITHUB_SHA=`)."""
     if len(match.group(2)) in (40, 64):
         name = _NAME_BEFORE.search(match.string, max(0, match.start() - 64), match.start())
-        if name and _NAME_PARTS.split(name.group(1))[-1].lower() in _HASH_NAMES:
+        if name and name.group(1).lower() in _HASH_NAMES:
             return []
     return [match.span(2)]
 

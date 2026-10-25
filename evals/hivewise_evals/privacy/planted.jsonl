@@ -56,3 +56,8 @@
 {"text": "cache:\n  seed: ByXomRUK4Ce05Ax8jXS7idvC\n", "secrets": ["ByXomRUK4Ce05Ax8jXS7idvC"], "label": "high-entropy"}
 {"text": "checksum mismatch: got 7ce8a74ee1b973a5a9cb8c11324c19bc from the mirror", "secrets": ["7ce8a74ee1b973a5a9cb8c11324c19bc"], "label": "high-entropy"}
 {"text": "{\"nonce\": \"CxIXkwaA31VK9Cap6UC6zFARzbCFhuu9VA254hE4\", \"ttl\": 300}", "secrets": ["CxIXkwaA31VK9Cap6UC6zFARzbCFhuu9VA254hE4"], "label": "high-entropy"}
+{"text": "Rotate staging-staging-mPMrFvS4R8xd before Friday.", "secrets": ["staging-staging-mPMrFvS4R8xd"], "label": "high-entropy"}
+{"text": "session id was svc_staging_sevY3Wxj_ButL2T56 in the trace", "secrets": ["svc_staging_sevY3Wxj_ButL2T56"], "label": "high-entropy"}
+{"text": "recovery code 7E8x-Dvm7-djJn-KjoE-SpWd printed once", "secrets": ["7E8x-Dvm7-djJn-KjoE-SpWd"], "label": "high-entropy"}
+{"text": "WEBHOOK_HASH=dc3c9072e4c51883b389e2d2909a281013b5ebcf162e9afd5b9cedde24aa21fb", "secrets": ["dc3c9072e4c51883b389e2d2909a281013b5ebcf162e9afd5b9cedde24aa21fb"], "label": "assigned-hex"}
+{"text": "curl -u svc.bot@example.com:FAKEjiraToken0000 https://acme.atlassian.example/rest/api/3/myself", "secrets": ["FAKEjiraToken0000", "svc.bot@example.com"], "label": "basic-auth"}

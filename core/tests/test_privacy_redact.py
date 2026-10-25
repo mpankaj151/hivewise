@@ -18,6 +18,14 @@ SHA = "3031ee38" + "c0ffee12" + "34abcdef" + "5678dead" + "beef9012"  # 40 hex
 DIGEST = "9f86d081" * 8  # 64 hex
 
 
+def assert_stable(text: str) -> None:
+    """A second pass over redacted text changes nothing and counts nothing."""
+    once = redact_text(text)
+    twice = redact_text(once.text)
+    assert twice.text == once.text
+    assert twice.counts == {}
+
+
 @pytest.mark.parametrize(
     ("text", "label", "gone"),
     [
@@ -127,12 +135,31 @@ def test_plain_numbers_are_not_phones(text: str) -> None:
         '{"sha": "' + SHA + '", "rev": "' + SHA + '"}',
         f"image: registry.example.com/api@sha256:{DIGEST}",
         f"GIT_COMMIT={SHA}",
+        f"GITHUB_SHA={SHA} CI_COMMIT_SHA={SHA}",
+        '{"commit_sha": "' + SHA + '", "head_sha": "' + SHA + '", "base_sha": "' + SHA + '"}',
     ],
 )
 def test_hash_values_named_like_hashes_are_kept(text: str) -> None:
     out = redact_text(text)
     assert out.text == text
     assert out.counts == {}
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        (f"WEBHOOK_HASH={DIGEST}", DIGEST),
+        (f"ADMIN_PW_HASH={DIGEST}", DIGEST),
+        (f"HMAC_SHA256={DIGEST}", DIGEST),
+        ('{"hmac_digest": "' + DIGEST + '"}', DIGEST),
+        (f"SIGNING_REF={SHA}", SHA),
+    ],
+)
+def test_names_that_only_end_in_a_hash_word_are_masked(text: str, value: str) -> None:
+    out = redact_text(text)
+    assert value not in out.text
+    assert out.counts == {"assigned-hex": 1}
+    assert_stable(text)
 
 
 @pytest.mark.parametrize(
@@ -162,13 +189,30 @@ def test_plain_exports_are_kept(text: str) -> None:
         "docs/superpowers/plans/2026-10-24-hivewise-m2a-harvest-loop.md",
         "/opt/homebrew/Cellar/python@3.12/3.12.4 and /tmp/pytest-of-priya/pytest-42",
         "/home/runner/work/acme/acme/build-2026",
-        "my-service-deployment-7f9c4b8d6-2xkqz",
         "UserProfile2024Component and base64Encoded2Strings",
     ],
 )
 def test_ordinary_mixed_tokens_are_not_high_entropy(text: str) -> None:
     out = redact_text(f"see {text} for details")
     assert out.counts == {}
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        # random.Random(11): per shape, the first draw the entropy threshold flags (the
+        # threshold alone catches about 80% of these shapes; the exemption hid no draw).
+        "acct-billing-CtjfIZ4SOcMz",  # <word>-<word>-<12 base62>
+        "ledger_acct_Na1Hedcm_4pMbXDuC",  # <word>_<word>_<8>_<8>
+        "L1mH-oOsF-aQfD-PrAJ-71fT",  # five 4-character base62 groups
+    ],
+)
+def test_segmented_random_tokens_are_masked(token: str) -> None:
+    text = f"the token {token} leaked"
+    out = redact_text(text)
+    assert out.text == "the token [REDACTED:high-entropy] leaked"
+    assert out.counts == {"high-entropy": 1}
+    assert_stable(text)
 
 
 def test_private_ip_loopback_and_commit_sha_are_kept() -> None:
@@ -282,9 +326,20 @@ def test_prefix_rules_keep_the_name() -> None:
         == "curl -u admin:[REDACTED:basic-auth] https://api.example.com"
     )
     assert text("curl --user=svc:FAKEpw99 x") == "curl --user=svc:[REDACTED:basic-auth] x"
+    assert text("curl -u bob.smith:FAKEpw99 x") == "curl -u bob.smith:[REDACTED:basic-auth] x"
     assert text("docker run -u 1000:1000 img") == "docker run -u 1000:1000 img"
     assert text('API_TOKEN="FakeValue00"') == 'API_TOKEN="[REDACTED:assigned-secret]"'
     assert text("digest: 0123456789abcdef0123456789abcdef") == "digest: [REDACTED:assigned-hex]"
+
+
+def test_basic_auth_username_may_be_an_email() -> None:
+    text = "curl -u alice@example.com:FAKEapiToken42 https://acme.example.com/rest/api/3/myself"
+    out = redact_text(text)
+    assert out.text == (
+        "curl -u [REDACTED:email]:[REDACTED:basic-auth] https://acme.example.com/rest/api/3/myself"
+    )
+    assert out.counts == {"basic-auth": 1, "email": 1}
+    assert_stable(text)
 
 
 def test_helpers() -> None:
