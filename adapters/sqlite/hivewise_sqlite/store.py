@@ -1,16 +1,32 @@
 """SQLite implementation of the Hivewise Store: FTS5 keywords, sqlite-vec vectors, RRF fusion.
 
-Transactions: Python's sqlite3 commits at the exit of every `with self._conn:` block, nested
-or not. So each public mutating method opens exactly one such block, and every write it makes
-goes through a helper (`_write`, `_delete_rows`, `_audit_row`, `_put_tombstone_row`) that
-never commits on its own.
+Transactions: each public mutating method runs in exactly one `with self._tx():` block, which
+issues BEGIN IMMEDIATE, commits on a clean exit and rolls back on any exception. BEGIN
+IMMEDIATE takes the database's write lock before the block's first read, so a mutator's
+existence checks (`_fetch`, `_require`, `_candidate`, insert's outcome pass) run inside the
+block and no other connection can write between the check and the write. Another process
+waits on the connection's busy_timeout instead of racing. Every write goes through a helper
+(`_write`, `_delete_rows`, `_audit_row`, `_put_tombstone_row`) that never commits on its own.
+
+The connection keeps sqlite3's legacy transaction control (isolation_level DEFERRED), under
+which the module opens a transaction implicitly only before an INSERT, UPDATE, DELETE or
+REPLACE that runs while none is open. Inside `_tx()` one is always open, so the module adds
+no BEGIN of its own, and `commit()` and `rollback()` end the transaction `_tx()` began.
+`_tx()` blocks do not nest, and a write outside one would leave an implicit transaction open,
+making the next `_tx()` fail with "cannot start a transaction within a transaction" rather
+than let the write go unnoticed.
+
+The embedder runs before `_tx()` when the vector depends only on the arguments
+(`put_candidate`, `edit_candidate`), so a slow embedding never holds the write lock. `insert`
+embeds inside it, because which items it writes depends on the stored rows.
 """
 
 from __future__ import annotations
 
 import sqlite3
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -103,6 +119,17 @@ class SqliteStore:
 
     def _now(self) -> datetime:
         return self._clock()
+
+    @contextmanager
+    def _tx(self) -> Iterator[None]:
+        """One write transaction: BEGIN IMMEDIATE, commit on exit, roll back on any error."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self._conn.rollback()
+            raise
+        self._conn.commit()
 
     def _audit_event(
         self, actor: str, action: str, item_id: str | None, related_id: str | None = None
@@ -248,10 +275,10 @@ class SqliteStore:
         if item.status != Status.CANDIDATE or item.core.approval is not None:
             raise CandidateError("put_candidate takes an unapproved item with status candidate")
         refuse_managed_collections(item, "put_candidate")
-        if self._fetch(item.core.id) is not None:
-            raise CandidateError(f"{item.core.id} already exists")
         [vector] = self._vectors([item.core.claim])
-        with self._conn:
+        with self._tx():
+            if self._fetch(item.core.id) is not None:
+                raise CandidateError(f"{item.core.id} already exists")
             self._write(item, vector)
             self._audit_write(
                 item.core.author.person_id or item.core.author.harvester_id,
@@ -266,16 +293,16 @@ class SqliteStore:
         return item
 
     def edit_candidate(self, item_id: str, core: SignedCore) -> Item:
-        item = self._candidate(item_id)
-        if item.core.approval is not None:
-            raise CandidateError("only unapproved candidates can be edited")
-        if core.id != item_id:
-            raise CandidateError("edit_candidate cannot change the id")
-        if core.approval is not None:
-            raise CandidateError("edit_candidate cannot set an approval; use approve")
-        edited = item.model_copy(update={"core": core})
         [vector] = self._vectors([core.claim])
-        with self._conn:
+        with self._tx():
+            item = self._candidate(item_id)
+            if item.core.approval is not None:
+                raise CandidateError("only unapproved candidates can be edited")
+            if core.id != item_id:
+                raise CandidateError("edit_candidate cannot change the id")
+            if core.approval is not None:
+                raise CandidateError("edit_candidate cannot set an approval; use approve")
+            edited = item.model_copy(update={"core": core})
             self._write(edited, vector)
             self._audit_write(
                 core.author.person_id or core.author.harvester_id, "edit_candidate", item_id
@@ -290,20 +317,20 @@ class SqliteStore:
         return [self._load(r, None) for r in rows]
 
     def discard_candidate(self, item_id: str, *, actor: str) -> None:
-        self._candidate(item_id)
-        with self._conn:
+        with self._tx():
+            self._candidate(item_id)
             self._delete_rows(item_id)
             self._audit_write(actor, "discard_candidate", item_id)
 
     def approve(self, item_id: str, approver: str) -> Item:
-        item = self._candidate(item_id)
-        if item.core.approval is not None:
-            raise CandidateError("approve takes an unapproved candidate")
-        core = item.core.model_copy(
-            update={"approval": Approval(approver=approver, approved_at=self._now())}
-        )
-        approved = item.model_copy(update={"core": core})
-        with self._conn:
+        with self._tx():
+            item = self._candidate(item_id)
+            if item.core.approval is not None:
+                raise CandidateError("approve takes an unapproved candidate")
+            core = item.core.model_copy(
+                update={"approval": Approval(approver=approver, approved_at=self._now())}
+            )
+            approved = item.model_copy(update={"core": core})
             self._write(approved)
             self._audit_write(approver, "approve", item_id)
         return approved
@@ -318,24 +345,24 @@ class SqliteStore:
         staged: dict[str, Item] = {}
         results: list[InsertResult] = []
         actions: list[tuple[str, str]] = []
-        for item in items:
-            outcome, reason = self._insert_outcome(item, staged)
-            results.append(InsertResult(id=item.core.id, outcome=outcome, reason=reason))
-            if outcome == InsertOutcome.CREATED:
-                refuse_managed_collections(item, "insert")
-            if outcome in (InsertOutcome.CREATED, InsertOutcome.PROMOTED):
-                # A promoted row keeps its stored collections: _write touches only the item
-                # row, so the incoming copy's links, merges and corroborations are ignored.
-                staged[item.core.id] = item.model_copy(update={"ingested_at": now})
-                actions.append(("insert", item.core.id))
-            elif outcome == InsertOutcome.REJECTED:
-                actions.append((f"reject_{reason}", item.core.id))
-        # Everything that can fail (managed collections, embedding, event validation) runs
-        # before any write.
-        writes = list(staged.values())
-        rows = list(zip(writes, self._vectors([i.core.claim for i in writes]), strict=True))
-        events = [self._audit_event(actor, action, item_id) for action, item_id in actions]
-        with self._conn:
+        with self._tx():
+            for item in items:
+                outcome, reason = self._insert_outcome(item, staged)
+                results.append(InsertResult(id=item.core.id, outcome=outcome, reason=reason))
+                if outcome == InsertOutcome.CREATED:
+                    refuse_managed_collections(item, "insert")
+                if outcome in (InsertOutcome.CREATED, InsertOutcome.PROMOTED):
+                    # A promoted row keeps its stored collections: _write touches only the item
+                    # row, so the incoming copy's links, merges and corroborations are ignored.
+                    staged[item.core.id] = item.model_copy(update={"ingested_at": now})
+                    actions.append(("insert", item.core.id))
+                elif outcome == InsertOutcome.REJECTED:
+                    actions.append((f"reject_{reason}", item.core.id))
+            # Everything that can fail (managed collections, embedding, event validation) runs
+            # before any write; a failure anywhere in the block rolls the batch back.
+            writes = list(staged.values())
+            rows = list(zip(writes, self._vectors([i.core.claim for i in writes]), strict=True))
+            events = [self._audit_event(actor, action, item_id) for action, item_id in actions]
             for staged_item, vector in rows:
                 self._write(staged_item, vector)
             for event in events:
@@ -365,11 +392,11 @@ class SqliteStore:
     # --- links and state -----------------------------------------------------------
 
     def link(self, from_id: str, type: LinkType, to_id: str, *, actor: str) -> None:
-        self._require(from_id)
-        self._require(to_id)
-        if from_id == to_id:
-            raise StoreError("an item cannot link to itself")
-        with self._conn:
+        with self._tx():
+            self._require(from_id)
+            self._require(to_id)
+            if from_id == to_id:
+                raise StoreError("an item cannot link to itself")
             cursor = self._conn.execute(
                 "INSERT OR IGNORE INTO links(from_id, type, to_id) VALUES (?, ?, ?)",
                 (from_id, type.value, to_id),
@@ -378,8 +405,8 @@ class SqliteStore:
                 self._audit_write(actor, f"link:{type}", from_id, related_id=to_id)
 
     def unlink(self, from_id: str, type: LinkType, to_id: str, *, actor: str) -> None:
-        self._require(from_id)
-        with self._conn:
+        with self._tx():
+            self._require(from_id)
             cursor = self._conn.execute(
                 "DELETE FROM links WHERE from_id = ? AND type = ? AND to_id = ?",
                 (from_id, type.value, to_id),
@@ -397,7 +424,6 @@ class SqliteStore:
         flags: Sequence[str] | None = None,
         actor: str,
     ) -> Item:
-        item = self._load(self._require(item_id), None)
         update: dict[str, object] = {}
         if status is not None:
             update["status"] = status
@@ -409,8 +435,9 @@ class SqliteStore:
             update["trust"] = trust
         if flags is not None:
             update["flags"] = list(flags)
-        changed = item.replace(**update)
-        with self._conn:
+        with self._tx():
+            item = self._load(self._require(item_id), None)
+            changed = item.replace(**update)
             self._write(changed)
             self._audit_write(actor, "update_state", item_id)
         return changed
@@ -633,16 +660,16 @@ class SqliteStore:
         signer_key_id: str | None = None,
         actor: str,
     ) -> list[str]:
-        self._require(target_id)
-        already = self._conn.execute(
-            "SELECT 1 FROM merged_sources WHERE target_id = ? AND item_id = ?",
-            (target_id, item_id),
-        ).fetchone()
-        if already:
-            return []
         now = dt_to_s(self._now())
         entry_ids: list[str] = []
-        with self._conn:
+        with self._tx():
+            self._require(target_id)
+            already = self._conn.execute(
+                "SELECT 1 FROM merged_sources WHERE target_id = ? AND item_id = ?",
+                (target_id, item_id),
+            ).fetchone()
+            if already:
+                return []
             for source in sources:
                 entry_id = uuid.uuid4().hex
                 self._conn.execute(
@@ -673,9 +700,9 @@ class SqliteStore:
         return entry_ids
 
     def unmerge(self, target_id: str, entry_ids: Sequence[str], *, actor: str) -> None:
-        self._require(target_id)
         marks = _marks(len(entry_ids))
-        with self._conn:
+        with self._tx():
+            self._require(target_id)
             if entry_ids:
                 self._conn.execute(
                     f"DELETE FROM merged_sources WHERE target_id = ? AND entry_id IN ({marks})",
@@ -690,14 +717,14 @@ class SqliteStore:
     # --- erasure -------------------------------------------------------------------
 
     def forget(self, item_id: str, *, actor: str, everyone: bool = False) -> ErasureReport:
-        item = self._load(self._require(item_id), None)
-        predecessors = [link.to_id for link in item.links if link.type == LinkType.SUPERSEDES]
-        keys: list[str | None] = [*author_keys(item.core.author)]
-        if everyone:
-            keys.append(None)
         live = sorted(s.value for s in LIVE_STATUSES)
         restored: list[str] = []
-        with self._conn:
+        with self._tx():
+            item = self._load(self._require(item_id), None)
+            predecessors = [link.to_id for link in item.links if link.type == LinkType.SUPERSEDES]
+            keys: list[str | None] = [*author_keys(item.core.author)]
+            if everyone:
+                keys.append(None)
             outgoing = self._conn.execute("DELETE FROM links WHERE from_id = ?", (item_id,))
             incoming = self._conn.execute("DELETE FROM links WHERE to_id = ?", (item_id,))
             unlinked = outgoing.rowcount + incoming.rowcount
@@ -750,7 +777,7 @@ class SqliteStore:
         state = ConnectorState(
             connector=connector, scope=scope, cursor=cursor, updated_at=self._now()
         )
-        with self._conn:
+        with self._tx():
             self._conn.execute(
                 "INSERT INTO cursors(connector, scope, cursor, updated_at) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(connector, scope) DO UPDATE SET cursor = excluded.cursor, "
@@ -760,7 +787,7 @@ class SqliteStore:
         return state
 
     def append_audit(self, event: AuditEvent) -> None:
-        with self._conn:
+        with self._tx():
             self._audit_row(event)
 
     def query_audit(
@@ -801,7 +828,7 @@ class SqliteStore:
         return stone
 
     def put_tombstone(self, item_id: str, keyed_hash: str, kind: TombstoneKind) -> Tombstone:
-        with self._conn:
+        with self._tx():
             return self._put_tombstone_row(item_id, keyed_hash, kind)
 
     @staticmethod
