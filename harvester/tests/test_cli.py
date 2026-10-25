@@ -45,6 +45,20 @@ def test_init_add_search_status_forget_round_trip(tmp_path: Path) -> None:
     assert code == 2 and "blocked" in out
 
 
+def test_blocked_add_leaves_no_candidate_behind(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    code, out = run("add", "Deploys happen on Tuesday.", "--dir", d)
+    item_id = out.split()[1]
+    run("forget", item_id, "--everyone", "--dir", d)
+
+    code, out = run("add", "deploys happen on tuesday", "--dir", d)
+    assert code == 2
+    assert out.strip() == "blocked: this claim was forgotten and cannot be re-added by this author"
+    data = json.loads(run("status", "--json", "--dir", d)[1])
+    assert data["counts"] == {} and data["pending_candidates"] == 0
+
+
 def test_add_accepts_kind_project_and_explicit_valid_from(tmp_path: Path) -> None:
     d = str(tmp_path)
     run("init", "--dir", d)
