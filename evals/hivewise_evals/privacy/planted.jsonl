@@ -41,5 +41,18 @@
 {"text": "{\"payee\": \"Fake Supplier BV\", \"iban\": \"NL66FAKE0123456789\"}", "secrets": ["NL66FAKE0123456789"], "label": "iban"}
 {"text": "{\"card_number\": \"4111111111111111\", \"exp\": \"12/30\"}", "secrets": ["4111111111111111"], "label": "card"}
 {"text": "She paid with 5555 5555 5555 4444 and asked for a receipt.", "secrets": ["5555 5555 5555 4444"], "label": "card"}
-{"text": "The upload signature Hb3Nq8Zt1Wx6Lc4Rm9Vk2Js7Pf0Dg5Ya was rejected by the CDN.", "secrets": ["Hb3Nq8Zt1Wx6Lc4Rm9Vk2Js7Pf0Dg5Ya"], "label": "high-entropy"}
-{"text": "cache:\n  seed: pR7vK2mQ9xL4wT8zN3bH6jD1fY5gC0sAeU\n", "secrets": ["pR7vK2mQ9xL4wT8zN3bH6jD1fY5gC0sAeU"], "label": "high-entropy"}
+{"text": "Paid with 4000 0566 5566 5556 12/29 at checkout.", "secrets": ["4000 0566 5566 5556"], "label": "card"}
+{"text": "Test with 6011111111111117 123 in the sandbox.", "secrets": ["6011111111111117"], "label": "card"}
+{"text": "Card 5555-5555-5555-4444 321 was declined.", "secrets": ["5555-5555-5555-4444"], "label": "card"}
+{"text": "Step 2 4111 1111 1111 1111 goes in the card field.", "secrets": ["4111 1111 1111 1111"], "label": "card"}
+{"text": "Amex 3782 822463 10005 is on file.", "secrets": ["3782 822463 10005"], "label": "card"}
+{"text": "Desk line +44 20 7946 0123 4567 after six.", "secrets": ["+44 20 7946 0123"], "label": "phone"}
+{"text": "Pay DE63 9999 9999 0000 6543 21 before the 5th.", "secrets": ["DE63 9999 9999 0000 6543 21"], "label": "iban"}
+{"text": "{\"beneficiary\": \"Fake SARL\", \"iban\": \"FR97 9999 9000 020F AKE0 0000 217\"}", "secrets": ["FR97 9999 9000 020F AKE0 0000 217"], "label": "iban"}
+{"text": "curl -u admin:FAKEcurlpass9 https://api.example.com/v1/export", "secrets": ["FAKEcurlpass9"], "label": "basic-auth"}
+{"text": "curl --user 'ci-bot:FAKEbotpass42' https://ci.example.com/api/json", "secrets": ["FAKEbotpass42"], "label": "basic-auth"}
+{"text": "The log cut the key off:\n-----BEGIN OPENSSH PRIVATE KEY-----\nFAKEopensshKEYbody0000syntheticLINEone1111\nFAKEtruncatedSECONDline2222", "secrets": ["FAKEopensshKEYbody0000syntheticLINEone1111", "FAKEtruncatedSECONDline2222"], "label": "private-key-block"}
+{"text": "The upload signature yOWe6wLNfS9EL70cMO6dgcqAE9nFcbRu was rejected by the CDN.", "secrets": ["yOWe6wLNfS9EL70cMO6dgcqAE9nFcbRu"], "label": "high-entropy"}
+{"text": "cache:\n  seed: ByXomRUK4Ce05Ax8jXS7idvC\n", "secrets": ["ByXomRUK4Ce05Ax8jXS7idvC"], "label": "high-entropy"}
+{"text": "checksum mismatch: got 7ce8a74ee1b973a5a9cb8c11324c19bc from the mirror", "secrets": ["7ce8a74ee1b973a5a9cb8c11324c19bc"], "label": "high-entropy"}
+{"text": "{\"nonce\": \"CxIXkwaA31VK9Cap6UC6zFARzbCFhuu9VA254hE4\", \"ttl\": 300}", "secrets": ["CxIXkwaA31VK9Cap6UC6zFARzbCFhuu9VA254hE4"], "label": "high-entropy"}

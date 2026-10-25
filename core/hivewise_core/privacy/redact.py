@@ -1,15 +1,19 @@
 """Deterministic redaction: the first privacy step, run before any model sees the text.
 
 Every chunk of every harvested document passes `redact_text`. It is a fixed, ordered list
-of labelled regular expressions plus a few validators, so the same text always gives the
-same output and no model is involved. A match is replaced by `[REDACTED:<label>]`. Rules
-with `keep_prefix` keep group 1 (the name and separator, as in `API_KEY=` or
+of labelled regular expressions plus a few checks, so the same text always gives the same
+output and no model is involved. A match is replaced by `[REDACTED:<label>]`. Rules with
+`keep_prefix` keep group 1 (the name and separator, as in `API_KEY=` or
 `Authorization: Bearer `) and mask only group 2, so a reader can still see which
 credential was present.
 
 Rules run in order, each on the output of the one before. The vendor rules come first so
 a token is masked under its own label even when it appears bare; the generic
-`assigned-secret` and `high-entropy` rules near the end catch what they miss.
+`assigned-secret` and `high-entropy` rules near the end catch what they miss. A few rules
+match a loose candidate and then decide what inside it to mask: a card number followed by
+an expiry date or a CVV is still found, a phone number followed by an extension keeps the
+extension, and `phone`, which runs first, leaves alone the digits a valid IBAN or card will
+claim.
 
 Two properties the pipeline relies on:
 
@@ -34,6 +38,9 @@ from pydantic import BaseModel, ConfigDict
 
 from hivewise_core.errors import RedactionError
 
+Span = tuple[int, int]
+Finder = Callable[[re.Match[str]], list[Span]]
+
 
 class Redaction(BaseModel):
     """Redacted text and how many replacements each label made (labels with none are absent)."""
@@ -57,6 +64,19 @@ def mask(label: str) -> str:
 _MASK = re.compile(r"\[REDACTED:[a-z0-9-]+\]")
 _OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
 _TOKEN = r"A-Za-z0-9+/=_\-"
+_SECRET_WORDS = r"secret|api[_-]?key|token|password|passwd|access[_-]?key|[_-]key|credentials?"
+
+# A word character, hyphen or dot before, or a word character, hyphen or ".<digit>" after,
+# means an id or a dotted number (UUID tails, build-1234567890, 1.2.3.4); a sentence's
+# closing full stop is fine. A candidate never starts at an ISO date or a dotted quad.
+_PHONE_CANDIDATE = re.compile(
+    r"(?<![\w.-])(?!(?:19|20)\d\d[-./]\d\d[-./]\d\d|\d{1,3}(?:\.\d{1,3}){3}(?!\d))"
+    r"(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|\d{2,4})(?:[\s.-]?\d{2,4}){2,3}(?![\w-]|\.\d)"
+)
+# Compact, or in groups of four with single spaces (GB82 WEST 1234 5698 7654 32).
+_IBAN_CANDIDATE = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b")
+# A run of 13+ digits with single spaces or dashes; `_card_spans` finds the card inside.
+_CARD_CANDIDATE = re.compile(r"(?<![0-9])[0-9](?:[ -]?[0-9]){12,}(?![0-9])")
 
 RULES: tuple[Rule, ...] = (
     Rule("tavily-key", re.compile(r"tvly-[A-Za-z0-9_\-]{10,}"), False),
@@ -90,52 +110,55 @@ RULES: tuple[Rule, ...] = (
     Rule("bearer", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{20,}"), False),
     # scheme://user:password@host keeps "://user:" and the host; the lookahead needs the "@".
     Rule("url-credentials", re.compile(r"(://[^/\s:@'\"]{1,64}:)([^/\s:@'\"]{3,256})(?=@)"), True),
+    # curl -u / --user name:password keeps "-u name:". A numeric uid:gid, as in
+    # `docker run -u 1000:1000`, is not a password.
+    Rule(
+        "basic-auth",
+        re.compile(
+            r"(?<![\w-])((?:-u\s*|--user(?:\s+|=))['\"]?(?![0-9]+:[0-9]+(?![^\s'\"]))"
+            r"[^\s:'\"@\[\]]{1,64}:)((?!\[REDACTED:)[^\s'\"]+)"
+        ),
+        True,
+    ),
     # Three base64url parts; the header starts "eyJ", which is base64 for '{"'.
     Rule(
         "jwt",
         re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
         False,
     ),
-    # Header line through footer line; non-greedy, so two keys give two masks.
+    # Header line through footer line, or through the end of the text when the footer is
+    # missing (a truncated log); non-greedy, so two keys give two masks.
     Rule(
         "private-key-block",
         re.compile(
-            r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?"
-            r"-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----",
-            re.S,
+            r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [^-]+-----|\Z)", re.S
         ),
         False,
     ),
-    # A secret-ish name, or any name in a shell export, then a value of 6+ characters that
-    # is not already a mask. "[_-]key" rather than bare "key" spares dict-literal "key=".
+    # A secret-ish name with any value of 6+ characters, or a shell export of any other name
+    # whose value looks like a credential: 16+ characters with a letter and a digit and no
+    # "/", "$" or "~" (so PATH, NODE_ENV and AWS_REGION stay readable). A value that is
+    # already a mask is left alone. "[_-]key" rather than bare "key" spares dict-literal "key=".
     Rule(
         "assigned-secret",
         re.compile(
-            r"(?i)((?:['\"]?\b[A-Z0-9_]*(?:secret|api[_-]?key|token|password|passwd"
-            r"|access[_-]?key|[_-]key|credentials?)[A-Z0-9_]*\b['\"]?\s*[:=]"
-            r"|\bexport\s+[A-Z_][A-Z0-9_]*\s*=)\s*['\"]?)"
+            rf"(?i)((?:['\"]?\b[A-Z0-9_]*(?:{_SECRET_WORDS})[A-Z0-9_]*\b['\"]?\s*[:=]\s*['\"]?"
+            r"|\bexport\s+[A-Z_][A-Z0-9_]*=['\"]?"
+            r"(?=[^\s'\"/$~]{16,}(?![^\s'\"]))(?=[^\s'\"]*?[0-9])(?=[^\s'\"]*?[A-Z])))"
             r"((?!\[REDACTED:)[^\s'\"]{6,})"
         ),
         True,
     ),
-    # Hex of 32+ only in a value position: a bare commit SHA in prose stays searchable.
+    # Hex of 32+ only in a value position: a bare commit SHA in prose stays searchable, and
+    # so does a 40- or 64-character value named like a hash (commit: <sha>, @sha256:<digest>).
     Rule("assigned-hex", re.compile(r"([=:]\s*['\"]?|['\"])([0-9a-fA-F]{32,})\b"), True),
     Rule("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), False),
-    # Masked only with 10 to 15 digits. A word character or hyphen on either side, a dot
-    # before, or ".<digit>" after means an id or a dotted number, not a phone (UUID tails,
-    # build-1234567890); a sentence's closing full stop is fine.
-    Rule(
-        "phone",
-        re.compile(
-            r"(?<![\w.-])(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|\d{2,4})(?:[\s.-]?\d{2,4}){2,3}"
-            r"(?![\w-]|\.\d)"
-        ),
-        False,
-    ),
+    # 10 to 15 digits; an unbroken run only with a leading + or 0 (see `_phone_spans`).
+    Rule("phone", _PHONE_CANDIDATE, False),
     # Public addresses only; private ranges, loopback and 0.0.0.0 are kept.
     Rule("ipv4", re.compile(rf"(?<![\w.]){_OCTET}(?:\.{_OCTET}){{3}}(?!\w|\.[0-9])"), False),
-    Rule("iban", re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b"), False),
-    Rule("card", re.compile(r"(?<![0-9])[0-9](?:[ -]?[0-9]){12,18}(?![0-9])"), False),
+    Rule("iban", _IBAN_CANDIDATE, False),
+    Rule("card", _CARD_CANDIDATE, False),
     Rule("high-entropy", re.compile(rf"(?<![{_TOKEN}])[{_TOKEN}]{{20,}}"), False),
 )
 
@@ -145,9 +168,23 @@ _NOT_SECRET = re.compile(
     r"|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
     r"|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}"
 )
-_DOTTED_QUAD = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
+_HEX = re.compile(r"[0-9a-fA-F]+")
 _IBAN = re.compile(r"[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}")
-_MIN_ENTROPY = 4.5
+_DIGIT_RUN = re.compile(r"\d+")
+_CARD_SHAPED = re.compile(r"\d{4}(?:[\s.-]\d{4}){3,}")
+_NAME_BEFORE = re.compile(r"([A-Za-z0-9_.\-]+)['\"]?\s*$")
+_NAME_PARTS = re.compile(r"[_.\-]")
+_HASH_NAMES = frozenset(
+    {"sha", "sha1", "sha256", "commit", "digest", "rev", "ref", "hash", "image"}
+)
+_SLUG_SEP = re.compile(r"[-_]")
+_PATH_SEP = re.compile(r"[-_/]")
+_LOWER_WORD = re.compile(r"[a-z]{4,}")
+# Possessive pieces, so a near miss fails in linear time instead of backtracking.
+_CAMEL = re.compile(r"(?:[A-Z][a-z]{2,}+|[a-z]{3,}+|[0-9]{1,4}+)++")
+_ENTROPY_FACTOR = 0.85
+# Card layouts as digit-group sizes; 0 stands for a last group of 1 to 7 digits.
+_CARD_LAYOUTS = ((4, 4, 4, 4, 3), (4, 4, 4, 0), (4, 6, 5), (4, 6, 4))
 
 
 def shannon_entropy(text: str) -> float:
@@ -176,10 +213,19 @@ def iban_ok(candidate: str) -> bool:
     return int("".join(str(int(ch, 36)) for ch in rearranged)) % 97 == 1
 
 
-def _phone_ok(candidate: str) -> bool:
-    if _DOTTED_QUAD.fullmatch(candidate):
-        return False  # an address, left to the ipv4 rule
-    return 10 <= sum(ch.isdigit() for ch in candidate) <= 15
+def _letter_and_digit(text: str) -> bool:
+    return any(ch.isdigit() for ch in text) and any(ch.isalpha() for ch in text)
+
+
+def _overlaps(span: Span, spans: Sequence[Span]) -> bool:
+    return any(start < span[1] and span[0] < end for start, end in spans)
+
+
+def _when(ok: Callable[[str], bool]) -> Finder:
+    def find(match: re.Match[str]) -> list[Span]:
+        return [match.span()] if ok(match.group()) else []
+
+    return find
 
 
 def _public_ipv4(candidate: str) -> bool:
@@ -193,25 +239,121 @@ def _public_ipv4(candidate: str) -> bool:
     return not private
 
 
-def _card_ok(candidate: str) -> bool:
-    return luhn_ok(candidate.replace(" ", "").replace("-", ""))
+def _identifier_like(token: str) -> bool:
+    """Slugs (ENG-4821-followup-v2, pod-name-7f9c4b8d6-2xkqz), camelCase names
+    (UserProfile2024Component) and paths made of them (src/v2/UserProfile2024/index).
+
+    Random tokens of 20+ characters almost never pass: on 20,000 random base62, base64,
+    base64url and hex tokens per length, at most 0.15% did.
+    """
+    parts = [part for part in _SLUG_SEP.split(token) if part]
+    if (
+        len(parts) >= 3
+        and all(len(part) <= 12 for part in parts)
+        and any(_LOWER_WORD.fullmatch(part) for part in parts)
+    ):
+        return True
+    pieces = (piece for piece in _PATH_SEP.split(token) if piece)
+    return all(len(piece) <= 4 or _CAMEL.fullmatch(piece) for piece in pieces)
 
 
 def _high_entropy(token: str) -> bool:
-    if _NOT_SECRET.fullmatch(token):
+    """Entropy near the most a token of this length and alphabet can carry."""
+    if _NOT_SECRET.fullmatch(token) or not _letter_and_digit(token) or _identifier_like(token):
         return False
-    if not (any(ch.isdigit() for ch in token) and any(ch.isalpha() for ch in token)):
-        return False
-    return shannon_entropy(token) >= _MIN_ENTROPY
+    alphabet = 16 if _HEX.fullmatch(token) else 62
+    return shannon_entropy(token) >= _ENTROPY_FACTOR * math.log2(min(len(token), alphabet))
 
 
-# Rules whose candidate is masked only when its validator agrees.
-_ACCEPT: dict[str, Callable[[str], bool]] = {
-    "phone": _phone_ok,
-    "ipv4": _public_ipv4,
-    "iban": iban_ok,
-    "card": _card_ok,
-    "high-entropy": _high_entropy,
+def _assigned_hex_spans(match: re.Match[str]) -> list[Span]:
+    """Mask the value unless it is 40 or 64 hex and the name before it ends in a hash word
+    (`commit`, `sha`, `GIT_COMMIT`, `image@sha256`). Secret-ish names never get here: the
+    assigned-secret rule runs first."""
+    if len(match.group(2)) in (40, 64):
+        name = _NAME_BEFORE.search(match.string, max(0, match.start() - 64), match.start())
+        if name and _NAME_PARTS.split(name.group(1))[-1].lower() in _HASH_NAMES:
+            return []
+    return [match.span(2)]
+
+
+def _iban_spans(match: re.Match[str]) -> list[Span]:
+    """The candidate, or its longest prefix ending at a space, that passes mod 97."""
+    candidate, start = match.group(), match.start()
+    end = len(candidate)
+    while end > 0:
+        if iban_ok(candidate[:end]):
+            return [(start, start + end)]
+        end = candidate.rfind(" ", 0, end)
+    return []
+
+
+def _card_end(candidate: str, runs: Sequence[Span], i: int) -> int | None:
+    """Index of the last digit group of a Luhn-valid card starting at group `i`, if any."""
+    sizes = [end - begin for begin, end in runs[i : i + 5]]
+    ends = [
+        i + len(layout) - 1
+        for layout in _CARD_LAYOUTS
+        if len(sizes) >= len(layout)
+        and all(
+            want == got or (want == 0 and 1 <= got <= 7)
+            for want, got in zip(layout, sizes, strict=False)
+        )
+    ]
+    if 13 <= sizes[0] <= 19:
+        ends.append(i)
+    for j in ends:
+        if luhn_ok(re.sub(r"[ -]", "", candidate[runs[i][0] : runs[j][1]])):
+            return j
+    return None
+
+
+def _card_spans(match: re.Match[str]) -> list[Span]:
+    """Every card in the run, so a leading step number or a trailing expiry or CVV is kept."""
+    candidate, offset = match.group(), match.start()
+    runs = [run.span() for run in _DIGIT_RUN.finditer(candidate)]
+    spans: list[Span] = []
+    i = 0
+    while i < len(runs):
+        j = _card_end(candidate, runs, i)
+        if j is None:
+            i += 1
+            continue
+        spans.append((offset + runs[i][0], offset + runs[j][1]))
+        i = j + 1
+    return spans
+
+
+def _claimed_by_iban_or_card(text: str) -> list[Span]:
+    spans = [span for m in _IBAN_CANDIDATE.finditer(text) for span in _iban_spans(m)]
+    return spans + [span for m in _CARD_CANDIDATE.finditer(text) for span in _card_spans(m)]
+
+
+def _phone_spans(match: re.Match[str], claimed: Sequence[Span]) -> list[Span]:
+    """10 to 15 digits. An unbroken run counts only with a leading + or 0, so counters,
+    timestamps and account ids stay readable. A separated candidate that is too long keeps
+    its longest leading part that fits, so an extension after the number survives."""
+    candidate, start = match.group(), match.start()
+    if _CARD_SHAPED.fullmatch(candidate):
+        return []  # four groups of four digits are the card rule's business
+    bare = candidate.lstrip("+")
+    if bare.isdigit():
+        fits = candidate[0] in "+0" and 10 <= len(bare) <= 15
+        windows = [match.span()] if fits else []
+    else:
+        windows, seen = [], 0
+        for run in _DIGIT_RUN.finditer(candidate):
+            seen += len(run.group())
+            if 10 <= seen <= 15:
+                windows.insert(0, (start, start + run.end()))
+    return next(([w] for w in windows if not _overlaps(w, claimed)), [])
+
+
+_FIND: dict[str, Finder] = {
+    "assigned-hex": _assigned_hex_spans,
+    "ipv4": _when(_public_ipv4),
+    "iban": _iban_spans,
+    "card": _card_spans,
+    "high-entropy": _when(_high_entropy),
 }
 
 
@@ -227,8 +369,16 @@ def _blocklist_rule(entries: Sequence[str]) -> Rule | None:
 
 def _apply(rule: Rule, text: str, counts: dict[str, int]) -> str:
     masks = [m.span() for m in _MASK.finditer(text)]
-    accept = _ACCEPT.get(rule.label)
     group = 2 if rule.keep_prefix else 0
+    find = _FIND.get(rule.label)
+    if rule.label == "phone":
+        # phone runs before iban and card but must not take their digits.
+        claimed = _claimed_by_iban_or_card(text)
+
+        def find_phone(match: re.Match[str]) -> list[Span]:
+            return _phone_spans(match, claimed)
+
+        find = find_phone
     hits = 0
 
     def replace(match: re.Match[str]) -> str:
@@ -236,10 +386,14 @@ def _apply(rule: Rule, text: str, counts: dict[str, int]) -> str:
         start, end = match.span(group)
         if any(s <= start and end <= e for s, e in masks):
             return match.group(0)  # inside a mask an earlier rule wrote
-        if accept is not None and not accept(match.group(group)):
-            return match.group(0)
-        hits += 1
-        return (match.group(1) if rule.keep_prefix else "") + mask(rule.label)
+        spans = [(start, end)] if find is None else find(match)
+        pieces, cursor = [], match.start()
+        for span_start, span_end in spans:
+            pieces += [match.string[cursor:span_start], mask(rule.label)]
+            cursor = span_end
+        pieces.append(match.string[cursor : match.end()])
+        hits += len(spans)
+        return "".join(pieces)
 
     out = rule.pattern.sub(replace, text)
     if hits:
