@@ -95,15 +95,16 @@ def screen_chunk(text: str, *, completer: Completer, budget: TokenBudget) -> Scr
     """Flag text that addresses instructions to an AI. Give it already-redacted text.
 
     A prescreen hit returns at once with the pattern's label as the reason. Otherwise one
-    `screen` completion is charged to the budget, then validated; an invalid verdict is
-    flagged with reason "unparseable-verdict". A `HivewiseError` from the completer, such
-    as an outage, and `BudgetExhausted` propagate.
+    `screen` completion is recorded against the budget, then validated; an invalid verdict
+    is flagged with reason "unparseable-verdict". The budget never stops a chunk: the
+    pipeline checks it before a document starts (R40). A `HivewiseError` from the
+    completer, such as an outage, propagates.
     """
     label = prescreen(text)
     if label is not None:
         return ScreenVerdict(flagged=True, reason=label)
     completion = completer.complete_json(screen_prompt(text), SCREEN_SCHEMA)
-    budget.charge(completion.usage)
+    budget.record(completion.usage)
     try:
         return ScreenVerdict.model_validate(completion.data)
     except ValidationError:

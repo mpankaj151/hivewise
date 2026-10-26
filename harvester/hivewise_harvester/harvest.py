@@ -120,16 +120,21 @@ def _needs_review_count(directory: Path) -> int:
 
 
 def build_roles(config: Config) -> Roles:
-    """A completer for each model role, each with a fresh budget from [harvest.budget_tokens]."""
+    """A completer for each model role, each with a fresh budget from [harvest.budget_tokens].
+
+    A role whose provider is "fake" runs the offline rules, which cost nothing, so its
+    budget is unlimited; its spend is still counted and reported (R40).
+    """
     models, limits = config.models, config.harvest.budget_tokens
+    settings = {"extract": models.extract, "redact": models.redact, "screen": models.screen}
+    allowed = {"extract": limits.extract, "redact": limits.redact, "screen": limits.screen}
     return Roles(
         extract=build_completer(models.extract),
         redact=build_completer(models.redact),
         screen=build_completer(models.screen),
         budgets={
-            "extract": TokenBudget("extract", limits.extract),
-            "redact": TokenBudget("redact", limits.redact),
-            "screen": TokenBudget("screen", limits.screen),
+            role: TokenBudget(role, None if role_config.provider == "fake" else allowed[role])
+            for role, role_config in settings.items()
         },
     )
 

@@ -31,6 +31,8 @@ def test_default_config_round_trips(tmp_path: Path) -> None:
     assert cfg.store.adapter == "sqlite" and cfg.store.path == "kb.sqlite"
     assert cfg.models.embed.provider == "fake" and cfg.models.embed.dimension == 64
     assert cfg.solo.person_id == "solo" and cfg.solo.scope == "person:solo"
+    budgets = cfg.harvest.budget_tokens
+    assert (budgets.extract, budgets.redact, budgets.screen) == (200_000, 50_000, 200_000)
 
 
 def test_missing_and_malformed_config_raise(tmp_path: Path) -> None:
@@ -85,7 +87,8 @@ def test_default_config_has_every_role_and_harvest_section() -> None:
     assert harvest.budget_tokens.model_dump() == {
         "extract": 200_000,
         "redact": 50_000,
-        "screen": 50_000,
+        # Screen reads every chunk, as extract does, so it gets the same allowance (R40).
+        "screen": 200_000,
     }
     assert harvest.sessions.model_dump() == {
         "enabled": True,
@@ -121,7 +124,7 @@ def test_harvest_defaults_are_overridable_and_bounded(tmp_path: Path) -> None:
     )
     cfg = load_config(tmp_path)
     assert (cfg.harvest.chunk_chars, cfg.harvest.low_confidence) == (8000, 0.7)
-    assert cfg.harvest.budget_tokens.extract == 1000 and cfg.harvest.budget_tokens.screen == 50_000
+    assert cfg.harvest.budget_tokens.extract == 1000 and cfg.harvest.budget_tokens.screen == 200_000
     assert cfg.harvest.sessions.settle_hours == 0 and cfg.privacy.blocklist == ["Priya"]
     for bad in (
         "[harvest]\nchunk_chars = 100\n",

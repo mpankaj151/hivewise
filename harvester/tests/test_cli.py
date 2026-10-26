@@ -236,8 +236,18 @@ def test_kb_harvest_stops_on_budget_and_exits_1_on_a_model_outage(
     code, lines, err = _harvest("--source", "nope", "--dir", d)
     assert code == 1 and "nope" in err and lines == []
 
+    # A "fake" role is never capped (R40), so the capped role is a real one. Its budget is
+    # checked before the document starts, so the run stops without opening a connection.
+    extract_role = (
+        "[models.extract]\n# Turns redacted session and memory text into candidate items.\n"
+    )
+    _rewrite_config(
+        tmp_path, extract_role + 'provider = "fake"', extract_role + 'provider = "openai"'
+    )
     _rewrite_config(tmp_path, "extract = 200000", "extract = 0")
-    code, lines, _ = _harvest("--source", "memory", "--dir", d)
+    with monkeypatch.context() as offline:
+        offline.setattr(socket.socket, "connect", _no_network)
+        code, lines, _ = _harvest("--source", "memory", "--dir", d)
     assert code == 0
     assert lines == [
         "memory: 0 documents, 0 candidates queued, 0 already known, 0 waiting",
@@ -246,6 +256,9 @@ def test_kb_harvest_stops_on_budget_and_exits_1_on_a_model_outage(
     code, out = run("status", "--dir", d)
     paused = "  memory: 0 documents, 0 candidates, 0 failures, waiting 0, paused budget:extract"
     assert paused in out.splitlines()
+    _rewrite_config(
+        tmp_path, extract_role + 'provider = "openai"', extract_role + 'provider = "fake"'
+    )
     _rewrite_config(tmp_path, "extract = 0", "extract = 200000")
 
     class Down:

@@ -317,8 +317,82 @@ def test_budget_exhaustion_stops_cleanly_without_moving_the_cursor(solo: Solo) -
     assert second.cursors == []  # the whole run ends
     assert "other" not in result.status.sources
     assert queued(solo) == []
-    assert result.status.spend["extract"] > 0
+    # The budget is checked before a document starts, so a spent one makes no call (R40).
+    assert result.status.spend["extract"] == 0
     assert load_status(solo.directory) == result.status
+
+
+def _one_document_spend(solo: Solo, role: str, document: Document) -> int:
+    """What `document` costs `role`, measured by a dry run."""
+    probe = roles()
+    harvest(
+        solo,
+        connectors=[StaticConnector("probe", [document])],
+        roles=probe,
+        now=NOW,
+        dry_run=True,
+        log=quiet,
+    )
+    return probe.budgets[role].spent
+
+
+def test_a_document_costing_more_than_the_whole_budget_is_queued_and_the_next_run_moves_on(
+    solo: Solo,
+) -> None:
+    # Three chunks, each its own claim: far more screen tokens than one small document.
+    words = ["alpha", "bravo", "charlie"]
+    padding = "Padding words for this chunk.\n" * 180  # short lines: clean_text keeps them
+    big = doc("big", text="\n\n".join(f"{claim(w)}\n{padding}" for w in words))
+    small = doc("delta")
+    limit = _one_document_spend(solo, "screen", small)
+    assert _one_document_spend(solo, "screen", big) > 2 * limit
+
+    # One document per batch, so each document's cursor is stored once it is queued.
+    first = harvest(
+        solo,
+        connectors=[StaticConnector("memory", [big, small])],
+        roles=roles(limits={"screen": limit}),
+        now=NOW,
+        limit=1,
+        log=quiet,
+    )
+    assert first.stopped_early == "budget:screen"
+    assert queued(solo) == sorted(claim(w) for w in words)  # the big document got through
+    assert stored_cursor(solo, "memory") == "1"
+    assert first.status.spend["screen"] > limit  # overspent by at most that one document
+
+    second = harvest(
+        solo,
+        connectors=[StaticConnector("memory", [big, small])],
+        roles=roles(limits={"screen": limit}),
+        now=NOW,
+        limit=1,
+        log=quiet,
+    )
+    assert second.stopped_early is None
+    assert queued(solo) == sorted([*(claim(w) for w in words), claim("delta")])
+    assert stored_cursor(solo, "memory") == "2"
+
+
+def test_a_document_that_starts_within_budget_is_finished_and_the_next_one_waits(
+    solo: Solo,
+) -> None:
+    one = _one_document_spend(solo, "extract", doc("alpha"))
+    docs = [doc("alpha"), doc("bravo"), doc("charlie")]
+
+    result = harvest(
+        solo,
+        connectors=[StaticConnector("memory", docs)],
+        roles=roles(limits={"extract": one + 1}),
+        now=NOW,
+        log=quiet,
+    )
+
+    # bravo starts with one token left and runs to completion; charlie waits for next run.
+    assert result.stopped_early == "budget:extract"
+    assert queued(solo) == [claim("alpha"), claim("bravo")]
+    assert result.status.spend["extract"] > one + 1
+    assert stored_cursor(solo, "memory") is None  # the batch was not finished
 
 
 def test_rerun_after_a_stop_queues_no_duplicate_candidates(solo: Solo) -> None:
@@ -613,8 +687,12 @@ def test_an_unreadable_status_file_is_a_clean_error(tmp_path: Path) -> None:
 
 
 def test_build_roles_reads_the_budgets_from_the_config() -> None:
+    online = {"provider": "openai", "base_url": "http://llm.invalid/v1"}
     config = Config.model_validate(
-        {"harvest": {"budget_tokens": {"extract": 7, "redact": 8, "screen": 9}}}
+        {
+            "models": {role: online for role in ROLES},
+            "harvest": {"budget_tokens": {"extract": 7, "redact": 8, "screen": 9}},
+        }
     )
     built = build_roles(config)
     assert {name: (b.role, b.limit, b.spent) for name, b in built.budgets.items()} == {
@@ -622,12 +700,17 @@ def test_build_roles_reads_the_budgets_from_the_config() -> None:
         "redact": ("redact", 8, 0),
         "screen": ("screen", 9, 0),
     }
-    assert all(isinstance(c, OfflineCompleter) for c in (built.extract, built.redact, built.screen))
-    defaults = build_roles(Config()).budgets
-    assert {name: b.limit for name, b in defaults.items()} == {
+    # The offline rules cost nothing, so a "fake" role is never capped; spend still counts.
+    offline = build_roles(config.model_copy(update={"models": Config().models}))
+    assert {name: b.limit for name, b in offline.budgets.items()} == dict.fromkeys(ROLES)
+    assert all(
+        isinstance(c, OfflineCompleter) for c in (offline.extract, offline.redact, offline.screen)
+    )
+    online_defaults = Config.model_validate({"models": {role: online for role in ROLES}})
+    assert {name: b.limit for name, b in build_roles(online_defaults).budgets.items()} == {
         "extract": 200_000,
         "redact": 50_000,
-        "screen": 50_000,
+        "screen": 200_000,
     }
 
 

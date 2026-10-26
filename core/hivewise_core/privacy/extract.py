@@ -4,8 +4,9 @@ The answer is checked against `Extraction`. An answer that fails the check is re
 with the failing fields and pydantic's error types attached (`items.0.claim: missing`); a
 second failure becomes an `ExtractionFailure` for the needs-review bucket. An answer
 whose `items` list is empty is valid: the chunk held nothing worth keeping. A
-`HivewiseError` from the completer, such as an outage, and `BudgetExhausted` propagate,
-so the caller can stop the run.
+`HivewiseError` from the completer, such as an outage, propagates, so the caller can stop
+the run. Spend is recorded, never raised: the pipeline checks the budget before each
+document (R40).
 
 The chunk reaching `extract_chunk` has already passed `redact_text` and the injection
 screen; a model sees its text only inside a data block. An `open_question` is asked by a
@@ -151,7 +152,7 @@ def _attempt(
     prompt: str, completer: Completer, budget: TokenBudget, schema: dict[str, Any]
 ) -> Extraction | str:
     completion = completer.complete_json(prompt, schema)
-    budget.charge(completion.usage)
+    budget.record(completion.usage)
     try:
         return _parse(completion.data)
     except (ValidationError, KeyError) as exc:
@@ -163,9 +164,9 @@ def extract_chunk(
 ) -> Extraction | ExtractionFailure:
     """Extract candidate items from a redacted, screened chunk, retrying once on a bad answer.
 
-    Each completion is charged to the budget before it is checked. A second bad answer gives
-    an `ExtractionFailure` naming its error. A `HivewiseError` from the completer, and
-    `BudgetExhausted`, propagate.
+    Each completion is recorded against the budget before it is checked, and the budget
+    never stops the chunk (R40). A second bad answer gives an `ExtractionFailure` naming
+    its error. A `HivewiseError` from the completer propagates.
     """
     schema = extraction_json_schema()
     first = _attempt(extract_prompt(doc, chunk), completer, budget, schema)

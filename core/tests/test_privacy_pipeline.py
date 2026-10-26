@@ -369,16 +369,44 @@ def test_extraction_failure_lands_in_failures_not_candidates() -> None:
 
 
 @pytest.mark.parametrize("role", ["screen", "extract"])
-def test_budget_exhaustion_propagates(role: str) -> None:
+def test_an_exhausted_budget_stops_before_the_document_starts(role: str) -> None:
+    h = _harness(
+        screen=[CLEAR, CLEAR],
+        extract=[_items("Hivewise deploys run on Tuesday."), _items("Ops can be paged.")],
+        limits={role: 0},
+    )
+    with pytest.raises(BudgetExhausted) as caught:
+        _run(_doc(P0, P1), h)
+    assert caught.value.role == role
+    assert h.calls == []  # checked before any model call, so nothing is half-done
+
+
+@pytest.mark.parametrize("role", ["screen", "extract"])
+def test_a_document_that_starts_within_budget_runs_to_completion(role: str) -> None:
+    # The first call alone crosses the limit; the rest of the document still runs (R40).
     h = _harness(
         screen=[CLEAR, CLEAR],
         extract=[_items("Hivewise deploys run on Tuesday."), _items("Ops can be paged.")],
         limits={role: 1},
     )
-    with pytest.raises(BudgetExhausted) as caught:
-        _run(_doc(P0, P1), h)
-    assert caught.value.role == role
-    assert "redact" not in h.order()
+    result = _run(_doc(P0, P1), h)
+
+    assert h.order() == ["screen", "extract", "screen", "extract", "redact"]
+    assert [c.core.claim for c in result.candidates] == [
+        "Hivewise deploys run on Tuesday.",
+        "Ops can be paged.",
+    ]
+    budget = h.roles.budgets[role]
+    assert budget.spent > 1 and budget.exhausted  # the overspend is recorded
+    with pytest.raises(BudgetExhausted):  # and the next document does not start
+        _run(_doc(P2), h)
+
+
+def test_an_exhausted_redact_budget_never_stops_a_document() -> None:
+    h = _harness(screen=[CLEAR], extract=[_items("Hivewise deploys run on Tuesday.")])
+    h.roles.budgets["redact"].limit = 0
+    result = _run(_doc(P0), h)
+    assert [c.flags for c in result.candidates] == [["redaction_unverified"]]
 
 
 @pytest.mark.parametrize("role", ["screen", "extract"])
@@ -459,49 +487,81 @@ def test_offline_roles_end_to_end_produce_one_candidate_per_chunk() -> None:
     assert all(budget.spent > 0 for budget in budgets.values())
 
 
+REDACTED_P0 = "Deploys run on Tuesday. Ask [REDACTED:email] for access."
+
+
 @pytest.mark.parametrize(
     "into_p2",
     [30, 33],  # the limit falls on the space before "folder", then inside "folder"
 )
 def test_cleaned_text_beyond_the_limit_is_truncated_and_logged(into_p2: int) -> None:
-    limit = len(P0) + 2 + into_p2  # P0, the blank line, and the start of P2
-    h = _harness(screen=[CLEAR, CLEAR], extract=[_items("A."), _items("B.")])
+    text = " ".join([P0, P2, P1])  # one line, so the cut falls back to a whitespace
+    limit = len(P0) + 1 + into_p2  # P0, its space, and the start of P2
+    h = _harness(screen=[CLEAR], extract=[_items("A.")])
     logs: list[str] = []
-    config = PipelineConfig(chunk_chars=80, max_document_chars=limit)
-    result = _run(_doc(P0, P2, P1), h, config, logs)
+    config = PipelineConfig(chunk_chars=500, max_document_chars=limit)
+    result = _run(_doc(text), h, config, logs)
 
     assert result.truncated is True
-    assert logs == [f"truncated {KEY} to {limit} characters"]
+    kept = len(P0) + 1 + 30  # up to the space before "folder"
+    assert logs == [f"truncated {KEY} to {kept} characters"]  # the length kept, not the limit
     # Cut back to the last whitespace at or before the limit: no word is split.
-    assert data_payload(h.prompts("extract")[1]) == "Release notes live in the docs"
+    assert data_payload(h.prompts("extract")[0]) == REDACTED_P0 + " Release notes live in the docs"
     for prompt in h.prompts():
         for part in ("docs fo", "Call ops", "7946"):
             assert part not in prompt
 
 
+def test_truncation_prefers_the_last_line_break_before_the_limit() -> None:
+    doc = _doc(P0, P2, P1)
+    limit = len(P0) + 2 + 30  # inside P2, after some of its spaces
+    h = _harness(screen=[CLEAR], extract=[_items("A.")])
+    logs: list[str] = []
+    result = _run(doc, h, PipelineConfig(chunk_chars=500, max_document_chars=limit), logs)
+
+    assert result.truncated is True
+    assert logs == [f"truncated {KEY} to {len(P0) + 1} characters"]
+    assert data_payload(h.prompts("extract")[0]) == REDACTED_P0
+    assert all("Release notes" not in prompt for prompt in h.prompts())
+
+
 def test_truncation_never_splits_a_secret_that_straddles_the_limit() -> None:
     tail = "Escalations go to dana.ops@example.net today."
-    doc = _doc(P0, tail)
+    doc = _doc(P0 + " " + tail)
     limit = doc.text.index("@example.net")  # the @ falls exactly at the limit
     # A hard cut would leave a prefix that deterministic redaction does not recognise.
     assert "dana.ops" in pipeline.redact_text(doc.text[:limit]).text
     h = _harness(screen=[CLEAR], extract=[_items("A.")])
     logs: list[str] = []
-    result = _run(doc, h, PipelineConfig(chunk_chars=200, max_document_chars=limit), logs)
+    result = _run(doc, h, PipelineConfig(chunk_chars=500, max_document_chars=limit), logs)
 
     assert result.truncated is True
-    assert logs == [f"truncated {KEY} to {limit} characters"]
+    assert logs == [f"truncated {KEY} to {doc.text.index(' dana')} characters"]
     [extract] = h.prompts("extract")
-    assert data_payload(extract) == (
-        "Deploys run on Tuesday. Ask [REDACTED:email] for access.\n\nEscalations go to"
-    )
+    assert data_payload(extract) == REDACTED_P0 + " Escalations go to"
     assert all("dana" not in prompt for prompt in h.prompts())
+
+
+@pytest.mark.parametrize(
+    "number", ["4111 1111 1111 1111", "GB82 WEST 1234 5698 7654 32", "+44 20 7946 0958"]
+)
+def test_truncation_never_splits_a_spaced_number(number: str) -> None:
+    text = f"Pay the vendor at {number} by Friday."
+    start = text.index(number)
+    for into in range(1, len(number)):  # every place inside the number the limit can fall
+        h = _harness(screen=[CLEAR], extract=[_items("A.")])
+        config = PipelineConfig(chunk_chars=500, max_document_chars=start + into)
+        _run(_doc(text), h, config)
+        # The cut moves before the whole number: no group of it reaches a model.
+        chunk_prompts = h.prompts("screen") + h.prompts("extract")
+        assert [data_payload(prompt) for prompt in chunk_prompts] == ["Pay the vendor at"] * 2
+        assert all("WEST" not in prompt and "7946" not in prompt for prompt in h.prompts())
 
 
 def test_truncation_without_whitespace_cuts_hard_at_the_limit() -> None:
     token = "Tuesday;" * 20  # no whitespace at all, and not a base64 run
     h = _harness(screen=[CLEAR], extract=[_items("A.")])
-    result = _run(_doc(token), h, PipelineConfig(chunk_chars=80, max_document_chars=50))
+    result = _run(_doc(token), h, PipelineConfig(chunk_chars=500, max_document_chars=50))
 
     assert result.truncated is True
     assert data_payload(h.prompts("extract")[0]) == token[:50]
@@ -514,7 +574,7 @@ def test_text_within_the_limit_once_cleaned_is_not_truncated() -> None:
     h = _harness(screen=[CLEAR], extract=[_items("A.")])
     logs: list[str] = []
     cleaned_length = len(P0) + 2 + len(OMITTED)  # at the limit exactly is not over it
-    config = PipelineConfig(chunk_chars=200, max_document_chars=cleaned_length)
+    config = PipelineConfig(chunk_chars=500, max_document_chars=cleaned_length)
     result = _run(doc, h, config, logs)
 
     assert result.truncated is False

@@ -64,11 +64,16 @@ class SoloConfig(_Section):
 
 
 class BudgetConfig(_Section):
-    """Tokens each completion role may spend in one harvest run."""
+    """Tokens each completion role may spend in one harvest run.
+
+    A document that starts within budget is finished, so a run can overspend by one
+    document; a "fake" role is never capped (R40). Screen reads every chunk, as extract
+    does, so it gets the same default.
+    """
 
     extract: int = Field(default=200_000, ge=0)
     redact: int = Field(default=50_000, ge=0)
-    screen: int = Field(default=50_000, ge=0)
+    screen: int = Field(default=200_000, ge=0)
 
 
 class SessionsConfig(_Section):
@@ -140,10 +145,13 @@ def default_config_toml() -> str:
         "review_expiry_days = 14  # unreviewed candidates expire after this many days\n"
         "\n"
         "[harvest.budget_tokens]\n"
-        "# Tokens each role may spend in one `kb harvest` run.\n"
+        "# Tokens each role may spend in one `kb harvest` run. A document that starts within\n"
+        '# budget is finished, so a run may overspend by one document. A "fake" role is free\n'
+        "# and never capped.\n"
         "extract = 200000  # extract role; when spent, the run stops and resumes next time\n"
         "redact = 50000  # redact role; when spent, candidates are flagged redaction_unverified\n"
-        "screen = 50000  # screen role; when spent, the run stops and resumes next time\n"
+        "screen = 200000  # screen role; reads every chunk, as extract does; when spent, the run\n"
+        "# stops and resumes next time\n"
         "\n"
         "[harvest.sessions]\n"
         "enabled = true  # harvest Claude Code and Codex session transcripts\n"

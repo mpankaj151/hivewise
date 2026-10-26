@@ -9,7 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from hivewise_core.connectors import Document
-from hivewise_core.errors import BudgetExhausted, HivewiseError
+from hivewise_core.errors import HivewiseError
 from hivewise_core.models import (
     DATA_CLOSE,
     DATA_OPEN,
@@ -318,19 +318,13 @@ def test_extract_chunk_charges_the_budget_per_call() -> None:
     extract_chunk(_doc(), CHUNK, completer=_Scripted([{}, {"items": []}]), budget=budget)
     assert budget.spent == 200
 
-    # The charge comes before validation: an exhausted budget stops the run even when the
-    # answer is fine, and an invalid first answer is not retried once the budget is gone.
-    with pytest.raises(BudgetExhausted):
-        extract_chunk(
-            _doc(),
-            CHUNK,
-            completer=_Scripted([{}, {"items": []}]),
-            budget=TokenBudget("extract", 150),
-        )
-    tight = _Scripted([{}])
-    with pytest.raises(BudgetExhausted):
-        extract_chunk(_doc(), CHUNK, completer=tight, budget=TokenBudget("extract", 50))
-    assert len(tight.prompts) == 1
+    # Within a document spend is recorded, never raised (R40): the pipeline checks the
+    # budget before the next document instead. So the retry still runs past the limit.
+    tight = _Scripted([{}, {"items": []}])
+    over = TokenBudget("extract", 50)
+    assert extract_chunk(_doc(), CHUNK, completer=tight, budget=over) == Extraction(items=[])
+    assert len(tight.prompts) == 2
+    assert over.spent == 200 and over.exhausted
 
 
 MASK = "[REDACTED:personal]"

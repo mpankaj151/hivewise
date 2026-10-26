@@ -6,18 +6,24 @@ line or wrapped over several, and binary lines. It never calls a model. `chunk_t
 cuts the cleaned text into chunks no longer than the configured size, so one oversized
 document can never become one oversized prompt.
 
-A chunk boundary never falls inside a `-----BEGIN ... -----END` block (a PEM key or
-certificate) unless that block alone is longer than a chunk. Redaction runs per chunk, and
-its private-key rule needs the header and the body in the same chunk to mask the body.
+Redaction runs per chunk, so a cut must not split what redaction recognises only whole
+(`cut_point`, ruling R21). A chunk boundary never falls inside a `-----BEGIN ... -----END`
+block (a PEM key or certificate) unless that block alone is longer than a chunk: the
+private-key rule needs the header and the body in the same chunk to mask the body. Nor
+does it fall between the space-separated groups of a card, phone or IBAN number, which
+would leave partial digits that neither side's redaction masks; it prefers a line break.
 """
 
 from __future__ import annotations
 
 import re
 from bisect import bisect_right
+from collections.abc import Callable, Iterable
 from itertools import groupby
 
 from pydantic import BaseModel, ConfigDict
+
+from hivewise_core.privacy.redact import NUMBER_CANDIDATES
 
 OMITTED = "[content omitted]"
 
@@ -122,16 +128,22 @@ def clean_text(text: str) -> str:
     return "\n".join(out)
 
 
-class _Blocks:
-    """The BEGIN ... END blocks of a text, found by position.
+class _Spans:
+    """Spans of a text, merged where they overlap, found by position.
 
-    `_BLOCK.finditer` gives them sorted and disjoint, so a binary search on their starts
-    finds the one holding a position without scanning them all.
+    Kept sorted and disjoint, so a binary search on their starts finds the one holding a
+    position without scanning them all.
     """
 
-    def __init__(self, text: str) -> None:
-        self._spans = [match.span() for match in _BLOCK.finditer(text)]
-        self._starts = [begin for begin, _ in self._spans]
+    def __init__(self, spans: Iterable[tuple[int, int]]) -> None:
+        merged: list[tuple[int, int]] = []
+        for begin, end in sorted(spans):
+            if merged and begin < merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((begin, end))
+        self._spans = merged
+        self._starts = [begin for begin, _ in merged]
 
     def at(self, pos: int) -> tuple[int, int] | None:
         i = bisect_right(self._starts, pos) - 1
@@ -140,9 +152,14 @@ class _Blocks:
         return None
 
 
+def _blocks(text: str) -> _Spans:
+    """The BEGIN ... END blocks of a text; `_BLOCK.finditer` gives them disjoint."""
+    return _Spans(match.span() for match in _BLOCK.finditer(text))
+
+
 def _paragraphs(text: str) -> list[str]:
     """Split on blank lines, except blank lines inside a BEGIN ... END block."""
-    blocks = _Blocks(text)
+    blocks = _blocks(text)
     paragraphs: list[str] = []
     start = 0
     for match in _PARAGRAPH_BREAK.finditer(text):
@@ -154,26 +171,77 @@ def _paragraphs(text: str) -> list[str]:
     return [paragraph.rstrip() for paragraph in paragraphs if paragraph.strip()]
 
 
-def _cut(paragraph: str, start: int, limit: int, blocks: _Blocks) -> int:
-    """Where the piece starting at `start` ends; it may run up to `limit`."""
-    around = blocks.at(limit)
-    if around is not None:
-        # Never inside a block: cut before its BEGIN marker, or hard when the piece
-        # already starts inside the block, which is then longer than a chunk.
-        begin = around[0]
-        return begin if begin > start else limit
-    match = _UP_TO_LAST_SPACE.match(paragraph, start, limit + 1)
-    if match is None:
+class _Cutter:
+    """Where to cut one text: its BEGIN ... END blocks and its spaced-number candidates,
+    found once, so cutting a long text many times stays linear."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._blocks = _blocks(text)
+        self._numbers = _Spans(
+            match.span() for pattern in NUMBER_CANDIDATES for match in pattern.finditer(text)
+        )
+
+    def cut(self, start: int, limit: int) -> int:
+        """Where the piece starting at `start` ends; it may run up to `limit`."""
+        if limit >= len(self._text):
+            return len(self._text)
+        around = self._blocks.at(limit)
+        if around is not None:
+            # Never inside a block: cut before its BEGIN marker, or hard when the piece
+            # already starts inside the block, which is then longer than a chunk.
+            begin = around[0]
+            return begin if begin > start else limit
+        for last in (self._last_line_break, self._last_space):
+            pos = self._outside_numbers(last, start, limit)
+            if pos is not None:
+                # The cut may be inside a block that ends before the limit with no
+                # whitespace after it: then cut right after its END marker.
+                holder = self._blocks.at(pos)
+                return pos if holder is None else holder[1]
         return limit
-    space = match.end() - 1
-    # The last whitespace may be inside a block that ends before the limit with no
-    # whitespace after it: then cut right after its END marker.
-    holder = blocks.at(space)
-    return space if holder is None else holder[1]
+
+    def _outside_numbers(
+        self, last: Callable[[int, int], int | None], start: int, limit: int
+    ) -> int | None:
+        """The last position `last` finds after `start` and at or before `limit` that is
+        not inside a card, phone or IBAN candidate."""
+        end = limit + 1
+        while (pos := last(start + 1, end)) is not None:
+            number = self._numbers.at(pos)
+            if number is None:
+                return pos
+            end = number[0]  # look again before that number
+        return None
+
+    def _last_line_break(self, lo: int, hi: int) -> int | None:
+        pos = self._text.rfind("\n", lo, hi)
+        return pos if pos >= 0 else None
+
+    def _last_space(self, lo: int, hi: int) -> int | None:
+        match = _UP_TO_LAST_SPACE.match(self._text, lo, hi)
+        return None if match is None else match.end() - 1
+
+
+def cut_point(text: str, limit: int) -> int:
+    """Where to cut `text` so that `text[:cut]`, at most `limit` characters, splits nothing
+    redaction must see whole (ruling R21). The cut is, in order of preference:
+
+    * the last line break at or before `limit`, else
+    * the last whitespace at or before `limit`,
+
+    either one only when it is not inside a card, phone or IBAN candidate
+    (`redact.NUMBER_CANDIDATES`), else a hard cut at `limit`. A cut never falls inside a
+    `-----BEGIN ... -----END` block: it moves before the block's BEGIN marker, or after its
+    END marker when the chosen whitespace is inside a block that ends before `limit`.
+    The whitespace at the cut is not part of `text[:cut]`. Text no longer than `limit`
+    is kept whole.
+    """
+    return _Cutter(text).cut(0, limit)
 
 
 def _split_long(paragraph: str, max_chars: int) -> list[str]:
-    blocks = _Blocks(paragraph)
+    cutter = _Cutter(paragraph)
     pieces: list[str] = []
     start = 0
     while True:
@@ -182,7 +250,7 @@ def _split_long(paragraph: str, max_chars: int) -> list[str]:
         if len(paragraph) - start <= max_chars:
             pieces.append(paragraph[start:])
             return pieces
-        cut = _cut(paragraph, start, start + max_chars, blocks)
+        cut = cutter.cut(start, start + max_chars)
         pieces.append(paragraph[start:cut].rstrip())
         start = cut
 
@@ -192,9 +260,9 @@ def chunk_text(text: str, *, max_chars: int) -> list[Chunk]:
 
     Paragraphs (split on blank lines) are packed into a chunk, joined by one blank line,
     until the next would make it longer than `max_chars`. A paragraph longer than that is
-    split at the last whitespace before the limit, or hard at the limit when there is none;
-    its first piece packs like a paragraph, and so do the paragraphs after its last piece.
-    Whitespace-only text gives `[]`.
+    split where `cut_point` would cut it: at a line break, else a whitespace, outside any
+    spaced number, else hard at the limit. Its first piece packs like a paragraph, and so
+    do the paragraphs after its last piece. Whitespace-only text gives `[]`.
     """
     if max_chars < 1:
         raise ValueError("max_chars must be at least 1")

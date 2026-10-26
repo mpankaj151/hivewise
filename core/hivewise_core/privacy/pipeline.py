@@ -1,19 +1,25 @@
 """The document pipeline: one connector `Document` in, flagged candidate `Item`s out.
 
 `run_document` cleans the whole text with `clean_text`, keeps at most
-`max_document_chars` of it, and cuts it into chunks. The cut falls back to a whitespace,
-so it never leaves a word or a secret as a prefix that redaction no longer recognises.
+`max_document_chars` of it, and cuts it into chunks. Truncation and chunking cut where
+`filter.cut_point` does (ruling R21): at a line break, else a whitespace, but never between
+the space-separated groups of a card, phone or IBAN number nor inside a BEGIN ... END
+block; only text with no such cut point is cut hard at the limit, which can split a token.
 Each chunk then goes through `redact_text`, `screen_chunk` and `extract_chunk`, in that
-order, and one `model_redact` call covers every item extracted from the document.
+order, and `model_redact` covers the items extracted from the document.
 
 Deterministic before model: a chunk reaches the `screen` and `extract` roles, and its
 items the `redact` role, only as the text `redact_text` returned for it. A `RedactionError`
 drops that chunk, which is counted and logged, and the rest of the document continues.
 
-A screen or extract failure, including `BudgetExhausted`, propagates unchanged, so the
-harvester stops the run without moving the cursor past the document. A redact failure
-never does: `model_redact` gives back the items unverified, and every candidate of the
-document is flagged `redaction_unverified`.
+Budgets are checked between documents, never inside one (ruling R40): `run_document`
+raises `BudgetExhausted` before it starts when the screen or extract budget is already
+spent, and otherwise records every call's spend and runs the document to completion, so a
+run overspends by at most one document and a document larger than a whole budget still
+gets through. A screen or extract failure propagates unchanged, so the harvester stops the
+run without moving the cursor past the document. A redact failure never does:
+`model_redact` gives back the items unverified, and every candidate of the document is
+flagged `redaction_unverified`.
 
 The `log` callable gets one line per event (a truncation or a dropped chunk), naming only
 the document key, a chunk index and counts, never source text, a claim or a secret.
@@ -21,7 +27,6 @@ the document key, a chunk index and counts, never source text, a claim or a secr
 
 from __future__ import annotations
 
-import re
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -30,11 +35,11 @@ from datetime import UTC, datetime, time
 from pydantic import BaseModel
 
 from hivewise_core.connectors import Document, document_key
-from hivewise_core.errors import RedactionError
+from hivewise_core.errors import BudgetExhausted, RedactionError
 from hivewise_core.models import Completer, TokenBudget
 from hivewise_core.privacy.extract import ExtractedItem, ExtractionFailure, extract_chunk
-from hivewise_core.privacy.filter import Chunk, chunk_text, clean_text
-from hivewise_core.privacy.redact import redact_text
+from hivewise_core.privacy.filter import Chunk, chunk_text, clean_text, cut_point
+from hivewise_core.privacy.redact import MASK_PATTERN, redact_text
 from hivewise_core.privacy.redact_model import model_redact
 from hivewise_core.privacy.screen import screen_chunk
 from hivewise_core.schema import Author, Item, Scope, SignedCore, Source, Status, new_item_id
@@ -44,9 +49,9 @@ LOW_CONFIDENCE = "low_confidence"
 REDACTION_UNVERIFIED = "redaction_unverified"
 
 _ROLES = frozenset({"extract", "redact", "screen"})
-_MASK = re.compile(r"\[REDACTED:[a-z0-9-]+\]")
-# Greedy, so the match ends just after the last whitespace character in its range.
-_UP_TO_LAST_SPACE = re.compile(r".*\s", re.S)
+# The roles whose spent budget stops a run, in the order a chunk meets them. A spent
+# redact budget only leaves candidates unverified.
+_STOPPING_ROLES = ("screen", "extract")
 
 
 @dataclass
@@ -82,18 +87,9 @@ class DocumentResult(BaseModel):
     skipped_empty: int = 0
 
 
-def _truncate(text: str, limit: int) -> str:
-    """The text before its last whitespace character at or before index `limit`.
-
-    A hard cut at `limit` only when the kept range holds no whitespace at all.
-    """
-    up_to_space = _UP_TO_LAST_SPACE.match(text, 0, limit + 1)
-    return text[:limit] if up_to_space is None else text[: up_to_space.end() - 1]
-
-
 def _only_masks(claim: str) -> bool:
     """Whether nothing but whitespace is left once every `[REDACTED:<label>]` is removed."""
-    return not _MASK.sub("", claim).strip()
+    return not MASK_PATTERN.sub("", claim).strip()
 
 
 def build_candidate(
@@ -148,15 +144,20 @@ def run_document(
 ) -> DocumentResult:
     """Turn one document into flagged candidates; see the module docstring for the order.
 
-    An item whose claim is nothing but masks once redacted carries no knowledge and is
-    skipped, counted in `skipped_empty`. `now` is not used in M2a.
+    Raises `BudgetExhausted` before any work when the screen or extract budget is already
+    spent; once started, the document runs to completion whatever it costs (R40). An item
+    whose claim is nothing but masks once redacted carries no knowledge and is skipped,
+    counted in `skipped_empty`. `now` is not used in M2a.
     """
+    for role in _STOPPING_ROLES:
+        if roles.budgets[role].exhausted:
+            raise BudgetExhausted(role)
     key = document_key(doc.link)
     text = clean_text(doc.text)
     truncated = len(text) > config.max_document_chars
     if truncated:
-        text = _truncate(text, config.max_document_chars)
-        log(f"truncated {key} to {config.max_document_chars} characters")
+        text = text[: cut_point(text, config.max_document_chars)]
+        log(f"truncated {key} to {len(text)} characters")
 
     redactions: Counter[str] = Counter()
     dropped = flagged = 0

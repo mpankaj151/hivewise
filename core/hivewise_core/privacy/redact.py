@@ -61,7 +61,8 @@ def mask(label: str) -> str:
     return f"[REDACTED:{label}]"
 
 
-_MASK = re.compile(r"\[REDACTED:[a-z0-9-]+\]")
+# What `mask` writes, for any label.
+MASK_PATTERN = re.compile(r"\[REDACTED:[a-z0-9-]+\]")
 _OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
 _TOKEN = r"A-Za-z0-9+/=_\-"
 _SECRET_WORDS = r"secret|api[_-]?key|token|password|passwd|access[_-]?key|[_-]key|credentials?"
@@ -77,6 +78,13 @@ _PHONE_CANDIDATE = re.compile(
 _IBAN_CANDIDATE = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b")
 # A run of 13+ digits with single spaces or dashes; `_card_spans` finds the card inside.
 _CARD_CANDIDATE = re.compile(r"(?<![0-9])[0-9](?:[ -]?[0-9]){12,}(?![0-9])")
+# The loose shapes of the numbers redaction recognises only whole: a cut at whitespace
+# inside a match would leave groups that neither side's redaction masks (ruling R21).
+NUMBER_CANDIDATES: tuple[re.Pattern[str], ...] = (
+    _PHONE_CANDIDATE,
+    _IBAN_CANDIDATE,
+    _CARD_CANDIDATE,
+)
 
 RULES: tuple[Rule, ...] = (
     Rule("tavily-key", re.compile(r"tvly-[A-Za-z0-9_\-]{10,}"), False),
@@ -385,7 +393,7 @@ def _blocklist_rule(entries: Sequence[str]) -> Rule | None:
 
 
 def _apply(rule: Rule, text: str, counts: dict[str, int]) -> str:
-    masks = [m.span() for m in _MASK.finditer(text)]
+    masks = [m.span() for m in MASK_PATTERN.finditer(text)]
     group = 2 if rule.keep_prefix else 0
     find = _FIND.get(rule.label)
     if rule.label == "phone":

@@ -161,19 +161,28 @@ class OfflineCompleter:
 
 
 class TokenBudget:
-    """One model role's token allowance for a harvest run. ``limit=None`` is unlimited."""
+    """One model role's token allowance for a harvest run. ``limit=None`` is unlimited.
+
+    The document pipeline checks ``exhausted`` before it starts a document and only
+    ``record``s spend inside one, so a document that starts within budget runs to completion
+    and a run overspends by at most one document (ruling R40).
+    """
 
     def __init__(self, role: str, limit: int | None) -> None:
         self.role = role
         self.limit = limit
         self.spent = 0
 
+    def record(self, usage: Usage) -> None:
+        """Add a completion's tokens, whatever the limit; never raises."""
+        self.spent += usage.prompt_tokens + usage.completion_tokens
+
     def charge(self, usage: Usage) -> None:
         """Add a completion's tokens; raise BudgetExhausted once spend exceeds the limit.
 
         The charge that crosses the limit is still recorded, so ``spent`` is the true spend.
         """
-        self.spent += usage.prompt_tokens + usage.completion_tokens
+        self.record(usage)
         if self.limit is not None and self.spent > self.limit:
             raise BudgetExhausted(self.role)
 

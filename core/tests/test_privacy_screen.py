@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from hivewise_core.errors import BudgetExhausted, HivewiseError
+from hivewise_core.errors import HivewiseError
 from hivewise_core.models import (
     FakeCompleter,
     OfflineCompleter,
@@ -125,11 +125,13 @@ def test_unparseable_verdict_is_flagged(data: dict[str, Any]) -> None:
     assert budget.spent > 0
 
 
-def test_budget_is_charged_before_the_verdict_is_validated() -> None:
-    budget = TokenBudget("screen", 0)
-    with pytest.raises(BudgetExhausted):
-        screen_chunk("plain notes", completer=FakeCompleter([{}]), budget=budget)
-    assert budget.spent > 0
+def test_spend_is_recorded_past_the_limit_without_stopping_the_chunk() -> None:
+    # The pipeline checks the budget before a document starts; within one, the screen
+    # records what each call cost and carries on (R40).
+    budget = TokenBudget("screen", 1)
+    verdict = screen_chunk("plain notes", completer=FakeCompleter([{}]), budget=budget)
+    assert verdict == ScreenVerdict(flagged=True, reason="unparseable-verdict")
+    assert budget.spent > 1 and budget.exhausted
 
 
 def test_screen_prompt_wraps_text_as_data() -> None:

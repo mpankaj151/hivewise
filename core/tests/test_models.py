@@ -352,6 +352,20 @@ def test_token_budget_raises_once_exceeded_and_reports_spend() -> None:
     assert (unlimited.role, unlimited.limit, unlimited.spent) == ("screen", None, 2 * 10**9)
 
 
+def test_token_budget_record_counts_spend_past_the_limit_without_raising() -> None:
+    # Within a document the pipeline records spend and never stops (R40); the check that
+    # stops a run comes before the next document starts.
+    budget = TokenBudget("screen", 100)
+    budget.record(Usage(prompt_tokens=90, completion_tokens=5))
+    assert not budget.exhausted
+    budget.record(Usage(prompt_tokens=400, completion_tokens=10))
+    assert budget.spent == 505 and budget.exhausted
+    budget.record(Usage(prompt_tokens=1))  # still no raise once exhausted
+    assert budget.spent == 506
+    with pytest.raises(BudgetExhausted):
+        budget.charge(Usage())  # charge keeps its raising semantics for callers that want them
+
+
 def test_token_budget_is_exhausted_once_spend_reaches_the_limit() -> None:
     budget = TokenBudget("redact", 100)
     assert not budget.exhausted

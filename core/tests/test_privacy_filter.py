@@ -5,7 +5,8 @@ import base64
 import pytest
 from pydantic import ValidationError
 
-from hivewise_core.privacy.filter import OMITTED, chunk_text, clean_text
+from hivewise_core.privacy.filter import OMITTED, chunk_text, clean_text, cut_point
+from hivewise_core.privacy.redact import redact_text
 
 PEM = "\n".join(
     [
@@ -172,6 +173,63 @@ def test_many_blocks_in_one_document_keep_every_block_whole() -> None:
     assert all(len(chunk.text) <= 500 for chunk in chunks)
     joined = "\x00".join(chunk.text for chunk in chunks)
     assert [i for i, block in enumerate(blocks) if block not in joined] == []
+
+
+# Spaced numbers whose groups redaction recognises only together (ruling R21).
+NUMBERS = {
+    "card": "4111 1111 1111 1111",
+    "iban": "GB82 WEST 1234 5698 7654 32",
+    "phone": "+44 20 7946 0958",
+}
+
+
+def _straddling(number: str, limit: int, into: int) -> str:
+    """Digit-free words, then `number` placed so index `limit` falls `into` characters in."""
+    prefix = ("words " * (limit // 6 + 2))[: limit - into - 1] + " "
+    return prefix + number + " and a few more words after it."
+
+
+@pytest.mark.parametrize("max_chars", [500, 6000])
+@pytest.mark.parametrize("label", sorted(NUMBERS))
+def test_a_spaced_number_across_a_chunk_boundary_lands_whole_in_one_chunk(
+    label: str, max_chars: int
+) -> None:
+    number = NUMBERS[label]
+    for into in range(1, len(number)):  # every place inside the number the limit can fall
+        chunks = chunk_text(_straddling(number, max_chars, into), max_chars=max_chars)
+        assert all(len(chunk.text) <= max_chars for chunk in chunks)
+        assert len([chunk for chunk in chunks if number in chunk.text]) == 1, into
+        for chunk in chunks:
+            redacted = redact_text(chunk.text)
+            # Nothing of the number survives on either side of the boundary.
+            assert not any(ch.isdigit() for ch in redacted.text), (into, redacted.text)
+            assert "WEST" not in redacted.text
+        assert sum(redact_text(chunk.text).counts.get(label, 0) for chunk in chunks) == 1
+
+
+def test_an_oversized_paragraph_is_cut_at_a_line_break_first() -> None:
+    # 43-character lines: the limit falls inside the third line, after some of its spaces.
+    lines = [f"line {chr(97 + i % 26) * 3} holds a few plain words, then more" for i in range(40)]
+    chunks = chunk_text("\n".join(lines), max_chars=100)
+    assert all(len(chunk.text) <= 100 for chunk in chunks)
+    # Every chunk is whole lines, though a space came later than each line break.
+    assert all(set(chunk.text.split("\n")) <= set(lines) for chunk in chunks)
+    assert "\n".join(chunk.text for chunk in chunks) == "\n".join(lines)
+
+
+def test_cut_point_prefers_a_line_break_then_a_free_space_then_a_hard_cut() -> None:
+    assert cut_point("alpha beta\ngamma delta", 17) == 10  # the line break, not the space
+    assert cut_point("alpha beta gamma delta", 13) == 10
+    card = "pay 4111 1111 1111 1111 now"
+    assert cut_point(card, 12) == 3  # the spaces inside the card are not cut points
+    assert cut_point(card, 23) == 23  # the space just after the card is
+    assert cut_point("4111 1111 1111 1111", 10) == 10  # no free whitespace: a hard cut
+    assert cut_point("x" * 50, 20) == 20
+    # A line break inside a phone number is not a cut point either.
+    assert cut_point("ring me at +44 20\n7946 0958 later", 20) == 10
+    # The BEGIN ... END guard stays: never inside a block.
+    text = "intro words\n-----BEGIN KEY-----\nQUJD\n-----END KEY-----\ntail"
+    assert cut_point(text, text.index("QUJD")) == text.index("-----BEGIN")
 
 
 def test_empty_text_gives_no_chunks() -> None:
