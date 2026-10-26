@@ -405,7 +405,8 @@ def kb_add(
 
     Spec steps 3 and 4 for text that enters through a tool: only the deterministically
     redacted claim is checked against the tombstones, screened and stored. A tombstoned
-    claim is blocked before any write and before the screen sees it. A flagged claim waits
+    claim is blocked before any write and before the screen sees it. The source link is
+    stored deterministically redacted too, masks and all (R42). A flagged claim waits
     as `injection_suspect`, for explicit review. Raises `ValueError` for an open_question or
     an empty claim; a `RedactionError` or a screen outage propagates, so nothing unscreened
     is queued.
@@ -413,9 +414,10 @@ def kb_add(
     check_person_input(claim=claim, kind=kind)
     redacted = redact_text(claim, blocklist=blocklist).text
     now = datetime.now(UTC)
-    source = Source(
-        type="manual", link=source_link, excerpt=redacted[:EXCERPT_MAX], captured_at=now
-    )
+    # The link is tool input too, so it is stored redacted (R42), even if a masked link no
+    # longer resolves. Redaction only replaces text, so a link never comes out empty.
+    link = redact_text(source_link, blocklist=blocklist).text
+    source = Source(type="manual", link=link, excerpt=redacted[:EXCERPT_MAX], captured_at=now)
     core = SignedCore(
         id=new_item_id(),
         kind=kind,

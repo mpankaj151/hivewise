@@ -429,3 +429,24 @@ def test_kb_add_queues_refuses_open_question_and_blocks_a_tombstone(store: Store
     assert add(forgotten, screen=silent) == AddResult(id=None, outcome="blocked", flagged=False)
     assert silent.prompts == []
     assert {c.core.id for c in store.list_candidates("p1")} == {queued.id, flagged.id}
+
+
+def test_kb_add_stores_its_source_link_redacted(store: Store) -> None:
+    # A synthetic credential in the URL an agent passed: tool input, so redacted (R42).
+    added = kb_add(
+        store,
+        claim="Deploys happen on Tuesday.",
+        source_link="https://deploy-bot:s3cret-pass@example.com/runbook",
+        scope=Scope(kind="person", id="p1"),
+        author=ALICE,
+        screen_completer=OfflineCompleter(),
+        screen_budget=TokenBudget("screen", None),
+        blocklist=[],
+    )
+
+    assert added.outcome == "queued" and added.id is not None
+    stored = store.get(added.id, SOLO)
+    assert stored is not None
+    [source] = stored.core.sources
+    assert "[REDACTED:" in source.link and "s3cret" not in source.link
+    assert source.link.endswith("@example.com/runbook")  # only the secret is masked
