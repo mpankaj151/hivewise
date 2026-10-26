@@ -1,19 +1,37 @@
-"""The ingest write path: tombstone check, exact-duplicate merge and write of approved items."""
+"""The ingest write path: tombstone check, exact-duplicate merge, classify and act per pair,
+and write of approved items."""
 
+import json
 from collections.abc import Iterator, Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
+from hivewise_core.classify import ClassifyRole
+from hivewise_core.config import Config, build_classifier
 from hivewise_core.errors import CandidateError, StoreError
-from hivewise_core.ingest import WriteOutcome, WriteResult, tombstoned, write_approved
+from hivewise_core.ingest import (
+    DISAGREEMENT,
+    WriteOutcome,
+    WriteResult,
+    ingest,
+    tombstoned,
+    write_approved,
+)
 from hivewise_core.memory_store import MemoryStore
-from hivewise_core.models import FakeEmbedder
+from hivewise_core.models import Completion, FakeEmbedder, TokenBudget, Usage, data_payload
 from hivewise_core.records import TombstoneKind, keyed_hash
-from hivewise_core.schema import Author, Item, Source, Status, new_item_id
+from hivewise_core.schema import Author, Item, Link, LinkType, Source, Status, new_item_id
 from hivewise_core.store import InsertResult, Store
-from hivewise_core.testing.factories import ALICE, BOB, PLATFORM, T0, FakeClock, make_item
+from hivewise_core.testing.factories import ALICE, BOB, PLATFORM, SOLO, T0, FakeClock, make_item
 from hivewise_sqlite.store import SqliteStore
+
+JUNE1 = datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
+JUNE8 = datetime(2026, 6, 8, 9, 0, tzinfo=UTC)
+JUNE15 = datetime(2026, 6, 15, 9, 0, tzinfo=UTC)
+JUNE29 = datetime(2026, 6, 29, 9, 0, tzinfo=UTC)
+CALL = Usage(prompt_tokens=40, completion_tokens=5)  # what each scripted classify call costs
 
 
 @pytest.fixture(params=["memory", "sqlite"])
@@ -33,6 +51,53 @@ def approved(store: Store, **core_overrides: Any) -> Item:
     store.put_candidate(candidate)
     author = candidate.core.author
     return store.approve(candidate.core.id, author.person_id or author.harvester_id)
+
+
+_approved_candidate = approved
+
+
+def _write_active(store: Store, *, flags: Sequence[str] = (), **core_overrides: Any) -> Item:
+    """An item already kept: written active, with `flags`."""
+    item = make_item(Status.ACTIVE, **core_overrides).model_copy(update={"flags": list(flags)})
+    store.insert([item], actor="ingest")
+    return item
+
+
+class _Repeating:
+    """A classify completer that gives the same answer on every call, and counts the calls."""
+
+    model_id = "repeating"
+
+    def __init__(self, answer: dict[str, Any]) -> None:
+        self._answer = answer
+        self.calls = 0
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        self.calls += 1
+        return Completion(data=dict(self._answer), usage=CALL)
+
+
+class _ByExistingClaim:
+    """A classify completer that answers by the existing item's claim: one label per neighbour."""
+
+    model_id = "by-existing-claim"
+
+    def __init__(self, labels: dict[str, str]) -> None:
+        self._labels = labels
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        existing = json.loads(data_payload(prompt))["existing"]["claim"]
+        return Completion(data={"label": self._labels[existing]}, usage=CALL)
+
+
+def _scripted(label: str) -> ClassifyRole:
+    return ClassifyRole(_Repeating({"label": label}), TokenBudget("classify", None))
+
+
+def _got(store: Store, item_id: str) -> Item:
+    got = store.get(item_id, SOLO)
+    assert got is not None
+    return got
 
 
 def test_write_approved_writes_a_new_item_active(store: Store) -> None:
@@ -174,3 +239,168 @@ def test_insert_failure_leaves_the_candidate_approved(
         WriteOutcome.WRITTEN,
         WriteOutcome.WRITTEN,
     ]
+
+
+@pytest.mark.parametrize("older_from", [JUNE1, JUNE8], ids=["older", "same-valid-from"])
+def test_supersedes_newer_candidate_supersedes_the_neighbour(
+    store: Store, older_from: datetime
+) -> None:
+    # A tie in valid_from makes the candidate the newer one, so it supersedes.
+    older = _write_active(store, claim="Deploys on Tuesday.", valid_from=older_from)
+    cand = _approved_candidate(store, claim="Deploys on Friday.", valid_from=JUNE8)
+    results = ingest(store, [cand], actor="a", classifier=_scripted("supersedes"), shortlist_k=10)
+    assert results == [WriteResult(id=cand.core.id, outcome=WriteOutcome.WRITTEN)]
+    c, o = _got(store, cand.core.id), _got(store, older.core.id)
+    assert (c.status, c.valid_to) == (Status.ACTIVE, None)
+    assert c.links == [Link(type=LinkType.SUPERSEDES, to_id=older.core.id)]
+    assert (o.status, o.valid_to, o.links) == (Status.SUPERSEDED, JUNE8, [])
+    assert ("supersede", older.core.id) in [(e.action, e.item_id) for e in store.query_audit()]
+
+
+def test_late_arriving_older_item_is_written_superseded(store: Store) -> None:
+    newer = _write_active(store, claim="Deploys on Tuesday.", valid_from=JUNE8)
+    cand = _approved_candidate(store, claim="Deploys on Friday.", valid_from=JUNE1)
+    ingest(store, [cand], actor="a", classifier=_scripted("supersedes"), shortlist_k=10)
+    assert _got(store, cand.core.id).status is Status.SUPERSEDED
+    assert _got(store, cand.core.id).valid_to == newer.core.valid_from
+    assert _got(store, cand.core.id).links == []
+    n = _got(store, newer.core.id)
+    assert (n.status, n.valid_to) == (Status.ACTIVE, None)
+    assert n.links == [Link(type=LinkType.SUPERSEDES, to_id=cand.core.id)]
+
+
+def test_candidate_between_two_supersedes_neighbours(store: Store) -> None:
+    # A@JUNE1, B@JUNE15, candidate@JUNE8 supersedes A and is superseded by B.
+    a = _write_active(store, claim="Deploys on Monday.", valid_from=JUNE1)
+    b = _write_active(store, claim="Deploys on Wednesday.", valid_from=JUNE15)
+    later = _write_active(store, claim="Deploys on Thursday.", valid_from=JUNE29)
+    cand = _approved_candidate(store, claim="Deploys on Friday.", valid_from=JUNE8)
+    ingest(store, [cand], actor="a", classifier=_scripted("supersedes"), shortlist_k=10)
+    c = _got(store, cand.core.id)
+    # The nearest newer neighbour ends the candidate, not the latest one.
+    assert c.status is Status.SUPERSEDED and c.valid_to == b.core.valid_from
+    assert c.links == [Link(type=LinkType.SUPERSEDES, to_id=a.core.id)]
+    assert _got(store, a.core.id).status is Status.SUPERSEDED  # candidate superseded A
+    assert _got(store, a.core.id).valid_to == cand.core.valid_from
+    for newer in (b, later):
+        n = _got(store, newer.core.id)
+        assert (n.status, n.valid_to) == (Status.ACTIVE, None)
+        assert n.links == [Link(type=LinkType.SUPERSEDES, to_id=cand.core.id)]
+
+
+def test_contradicts_links_both_directions_and_flags_both(store: Store) -> None:
+    other = _write_active(store, claim="The cache TTL is 60 seconds.")
+    cand = _approved_candidate(store, claim="The cache TTL is 300 seconds.")
+    results = ingest(store, [cand], actor="a", classifier=_scripted("contradicts"), shortlist_k=10)
+    assert results == [WriteResult(id=cand.core.id, outcome=WriteOutcome.WRITTEN)]
+    c, o = _got(store, cand.core.id), _got(store, other.core.id)
+    # Nothing is superseded: both stay live, each reachable from the other.
+    assert (c.status, c.valid_to) == (o.status, o.valid_to) == (Status.ACTIVE, None)
+    assert c.links == [Link(type=LinkType.RELATED, to_id=other.core.id)]
+    assert o.links == [Link(type=LinkType.RELATED, to_id=cand.core.id)]
+    assert c.flags == [DISAGREEMENT] and o.flags == [DISAGREEMENT]
+
+
+def test_two_neighbours_each_get_their_own_action(store: Store) -> None:
+    a = _write_active(store, claim="Deploys need a green build.", valid_from=JUNE1)
+    b = _write_active(store, claim="Deploys run on Tuesday.", valid_from=JUNE1)
+    cand = _approved_candidate(store, claim="Deploys run on Friday.", valid_from=JUNE8)
+    labels = {a.core.claim: "refines", b.core.claim: "supersedes"}
+    role = ClassifyRole(_ByExistingClaim(labels), TokenBudget("classify", None))
+    ingest(store, [cand], actor="a", classifier=role, shortlist_k=10)
+    c = _got(store, cand.core.id)
+    assert (c.status, c.valid_to) == (Status.ACTIVE, None)
+    assert {(link.type, link.to_id) for link in c.links} == {
+        (LinkType.REFINES, a.core.id),
+        (LinkType.SUPERSEDES, b.core.id),
+    }
+    refined, superseded = _got(store, a.core.id), _got(store, b.core.id)
+    assert (refined.status, refined.valid_to, refined.links) == (Status.ACTIVE, None, [])
+    assert (superseded.status, superseded.valid_to, superseded.links) == (
+        Status.SUPERSEDED,
+        JUNE8,
+        [],
+    )
+
+
+def test_duplicate_terminates_and_merges(store: Store) -> None:
+    first = _write_active(store, claim="Deploys run on Tuesday.")
+    second = _write_active(store, claim="Deploys run on Tuesdays.")
+    cand = _approved_candidate(store, claim="Deploys run every Tuesday.", author=BOB)
+    hits = store.neighbours(cand, 10, ["team:platform"])
+    assert len(hits) == 2
+    top = hits[0].item
+    completer = _Repeating({"label": "duplicate"})
+    role = ClassifyRole(completer, TokenBudget("classify", None))
+
+    assert ingest(store, [cand], actor="p2", classifier=role, shortlist_k=10) == [
+        WriteResult(id=cand.core.id, outcome=WriteOutcome.MERGED, target_id=top.core.id)
+    ]
+    assert completer.calls == 1  # terminal: the second pair is never classified
+    assert store.get(cand.core.id, SOLO) is None and store.list_candidates("p2") == []
+    merged = _got(store, top.core.id)
+    assert [m.item_id for m in merged.merged_sources] == [cand.core.id]
+    assert [c.person_id for c in merged.corroborated_by] == ["p2"]
+    for kept in (first, second):
+        got = _got(store, kept.core.id)
+        assert (got.status, got.valid_to, got.links, got.flags) == (Status.ACTIVE, None, [], [])
+
+
+def test_adding_disagreement_keeps_existing_flags(store: Store) -> None:
+    flagged = _write_active(store, claim="The cache TTL is 60 seconds.", flags=["low_confidence"])
+    already = _write_active(
+        store, claim="The cache TTL is 90 seconds.", flags=[DISAGREEMENT, "low_confidence"]
+    )
+    candidate = make_item(Status.CANDIDATE, claim="The cache TTL is 300 seconds.").model_copy(
+        update={"flags": ["redaction_unverified"]}
+    )
+    store.put_candidate(candidate)
+    cand = store.approve(candidate.core.id, "p1")
+    ingest(store, [cand], actor="a", classifier=_scripted("contradicts"), shortlist_k=10)
+    assert _got(store, flagged.core.id).flags == ["low_confidence", DISAGREEMENT]
+    assert _got(store, already.core.id).flags == [DISAGREEMENT, "low_confidence"]
+    # Contradicted twice, the candidate carries the flag once, beside its own.
+    assert _got(store, cand.core.id).flags == ["redaction_unverified", DISAGREEMENT]
+
+
+def test_offline_classifier_writes_plainly(store: Store) -> None:
+    other = _write_active(store, claim="Deploys run on Tuesday.")
+    before = _got(store, other.core.id)
+    cand = _approved_candidate(store, claim="Deploys run on Friday.")
+    classifier = build_classifier(Config())
+    results = ingest(store, [cand], actor="a", classifier=classifier, shortlist_k=10)
+    assert results == [WriteResult(id=cand.core.id, outcome=WriteOutcome.WRITTEN)]
+    c = _got(store, cand.core.id)
+    assert (c.status, c.valid_to, c.links, c.flags) == (Status.ACTIVE, None, [], [])
+    assert _got(store, other.core.id) == before
+    assert classifier.budget.spent > 0  # a "fake" role is never capped, but its spend counts
+
+
+def test_tombstone_and_exact_duplicate_settle_before_any_classify_call(store: Store) -> None:
+    live = _write_active(store)
+    _write_active(store, claim="Deploys need a green build.")
+    duplicate = approved(store, claim="deploys happen on TUESDAY", author=BOB)
+    forgotten = approved(store, claim="Releases freeze on Friday.")
+    secret = store.get_meta().secret
+    store.put_tombstone(
+        new_item_id(), keyed_hash(secret, forgotten.content_hash, None), TombstoneKind.FORGET
+    )
+    completer = _Repeating({"label": "supersedes"})
+    role = ClassifyRole(completer, TokenBudget("classify", None))
+    assert ingest(store, [duplicate, forgotten], actor="a", classifier=role, shortlist_k=10) == [
+        WriteResult(id=duplicate.core.id, outcome=WriteOutcome.MERGED, target_id=live.core.id),
+        WriteResult(id=forgotten.core.id, outcome=WriteOutcome.BLOCKED, reason="tombstone"),
+    ]
+    assert completer.calls == 0
+    assert _got(store, live.core.id).status is Status.ACTIVE
+
+
+def test_pair_actions_apply_only_to_a_fresh_write(store: Store) -> None:
+    older = _write_active(store, claim="Deploys on Tuesday.", valid_from=JUNE1)
+    cand = _approved_candidate(store, claim="Deploys on Friday.", valid_from=JUNE8)
+    ingest(store, [cand], actor="a", classifier=_scripted("unrelated"), shortlist_k=10)
+    # A resend writes nothing new, so its pairs change nothing either.
+    results = ingest(store, [cand], actor="a", classifier=_scripted("supersedes"), shortlist_k=10)
+    assert results == [WriteResult(id=cand.core.id, outcome=WriteOutcome.NOOP)]
+    assert _got(store, older.core.id).status is Status.ACTIVE
+    assert _got(store, cand.core.id).links == []

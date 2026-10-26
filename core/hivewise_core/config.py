@@ -73,8 +73,10 @@ class BudgetConfig(_Section):
     A document that starts within budget is finished, so a run can overspend by one
     document; a "fake" role is never capped (R40). Screen reads every chunk, as extract
     does, so it gets the same default. Classify is spent when `kb review accept` or
-    `kb add` ingests, with a fresh allowance each run. Answer runs at serving time and
-    has no budget.
+    `kb add` ingests, with a fresh allowance each run; a call that starts within budget
+    finishes. Once it is spent, ingest stops: the item in flight and the rest stay approved
+    and pending write until a later `kb review accept` writes them. Answer runs at serving
+    time and has no budget.
     """
 
     extract: int = Field(default=200_000, ge=0)
@@ -168,8 +170,9 @@ def default_config_toml() -> str:
         "redact = 50000  # redact role; when spent, candidates are flagged redaction_unverified\n"
         "screen = 200000  # screen role; reads every chunk, as extract does; when spent, the run\n"
         "# stops and resumes next time\n"
-        "classify = 200000  # classify role, per `kb review accept` or `kb add` run; when spent,\n"
-        "# the rest stay approved and pending write, and the next accept finishes them\n"
+        "classify = 200000  # classify role, per `kb review accept` or `kb add` run, and a call\n"
+        "# that starts within budget finishes; when spent, the item in flight and the rest stay\n"
+        "# approved and pending write until a later accept writes them\n"
         "\n"
         "[harvest.sessions]\n"
         "enabled = true  # harvest Claude Code and Codex session transcripts\n"

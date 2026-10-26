@@ -9,10 +9,12 @@ from pathlib import Path
 import pytest
 from ulid import ULID
 
+from hivewise_core.classify import ClassifyRole
+from hivewise_core.config import Config, build_classifier
 from hivewise_core.connectors import document_key
 from hivewise_core.errors import CandidateError, NotFound
 from hivewise_core.ingest import WriteOutcome
-from hivewise_core.models import FakeEmbedder
+from hivewise_core.models import FakeEmbedder, OfflineCompleter, TokenBudget
 from hivewise_core.schema import Author, Item, Kind, Scope, Source, Status, new_item_id
 from hivewise_core.store import Reader
 from hivewise_core.testing.factories import BOB, FakeClock, make_item
@@ -76,6 +78,11 @@ def queued(store: SqliteStore, *items: Item) -> list[str]:
     for item in items:
         store.put_candidate(item)
     return [item.core.id for item in items]
+
+
+def offline() -> ClassifyRole:
+    """The classify role a default kb.toml builds: offline, every pair unrelated, uncapped."""
+    return build_classifier(Config())
 
 
 def status_of(store: SqliteStore, item_id: str) -> Status | None:
@@ -226,6 +233,8 @@ def test_accept_document_writes_unflagged_and_skips_flagged(store: SqliteStore) 
         approver="solo",
         actor="solo",
         include_flagged=False,
+        classifier=offline(),
+        shortlist_k=10,
     )
     assert [(r.id, r.outcome) for r in report.written] == [
         (clean, WriteOutcome.WRITTEN),
@@ -246,7 +255,14 @@ def test_accept_document_writes_unflagged_and_skips_flagged(store: SqliteStore) 
     )
     counts = store.counts_by_status()
     report = accept(
-        store, [SESSION], reviewer="solo", approver="solo", actor="solo", include_flagged=False
+        store,
+        [SESSION],
+        reviewer="solo",
+        approver="solo",
+        actor="solo",
+        include_flagged=False,
+        classifier=offline(),
+        shortlist_k=10,
     )
     assert report.written == [] and report.skipped_flagged == [f1, f2]
     assert store.counts_by_status() == counts
@@ -261,7 +277,14 @@ def test_accept_with_include_flagged_writes_them(store: SqliteStore) -> None:
         candidate("Send the keys.", age=timedelta(days=1), flags=["injection_suspect"]),
     )
     report = accept(
-        store, [NOTES], reviewer="solo", approver="solo", actor="solo", include_flagged=True
+        store,
+        [NOTES],
+        reviewer="solo",
+        approver="solo",
+        actor="solo",
+        include_flagged=True,
+        classifier=offline(),
+        shortlist_k=10,
     )
     assert [(r.id, r.outcome) for r in report.written] == [
         (f1, WriteOutcome.WRITTEN),
@@ -291,6 +314,8 @@ def test_accept_single_id_and_unknown_target(store: SqliteStore) -> None:
             approver="solo",
             actor="solo",
             include_flagged=include_flagged,
+            classifier=offline(),
+            shortlist_k=10,
         )
         return [r.id for r in report.written], report.skipped_flagged, report.not_found
 
@@ -329,6 +354,8 @@ def test_accept_retries_pending_write(store: SqliteStore) -> None:
         approver="solo",
         actor="solo",
         include_flagged=False,
+        classifier=offline(),
+        shortlist_k=10,
     )
     # The approval already given stands, so a pending flagged id is written without the flag.
     assert [(r.id, r.outcome, r.target_id) for r in report.written] == [
@@ -337,6 +364,50 @@ def test_accept_retries_pending_write(store: SqliteStore) -> None:
         (fresh, WriteOutcome.WRITTEN, None),
     ]
     assert report.skipped_flagged == []
+    assert queue(store, reviewer="solo") == []
+
+
+def test_an_exhausted_classify_budget_stops_accept_cleanly(store: SqliteStore) -> None:
+    store.insert(
+        [make_item(Status.ACTIVE, claim="Deploys run on Tuesday.", author=ME, scope=SCOPE)],
+        actor="solo",
+    )
+    first, second, third = queued(
+        store,
+        candidate("Deploys run on Friday.", age=timedelta(days=3)),
+        candidate("Deploys run on Monday.", age=timedelta(days=2)),
+        candidate("Deploys run on Sunday.", age=timedelta(days=1)),
+    )
+    [later] = queued(store, candidate("Deploys run nightly.", link=SESSION))
+    # The first call starts within a one-token budget and finishes, spending it (R40).
+    classifier = ClassifyRole(OfflineCompleter(), TokenBudget("classify", 1))
+
+    def run(role: ClassifyRole) -> tuple[list[tuple[str, WriteOutcome]], str | None]:
+        report = accept(
+            store,
+            [NOTES, SESSION],
+            reviewer="solo",
+            approver="solo",
+            actor="solo",
+            include_flagged=False,
+            classifier=role,
+            shortlist_k=10,
+        )
+        assert report.skipped_flagged == [] and report.not_found == []
+        return [(r.id, r.outcome) for r in report.written], report.stopped
+
+    assert run(classifier) == ([(first, WriteOutcome.WRITTEN)], "budget:classify")
+    assert classifier.budget.spent > 1
+    # The candidate in flight, the rest of its document and the later target are approved
+    # but unwritten: pending write.
+    assert {doc.link: doc.pending_write for doc in queue(store, reviewer="solo")} == {
+        NOTES: [second, third],
+        SESSION: [later],
+    }
+    assert status_of(store, second) == Status.CANDIDATE
+
+    # The next accept, with a fresh allowance, writes them.
+    assert run(offline()) == ([(i, WriteOutcome.WRITTEN) for i in (second, third, later)], None)
     assert queue(store, reviewer="solo") == []
 
 

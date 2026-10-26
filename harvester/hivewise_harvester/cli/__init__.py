@@ -10,7 +10,8 @@ from typing import Annotated, Any
 import typer
 
 from hivewise_core.config import CONFIG_FILENAME, default_config_toml
-from hivewise_core.ingest import WriteOutcome, tombstoned, write_approved
+from hivewise_core.errors import BudgetExhausted
+from hivewise_core.ingest import WriteOutcome, ingest, tombstoned
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import EXCERPT_MAX, Item, Kind, SignedCore, Source, Status, new_item_id
 from hivewise_core.store import SearchQuery
@@ -19,6 +20,7 @@ from hivewise_harvester.cli._common import (
     _BLOCKED,
     DirOption,
     _check_person_input,
+    _classifier,
     _hit_dict,
     _text_leaves_machine,
     _with_solo,
@@ -71,7 +73,8 @@ def add(
     ] = None,
     directory: DirOption = Path("."),
 ) -> None:
-    """Add one claim by hand. It is approved by you and written immediately."""
+    """Add one claim by hand. It is approved by you and written immediately, unless the
+    classify budget is spent; then `kb review accept ID` writes it."""
     _check_person_input(claim, kind)
 
     def body(solo: Solo) -> int:
@@ -108,9 +111,25 @@ def add(
         if tombstoned(solo.store, item):
             typer.echo(_BLOCKED, err=True)
             return 2
-        solo.store.put_candidate(item)
-        approved = solo.store.approve(core.id, solo.author.person_id or solo.author.harvester_id)
-        [result] = write_approved(solo.store, [approved], actor=solo.author.person_id or "solo")
+        with _classifier(solo) as classifier:
+            solo.store.put_candidate(item)
+            approver = solo.author.person_id or solo.author.harvester_id
+            approved = solo.store.approve(core.id, approver)
+            try:
+                [result] = ingest(
+                    solo.store,
+                    [approved],
+                    actor=solo.author.person_id or "solo",
+                    classifier=classifier,
+                    shortlist_k=solo.config.ingest.shortlist_k,
+                )
+            except BudgetExhausted as exc:
+                typer.echo(f"stopped: budget:{exc.role}")
+                typer.echo(
+                    f"{core.id} is approved and pending write; "
+                    f"kb review accept {core.id} finishes it"
+                )
+                return 0
         match result.outcome:
             case WriteOutcome.BLOCKED:
                 typer.echo(_BLOCKED, err=True)

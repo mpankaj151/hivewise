@@ -13,15 +13,16 @@ import pytest
 from typer.testing import CliRunner
 from ulid import ULID
 
+from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import Config
 from hivewise_core.errors import HivewiseError
 from hivewise_core.ingest import WriteOutcome, WriteResult
-from hivewise_core.models import Completion
+from hivewise_core.models import Completion, OfflineCompleter, TokenBudget
 from hivewise_core.privacy.pipeline import Roles
 from hivewise_core.schema import Source, Status
 from hivewise_core.testing.factories import make_item
 from hivewise_harvester import cli
-from hivewise_harvester.cli import app
+from hivewise_harvester.cli import _common, app
 from hivewise_harvester.harvest import build_roles
 from hivewise_harvester.solo import open_solo
 
@@ -577,6 +578,53 @@ def test_review_accept_names_each_write_outcome(tmp_path: Path) -> None:
     assert code == 0 and lines == [f"merged {duplicate} into {live}", f"blocked {forgotten}"]
 
 
+def _classify_spend(directory: Path) -> int:
+    spend: int = json.loads((directory / "harvest-status.json").read_text())["spend"]["classify"]
+    return spend
+
+
+def test_an_exhausted_classify_budget_stops_add_and_accept_and_keeps_the_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    for claim in ("Deploys run on Tuesday.", "Deploys run on Monday."):
+        code, out = run("add", claim, "--dir", d)
+        assert code == 0 and out.startswith("added "), out
+    spent = _classify_spend(tmp_path)
+    assert spent > 0  # the second add classified one pair: offline and uncapped, but counted
+
+    def one_token(config: Config) -> ClassifyRole:
+        # The first call starts within the budget and spends it; the next one stops (R40).
+        return ClassifyRole(OfflineCompleter(), TokenBudget("classify", 1))
+
+    with monkeypatch.context() as capped:
+        capped.setattr(_common, "build_classifier", one_token)
+        result = runner.invoke(app, ["add", "Deploys run on Friday.", "--dir", d])
+        item_id = result.stdout.split()[2]
+        assert (result.exit_code, result.stdout.splitlines()) == (
+            0,
+            [
+                "stopped: budget:classify",
+                f"{item_id} is approved and pending write; kb review accept {item_id} finishes it",
+            ],
+        )
+        assert _classify_spend(tmp_path) > spent
+        spent = _classify_spend(tmp_path)
+        code, out = run("status", "--json", "--dir", d)
+        assert json.loads(out)["queue"]["pending_write"] == 1
+
+        code, lines, _ = _review("accept", item_id, "--dir", d)
+        assert (code, lines) == (0, ["stopped: budget:classify"])
+        assert _classify_spend(tmp_path) > spent
+
+    code, lines, _ = _review("accept", item_id, "--dir", d)
+    assert (code, lines) == (0, [f"written {item_id}"])
+    code, out = run("status", "--json", "--dir", d)
+    status = json.loads(out)
+    assert status["counts"] == {"active": 3} and status["queue"]["pending_write"] == 0
+
+
 @pytest.mark.parametrize(
     ("result", "line"),
     [
@@ -711,7 +759,8 @@ def test_harvest_review_search_round_trip_offline(
     }
     assert health == {"sessions": (1, 1, 0, None), "memory": (2, 2, 0, None)}
     spend = status["spend"]
-    assert list(spend) == ["extract", "redact", "screen"] and spend["extract"] > 0
+    assert list(spend) == ["extract", "redact", "screen", "classify"] and spend["extract"] > 0
+    assert spend["classify"] == 0  # the one accepted item had no live neighbour to classify
     assert status["needs_review"] == 0
     assert status["queue"] == {
         "documents": 2,
@@ -734,6 +783,7 @@ def test_harvest_review_search_round_trip_offline(
         f"  extract: {spend['extract']} tokens",
         f"  redact: {spend['redact']} tokens",
         f"  screen: {spend['screen']} tokens",
+        "  classify: 0 tokens",
         "needs review: 0",
         "queue: 2 documents, 2 candidates (1 flagged, 0 pending write), 0 expired",
         "text leaves this machine: no",

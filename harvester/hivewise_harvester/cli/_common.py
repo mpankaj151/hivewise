@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlparse
@@ -10,10 +11,12 @@ from urllib.parse import urlparse
 import typer
 
 from hivewise_connectors.sessions.facets import latest_facet_model, session_browser_present
-from hivewise_core.config import Config
+from hivewise_core.classify import ClassifyRole
+from hivewise_core.config import Config, build_classifier
 from hivewise_core.errors import HivewiseError, NotFound
 from hivewise_core.schema import Kind
 from hivewise_harvester import review
+from hivewise_harvester.harvest import load_status, save_status
 from hivewise_harvester.solo import Solo, open_solo
 
 DirOption = Annotated[
@@ -43,6 +46,24 @@ def _with_solo(directory: Path, body: Callable[[Solo], int]) -> None:
         solo.store.close()
     if code:
         raise typer.Exit(code)
+
+
+@contextmanager
+def _classifier(solo: Solo) -> Iterator[ClassifyRole]:
+    """The classify role for one `kb review accept` or `kb add` run, with a fresh budget.
+
+    Its spend is added to harvest-status.json however the run ends, a stop on the budget or
+    a crash included, so `kb status` shows it. The status file is read first, so an
+    unreadable one stops the run before anything is written.
+    """
+    status = load_status(solo.directory)
+    classifier = build_classifier(solo.config)
+    try:
+        yield classifier
+    finally:
+        budget = classifier.budget
+        status.spend[budget.role] = status.spend.get(budget.role, 0) + budget.spent
+        save_status(solo.directory, status)
 
 
 def _check_person_input(claim: str | None, kind: Kind | None) -> None:

@@ -13,7 +13,13 @@ from hivewise_core.ingest import WriteOutcome, WriteResult
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Kind
 from hivewise_harvester import review
-from hivewise_harvester.cli._common import DirOption, JsonOption, _check_person_input, _with_solo
+from hivewise_harvester.cli._common import (
+    DirOption,
+    JsonOption,
+    _check_person_input,
+    _classifier,
+    _with_solo,
+)
 from hivewise_harvester.solo import Solo
 
 review_app = typer.Typer(
@@ -120,14 +126,17 @@ def review_accept(
 
     def body(solo: Solo) -> int:
         person = solo.config.solo.person_id
-        report = review.accept(
-            solo.store,
-            targets,
-            reviewer=solo.reader.person_id,
-            approver=person,
-            actor=person,
-            include_flagged=include_flagged,
-        )
+        with _classifier(solo) as classifier:
+            report = review.accept(
+                solo.store,
+                targets,
+                reviewer=solo.reader.person_id,
+                approver=person,
+                actor=person,
+                include_flagged=include_flagged,
+                classifier=classifier,
+                shortlist_k=solo.config.ingest.shortlist_k,
+            )
         for result in report.written:
             typer.echo(write_line(result))
         skipped = report.skipped_flagged
@@ -136,9 +145,11 @@ def review_accept(
                 f"skipped {len(skipped)} injection-suspect candidates: {', '.join(skipped)}; "
                 "pass --include-flagged to accept them deliberately"
             )
+        if report.stopped is not None:
+            typer.echo(f"stopped: {report.stopped}")
         for missing in report.not_found:
             typer.echo(f"not found: {missing}", err=True)
-        return 1 if report.not_found and not (report.written or skipped) else 0
+        return 1 if report.not_found and not (report.written or skipped or report.stopped) else 0
 
     _with_solo(directory, body)
 
