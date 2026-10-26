@@ -131,6 +131,7 @@ class ExtractionFailure(BaseModel):
     chunk_index: int
     text: str = Field(repr=False)  # the redacted chunk; never logged
     error: str
+    flagged: bool = False  # the screen flagged the chunk; the pipeline sets it
 
 
 def _parse(data: dict[str, Any]) -> Extraction:

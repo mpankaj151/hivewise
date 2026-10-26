@@ -2,7 +2,9 @@
 
 Files are ordered by their change time, the later of mtime and ctime, never by mtime alone. A
 rename, ``cp -p``, ``rsync -a``, a tar extraction or a restored backup keeps an old mtime but
-stamps a new ctime, so a file that arrives that way is still served. ``Document.captured_at``
+stamps a new ctime, so a file that arrives that way is still served. A file whose mtime is
+later than ``now``, as one from a machine whose clock runs ahead, is ordered by its ctime
+alone, so it cannot pin the cursor in the future (ruling R46). ``Document.captured_at``
 stays the real mtime.
 """
 
@@ -39,7 +41,7 @@ class _Cursor(BaseModel):
 
 
 class _Stat(NamedTuple):
-    changed: datetime  # the later of mtime and ctime: what the cursor orders by
+    changed: datetime  # what the cursor orders by: max(mtime, ctime), or ctime (R46)
     mtime: datetime  # what the document reports as captured_at
 
 
@@ -57,11 +59,12 @@ def strip_frontmatter(text: str) -> str:
 class AgentMemoryConnector:
     """Serves each memory file once per change, in order of change time and then path.
 
-    Memory files are eligible as soon as they are written, so ``now`` is unused and ``waiting``
-    is always 0. Only regular ``.md`` files are read. A file whose stat or read fails goes on
-    the cursor's retry list. A retried file is ordered by its change time with the rest, so one
-    the cursor has already passed comes first. It counts against ``limit``. It leaves the list
-    when it is served, or when it no longer exists or no longer matches the roots.
+    Memory files are eligible as soon as they are written, so ``waiting`` is always 0;
+    ``now`` only tells a future mtime from a past one. Only regular ``.md`` files are read.
+    A file whose stat or read fails goes on the cursor's retry list. A retried file is
+    ordered by its change time with the rest, so one the cursor has already passed comes
+    first. It counts against ``limit``. It leaves the list when it is served, or when it no
+    longer exists or no longer matches the roots.
     """
 
     name = "memory"
@@ -73,7 +76,7 @@ class AgentMemoryConnector:
         after = _Cursor.model_validate_json(cursor) if cursor is not None else None
         seen = set(after.paths) if after is not None else set()
         retry = set(after.retry) if after is not None else set()
-        found, unstattable = self._files()
+        found, unstattable = self._files(now)
 
         def is_new(path: str) -> bool:
             changed = found[path].changed
@@ -127,8 +130,12 @@ class AgentMemoryConnector:
             state["retry"] = sorted(next_retry)
         return FetchResult(documents=documents, next_cursor=json.dumps(state))
 
-    def _files(self) -> tuple[dict[str, _Stat], set[str]]:
-        """Matched regular ``.md`` files by absolute path, and the matched paths stat failed on."""
+    def _files(self, now: datetime) -> tuple[dict[str, _Stat], set[str]]:
+        """Matched regular ``.md`` files by absolute path, and the matched paths stat failed on.
+
+        A file's change time is the later of its mtime and ctime, or its ctime alone when
+        its mtime is after ``now`` (ruling R46).
+        """
         found: dict[str, _Stat] = {}
         unstattable: set[str] = set()
         for root in self.roots:
@@ -144,8 +151,11 @@ class AgentMemoryConnector:
                     unstattable.add(path)
                     continue
                 if stat.S_ISREG(info.st_mode):
+                    mtime = datetime.fromtimestamp(info.st_mtime, UTC)
+                    ctime = datetime.fromtimestamp(info.st_ctime, UTC)
+                    # A future mtime (a fast clock elsewhere, an extracted archive) would
+                    # pin the cursor in the future and hide every later edit.
                     found[path] = _Stat(
-                        changed=datetime.fromtimestamp(max(info.st_mtime, info.st_ctime), UTC),
-                        mtime=datetime.fromtimestamp(info.st_mtime, UTC),
+                        changed=ctime if mtime > now else max(mtime, ctime), mtime=mtime
                     )
         return found, unstattable - found.keys()

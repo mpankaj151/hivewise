@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from hivewise_core.connectors import Document, document_key
 from hivewise_core.errors import BudgetExhausted, HivewiseError, RedactionError
@@ -37,11 +38,14 @@ AUTHOR = Author(person_id="solo", display_name="Me", harvester_id="kb-cli")
 LINK = "file:///home/dev/notes/deploys.md"
 KEY = document_key(LINK)
 
-# Each paragraph is its own chunk at chunk_chars=80: any two together are longer.
-P0 = "Deploys run on Tuesday. Ask alice@example.com for access."
-P1 = "Call ops on +44 20 7946 0958 or ops@example.org."
-P2 = "Release notes live in the docs folder of the repository."
-SMALL = PipelineConfig(chunk_chars=80)
+# Each paragraph is its own chunk at chunk_chars=500, the smallest allowed: any two
+# together are longer. The filler after the first sentences holds nothing to redact or flag.
+FILLER = " Nothing else in this paragraph matters to the tests below." * 4
+P0 = "Deploys run on Tuesday. Ask alice@example.com for access." + FILLER
+P1 = "Call ops on +44 20 7946 0958 or ops@example.org." + FILLER
+P2 = "Release notes live in the docs folder of the repository." + FILLER
+REDACTED_P0 = P0.replace("alice@example.com", "[REDACTED:email]")
+SMALL = PipelineConfig(chunk_chars=500)
 CLEAR = {"flagged": False, "reason": None}
 
 
@@ -271,7 +275,7 @@ def test_flagged_chunk_items_carry_injection_suspect_and_low_confidence_is_appli
     strict = _run(
         _doc(P0, P1),
         _harness(screen=[flagged, CLEAR], extract=answers),
-        PipelineConfig(chunk_chars=80, low_confidence=0.95),
+        PipelineConfig(chunk_chars=500, low_confidence=0.95),
     )
     assert [c.flags for c in strict.candidates] == [
         ["injection_suspect", "low_confidence"],
@@ -307,10 +311,7 @@ def test_redaction_failure_drops_the_chunk_and_the_rest_continues(
     for prompt in h.prompts():
         for part in ("Call ops on", "7946", "ops@example.org"):
             assert part not in prompt
-    assert [data_payload(p) for p in h.prompts("extract")] == [
-        "Deploys run on Tuesday. Ask [REDACTED:email] for access.",
-        P2,
-    ]
+    assert [data_payload(p) for p in h.prompts("extract")] == [REDACTED_P0, P2]
     assert [c.core.claim for c in result.candidates] == [
         "Hivewise deploys run on Tuesday.",
         "Release notes are in docs.",
@@ -365,8 +366,18 @@ def test_extraction_failure_lands_in_failures_not_candidates() -> None:
     assert failure.link == LINK
     assert failure.chunk_index == 0
     # The needs-review record holds the redacted chunk, never the raw one.
-    assert failure.text == "Deploys run on Tuesday. Ask [REDACTED:email] for access."
+    assert failure.text == REDACTED_P0
+    assert failure.flagged is False
     assert [c.core.claim for c in result.candidates] == ["Ops can be paged by phone."]
+
+
+def test_a_failed_extraction_keeps_its_chunks_injection_flag() -> None:
+    # Otherwise a flagged chunk that fails extraction loses its injection_suspect signal.
+    bad = {"facts": []}
+    h = _harness(screen=[{"flagged": True, "reason": "x"}, CLEAR], extract=[bad, bad, bad, bad])
+    result = _run(_doc(P0, P1), h)
+
+    assert [(f.chunk_index, f.flagged) for f in result.failures] == [(0, True), (1, False)]
 
 
 @pytest.mark.parametrize("role", ["screen", "extract"])
@@ -481,14 +492,11 @@ def test_offline_roles_end_to_end_produce_one_candidate_per_chunk() -> None:
     assert [c.core.claim for c in result.candidates] == [
         "Deploys run on Tuesday.",
         "Call ops on [REDACTED:phone] or [REDACTED:email].",
-        P2,
+        "Release notes live in the docs folder of the repository.",
     ]
     assert [c.flags for c in result.candidates] == [[], [], []]
     assert result.redaction_verified is True
     assert all(budget.spent > 0 for budget in budgets.values())
-
-
-REDACTED_P0 = "Deploys run on Tuesday. Ask [REDACTED:email] for access."
 
 
 @pytest.mark.parametrize(
@@ -622,7 +630,7 @@ def test_blocklist_words_are_masked_before_any_model() -> None:
     result = _run(
         _doc("Project Zephyr ships on Friday."),
         h,
-        PipelineConfig(chunk_chars=80, blocklist=["Zephyr"]),
+        PipelineConfig(chunk_chars=500, blocklist=["Zephyr"]),
     )
 
     assert result.redactions == {"blocklist": 1}
@@ -701,3 +709,25 @@ def test_defaults_and_role_budget_keys() -> None:
             screen=offline,
             budgets={"extract": TokenBudget("extract", None)},
         )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"chunk_chars": 499},  # HarvestConfig's floor
+        {"chunk_chars": 0},
+        {"max_document_chars": 0},
+        {"max_document_chars": -5},  # would cut from the end
+        {"low_confidence": -0.1},
+        {"low_confidence": 1.5},
+    ],
+)
+def test_pipeline_config_refuses_out_of_range_values(bad: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        PipelineConfig(**bad)
+
+
+def test_pipeline_config_accepts_its_bounds() -> None:
+    config = PipelineConfig(chunk_chars=500, max_document_chars=1, low_confidence=0)
+    assert (config.chunk_chars, config.max_document_chars, config.low_confidence) == (500, 1, 0)
+    assert PipelineConfig(low_confidence=1).low_confidence == 1

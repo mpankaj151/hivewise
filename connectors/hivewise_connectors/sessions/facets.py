@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError
@@ -38,6 +39,36 @@ class Facet(BaseModel):
 def session_browser_present(directory: Path) -> bool:
     """Whether session-browser is installed at ``directory``: its registry exists there."""
     return os.path.exists(directory / REGISTRY)  # False, not an error, when unreadable
+
+
+def latest_facet_model(directory: Path) -> str | None:
+    """``provider/model`` of the most recently written facet, for display; None when unknown.
+
+    The values come from a file on disk, so only printable characters are kept (no line
+    break or escape character), user info in a URL is removed, and the result is clipped
+    to 80 characters (finding 298).
+    """
+    try:
+        newest = max(
+            (directory / FACETS_DIR).glob("*.json"),
+            key=lambda path: (path.stat().st_mtime, path.name),
+            default=None,
+        )
+    except OSError:
+        newest = None
+    facet = None if newest is None else load_facet(directory, newest.stem)
+    parts = () if facet is None else (facet.provider, facet.model)
+    shown = "/".join(_one_safe_line(part) for part in parts if part)
+    return shown[:_SHOWN_MAX] or None
+
+
+_SHOWN_MAX = 80
+_USER_INFO = re.compile(r"//[^/@]*@")
+
+
+def _one_safe_line(value: str) -> str:
+    printable = "".join(c for c in value if c.isprintable())
+    return _USER_INFO.sub("//", printable)
 
 
 def load_facet(directory: Path, session_id: str) -> Facet | None:

@@ -14,7 +14,7 @@ from hivewise_connectors.agent_memory import AgentMemoryConnector
 from hivewise_connectors.sessions import SessionsConnector
 from hivewise_core.config import CONFIG_FILENAME, Config, default_config_toml
 from hivewise_core.connectors import Document, FetchResult, document_key
-from hivewise_core.errors import CompletionInvalid, ConfigError, HivewiseError
+from hivewise_core.errors import CompletionInvalid, ConfigError, HivewiseError, StoreError
 from hivewise_core.ingest import WriteOutcome, write_approved
 from hivewise_core.models import (
     Completer,
@@ -296,6 +296,7 @@ def test_failures_land_in_needs_review_files_and_are_counted(solo: Solo) -> None
         "link": secret.link,
         "chunk_index": 0,
         "error": "items: missing",
+        "flagged": False,
         "text": f"{claim('bravo')} Mail [REDACTED:email] for access.",
         "captured_at": NOW.isoformat(),
     }
@@ -320,6 +321,20 @@ def test_failures_land_in_needs_review_files_and_are_counted(solo: Solo) -> None
     assert sorted(path.name for path in folder.iterdir()) == [f"{key}-0.json"]
     assert json.loads((folder / f"{key}-0.json").read_text())["captured_at"] == later.isoformat()
     assert again.status.needs_review == 1
+
+
+def test_a_needs_review_record_says_when_its_chunk_was_injection_suspect(solo: Solo) -> None:
+    suspect = Scripted("ScreenVerdict", {"bravo": {"flagged": True, "reason": "addresses AI"}})
+    garbled = Scripted("Extraction", {"bravo": {"facts": []}})
+    harvest(
+        solo,
+        connectors=[StaticConnector("memory", [doc("bravo")])],
+        roles=roles(screen=suspect, extract=garbled),
+        now=NOW,
+        log=quiet,
+    )
+    [record] = (solo.directory / NEEDS_REVIEW_DIR).iterdir()
+    assert json.loads(record.read_text())["flagged"] is True
 
 
 def test_budget_exhaustion_stops_cleanly_without_moving_the_cursor(solo: Solo) -> None:
@@ -484,6 +499,9 @@ def test_rerun_after_a_crash_mid_document_queues_the_rest_once(
     monkeypatch.undo()
     assert queued(solo) == ["Alpha deploys on Tuesday."]
     assert stored_cursor(solo, "memory") is None
+    # The status is saved however the run ends, with the spend of the crashed run in it.
+    crashed = load_status(solo.directory)
+    assert crashed.spend["extract"] > 0 and crashed.sources["memory"].last_run == NOW
 
     rerun = harvest(
         solo,
@@ -740,6 +758,41 @@ def test_an_unreadable_status_file_is_a_clean_error(tmp_path: Path) -> None:
     (tmp_path / STATUS_FILENAME).write_bytes(b"\xff\xfe not utf-8")
     with pytest.raises(HivewiseError, match=STATUS_FILENAME):
         load_status(tmp_path)
+    # A status path that cannot be read at all is a clean error too, naming the type only.
+    (tmp_path / STATUS_FILENAME).unlink()
+    (tmp_path / STATUS_FILENAME).mkdir()
+    with pytest.raises(StoreError, match="^harvest status unreadable: IsADirectoryError$"):
+        load_status(tmp_path)
+
+
+def test_a_store_error_while_queuing_pauses_that_source_and_the_run_goes_on(
+    solo: Solo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    put = solo.store.put_candidate
+
+    def embedder_down(candidate: Item) -> None:
+        if "alpha" in candidate.core.claim:
+            # What an embedding outage looks like from put_candidate.
+            raise HivewiseError("embedding request failed: 503")
+        put(candidate)
+
+    monkeypatch.setattr(solo.store, "put_candidate", embedder_down)
+    first = StaticConnector("memory", [doc("alpha")])
+    second = StaticConnector("other", [doc("bravo")])
+    lines: list[str] = []
+
+    result = harvest(solo, connectors=[first, second], roles=roles(), now=NOW, log=lines.append)
+
+    assert result.stopped_early is None  # only that source pauses (264)
+    health = result.status.sources["memory"]
+    assert health.paused == "store:HivewiseError" and health.failures == 1
+    assert health.last_ok is None
+    assert stored_cursor(solo, "memory") is None  # its batch was not finished
+    assert result.status.sources["other"].last_ok == NOW
+    assert queued(solo) == [claim("bravo")]
+    assert "memory: skipped, store:HivewiseError" in lines
+    assert not any("503" in line for line in lines)
+    assert load_status(solo.directory) == result.status
 
 
 def test_build_roles_reads_the_budgets_from_the_config() -> None:

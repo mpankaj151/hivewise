@@ -179,6 +179,48 @@ def test_openai_compatible_embedder_transport_errors_never_echo_the_key() -> Non
     assert "SECRET" not in str(info.value)
 
 
+@pytest.mark.parametrize(
+    ("respond", "message"),
+    [
+        (lambda r: httpx.Response(500, text="PRIVATE-TEXT echoed sk-proj-SECRET"), "500"),
+        (lambda r: httpx.Response(200, text="PRIVATE-TEXT not json"), "could not be parsed"),
+    ],
+)
+def test_embedder_errors_name_a_status_only_and_chain_nothing(
+    respond: Callable[[httpx.Request], httpx.Response], message: str
+) -> None:
+    # An error body can echo the key or the text (M2): no body, and no chained cause.
+    e = OpenAICompatibleEmbedder(
+        base_url="http://llm.local/v1",
+        model="m",
+        dimension=2,
+        client=httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+    with pytest.raises(HivewiseError) as info:
+        e.embed(["a"])
+    assert message in str(info.value)
+    error = info.value
+    assert error.__cause__ is None and (error.__context__ is None or error.__suppress_context__)
+    printed = "".join(traceback.format_exception(info.value))
+    assert "PRIVATE-TEXT" not in printed and "SECRET" not in printed
+
+
+def test_embedder_transport_errors_chain_nothing() -> None:
+    def reject(request: httpx.Request) -> httpx.Response:
+        raise httpx.LocalProtocolError("Illegal header value b'Bearer sk-proj-SECRET'")
+
+    e = OpenAICompatibleEmbedder(
+        base_url="http://llm.local/v1",
+        model="m",
+        dimension=2,
+        client=httpx.Client(transport=httpx.MockTransport(reject)),
+    )
+    with pytest.raises(HivewiseError) as info:
+        e.embed(["a"])
+    assert str(info.value) == "embedding request failed: LocalProtocolError"
+    assert "SECRET" not in "".join(traceback.format_exception(info.value))
+
+
 def test_fake_completer_returns_completion_with_usage() -> None:
     c = FakeCompleter([{"label": "duplicate"}])
     out = c.complete_json("p" * 41, {"type": "object"})

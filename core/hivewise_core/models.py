@@ -231,17 +231,18 @@ class OpenAICompatibleEmbedder:
                 self._url, json={"model": self.model_id, "input": list(texts)}
             )
         except httpx.HTTPError as exc:
-            # Only the exception type: httpx messages can quote the Authorization header.
-            raise HivewiseError(f"embedding request failed: {type(exc).__name__}") from exc
+            # Only the exception type, and no chained cause: httpx messages can quote the
+            # Authorization header, and a logged traceback prints the cause.
+            raise HivewiseError(f"embedding request failed: {type(exc).__name__}") from None
         if response.status_code // 100 != 2:
-            raise HivewiseError(
-                f"embedding request failed: {response.status_code} {response.text[:200]}"
-            )
+            # The status only: an error body can echo the key or the text sent (M2).
+            raise HivewiseError(f"embedding request failed: {response.status_code}")
         try:
             rows = sorted(response.json()["data"], key=lambda row: int(row["index"]))
             vectors = [[float(x) for x in row["embedding"]] for row in rows]
-        except (ValueError, KeyError, TypeError) as exc:
-            raise HivewiseError("embedding response could not be parsed") from exc
+        except (ValueError, KeyError, TypeError):
+            # No cause chained: a JSON or value error can quote the body.
+            raise HivewiseError("embedding response could not be parsed") from None
         if len(vectors) != len(texts) or any(len(v) != self.dimension for v in vectors):
             raise HivewiseError(
                 "embedding response has the wrong shape for the configured dimension"

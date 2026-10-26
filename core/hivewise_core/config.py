@@ -163,7 +163,8 @@ def default_config_toml() -> str:
         "\n"
         "[harvest.memory]\n"
         "enabled = true  # harvest agent memory files\n"
-        'roots = ["~/.claude/projects/*/memory"]  # glob patterns of memory directories\n'
+        "# Glob patterns of memory directories (a pattern ending in .md matches files directly).\n"
+        'roots = ["~/.claude/projects/*/memory"]\n'
         "\n"
         "[privacy]\n"
         "blocklist = []  # names and words always redacted, whole word, any case\n"

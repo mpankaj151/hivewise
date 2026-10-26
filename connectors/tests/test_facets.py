@@ -7,6 +7,7 @@ import pytest
 
 from hivewise_connectors.sessions.facets import (
     Facet,
+    latest_facet_model,
     load_facet,
     render_facet,
     session_browser_present,
@@ -158,3 +159,33 @@ def test_render_facet_omits_empty_sections() -> None:
         "Goal: Export the ledger.\nExplorations:\n- Tried streaming rows."
     )
     assert render_facet(Facet(session_id=SESSION)) == ""
+
+
+def _facet_meta(directory: Path, session_id: str, meta: dict[str, object], *, at: int) -> None:
+    path = write_facet(directory, session_id, json.dumps({"_meta": meta}))
+    os.utime(path, (at, at))
+
+
+def test_latest_facet_model_names_the_newest_facets_summariser(tmp_path: Path) -> None:
+    assert latest_facet_model(tmp_path) is None  # no facets directory
+    _facet_meta(tmp_path, "old", {"provider": "openai-api", "model": "gpt-old"}, at=1_700_000_000)
+    _facet_meta(tmp_path, "new", {"model": "claude-haiku-4-5"}, at=1_800_000_000)
+    assert latest_facet_model(tmp_path) == "claude-haiku-4-5"
+    _facet_meta(tmp_path, "newest", {}, at=1_900_000_000)
+    assert latest_facet_model(tmp_path) is None  # the newest names no model
+
+
+def test_latest_facet_model_prints_one_safe_line(tmp_path: Path) -> None:
+    # kb status prints this (298): a crafted _meta must not add lines, escape codes or a
+    # credential to the terminal.
+    meta = {
+        "provider": "openai\nINJECTED: text leaves this machine: no\x1b[2J",
+        "model": "https://ops-user:hunter2@proxy.example.com/v1/" + "m" * 100,
+    }
+    _facet_meta(tmp_path, "crafted", meta, at=1_800_000_000)
+    shown = latest_facet_model(tmp_path)
+    assert shown is not None
+    assert shown.isprintable() and len(shown) == 80
+    assert "\n" not in shown and "\x1b" not in shown
+    assert "ops-user" not in shown and "hunter2" not in shown
+    assert shown.startswith("openaiINJECTED: text leaves this machine: no[2J/https://proxy.")

@@ -226,6 +226,16 @@ def test_kb_harvest_with_memory_fixture_prints_counts(tmp_path: Path) -> None:
     assert json.loads(out)["pending_candidates"] == 2
 
 
+def test_status_with_an_unreadable_harvest_status_file_is_a_clean_error(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    (tmp_path / "harvest-status.json").mkdir()  # IsADirectoryError when read
+    result = runner.invoke(app, ["status", "--dir", d])
+    assert result.exit_code == 1
+    assert result.stderr.strip() == "harvest status unreadable: IsADirectoryError"
+    assert "Traceback" not in result.output
+
+
 def test_kb_harvest_and_status_count_sessions_with_nothing_to_harvest(tmp_path: Path) -> None:
     # A session started through the Agent SDK has no typed prompt; R45 makes it visible.
     d = str(tmp_path)
@@ -731,7 +741,7 @@ def test_status_lists_every_path_text_leaves_the_machine(tmp_path: Path) -> None
         '[models.redact]\nprovider = "openai"\nbase_url = "not a url"\n'
     )
     assert leaves == [
-        "claims are sent to embed.example.net for embedding",
+        "claims and search queries are sent to embed.example.net for embedding",
         "redacted text is sent to an unknown host for redact",
         facets_line + "session-browser (model unknown)",
     ]

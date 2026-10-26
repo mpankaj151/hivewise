@@ -32,7 +32,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, time
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from hivewise_core.connectors import Document, document_key
 from hivewise_core.errors import BudgetExhausted, RedactionError
@@ -69,10 +69,10 @@ class Roles:
 
 
 class PipelineConfig(BaseModel):
-    chunk_chars: int = 6000
-    low_confidence: float = 0.5
+    chunk_chars: int = Field(default=6000, ge=500)  # HarvestConfig's floor
+    low_confidence: float = Field(default=0.5, ge=0.0, le=1.0)
     blocklist: list[str] = []
-    max_document_chars: int = 200_000
+    max_document_chars: int = Field(default=200_000, ge=1)
 
 
 class DocumentResult(BaseModel):
@@ -206,7 +206,8 @@ def run_document(
             doc, chunk, completer=roles.extract, budget=roles.budgets["extract"]
         )
         if isinstance(outcome, ExtractionFailure):
-            failures.append(outcome)
+            # Keep the screen's verdict, so a reviewer still sees a suspect chunk as one.
+            failures.append(outcome.model_copy(update={"flagged": verdict.flagged}))
             continue
         extracted += outcome.items
         suspect += [verdict.flagged] * len(outcome.items)

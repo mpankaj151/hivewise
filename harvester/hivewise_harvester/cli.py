@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 
 import typer
 
-from hivewise_connectors.sessions.facets import FACETS_DIR, load_facet, session_browser_present
+from hivewise_connectors.sessions.facets import latest_facet_model, session_browser_present
 from hivewise_core.config import CONFIG_FILENAME, Config, default_config_toml
 from hivewise_core.errors import HivewiseError, NotFound
 from hivewise_core.ingest import WriteOutcome, WriteResult, tombstoned, write_approved
@@ -215,27 +215,14 @@ def _host(url: str) -> str:
     return host or "an unknown host"
 
 
-def _facet_model(browser: Path) -> str:
-    """`provider/model` from the most recently written facet, or "model unknown"."""
-    try:
-        newest = max(
-            (browser / FACETS_DIR).glob("*.json"),
-            key=lambda path: (path.stat().st_mtime, path.name),
-            default=None,
-        )
-    except OSError:
-        newest = None
-    facet = None if newest is None else load_facet(browser, newest.stem)
-    parts = () if facet is None else (facet.provider, facet.model)
-    return "/".join(part for part in parts if part) or "model unknown"
-
-
 def _text_leaves_machine(config: Config) -> list[str]:
     """Every path by which text leaves this machine, naming hosts only."""
     models = config.models
     leaves: list[str] = []
     if models.embed.provider != "fake":
-        leaves.append(f"claims are sent to {_host(models.embed.base_url)} for embedding")
+        # `kb search` embeds its query text with the same model as the claims (295).
+        host = _host(models.embed.base_url)
+        leaves.append(f"claims and search queries are sent to {host} for embedding")
     for role, settings in (
         ("extract", models.extract),
         ("redact", models.redact),
@@ -247,7 +234,7 @@ def _text_leaves_machine(config: Config) -> list[str]:
     if session_browser_present(browser):
         leaves.append(
             "session-browser facets are summaries written by the model configured in "
-            f"session-browser ({_facet_model(browser)})"
+            f"session-browser ({latest_facet_model(browser) or 'model unknown'})"
         )
     return leaves
 

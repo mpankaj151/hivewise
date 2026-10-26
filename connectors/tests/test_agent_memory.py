@@ -14,6 +14,7 @@ from hivewise_core.connectors import Connector, FetchResult
 PAST = datetime.fromtimestamp(int(time.time()) - 30 * 86400, UTC)  # whole seconds, a month ago
 FUTURE = datetime(2100, 1, 1, tzinfo=UTC)
 NOW = PAST + timedelta(days=30)
+REACHED = FUTURE + timedelta(days=1)  # a clock past every FUTURE mtime, which is not future
 ROOT = hasattr(os, "geteuid") and os.geteuid() == 0  # root reads a mode-000 file
 
 
@@ -26,7 +27,8 @@ def future(seconds: int) -> datetime:
 
 
 def changed_at(path: Path) -> datetime:
-    """The change time the connector orders by: the later of the file's mtime and ctime."""
+    """The change time the connector orders by, the later of the file's mtime and ctime,
+    for a file whose mtime the connector's clock has reached."""
     info = path.stat()
     return datetime.fromtimestamp(max(info.st_mtime, info.st_ctime), UTC)
 
@@ -36,8 +38,10 @@ def write(path: Path, content: str | bytes, *, mtime: datetime, after: Path | No
 
     Setting the mtime also stamps the ctime with the wall clock, so a file given a past mtime
     has a change time of "now". `after` stamps again until this file's change time is strictly
-    later than that file's, so the order of writes is the order served. A future mtime
-    outranks the ctime, so files given the same one share a change time exactly.
+    later than that file's, so the order of writes is the order served. A FUTURE mtime
+    outranks the ctime when the connector's clock has reached it (`now=REACHED`), so files
+    given the same one share a change time exactly; read at the real time it is a future
+    mtime, and the ctime alone counts (R46).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     if isinstance(content, bytes):
@@ -149,23 +153,44 @@ def test_a_file_renamed_after_the_cursor_passed_its_mtime_is_returned(tmp_path: 
 
 
 def test_files_at_the_cursor_mtime_are_not_returned_twice(tmp_path: Path) -> None:
-    # Future mtimes outrank the ctime each write stamps, so all three files share one change
-    # time exactly, as files synced in from a machine whose clock runs ahead can.
+    # Mtimes later than the ctime each write stamps, read by a clock that has reached them
+    # (R46), so all three files share one change time exactly.
     memory = tmp_path / "memory"
     a = write(memory / "a.md", "A.\n", mtime=future(1))
     c = write(memory / "c.md", "C.\n", mtime=future(1))
     connector = AgentMemoryConnector([str(memory / "*.md")])
 
-    first = connector.fetch_since(None, now=NOW, limit=10)
+    first = connector.fetch_since(None, now=REACHED, limit=10)
     assert paths(first) == [str(a), str(c)]
     assert decode(first) == cursor(future(1), a, c)
 
     b = write(memory / "b.md", "B.\n", mtime=future(1))
-    second = connector.fetch_since(first.next_cursor, now=NOW, limit=10)
+    second = connector.fetch_since(first.next_cursor, now=REACHED, limit=10)
     assert paths(second) == [str(b)]
     assert decode(second) == cursor(future(1), a, b, c)
 
-    assert connector.fetch_since(second.next_cursor, now=NOW, limit=10).documents == []
+    assert connector.fetch_since(second.next_cursor, now=REACHED, limit=10).documents == []
+
+
+def test_a_future_mtime_does_not_pin_the_cursor_in_the_future(tmp_path: Path) -> None:
+    # A file from a machine whose clock ran ahead is ordered by its ctime alone (R46), so a
+    # normal edit after it is still served.
+    memory = tmp_path / "memory"
+    skewed = write(memory / "skewed.md", "Written on a fast clock.\n", mtime=FUTURE)
+    connector = AgentMemoryConnector([str(memory / "*.md")])
+
+    first = connector.fetch_since(None, now=datetime.now(UTC), limit=10)
+    assert paths(first) == [str(skewed)]
+    assert first.documents[0].captured_at == FUTURE  # captured_at stays the real mtime
+    pinned = datetime.fromisoformat(decode(first)["mtime"])  # type: ignore[index]
+    assert pinned < FUTURE
+
+    edited = memory / "edited.md"
+    edited.write_text("A normal edit, written now.\n")
+    while edited.stat().st_ctime <= skewed.stat().st_ctime:
+        os.utime(edited)  # until the filesystem clock has ticked past the first file
+    second = connector.fetch_since(first.next_cursor, now=datetime.now(UTC), limit=10)
+    assert paths(second) == [str(edited)]
 
 
 def test_frontmatter_is_stripped_and_metadata_names_the_path(tmp_path: Path) -> None:
@@ -196,22 +221,24 @@ def test_strip_frontmatter_removes_only_a_leading_block(text: str, expected: str
 
 
 def test_limit_caps_a_batch_and_the_cursor_stops_at_the_last_returned(tmp_path: Path) -> None:
-    memory = tmp_path / "memory"  # future mtimes, so the change time is exactly the mtime
+    # Mtimes later than every ctime, read by a clock that has reached them (R46), so the
+    # change time is exactly the mtime.
+    memory = tmp_path / "memory"
     one = write(memory / "one.md", "1\n", mtime=future(1))
     two_a = write(memory / "two-a.md", "2a\n", mtime=future(2))
     two_b = write(memory / "two-b.md", "2b\n", mtime=future(2))
     three = write(memory / "three.md", "3\n", mtime=future(3))
     connector = AgentMemoryConnector([str(memory / "*.md")])
 
-    first = connector.fetch_since(None, now=NOW, limit=2)
+    first = connector.fetch_since(None, now=REACHED, limit=2)
     assert paths(first) == [str(one), str(two_a)]
     assert decode(first) == cursor(future(2), two_a)
 
-    second = connector.fetch_since(first.next_cursor, now=NOW, limit=2)
+    second = connector.fetch_since(first.next_cursor, now=REACHED, limit=2)
     assert paths(second) == [str(two_b), str(three)]
     assert decode(second) == cursor(future(3), three)
 
-    last = connector.fetch_since(second.next_cursor, now=NOW, limit=2)
+    last = connector.fetch_since(second.next_cursor, now=REACHED, limit=2)
     assert last.documents == [] and last.next_cursor == second.next_cursor
 
 

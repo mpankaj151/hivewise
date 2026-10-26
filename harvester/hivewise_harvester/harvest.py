@@ -9,7 +9,7 @@ outage or a crash, fetches the document in flight again next time, and the known
 check skips whatever of its batch was already queued.
 
 Health per source, cumulative across runs, and the tokens each role has spent live in
-`harvest-status.json` beside kb.toml.
+`harvest-status.json` beside kb.toml, saved however a run ends, a crash included.
 
 A log line names document keys, chunk indexes, counts and exception type names only, never
 source text, a claim or a secret.
@@ -31,7 +31,7 @@ from hivewise_connectors.agent_memory import AgentMemoryConnector
 from hivewise_connectors.sessions import SessionsConnector
 from hivewise_core.config import Config, build_completer
 from hivewise_core.connectors import Connector, Document, document_key
-from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError
+from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError, StoreError
 from hivewise_core.ingest import tombstoned
 from hivewise_core.models import TokenBudget
 from hivewise_core.privacy.extract import ExtractionFailure
@@ -84,12 +84,18 @@ class HarvestRun(BaseModel):
 
 
 def load_status(directory: Path) -> HarvestStatus:
-    """The status saved in `directory`, or an empty one before the first harvest."""
+    """The status saved in `directory`, or an empty one before the first harvest.
+
+    Raises `StoreError` naming only the error type when the file cannot be read (a
+    directory, no permission), and `HivewiseError` when it is not a status file.
+    """
     path = directory / STATUS_FILENAME
     try:
         return HarvestStatus.model_validate_json(path.read_bytes())
     except FileNotFoundError:
         return HarvestStatus()
+    except OSError as exc:
+        raise StoreError(f"harvest status unreadable: {type(exc).__name__}") from None
     except ValueError as exc:
         # The error type only, unchained: a validation error quotes the file's contents.
         raise HivewiseError(f"{path} is not a harvest status file: {type(exc).__name__}") from None
@@ -189,17 +195,19 @@ def harvest(
 
     A `BudgetExhausted`, or any other `HivewiseError`, from the pipeline pauses that source
     and ends the whole run, named in `stopped_early`. A fetch that raises `ValueError` (a
-    malformed cursor) or `OSError`, or a batch of documents whose cursor did not move, pauses
-    its source and the run goes on to the next. A pause or stop reason reads
-    `<kind>:<detail>`, such as `budget:extract` or `cursor:ValidationError` (R34).
+    malformed cursor) or `OSError`, a batch of documents whose cursor did not move, or a
+    `HivewiseError` while queuing a document's candidates (`store:<Type>`, an embedder
+    outage say), pauses its source and the run goes on to the next. A pause or stop reason
+    reads `<kind>:<detail>`, such as `budget:extract` or `cursor:ValidationError` (R34).
 
     A candidate is skipped as known when its claim is live, queued or forgotten (R33). A
     candidate discarded in review is not remembered, so one refetched after a stop is queued
     again, by design.
 
-    The status, with this run's spend added, is saved however the run ends. `dry_run` runs
-    the pipeline and counts as usual, but writes no candidate, needs-review record, cursor or
-    status file. `kb harvest` expires stale candidates before calling this (R1).
+    The status, with this run's spend added, is saved however the run ends, an exception
+    included, except in a dry run. `dry_run` runs the pipeline and counts as usual, but
+    writes no candidate, needs-review record, cursor or status file. `kb harvest` expires
+    stale candidates before calling this (R1).
     """
     run = HarvestRun(status=load_status(solo.directory), stopped_early=None, queued=0)
     pipeline = PipelineConfig(
@@ -217,17 +225,28 @@ def harvest(
         log=log,
         run=run,
     )
-    for connector in connectors:
-        run.stopped_early = worker.source(connector)
-        if run.stopped_early is not None:
-            break
-    spend = run.status.spend
-    for role, budget in roles.budgets.items():
-        spend[role] = spend.get(role, 0) + budget.spent
-    run.status.needs_review = _needs_review_count(solo.directory)
-    if not dry_run:
-        save_status(solo.directory, run.status)
+    try:
+        for connector in connectors:
+            run.stopped_early = worker.source(connector)
+            if run.stopped_early is not None:
+                break
+    finally:
+        # However the run ends: a crash must not lose the spend or the health it gathered.
+        spend = run.status.spend
+        for role, budget in roles.budgets.items():
+            spend[role] = spend.get(role, 0) + budget.spent
+        run.status.needs_review = _needs_review_count(solo.directory)
+        if not dry_run:
+            save_status(solo.directory, run.status)
     return run
+
+
+class _SourcePaused(Exception):
+    """Queuing failed in the store: pause this source, and let the run go on (264)."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 @dataclass
@@ -261,7 +280,11 @@ class _Harvest:
             tally.waiting = health.waiting = batch.waiting
             tally.ignored = health.ignored = batch.ignored
             for doc in batch.documents:
-                reason = self._document(doc, health, tally)
+                try:
+                    reason = self._document(doc, health, tally)
+                except _SourcePaused as paused:
+                    self._fail(name, health, paused.reason)
+                    return None
                 if reason is not None:
                     health.paused = reason
                     self.log(f"{name}: stopped at {document_key(doc.link)}, {reason}")
@@ -287,7 +310,10 @@ class _Harvest:
         self.log(f"{name}: skipped, {reason}")
 
     def _document(self, doc: Document, health: SourceHealth, tally: SourceRun) -> str | None:
-        """Run one document and queue what it gives. A reason to stop the run, or None."""
+        """Run one document and queue what it gives. A reason to stop the run, or None.
+
+        Raises `_SourcePaused` when the store fails while its candidates are queued.
+        """
         try:
             result = run_document(
                 doc,
@@ -302,7 +328,11 @@ class _Harvest:
             return f"budget:{exc.role}"
         except HivewiseError as exc:
             return f"model:{type(exc).__name__}"
-        queued, skipped = self._queue(result)
+        try:
+            queued, skipped = self._queue(result)
+        except HivewiseError as exc:
+            # The type only: an embedder's message names its status, never its body.
+            raise _SourcePaused(f"store:{type(exc).__name__}") from None
         for failure in result.failures:
             self.log(f"needs review: {document_key(failure.link)} chunk {failure.chunk_index}")
             if not self.dry_run:
@@ -343,13 +373,17 @@ class _Harvest:
         return queued, skipped
 
     def _needs_review(self, failure: ExtractionFailure) -> None:
-        """Write the failed chunk, already redacted, where a person can look at it."""
+        """Write the failed chunk, already redacted, where a person can look at it.
+
+        `flagged` says the screen took the chunk for an injection attempt.
+        """
         folder = self.solo.directory / NEEDS_REVIEW_DIR
         folder.mkdir(exist_ok=True)
         record = {
             "link": failure.link,
             "chunk_index": failure.chunk_index,
             "error": failure.error,
+            "flagged": failure.flagged,
             "text": failure.text,
             "captured_at": self.now.isoformat(),
         }
