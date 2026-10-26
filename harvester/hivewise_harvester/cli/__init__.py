@@ -74,7 +74,11 @@ def add(
     kind: Annotated[Kind, typer.Option(help="fact, decision, how-to or preference")] = Kind.FACT,
     topic: Annotated[list[str] | None, typer.Option(help="Repeatable topic tag")] = None,
     project: Annotated[
-        str | None, typer.Option(help="Normalised git remote URL or folder name")
+        str | None,
+        typer.Option(
+            help="Normalised git remote URL or folder name; the current directory's by "
+            'default, and none with --project ""'
+        ),
     ] = None,
     source_link: Annotated[
         str, typer.Option(help="Where this claim came from")
@@ -93,6 +97,9 @@ def add(
         # The classify model and the embedder read the claim: only its redacted text goes on.
         # A RedactionError stops the add before anything is written.
         redacted = redact_text(claim, blocklist=solo.config.privacy.blocklist).text
+        # The current directory's project by default, as `kb brief` reads it, so a claim
+        # added in a checkout shows in that checkout's brief; --project "" stores none.
+        about = project_for_cwd(os.getcwd()) if project is None else project or None
         now = datetime.now(UTC)
         explicit = valid_from is not None
         starts = (
@@ -105,7 +112,7 @@ def add(
             kind=kind,
             claim=redacted,
             topics=topic or [],
-            project=project,
+            project=about,
             scope=solo.scope,
             author=solo.author,
             valid_from=starts,

@@ -3,6 +3,7 @@ import os
 import shutil
 import socket
 import sqlite3
+import subprocess
 from collections.abc import Sequence
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -113,6 +114,42 @@ def test_add_accepts_kind_project_and_explicit_valid_from(tmp_path: Path) -> Non
     [hit] = json.loads(out)
     assert hit["kind"] == "decision" and hit["project"] == "git@github.com:acme/ledger"
     assert hit["valid_from"].startswith("2026-09-01") and hit["valid_from_explicit"] is True
+
+
+def _git_checkout(directory: Path, *, remote: str) -> Path:
+    """A fresh git checkout at `directory` whose origin remote is `remote`."""
+    directory.mkdir(parents=True)
+    for args in (
+        ["init", "-q", str(directory)],
+        ["-C", str(directory), "remote", "add", "origin", remote],
+    ):
+        subprocess.run(["git", *args], check=True, capture_output=True)
+    return directory
+
+
+def test_add_defaults_the_project_to_the_current_directory_so_brief_lists_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kb = str(tmp_path / "kb")
+    run("init", "--dir", kb)
+    checkout = _git_checkout(tmp_path / "app", remote="https://github.com/acme/app.git")
+    monkeypatch.chdir(checkout)
+
+    code, out = run("add", "We deploy on Tuesdays.", "--kind", "decision", "--dir", kb)
+    assert code == 0 and out.startswith("added "), out
+    code, out = run("brief", "--dir", kb)
+    assert code == 0 and "We deploy on Tuesdays." in out, out
+
+    # An explicit --project wins, and --project "" stores none.
+    run("add", "We release on Fridays.", "--kind", "decision", "--project", "x/y", "--dir", kb)
+    run("add", "We freeze on holidays.", "--kind", "decision", "--project", "", "--dir", kb)
+    code, out = run("search", "deploy release freeze", "--json", "--dir", kb)
+    projects = {hit["claim"]: hit["project"] for hit in json.loads(out)}
+    assert projects == {
+        "We deploy on Tuesdays.": "github.com/acme/app",
+        "We release on Fridays.": "x/y",
+        "We freeze on holidays.": None,
+    }
 
 
 def test_init_refuses_to_overwrite_and_commands_need_init(tmp_path: Path) -> None:

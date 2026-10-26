@@ -484,6 +484,7 @@ def kb_add(
     screen_completer: Completer,
     screen_budget: TokenBudget,
     blocklist: Sequence[str],
+    project: str | None = None,
 ) -> AddResult:
     """Queue `claim` as a candidate in `author`'s review queue; never approve or ingest it.
 
@@ -492,13 +493,13 @@ def kb_add(
     stored. A claim a live item in `scope`, or a candidate in `author`'s queue, already
     holds (by content hash, as `kb add` checks) is `present`, so a retry queues nothing and
     costs no screen call. A tombstoned claim is blocked before any write and before the
-    screen sees it. The source link is stored deterministically redacted too, masks and
-    all (R42), and as one safe line, since a reviewer's terminal prints it. A flagged claim
-    waits as `injection_suspect`, for explicit review. Raises `ValueError` for an
-    open_question, an empty claim or a link that cleans to nothing, and `BudgetExhausted`,
-    making no screen call, once `screen_budget` is spent; a call that starts within it
-    finishes (R40). A `RedactionError` or a screen outage propagates, so nothing unscreened
-    is queued.
+    screen sees it. The source link and `project` are stored deterministically redacted
+    too, masks and all (R42), and as one safe line, since a reviewer's terminal prints
+    them; a project that cleans to nothing is stored as none. A flagged claim waits as
+    `injection_suspect`, for explicit review. Raises `ValueError` for an open_question, an
+    empty claim or a link that cleans to nothing, and `BudgetExhausted`, making no screen
+    call, once `screen_budget` is spent; a call that starts within it finishes (R40). A
+    `RedactionError` or a screen outage propagates, so nothing unscreened is queued.
     """
     check_person_input(claim=claim, kind=kind)
     redacted = redact_text(claim, blocklist=blocklist).text
@@ -508,11 +509,16 @@ def kb_add(
     link = one_line_safe(redact_text(source_link, blocklist=blocklist).text)
     if not link:
         raise ValueError("source_link must not be empty")
+    # The project reaches the classify prompt and the brief, so it is cleaned the same way.
+    about = (
+        None if project is None else one_line_safe(redact_text(project, blocklist=blocklist).text)
+    )
     source = Source(type="manual", link=link, excerpt=redacted[:EXCERPT_MAX], captured_at=now)
     core = SignedCore(
         id=new_item_id(),
         kind=kind,
         claim=redacted,
+        project=about or None,
         scope=scope,
         author=author,
         valid_from=now,

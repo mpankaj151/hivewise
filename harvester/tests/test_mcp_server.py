@@ -157,6 +157,29 @@ def test_kb_answer_tool_answers_from_at_most_fifty_items(solo: Solo) -> None:
     assert answer["status"] == "answered"
 
 
+def test_kb_add_tool_defaults_the_project_to_the_servers_working_directory(
+    solo: Solo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Claude Code starts a stdio server in the project directory, so that is the default.
+    checkout = tmp_path / "app"
+    checkout.mkdir()
+    for args in (
+        ["init", "-q", str(checkout)],
+        ["-C", str(checkout), "remote", "add", "origin", "git@github.com:acme/app.git"],
+    ):
+        subprocess.run(["git", *args], check=True, capture_output=True)
+    monkeypatch.chdir(checkout)
+    server = build_server(solo)
+    for args, project in (
+        ({"claim": "Billing exports run nightly."}, "github.com/acme/app"),
+        ({"claim": "Invoices go out monthly.", "project": "github.com/acme/billing"}, None),
+    ):
+        added = _call(server, "kb_add", {**args, "source_link": "https://wiki/billing"})
+        stored = solo.store.get(added["id"], solo.reader)
+        assert stored is not None
+        assert stored.core.project == (project or args["project"])
+
+
 def test_kb_add_tool_reports_a_refused_claim(solo: Solo) -> None:
     server = build_server(solo)
     refused = _result(

@@ -13,6 +13,7 @@ opened the store on.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -24,6 +25,7 @@ from hivewise_core import serving
 from hivewise_core.config import build_answerer, build_completer
 from hivewise_core.errors import HivewiseError
 from hivewise_core.models import TokenBudget
+from hivewise_core.project import project_for_cwd
 from hivewise_core.schema import Kind
 from hivewise_core.serving import ANSWER_K_MAX, AddResult, Answer, Brief, Citation
 from hivewise_core.store import SEARCH_MAX
@@ -156,8 +158,20 @@ def build_server(solo: Solo) -> MCPServer:
         kind: Annotated[
             Kind, Field(description="fact, decision, how-to or preference")
         ] = Kind.FACT,
+        project: Annotated[
+            str | None,
+            Field(
+                description="The project the claim is about: a normalised git remote URL or "
+                "folder name; the server's working directory's by default"
+            ),
+        ] = None,
     ) -> AddResult:
-        """Queue a claim for its owner to review; it is not served until accepted."""
+        """Queue a claim for its owner to review; it is not served until accepted.
+
+        Without a project, the claim is about the project of the directory the server runs
+        in: Claude Code starts a stdio server in the project's directory, so a session's
+        claims land in that project's brief.
+        """
         with refusals():
             return serving.kb_add(
                 store,
@@ -169,6 +183,7 @@ def build_server(solo: Solo) -> MCPServer:
                 screen_completer=screener,
                 screen_budget=screen_budget,
                 blocklist=config.privacy.blocklist,
+                project=project_for_cwd(os.getcwd()) if project is None else project,
             )
 
     return server

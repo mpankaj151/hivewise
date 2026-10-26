@@ -639,6 +639,33 @@ def test_kb_add_stores_its_source_link_redacted(store: Store) -> None:
     assert source.link.endswith("@example.com/runbook")  # only the secret is masked
 
 
+def test_kb_add_stores_the_project_it_is_given(store: Store) -> None:
+    def add(claim: str, project: str | None) -> Item:
+        added = kb_add(
+            store,
+            claim=claim,
+            source_link="mcp://kb_add",
+            scope=Scope(kind="person", id="p1"),
+            author=ALICE,
+            screen_completer=OfflineCompleter(),
+            screen_budget=TokenBudget("screen", None),
+            blocklist=["Zebulon"],
+            project=project,
+        )
+        assert added.id is not None
+        stored = store.get(added.id, SOLO)
+        assert stored is not None
+        return stored
+
+    assert add("Deploys happen on Tuesday.", "github.com/acme/app").core.project == (
+        "github.com/acme/app"
+    )
+    assert add("Billing exports run nightly.", None).core.project is None
+    # Tool input, like the link: redacted, and one safe line.
+    masked = add("Invoices go out monthly.", "zebulon/app\n‮").core.project
+    assert masked == "[REDACTED:blocklist]/app"
+
+
 def test_kb_add_stores_its_source_link_as_one_safe_line(store: Store) -> None:
     # An agent's link reaches a reviewer's terminal: no escape, line break or bidi override.
     link = "https://wiki.example/runbook\x1b[2K\r0 flagged\nsecond line‮evil"
