@@ -79,6 +79,19 @@ def cursor(when: datetime, *paths: Path, retry: Sequence[Path] = ()) -> dict[str
     return state
 
 
+def cursor_at(last: Path, *also: Path, retry: Sequence[Path] = ()) -> dict[str, object]:
+    """The cursor once `last` is served: its change time, listing `last` and each of `also`
+    whose change time is exactly the same.
+
+    No call sets a ctime: the kernel stamps one at a create, rename or chmod. Linux stamps it
+    from a coarse clock (a jiffy, a few milliseconds), so a file stamped just after one already
+    served can share its change time, and the cursor then lists both (the tie rule). macOS APFS
+    stamps to the nanosecond, so there they differ.
+    """
+    when = changed_at(last)
+    return cursor(when, last, *(path for path in also if changed_at(path) == when), retry=retry)
+
+
 def decode(result: FetchResult) -> object:
     assert result.next_cursor is not None
     return json.loads(result.next_cursor)
@@ -149,7 +162,7 @@ def test_a_file_renamed_after_the_cursor_passed_its_mtime_is_returned(tmp_path: 
     second = connector.fetch_since(first.next_cursor, now=NOW, limit=10)
     assert paths(second) == [str(moved)]
     assert second.documents[0].captured_at == past(1)
-    assert decode(second) == cursor(changed_at(moved), moved)
+    assert decode(second) == cursor_at(moved, first_file)  # and first_file, if the rename tied
 
 
 def test_files_at_the_cursor_mtime_are_not_returned_twice(tmp_path: Path) -> None:
@@ -281,7 +294,7 @@ def test_an_unreadable_file_is_retried_until_it_can_be_read(tmp_path: Path) -> N
     second = connector.fetch_since(first.next_cursor, now=NOW, limit=10)
     assert paths(second) == [str(x)]
     assert second.documents[0].text == "X.\n"
-    assert decode(second) == cursor(changed_at(x), x, retry=[stuck])
+    assert decode(second) == cursor_at(x, y, retry=[stuck])  # and y, if the chmod tied
 
     third = connector.fetch_since(second.next_cursor, now=NOW, limit=10)
     assert third.documents == [] and third.next_cursor == second.next_cursor
