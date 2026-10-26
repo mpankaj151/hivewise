@@ -515,7 +515,7 @@ def test_review_list_and_show_print_a_source_link_on_one_line(tmp_path: Path) ->
     # text: the header prints it on one line, with no escape, line break or bidi override.
     d = str(tmp_path)
     run("init", "--dir", d)
-    link = "https://x.example/\x1b[2K\r0 flagged  fake header\nsecond line‮evil"
+    link = "https://x.example/\x1b[2K\r0 flagged  fake header\nsecond line\u202eevil"
     item_id = _put(tmp_path, "Billing exports run nightly.", link=link)
     shown = "https://x.example/ [2K 0 flagged fake header second lineevil"
 
@@ -523,7 +523,7 @@ def test_review_list_and_show_print_a_source_link_on_one_line(tmp_path: Path) ->
     for args, lines in ((["list"], 1), (["show", item_id], 5)):
         result = runner.invoke(app, ["review", *args, "--dir", d])
         assert result.exit_code == 0, result.output
-        assert not {"\x1b", "\r", "‮"} & set(result.stdout), args
+        assert not {"\x1b", "\r", "\u202e"} & set(result.stdout), args
         assert result.stdout.count("\n") == lines, args
         header = result.stdout.split("\n")[0]
         assert header.endswith(f"  memory  {shown}"), args

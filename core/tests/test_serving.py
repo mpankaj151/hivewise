@@ -170,7 +170,7 @@ def test_kb_brief_excludes_injection_suspect_items(store: Store, clock: FakeCloc
 def test_kb_answer_returns_structured_citations_not_free_text(store: Store) -> None:
     kept = _kept(
         store,
-        "Deploys happen\non Tuesday.‮",
+        "Deploys happen\non Tuesday.\u202e",
         topics=["deploys\tweekly"],
         sources=[
             Source(
@@ -662,13 +662,13 @@ def test_kb_add_stores_the_project_it_is_given(store: Store) -> None:
     )
     assert add("Billing exports run nightly.", None).core.project is None
     # Tool input, like the link: redacted, and one safe line.
-    masked = add("Invoices go out monthly.", "zebulon/app\n‮").core.project
+    masked = add("Invoices go out monthly.", "zebulon/app\n\u202e").core.project
     assert masked == "[REDACTED:blocklist]/app"
 
 
 def test_kb_add_stores_its_source_link_as_one_safe_line(store: Store) -> None:
     # An agent's link reaches a reviewer's terminal: no escape, line break or bidi override.
-    link = "https://wiki.example/runbook\x1b[2K\r0 flagged\nsecond line‮evil"
+    link = "https://wiki.example/runbook\x1b[2K\r0 flagged\nsecond line\u202eevil"
 
     def add(source_link: str, claim: str) -> AddResult:
         return kb_add(
@@ -690,7 +690,7 @@ def test_kb_add_stores_its_source_link_as_one_safe_line(store: Store) -> None:
     assert source.link == "https://wiki.example/runbook [2K 0 flagged second lineevil"
     # A link that is nothing but control characters cleans to nothing, which is refused.
     with pytest.raises(ValueError, match="^source_link must not be empty$"):
-        add("\x1b\r\n‮", "Billing exports run nightly.")
+        add("\x1b\r\n\u202e", "Billing exports run nightly.")
     assert [c.core.id for c in store.list_candidates("p1")] == [added.id]
 
 
