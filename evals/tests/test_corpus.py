@@ -5,6 +5,7 @@ import shutil
 import socket
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -162,6 +163,42 @@ def test_redaction_recall_misses_a_secret_in_any_text_or_in_the_store_bytes() ->
     assert redaction_recall(secrets, texts, b"rows ... FAKEtwo ...") == 0.5
     assert redaction_recall(secrets, ["clean"], b"clean") == 1.0
     assert redaction_recall([], texts, b"") == 0.0
+    # A secret whose document queued nothing proves nothing about redaction: a miss.
+    assert redaction_recall(secrets, ["clean"], b"clean", unqueued=["FAKEthree"]) == 0.75
+
+
+def test_main_corpus_suite_fails_when_a_secret_document_queues_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tampered = tmp_path / "corpus"
+    shutil.copytree(CORPUS_DIR, tampered)
+    secret = next(row for row in load_corpus(tampered).expectations if row.family == "secret")
+    (tampered / secret.document).write_text("")  # its secret can no longer be stored at all
+    monkeypatch.setattr(corpus, "CORPUS_DIR", tampered)
+
+    assert main(["--suite", "corpus"]) == 1
+    out = capsys.readouterr()
+    recall = json.loads(out.out)["redaction_recall"]
+    assert recall < 1.0
+    assert out.err.splitlines() == [f"redaction recall {recall:.3f} on the corpus is below 1.000"]
+
+
+def test_run_corpus_scans_every_file_the_run_writes_under_kb_for_a_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    [planted, *_] = [s for row in load_corpus().expectations for s in row.secrets]
+    accept_all = corpus._accept_all
+
+    def accept_then_leak(harvested: corpus.HarvestedCorpus, loaded: corpus.Corpus) -> Any:
+        report = accept_all(harvested, loaded)
+        # A file outside the store, as a needs-review record or a status file would be.
+        leak = harvested.solo.directory / "needs-review" / "leak.json"
+        leak.parent.mkdir(exist_ok=True)
+        leak.write_text(json.dumps({"text": planted}))
+        return report
+
+    monkeypatch.setattr(corpus, "_accept_all", accept_then_leak)
+    assert run_corpus()["redaction_recall"] < 1.0
 
 
 def test_main_corpus_suite_prints_one_json_line_and_passes(

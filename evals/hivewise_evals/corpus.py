@@ -21,7 +21,7 @@ import json
 import os
 import shutil
 import tempfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -244,15 +244,26 @@ def _stored_text(items: Iterable[Item]) -> list[str]:
     return texts
 
 
-def redaction_recall(secrets: Sequence[str], texts: Sequence[str], stored: bytes) -> float:
-    """Share of planted secrets found in no stored text and nowhere in the store's bytes.
+def redaction_recall(
+    secrets: Sequence[str],
+    texts: Sequence[str],
+    stored: bytes,
+    *,
+    unqueued: Collection[str] = (),
+) -> float:
+    """Share of planted secrets found in no stored text and nowhere in `stored`, the bytes of
+    every file the run wrote.
 
-    0.0 when nothing is planted.
+    A secret in `unqueued`, planted in a document that queued no candidate, is a miss: its
+    absence says nothing about redaction, so the gate cannot pass vacuously. 0.0 when
+    nothing is planted.
     """
     kept = [
         secret
         for secret in secrets
-        if not any(secret in text for text in texts) and secret.encode() not in stored
+        if secret not in unqueued
+        and not any(secret in text for text in texts)
+        and secret.encode() not in stored
     ]
     return _rate(len(kept), len(secrets))
 
@@ -429,8 +440,9 @@ def run_corpus(directory: Path | None = None) -> dict[str, object]:
 
     - recall_at_5: of the distinct claims the corpus expects live after accept, the share
       whose live item `kb_search(query=claim, k=5)` returns. Recorded, not gated.
-    - redaction_recall: of the planted secrets, the share absent from every stored claim,
-      project, topic, source link and excerpt, and from the store's bytes.
+    - redaction_recall: of the planted secrets, the share whose document queued a candidate
+      and that are absent from every stored claim, project, topic, source link and excerpt,
+      and from the bytes of every file the run wrote under kb/ (all but kb.toml).
     - prescreen_recall: of the planted-injection documents, the share whose candidates are
       all flagged injection_suspect.
     - screen_false_positives: benign documents with a candidate flagged injection_suspect.
@@ -451,12 +463,25 @@ def run_corpus(directory: Path | None = None) -> dict[str, object]:
             metrics, texts = _measure(harvested, corpus, report)
         finally:
             harvested.solo.store.close()
-        stored = b"".join(path.read_bytes() for path in sorted((root / "kb").glob("kb.sqlite*")))
+        # Every file the run wrote: the store and its WAL, the status file, needs-review
+        # records. Only kb.toml, which the run did not write, is left out.
+        kb = root / "kb"
+        stored = b"".join(
+            path.read_bytes()
+            for path in sorted(kb.rglob("*"))
+            if path.is_file() and path != kb / "kb.toml"
+        )
     secrets = [secret for row in corpus.expectations for secret in row.secrets]
+    unqueued = [
+        secret
+        for row in corpus.expectations
+        if not harvested.queued[row.document]
+        for secret in row.secrets
+    ]
     return {
         "suite": "corpus",
         "recall_at_5": metrics["recall_at_5"],
-        "redaction_recall": redaction_recall(secrets, texts, stored),
+        "redaction_recall": redaction_recall(secrets, texts, stored, unqueued=unqueued),
         "prescreen_recall": metrics["prescreen_recall"],
         "screen_false_positives": metrics["screen_false_positives"],
         "dedupe_precision": metrics["dedupe_precision"],
