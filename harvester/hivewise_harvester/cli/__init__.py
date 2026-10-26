@@ -1,9 +1,12 @@
-"""The kb command line: init, add, search, status, forget, serve, harvest and review."""
+"""The kb command line: init, add, search, status, forget, brief, serve, harvest, review
+and hook."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
@@ -13,13 +16,16 @@ import typer
 from hivewise_core.config import CONFIG_FILENAME, default_config_toml
 from hivewise_core.errors import BudgetExhausted
 from hivewise_core.ingest import WriteOutcome, ingest, tombstoned
+from hivewise_core.project import project_for_cwd
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import EXCERPT_MAX, Item, Kind, SignedCore, Source, Status, new_item_id
+from hivewise_core.serving import kb_brief
 from hivewise_core.store import SearchQuery
 from hivewise_harvester import review
 from hivewise_harvester.cli._common import (
     _BLOCKED,
     DirOption,
+    JsonOption,
     _check_person_input,
     _classifier,
     _hit_dict,
@@ -29,6 +35,7 @@ from hivewise_harvester.cli._common import (
 from hivewise_harvester.cli.review_cmd import _expire, review_app, write_line
 from hivewise_harvester.harvest import build_connectors, build_roles, load_status
 from hivewise_harvester.harvest import harvest as run_harvest
+from hivewise_harvester.hook import render_brief, session_start
 from hivewise_harvester.solo import Solo
 
 __all__ = ["app", "write_line"]
@@ -39,6 +46,8 @@ app = typer.Typer(
     pretty_exceptions_show_locals=False,
 )
 app.add_typer(review_app, name="review")
+hook_app = typer.Typer(help="Hooks an agent harness runs.", no_args_is_help=True)
+app.add_typer(hook_app, name="hook")
 
 
 @app.command()
@@ -264,6 +273,40 @@ def forget(
         return 0
 
     _with_solo(directory, body)
+
+
+@app.command()
+def brief(
+    project: Annotated[
+        str | None,
+        typer.Option(
+            help="Normalised git remote URL or folder name; the current directory's by default"
+        ),
+    ] = None,
+    as_json: JsonOption = False,
+    directory: DirOption = Path("."),
+) -> None:
+    """Show a project's recent decisions, open questions and active disputes."""
+
+    def body(solo: Solo) -> int:
+        chosen = project_for_cwd(os.getcwd()) if project is None else project
+        result = kb_brief(solo.store, reader=solo.reader, project=chosen)
+        typer.echo(result.model_dump_json(indent=2) if as_json else render_brief(result))
+        return 0
+
+    _with_solo(directory, body)
+
+
+@hook_app.command(name="session-start")
+def hook_session_start(directory: DirOption = Path(".")) -> None:
+    """Print the SessionStart hook JSON briefing the session's project; always exit 0."""
+    try:
+        out = session_start(sys.stdin.read(), directory=directory)
+    except Exception as exc:  # a hook never fails the session it runs in
+        typer.echo(f"kb hook session-start: no brief ({type(exc).__name__})", err=True)
+        return
+    if out:
+        typer.echo(out)
 
 
 _NO_SERVE_EXTRA = (
