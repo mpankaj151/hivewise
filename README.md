@@ -39,7 +39,7 @@ In `kb.toml`, `[models.extract]`, `[models.redact]` and `[models.screen]` choose
 `kb review accept` and `kb add` write each approved candidate through ingest. `kb add CLAIM` first masks the claim by the deterministic redaction rules and `[privacy] blocklist`, so the classify model and the embedder never see what they mask, and stores it masked; if redaction fails it writes nothing and exits 1. A forgotten claim is blocked, and a claim already kept with the same text, ignoring case, spacing and trailing punctuation, merges into that item. Otherwise ingest shortlists up to `[ingest] shortlist_k` (10) similar live items in the candidate's own scope, and the `classify` role, set by `[models.classify]`, labels the candidate against each in turn:
 
 - `duplicate`: the candidate merges into that item, and no further pair is classified.
-- `supersedes`: the claim with the later valid_from supersedes the other, which stays as superseded, valid until the newer one's valid_from.
+- `supersedes`: the claim with the later valid_from supersedes the other, which stays as superseded, valid until the newer one's valid_from. The classifier answers it only on a change signal: a claim says something changed or, outside a person scope, the same author restates the claim later. In a person scope, such as a solo knowledge base, one person states every claim, so only a claim saying something changed counts, and two different claims are `contradicts`.
 - `contradicts`: both are kept, linked `related` both ways and flagged `disagreement`. Nothing is superseded: a solo knowledge base records a contradiction rather than settling it.
 - `refines`: the candidate links `refines` to the item.
 - `different_context`: the candidate links `related` to the item.
