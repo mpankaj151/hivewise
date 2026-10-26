@@ -122,12 +122,28 @@ def _first_sentence(text: str) -> str:
     return sentence[:_OFFLINE_CLAIM_MAX].strip()
 
 
+def _offline_answer(payload: str) -> dict[str, Any]:
+    """The first citation's claim, citing its id, or unknown when the block holds none.
+
+    The payload is the answer prompt's citations block, a json list of {"id", "claim"}.
+    """
+    try:
+        citations = json.loads(payload)
+    except ValueError:
+        citations = None
+    first = citations[0] if isinstance(citations, list) and citations else None
+    if isinstance(first, dict) and "id" in first and "claim" in first:
+        return {"status": "answered", "answer": first["claim"], "citation_ids": [first["id"]]}
+    return {"status": "unknown", "answer": None, "citation_ids": []}
+
+
 class OfflineCompleter:
     """Deterministic rule-based stand-in for every role. provider = "fake".
 
-    It reads only the prompt's data block and answers by the schema's title, so the whole
-    harvest loop runs with no network: the screen never flags, extraction keeps the first
-    sentence as one fact, and model redaction hands the items back unchanged.
+    It reads only the prompt's first data block and answers by the schema's title, so the
+    whole loop runs with no network: the screen never flags, extraction keeps the first
+    sentence as one fact, model redaction hands the items back unchanged, classify calls
+    every pair unrelated, and an answer quotes the first retrieved citation.
     """
 
     model_id = "offline-rules-v1"
@@ -155,6 +171,10 @@ class OfflineCompleter:
                     data = {"items": json.loads(payload)}
                 except ValueError:
                     data = {}
+            case "Classification":
+                data = {"label": "unrelated"}
+            case "ModelAnswer":
+                data = _offline_answer(payload)
             case _:
                 data = {}
         return Completion(data=data, usage=_estimated_usage(prompt, data))

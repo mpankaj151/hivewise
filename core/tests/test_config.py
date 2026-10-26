@@ -5,12 +5,16 @@ from typing import Any
 import pytest
 
 from hivewise_core import config as config_module
+from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import (
     CONFIG_FILENAME,
     Config,
     HarvestConfig,
+    IngestSettings,
     PrivacyConfig,
     RoleConfig,
+    build_answerer,
+    build_classifier,
     build_completer,
     build_embedder,
     default_config_toml,
@@ -70,7 +74,8 @@ def test_config_errors_never_echo_input_values(tmp_path: Path) -> None:
 
 def test_default_config_has_every_role_and_harvest_section() -> None:
     cfg = Config()
-    for role in (cfg.models.extract, cfg.models.redact, cfg.models.screen):
+    models = cfg.models
+    for role in (models.extract, models.redact, models.screen, models.classify, models.answer):
         assert role.model_dump() == {
             "provider": "fake",
             "model": "offline-rules-v1",
@@ -89,7 +94,9 @@ def test_default_config_has_every_role_and_harvest_section() -> None:
         "redact": 50_000,
         # Screen reads every chunk, as extract does, so it gets the same allowance (R40).
         "screen": 200_000,
+        "classify": 200_000,
     }
+    assert cfg.ingest.model_dump() == {"shortlist_k": 10}
     assert harvest.sessions.model_dump() == {
         "enabled": True,
         "claude_projects_dir": "~/.claude/projects",
@@ -111,8 +118,11 @@ def test_m1_config_without_harvest_or_privacy_sections_still_loads(tmp_path: Pat
         '[solo]\nperson_id = "solo"\n'
     )
     cfg = load_config(tmp_path)
-    assert cfg.models.extract == cfg.models.redact == cfg.models.screen == RoleConfig()
+    models = cfg.models
+    assert models.extract == models.redact == models.screen == RoleConfig()
+    assert models.classify == models.answer == RoleConfig()
     assert cfg.harvest == HarvestConfig() and cfg.privacy == PrivacyConfig()
+    assert cfg.ingest == IngestSettings()
 
 
 def test_harvest_defaults_are_overridable_and_bounded(tmp_path: Path) -> None:
@@ -132,8 +142,12 @@ def test_harvest_defaults_are_overridable_and_bounded(tmp_path: Path) -> None:
         "[harvest]\nreview_expiry_days = 0\n",
         "[harvest.sessions]\nfacet_grace_hours = -1\n",
         "[harvest.budget_tokens]\nscreen = -1\n",
+        "[harvest.budget_tokens]\nclassify = -1\n",
+        "[ingest]\nshortlist_k = 0\n",
+        "[ingest]\nthreshold = 0.8\n",
         "[models.extract]\nmax_output_tokens = 10\n",
         "[models.screen]\nprovider = 'carrier-pigeon'\n",
+        "[models.answer]\nprovider = 'carrier-pigeon'\n",
         "[privacy]\nallowlist = []\n",
     ):
         (tmp_path / CONFIG_FILENAME).write_text(bad)
@@ -177,3 +191,58 @@ def test_build_completer_fake_and_openai(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_default_config_toml_parses_to_defaults() -> None:
     # Every setting is written out, each holding its default, so kb.toml documents them all.
     assert tomllib.loads(default_config_toml()) == Config().model_dump()
+
+
+def test_new_roles_budget_and_shortlist_k_default() -> None:
+    c = Config()
+    assert c.models.classify.provider == "fake" and c.models.answer.provider == "fake"
+    assert c.harvest.budget_tokens.classify == 200_000 and c.ingest.shortlist_k == 10
+
+
+def test_default_toml_round_trips_the_new_sections() -> None:
+    text = default_config_toml()
+    for section in ("[models.classify]", "[models.answer]", "[ingest]"):
+        assert f"\n{section}\n" in text
+    cfg = Config.model_validate(tomllib.loads(text))
+    assert cfg.models.classify == cfg.models.answer == RoleConfig()
+    assert cfg.harvest.budget_tokens.classify == 200_000 and cfg.ingest.shortlist_k == 10
+
+
+def test_new_sections_are_overridable(tmp_path: Path) -> None:
+    (tmp_path / CONFIG_FILENAME).write_text(
+        '[models.classify]\nprovider = "openai"\nmodel = "qwen2.5:7b"\n\n'
+        "[harvest.budget_tokens]\nclassify = 1234\n\n"
+        "[ingest]\nshortlist_k = 3\n"
+    )
+    cfg = load_config(tmp_path)
+    assert (cfg.models.classify.provider, cfg.models.classify.model) == ("openai", "qwen2.5:7b")
+    assert cfg.harvest.budget_tokens.classify == 1234 and cfg.ingest.shortlist_k == 3
+
+
+def test_build_classifier_caps_only_a_live_role(monkeypatch: pytest.MonkeyPatch) -> None:
+    offline = build_classifier(Config())
+    assert isinstance(offline, ClassifyRole) and isinstance(offline.completer, OfflineCompleter)
+    # The offline rules cost nothing, so a fake role is never capped; spend is still counted.
+    assert (offline.budget.role, offline.budget.limit) == ("classify", None)
+    assert offline.budget.spent == 0
+    monkeypatch.delenv("HIVEWISE_MODEL_API_KEY", raising=False)
+    cfg = Config.model_validate(
+        {
+            "models": {"classify": {"provider": "openai", "model": "qwen2.5:7b"}},
+            "harvest": {"budget_tokens": {"classify": 1234}},
+        }
+    )
+    live = build_classifier(cfg)
+    assert isinstance(live.completer, OpenAICompatibleCompleter)
+    assert live.completer.model_id == "qwen2.5:7b"
+    assert (live.budget.role, live.budget.limit) == ("classify", 1234)
+    # Each call builds a fresh budget.
+    assert build_classifier(cfg).budget is not live.budget
+
+
+def test_build_answerer_by_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert isinstance(build_answerer(Config()), OfflineCompleter)
+    monkeypatch.delenv("HIVEWISE_MODEL_API_KEY", raising=False)
+    cfg = Config.model_validate({"models": {"answer": {"provider": "openai", "model": "llama3"}}})
+    live = build_answerer(cfg)
+    assert isinstance(live, OpenAICompatibleCompleter) and live.model_id == "llama3"

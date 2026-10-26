@@ -9,6 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from hivewise_core.classify import ClassifyRole
 from hivewise_core.errors import ConfigError
 from hivewise_core.models import (
     Completer,
@@ -17,6 +18,7 @@ from hivewise_core.models import (
     OfflineCompleter,
     OpenAICompatibleCompleter,
     OpenAICompatibleEmbedder,
+    TokenBudget,
 )
 
 CONFIG_FILENAME = "kb.toml"
@@ -40,7 +42,7 @@ class EmbedConfig(_Section):
 
 
 class RoleConfig(_Section):
-    """One completion role: extract, redact or screen."""
+    """One completion role: extract, redact, screen, classify or answer."""
 
     provider: Literal["fake", "openai"] = "fake"
     model: str = "offline-rules-v1"
@@ -54,6 +56,8 @@ class ModelsConfig(_Section):
     extract: RoleConfig = Field(default_factory=RoleConfig)
     redact: RoleConfig = Field(default_factory=RoleConfig)
     screen: RoleConfig = Field(default_factory=RoleConfig)
+    classify: RoleConfig = Field(default_factory=RoleConfig)
+    answer: RoleConfig = Field(default_factory=RoleConfig)
 
 
 class SoloConfig(_Section):
@@ -68,12 +72,15 @@ class BudgetConfig(_Section):
 
     A document that starts within budget is finished, so a run can overspend by one
     document; a "fake" role is never capped (R40). Screen reads every chunk, as extract
-    does, so it gets the same default.
+    does, so it gets the same default. Classify is spent when `kb review accept` or
+    `kb add` ingests, with a fresh allowance each run. Answer runs at serving time and
+    has no budget.
     """
 
     extract: int = Field(default=200_000, ge=0)
     redact: int = Field(default=50_000, ge=0)
     screen: int = Field(default=200_000, ge=0)
+    classify: int = Field(default=200_000, ge=0)
 
 
 class SessionsConfig(_Section):
@@ -99,6 +106,12 @@ class HarvestConfig(_Section):
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
 
 
+class IngestSettings(_Section):
+    """How ingest compares an approved item with the items already kept."""
+
+    shortlist_k: int = Field(default=10, ge=1)
+
+
 class PrivacyConfig(_Section):
     blocklist: list[str] = []
 
@@ -110,6 +123,7 @@ class Config(_Section):
     # Defaulted so an M1 kb.toml without these sections still loads.
     harvest: HarvestConfig = Field(default_factory=HarvestConfig)
     privacy: PrivacyConfig = Field(default_factory=PrivacyConfig)
+    ingest: IngestSettings = Field(default_factory=IngestSettings)
 
 
 def default_config_toml() -> str:
@@ -128,11 +142,13 @@ def default_config_toml() -> str:
         'base_url = "http://localhost:11434/v1"\n'
         'api_key_env = "HIVEWISE_EMBED_API_KEY"\n'
         "\n"
-        "# The three completion roles. A key is read only from the environment variable\n"
+        "# The completion roles. A key is read only from the environment variable\n"
         "# api_key_env names; never write a key in this file.\n"
         + _role_toml("extract", "Turns redacted session and memory text into candidate items.")
         + _role_toml("redact", "Masks personal details the deterministic rules miss.")
         + _role_toml("screen", "Flags text that tries to give the model instructions.")
+        + _role_toml("classify", "Labels an approved item against each similar item already kept.")
+        + _role_toml("answer", "Answers kb_answer questions from the retrieved items; no budget.")
         + "[solo]\n"
         'person_id = "solo"\n'
         'display_name = "Me"\n'
@@ -152,6 +168,8 @@ def default_config_toml() -> str:
         "redact = 50000  # redact role; when spent, candidates are flagged redaction_unverified\n"
         "screen = 200000  # screen role; reads every chunk, as extract does; when spent, the run\n"
         "# stops and resumes next time\n"
+        "classify = 200000  # classify role, per `kb review accept` or `kb add` run; when spent,\n"
+        "# the rest stay approved and pending write, and the next accept finishes them\n"
         "\n"
         "[harvest.sessions]\n"
         "enabled = true  # harvest Claude Code and Codex session transcripts\n"
@@ -165,6 +183,9 @@ def default_config_toml() -> str:
         "enabled = true  # harvest agent memory files\n"
         "# Glob patterns of memory directories (a pattern ending in .md matches files directly).\n"
         'roots = ["~/.claude/projects/*/memory"]\n'
+        "\n"
+        "[ingest]\n"
+        "shortlist_k = 10  # similar items each approved item is classified against (at least 1)\n"
         "\n"
         "[privacy]\n"
         "blocklist = []  # names and words always redacted, whole word, any case\n"
@@ -222,3 +243,19 @@ def build_completer(config: RoleConfig) -> Completer:
         api_key=os.environ.get(config.api_key_env),
         max_output_tokens=config.max_output_tokens,
     )
+
+
+def build_classifier(config: Config) -> ClassifyRole:
+    """The `classify` role with a fresh budget from [harvest.budget_tokens].
+
+    A "fake" role runs the offline rules, which cost nothing, so its budget is unlimited;
+    its spend is still counted (R40).
+    """
+    role = config.models.classify
+    limit = None if role.provider == "fake" else config.harvest.budget_tokens.classify
+    return ClassifyRole(build_completer(role), TokenBudget("classify", limit))
+
+
+def build_answerer(config: Config) -> Completer:
+    """The `answer` role's completer. It runs at serving time and has no budget."""
+    return build_completer(config.models.answer)
