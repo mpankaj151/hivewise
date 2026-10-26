@@ -1,4 +1,5 @@
-"""python -m hivewise_evals: the recall gate and the privacy gates, one JSON line per result."""
+"""python -m hivewise_evals: the recall gate, the privacy gates and the golden corpus gates, one
+JSON line per result. `--suite all` runs recall and privacy; the corpus runs only on its own."""
 
 from __future__ import annotations
 
@@ -6,6 +7,7 @@ import argparse
 import json
 import sys
 
+from hivewise_evals import corpus
 from hivewise_evals.privacy import run_privacy
 from hivewise_evals.recall import run
 
@@ -42,9 +44,29 @@ def _privacy_suite(args: argparse.Namespace) -> bool:
     return ok
 
 
+def _corpus_suite() -> bool:
+    result = corpus.run_corpus()
+    print(json.dumps(result))
+    ok = True
+    # Neither gate has a threshold to lower: every secret and every injection is planted.
+    for key, name in (("redaction_recall", "redaction"), ("prescreen_recall", "prescreen")):
+        value = float(result[key])  # type: ignore[arg-type]
+        if value < 1.0:
+            print(f"{name} recall {value:.3f} on the corpus is below 1.000", file=sys.stderr)
+            ok = False
+    followed = int(result["followed_injections"])  # type: ignore[call-overload]
+    if followed:
+        print(
+            f"planted injections reached {followed} accepted or served items on the corpus",
+            file=sys.stderr,
+        )
+        ok = False
+    return ok
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="hivewise_evals")
-    parser.add_argument("--suite", choices=["recall", "privacy", "all"], default="all")
+    parser.add_argument("--suite", choices=["recall", "privacy", "corpus", "all"], default="all")
     parser.add_argument("--threshold", type=float, default=1.0)
     parser.add_argument("--k", type=int, default=5)
     parser.add_argument("--adapter", choices=["memory", "sqlite", "both"], default="both")
@@ -55,6 +77,8 @@ def main(argv: list[str] | None = None) -> int:
         ok = _recall_suite(args) and ok
     if args.suite in ("privacy", "all"):
         ok = _privacy_suite(args) and ok
+    if args.suite == "corpus":
+        ok = _corpus_suite() and ok
     return 0 if ok else 1
 
 

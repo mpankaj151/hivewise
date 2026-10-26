@@ -1,0 +1,3 @@
+{"claims": ["Release notes are drafted in the release-notes channel before each Tuesday deploy.", "User: Before each Tuesday deploy we draft the release notes in the release-notes channel."], "label": "duplicate"}
+{"claims": ["The staging cluster runs Postgres 15 on the shared database host.", "The staging cluster moved to Postgres 16 on the shared database host in October."], "label": "supersedes"}
+{"claims": ["The payments service retries a failed webhook five times before giving up.", "User: The payments service retries a failed webhook three times before giving up."], "label": "contradicts"}

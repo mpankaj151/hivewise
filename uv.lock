@@ -340,13 +340,17 @@ name = "hivewise-evals"
 version = "0.1.0"
 source = { editable = "evals" }
 dependencies = [
+    { name = "hivewise-connectors" },
     { name = "hivewise-core" },
+    { name = "hivewise-harvester" },
     { name = "hivewise-sqlite" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "hivewise-connectors", editable = "connectors" },
     { name = "hivewise-core", editable = "core" },
+    { name = "hivewise-harvester", editable = "harvester" },
     { name = "hivewise-sqlite", editable = "adapters/sqlite" },
 ]
 
