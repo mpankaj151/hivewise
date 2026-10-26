@@ -11,6 +11,9 @@ dependencies = [
   "typer>=0.15,<1",
 ]
 
+[project.optional-dependencies]
+serve = ["mcp>=2.3,<3"]
+
 [project.scripts]
 kb = "hivewise_harvester.cli:app"
 hive = "hivewise_harvester.cli:app"

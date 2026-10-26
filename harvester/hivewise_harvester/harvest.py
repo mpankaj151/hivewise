@@ -171,9 +171,12 @@ def build_connectors(config: Config, *, only: Sequence[str] = ()) -> list[Connec
             SessionsConnector(
                 claude_projects_dir=Path(sessions.claude_projects_dir).expanduser(),
                 codex_sessions_dir=Path(sessions.codex_sessions_dir).expanduser(),
+                copilot_state_dir=Path(sessions.copilot_state_dir).expanduser(),
+                opencode_db=Path(sessions.opencode_db).expanduser(),
                 session_browser_dir=Path(sessions.session_browser_dir).expanduser(),
                 settle=timedelta(hours=sessions.settle_hours),
                 facet_grace=timedelta(hours=sessions.facet_grace_hours),
+                clis=sessions.clis,
             )
         )
     if memory.enabled and "memory" in wanted:
@@ -212,8 +215,9 @@ def harvest(
     candidate discarded in review is not remembered, so one refetched after a stop is queued
     again, by design.
 
-    The status, with this run's spend added, is saved however the run ends, an exception
-    included, except in a dry run. `dry_run` runs the pipeline and counts as usual, but
+    The status is saved however the run ends, an exception included, except in a dry run:
+    the file as it is then, with this run's spend added and the health of the sources this
+    run ran replaced by this run's. `dry_run` runs the pipeline and counts as usual, but
     writes no candidate, needs-review record, cursor or status file. `kb harvest` expires
     stale candidates before calling this (R1).
     """
@@ -240,12 +244,20 @@ def harvest(
                 break
     finally:
         # However the run ends: a crash must not lose the spend or the health it gathered.
-        spend = run.status.spend
+        # The file is read again first, so what a kb add, an accept or another harvest saved
+        # meanwhile is kept: this run writes the health of the sources it ran and adds its
+        # spend to what the file then holds.
+        status = run.status
+        if not dry_run:
+            status = load_status(solo.directory)
+            status.sources.update({name: run.status.sources[name] for name in run.sources})
+        spend = status.spend
         for role, budget in roles.budgets.items():
             spend[role] = spend.get(role, 0) + budget.spent
-        run.status.needs_review = _needs_review_count(solo.directory)
+        status.needs_review = _needs_review_count(solo.directory)
+        run.status = status
         if not dry_run:
-            save_status(solo.directory, run.status)
+            save_status(solo.directory, status)
     return run
 
 

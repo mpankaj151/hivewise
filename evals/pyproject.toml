@@ -5,7 +5,9 @@ description = "Hivewise evaluation harness: seed fixture and metrics"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 dependencies = [
+  "hivewise-connectors",
   "hivewise-core",
+  "hivewise-harvester",
   "hivewise-sqlite",
 ]
 
@@ -19,4 +21,5 @@ include = [
   "hivewise_evals/**/*.py",
   "hivewise_evals/seed/*.jsonl",
   "hivewise_evals/privacy/*.jsonl",
+  "hivewise_evals/corpus/**",
 ]

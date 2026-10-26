@@ -467,6 +467,7 @@ class SqliteStore:
         valid_to: datetime | None | Literal["clear"] = None,
         trust: float | None = None,
         flags: Sequence[str] | None = None,
+        audit_action: str = "update_state",
         actor: str,
     ) -> Item:
         update: dict[str, object] = {}
@@ -484,7 +485,7 @@ class SqliteStore:
             item = self._load(self._require(item_id), None)
             changed = item.replace(**update)
             self._write(changed)
-            self._audit_write(actor, "update_state", item_id)
+            self._audit_write(actor, audit_action, item_id)
         return changed
 
     # --- reads ---------------------------------------------------------------------

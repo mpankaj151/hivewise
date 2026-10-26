@@ -6,14 +6,18 @@ else a document link; an item id stands for a document holding that item alone.
 
 `accept` approves every unapproved candidate a target names, except an injection-suspect
 one unless `include_flagged`, then writes the document's approved candidates through
-`write_approved` in one call. That includes candidates approved earlier whose write never
+`ingest`, one at a time. That includes candidates approved earlier whose write never
 happened (`pending_write`): their approval was the human's decision, so they are written
 without `include_flagged`. An unapproved candidate is never written.
 
+When the classify budget runs out, `accept` stops writing and says so in `stopped`. It
+still approves what later targets name, so the candidate in flight and every one after it
+stay pending write, and the next accept that names them writes them.
+
 A candidate that waits longer than the expiry window without approval moves to EXPIRED.
-It waits from when it was made, the time in its ULID id, or from its latest state change
-when that is later, which for a candidate is a requeue, so a requeued candidate is not
-expired again on the next run.
+It waits from when it was made, the time in its ULID id, or from its latest requeue when
+that is later, so a requeued candidate is not expired again on the next run. No other
+state change restarts the wait.
 """
 
 from __future__ import annotations
@@ -24,14 +28,15 @@ from datetime import datetime, timedelta
 from pydantic import AwareDatetime, BaseModel, Field
 from ulid import ULID
 
+from hivewise_core.classify import ClassifyRole
 from hivewise_core.connectors import document_key
-from hivewise_core.errors import CandidateError, NotFound
-from hivewise_core.ingest import WriteResult, write_approved
+from hivewise_core.errors import BudgetExhausted, CandidateError, NotFound
+from hivewise_core.ingest import WriteResult, check_person_input, ingest
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
+from hivewise_core.privacy.redact import redact_text
 from hivewise_core.schema import Item, Kind, SignedCore, Status
-from hivewise_core.store import Reader, SearchQuery, Store
+from hivewise_core.store import SEARCH_MAX, Reader, SearchQuery, Store
 
-_SEARCH_MAX = 1000  # SearchQuery.k's ceiling
 # edit() reads the candidate it rewrites; review runs in solo mode, where reads are unrestricted.
 _SOLO_READER = Reader(person_id="review", scopes=None)
 
@@ -50,6 +55,7 @@ class AcceptReport(BaseModel):
     written: list[WriteResult] = Field(default_factory=list)
     skipped_flagged: list[str] = Field(default_factory=list)
     not_found: list[str] = Field(default_factory=list)
+    stopped: str | None = None  # "budget:classify" when writing stopped on the classify budget
 
 
 def candidate_created_at(item: Item) -> datetime:
@@ -108,7 +114,7 @@ def expire_candidates(
         if item.core.approval is not None or candidate_created_at(item) >= cutoff:
             continue
         changes = store.query_audit(item_id=item_id, since=cutoff)
-        if any(event.action == "update_state" for event in changes):
+        if any(event.action == "requeue" for event in changes):
             continue  # requeued within the window
         store.update_state(item_id, status=Status.EXPIRED, actor=actor)
         expired.append(item_id)
@@ -117,7 +123,7 @@ def expire_candidates(
 
 def expired_documents(store: Store, *, reader: Reader) -> list[QueueDocument]:
     """The expired items `reader` can read, grouped like the queue."""
-    hits = store.search(SearchQuery(statuses={Status.EXPIRED}, k=_SEARCH_MAX), reader)
+    hits = store.search(SearchQuery(statuses={Status.EXPIRED}, k=SEARCH_MAX), reader)
     return _documents(hit.item for hit in hits)
 
 
@@ -144,7 +150,7 @@ def requeue(store: Store, target: str, *, reader: Reader, actor: str) -> list[st
         raise NotFound(target)
     ids = [item.core.id for item in document.items]
     for item_id in ids:
-        store.update_state(item_id, status=Status.CANDIDATE, actor=actor)
+        store.update_state(item_id, status=Status.CANDIDATE, audit_action="requeue", actor=actor)
     return ids
 
 
@@ -156,12 +162,15 @@ def accept(
     approver: str,
     actor: str,
     include_flagged: bool,
+    classifier: ClassifyRole,
+    shortlist_k: int,
 ) -> AcceptReport:
     """Approve and write what each target names; see the module docstring.
 
     A target that names nothing in the queue is listed in `not_found`. An item named twice,
-    by a document and by its id, is handled once. A write that fails partway raises and
-    leaves its approved candidates pending write, to be retried by the next accept.
+    by a document and by its id, is handled once. A spent classify budget sets `stopped`;
+    any other failure while writing raises. Either way the approved candidates not yet
+    written stay pending write, to be retried by the next accept.
     """
     documents = queue(store, reviewer=reviewer)
     report = AcceptReport()
@@ -182,9 +191,39 @@ def accept(
                 report.skipped_flagged.append(item.core.id)
             else:
                 approved.append(store.approve(item.core.id, approver))
-        if approved:
-            report.written.extend(write_approved(store, approved, actor=actor))
+        if report.stopped is None:
+            _write(
+                store,
+                approved,
+                report,
+                actor=actor,
+                classifier=classifier,
+                shortlist_k=shortlist_k,
+            )
     return report
+
+
+def _write(
+    store: Store,
+    items: Sequence[Item],
+    report: AcceptReport,
+    *,
+    actor: str,
+    classifier: ClassifyRole,
+    shortlist_k: int,
+) -> None:
+    """Ingest each item in turn into `report` until the classify budget runs out.
+
+    One item per call, so the report keeps every write made before the budget ran out.
+    """
+    for item in items:
+        try:
+            report.written.extend(
+                ingest(store, [item], actor=actor, classifier=classifier, shortlist_k=shortlist_k)
+            )
+        except BudgetExhausted as exc:
+            report.stopped = f"budget:{exc.role}"
+            return
 
 
 def reject(store: Store, item_ids: Sequence[str], *, actor: str) -> list[str]:
@@ -199,18 +238,6 @@ def reject(store: Store, item_ids: Sequence[str], *, actor: str) -> list[str]:
     return discarded
 
 
-def check_person_input(*, claim: str | None, kind: Kind | None) -> None:
-    """Refuse a claim or kind a person may not give, before anything is written.
-
-    An open_question item needs question fields that neither `kb add` nor `kb review edit`
-    collects.
-    """
-    if kind == Kind.OPEN_QUESTION:
-        raise ValueError("open_question is not a kind a person can add")
-    if claim is not None and not claim.strip():
-        raise ValueError("claim must not be empty")
-
-
 def edit(
     store: Store,
     item_id: str,
@@ -218,14 +245,19 @@ def edit(
     claim: str | None,
     kind: Kind | None,
     topics: Sequence[str] | None,
+    blocklist: Sequence[str] = (),
 ) -> Item:
     """Rewrite an unapproved candidate's claim, kind or topics; None leaves a field as it is.
 
-    The edited core is validated afresh. Raises `ValueError` for a refused claim or kind,
-    `NotFound` for an unknown id and `CandidateError` for an item that is not an unapproved
-    candidate.
+    A new claim is stored as deterministic redaction with `blocklist` leaves it, since the
+    classify model and the embedder read it. The edited core is validated afresh. Raises
+    `ValueError` for a refused claim or kind, `RedactionError` when redaction fails, before
+    anything is read or written, `NotFound` for an unknown id and `CandidateError` for an
+    item that is not an unapproved candidate.
     """
     check_person_input(claim=claim, kind=kind)
+    if claim is not None:
+        claim = redact_text(claim, blocklist=blocklist).text
     item = store.get(item_id, _SOLO_READER)
     if item is None:
         raise NotFound(item_id)

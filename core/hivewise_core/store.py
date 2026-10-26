@@ -15,6 +15,9 @@ from hivewise_core.schema import Author, Item, Kind, LinkType, Scope, SignedCore
 
 Clock = Callable[[], datetime]
 
+# The most hits one search returns: SearchQuery.k's ceiling, for callers that filter after k.
+SEARCH_MAX = 1000
+
 
 class Reader(BaseModel):
     """The principal a read is performed for. scopes=None is unrestricted (solo mode only)."""
@@ -43,7 +46,7 @@ class SearchQuery(BaseModel):
     ingested_from: AwareDatetime | None = None
     ingested_to: AwareDatetime | None = None
     as_of: AwareDatetime | None = None
-    k: int = Field(default=10, ge=1, le=1000)
+    k: int = Field(default=10, ge=1, le=SEARCH_MAX)
 
 
 class SearchHit(BaseModel):
@@ -127,6 +130,7 @@ class Store(Protocol):
         valid_to: datetime | None | Literal["clear"] = None,
         trust: float | None = None,
         flags: Sequence[str] | None = None,
+        audit_action: str = "update_state",
         actor: str,
     ) -> Item: ...
     def link(self, from_id: str, type: LinkType, to_id: str, *, actor: str) -> None: ...

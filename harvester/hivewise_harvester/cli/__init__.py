@@ -1,0 +1,391 @@
+"""The kb command line: init, add, search, status, forget, brief, serve, harvest, review
+and hook."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Any
+
+import typer
+
+from hivewise_core.config import CONFIG_FILENAME, default_config_toml
+from hivewise_core.errors import BudgetExhausted
+from hivewise_core.ingest import WriteOutcome, ingest, tombstoned
+from hivewise_core.privacy.redact import redact_text
+from hivewise_core.project import project_for_cwd
+from hivewise_core.sanitize import one_line_safe
+from hivewise_core.schema import EXCERPT_MAX, Item, Kind, SignedCore, Source, Status, new_item_id
+from hivewise_core.serving import kb_brief
+from hivewise_core.store import SearchQuery
+from hivewise_harvester import review
+from hivewise_harvester.cli._common import (
+    _BLOCKED,
+    DirOption,
+    JsonOption,
+    _check_person_input,
+    _classifier,
+    _hit_dict,
+    _text_leaves_machine,
+    _with_solo,
+)
+from hivewise_harvester.cli.review_cmd import _expire, review_app, write_line
+from hivewise_harvester.harvest import build_connectors, build_roles, load_status
+from hivewise_harvester.harvest import harvest as run_harvest
+from hivewise_harvester.hook import render_brief, session_start
+from hivewise_harvester.solo import Solo
+
+__all__ = ["app", "write_line"]
+
+app = typer.Typer(
+    help="Hivewise: a team knowledge base harvested from your own work.",
+    no_args_is_help=True,
+    pretty_exceptions_show_locals=False,
+)
+app.add_typer(review_app, name="review")
+hook_app = typer.Typer(help="Hooks an agent harness runs.", no_args_is_help=True)
+app.add_typer(hook_app, name="hook")
+
+
+@app.command()
+def init(directory: DirOption = Path(".")) -> None:
+    """Create kb.toml and an empty SQLite store in DIRECTORY."""
+    path = directory / CONFIG_FILENAME
+    if path.exists():
+        typer.echo(f"{path} already exists; refusing to overwrite", err=True)
+        raise typer.Exit(1)
+    directory.mkdir(parents=True, exist_ok=True)
+    path.write_text(default_config_toml())
+
+    def body(solo: Solo) -> int:
+        typer.echo(f"initialised {path} and {directory / solo.config.store.path}")
+        return 0
+
+    _with_solo(directory, body)
+
+
+@app.command()
+def add(
+    claim: str,
+    kind: Annotated[Kind, typer.Option(help="fact, decision, how-to or preference")] = Kind.FACT,
+    topic: Annotated[list[str] | None, typer.Option(help="Repeatable topic tag")] = None,
+    project: Annotated[
+        str | None,
+        typer.Option(
+            help="Normalised git remote URL or folder name; the current directory's by "
+            'default, and none with --project ""'
+        ),
+    ] = None,
+    source_link: Annotated[
+        str, typer.Option(help="Where this claim came from")
+    ] = "manual://kb-add",
+    valid_from: Annotated[
+        datetime | None, typer.Option(help="When the claim started to hold, e.g. 2026-09-01")
+    ] = None,
+    directory: DirOption = Path("."),
+) -> None:
+    """Add one claim by hand. It is approved by you and written immediately, unless the
+    classify budget is spent; then `kb review accept ID` writes it. The claim is stored as
+    the deterministic redaction rules and [privacy] blocklist leave it."""
+    _check_person_input(claim, kind)
+
+    def body(solo: Solo) -> int:
+        # The classify model and the embedder read the claim: only its redacted text goes on.
+        # A RedactionError stops the add before anything is written.
+        redacted = redact_text(claim, blocklist=solo.config.privacy.blocklist).text
+        # The current directory's project by default, as `kb brief` reads it, so a claim
+        # added in a checkout shows in that checkout's brief; --project "" stores none.
+        about = project_for_cwd(os.getcwd()) if project is None else project or None
+        now = datetime.now(UTC)
+        explicit = valid_from is not None
+        starts = (
+            valid_from.replace(tzinfo=UTC)
+            if valid_from and valid_from.tzinfo is None
+            else valid_from
+        ) or now
+        core = SignedCore(
+            id=new_item_id(),
+            kind=kind,
+            claim=redacted,
+            topics=topic or [],
+            project=about,
+            scope=solo.scope,
+            author=solo.author,
+            valid_from=starts,
+            valid_from_explicit=explicit,
+            sources=[
+                Source(
+                    type="manual",
+                    link=source_link,
+                    excerpt=redacted[:EXCERPT_MAX],
+                    captured_at=now,
+                )
+            ],
+            extraction_confidence=1.0,
+        )
+        item = Item(core=core, status=Status.CANDIDATE)
+        existing = solo.store.find_by_content_hash(item.content_hash, str(solo.scope))
+        if existing:
+            typer.echo(f"already present: {existing[0].core.id}")
+            return 0
+        # Checked before put_candidate so a forgotten claim is never written, even briefly.
+        if tombstoned(solo.store, item):
+            typer.echo(_BLOCKED, err=True)
+            return 2
+        with _classifier(solo) as classifier:
+            solo.store.put_candidate(item)
+            approver = solo.author.person_id or solo.author.harvester_id
+            approved = solo.store.approve(core.id, approver)
+            try:
+                [result] = ingest(
+                    solo.store,
+                    [approved],
+                    actor=solo.author.person_id or "solo",
+                    classifier=classifier,
+                    shortlist_k=solo.config.ingest.shortlist_k,
+                )
+            except BudgetExhausted as exc:
+                typer.echo(f"stopped: budget:{exc.role}")
+                typer.echo(
+                    f"{core.id} is approved and pending write; "
+                    f"kb review accept {core.id} finishes it"
+                )
+                return 0
+        match result.outcome:
+            case WriteOutcome.BLOCKED:
+                typer.echo(_BLOCKED, err=True)
+                return 2
+            case WriteOutcome.REJECTED:
+                typer.echo(f"rejected {core.id}: {result.reason}", err=True)
+                return 1
+            case WriteOutcome.WRITTEN:
+                typer.echo(f"added {core.id}")
+            case WriteOutcome.MERGED:
+                typer.echo(f"merged {core.id} into {result.target_id}")
+            case WriteOutcome.NOOP:
+                typer.echo(f"noop {core.id}")
+        return 0
+
+    _with_solo(directory, body)
+
+
+@app.command()
+def search(
+    text: str,
+    k: Annotated[int, typer.Option(help="How many results")] = 5,
+    as_of: Annotated[datetime | None, typer.Option(help="Show what was true on this date")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
+    directory: DirOption = Path("."),
+) -> None:
+    """Search the knowledge base by keyword and meaning."""
+
+    def body(solo: Solo) -> int:
+        when = as_of.replace(tzinfo=UTC) if as_of and as_of.tzinfo is None else as_of
+        hits = solo.store.search(SearchQuery(text=text, k=k, as_of=when), solo.reader)
+        if as_json:
+            typer.echo(json.dumps([_hit_dict(h) for h in hits], indent=2))
+            return 0
+        if not hits:
+            typer.echo("no results")
+            return 0
+        for hit in hits:
+            typer.echo(
+                f"{hit.score:6.3f}  {hit.item.status.value:<10} "
+                f"{hit.item.core.id}  {one_line_safe(hit.item.core.claim)}"
+            )
+        return 0
+
+    _with_solo(directory, body)
+
+
+@app.command()
+def status(
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
+    directory: DirOption = Path("."),
+) -> None:
+    """Show item counts, source health, spend, the queue and where text leaves this machine."""
+
+    def body(solo: Solo) -> int:
+        meta = solo.store.get_meta()
+        leaves = _text_leaves_machine(solo.config)
+        audit = solo.store.query_audit()
+        harvested = load_status(solo.directory)
+        documents = review.queue(solo.store, reviewer=solo.reader.person_id)
+        queue = {
+            "documents": len(documents),
+            "candidates": sum(len(doc.items) for doc in documents),
+            "flagged": sum(len(doc.flagged) for doc in documents),
+            "pending_write": sum(len(doc.pending_write) for doc in documents),
+            "expired": len(review.expired_documents(solo.store, reader=solo.reader)),
+        }
+        report: dict[str, Any] = {
+            "store": str(directory / solo.config.store.path),
+            "embedding": {"model": meta.embedding_model, "dimension": meta.embedding_dimension},
+            "counts": solo.store.counts_by_status(),
+            "pending_candidates": queue["candidates"],
+            "last_activity": audit[-1].time.isoformat() if audit else None,
+            "sources": {
+                name: health.model_dump(mode="json") for name, health in harvested.sources.items()
+            },
+            "spend": harvested.spend,
+            "needs_review": harvested.needs_review,
+            "queue": queue,
+            "text_leaves_machine": leaves,
+        }
+        if as_json:
+            typer.echo(json.dumps(report, indent=2))
+            return 0
+        typer.echo(f"store: {report['store']}")
+        typer.echo(f"embedding: {meta.embedding_model} ({meta.embedding_dimension} dims)")
+        for status_name, count in report["counts"].items():
+            typer.echo(f"  {status_name}: {count}")
+        typer.echo(f"pending candidates: {report['pending_candidates']}")
+        typer.echo("sources:")
+        for name, health in harvested.sources.items():
+            paused = f", paused {health.paused}" if health.paused else ""
+            typer.echo(
+                f"  {name}: {health.documents} documents, {health.candidates} candidates, "
+                f"{health.failures} failures, waiting {health.waiting}, "
+                f"ignored {health.ignored}{paused}"
+            )
+        typer.echo("spend:")
+        for role, tokens in harvested.spend.items():
+            typer.echo(f"  {role}: {tokens} tokens")
+        typer.echo(f"needs review: {harvested.needs_review}")
+        typer.echo(
+            f"queue: {queue['documents']} documents, {queue['candidates']} candidates "
+            f"({queue['flagged']} flagged, {queue['pending_write']} pending write), "
+            f"{queue['expired']} expired"
+        )
+        typer.echo("text leaves this machine: " + ("; ".join(leaves) if leaves else "no"))
+        return 0
+
+    _with_solo(directory, body)
+
+
+@app.command()
+def forget(
+    item_id: str,
+    everyone: Annotated[
+        bool, typer.Option("--everyone", help="Also block this claim for every author")
+    ] = False,
+    directory: DirOption = Path("."),
+) -> None:
+    """Erase one item and block its author from re-adding it."""
+
+    def body(solo: Solo) -> int:
+        report = solo.store.forget(
+            item_id, actor=solo.author.person_id or "solo", everyone=everyone
+        )
+        typer.echo(
+            f"forgot {item_id}: {report.tombstones} tombstones, {report.unlinked} links removed, "
+            f"restored {report.restored or 'nothing'}"
+        )
+        return 0
+
+    _with_solo(directory, body)
+
+
+@app.command()
+def brief(
+    project: Annotated[
+        str | None,
+        typer.Option(
+            help="Normalised git remote URL or folder name; the current directory's by default"
+        ),
+    ] = None,
+    as_json: JsonOption = False,
+    directory: DirOption = Path("."),
+) -> None:
+    """Show a project's recent decisions, open questions and active disputes."""
+
+    def body(solo: Solo) -> int:
+        chosen = project_for_cwd(os.getcwd()) if project is None else project
+        result = kb_brief(solo.store, reader=solo.reader, project=chosen)
+        typer.echo(result.model_dump_json(indent=2) if as_json else render_brief(result))
+        return 0
+
+    _with_solo(directory, body)
+
+
+@hook_app.command(name="session-start")
+def hook_session_start(directory: DirOption = Path(".")) -> None:
+    """Print the SessionStart hook JSON briefing the session's project; always exit 0."""
+    try:
+        out = session_start(sys.stdin.read(), directory=directory)
+    except Exception as exc:  # a hook never fails the session it runs in
+        typer.echo(f"kb hook session-start: no brief ({type(exc).__name__})", err=True)
+        return
+    if out:
+        typer.echo(out)
+
+
+_NO_SERVE_EXTRA = (
+    "kb serve needs the serve extra: pip install 'hivewise-harvester[serve]' "
+    "(or uv pip install 'hivewise-harvester[serve]')"
+)
+
+
+@app.command()
+def serve(directory: DirOption = Path(".")) -> None:
+    """Serve kb_search, kb_answer, kb_brief and kb_add to an agent over MCP on stdio."""
+    if importlib.util.find_spec("mcp") is None:
+        typer.echo(_NO_SERVE_EXTRA, err=True)
+        raise typer.Exit(1)
+    from hivewise_harvester.mcp_server import build_server
+
+    def body(solo: Solo) -> int:
+        build_server(solo).run()  # stdio; blocks until the client disconnects
+        return 0
+
+    _with_solo(directory, body)
+
+
+@app.command(name="harvest")
+def harvest_command(
+    source: Annotated[
+        list[str] | None,
+        typer.Option("--source", help="Harvest only this source, sessions or memory; repeatable"),
+    ] = None,
+    limit: Annotated[int, typer.Option(min=1, help="Documents per connector batch")] = 20,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Run the pipeline and count, but write nothing")
+    ] = False,
+    directory: DirOption = Path("."),
+) -> None:
+    """Harvest sessions and memory files into the review queue."""
+
+    def body(solo: Solo) -> int:
+        connectors = build_connectors(solo.config, only=source or ())
+        if not dry_run:
+            _expire(solo)
+        result = run_harvest(
+            solo,
+            connectors=connectors,
+            roles=build_roles(solo.config),
+            now=datetime.now(UTC),
+            limit=limit,
+            dry_run=dry_run,
+            log=lambda line: typer.echo(line, err=True),
+        )
+        for name, counts in result.sources.items():
+            ignored = f", {counts.ignored} ignored" if counts.ignored else ""
+            typer.echo(
+                f"{name}: {counts.documents} documents, {counts.queued} candidates queued, "
+                f"{counts.skipped_known} already known, {counts.waiting} waiting{ignored}"
+            )
+            if counts.needs_review:
+                typer.echo(f"  needs review: {counts.needs_review}")
+        if result.stopped_early is not None:
+            typer.echo(f"stopped early: {result.stopped_early}")
+        if dry_run:
+            typer.echo("dry run: nothing written")
+        # A spent budget resumes next run on its own; a model outage needs attention.
+        outage = result.stopped_early is not None and result.stopped_early.startswith("model:")
+        return 1 if outage else 0
+
+    _with_solo(directory, body)

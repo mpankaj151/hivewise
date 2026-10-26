@@ -422,6 +422,16 @@ class StoreContract:
             "update_state",
         ]
 
+    def test_update_state_records_the_given_audit_action(self, store: Store) -> None:
+        item = make_item(Status.CANDIDATE)
+        store.put_candidate(item)
+        store.update_state(item.core.id, status=Status.EXPIRED, actor="a")
+        store.update_state(item.core.id, status=Status.CANDIDATE, audit_action="requeue", actor="a")
+        assert [e.action for e in store.query_audit(item_id=item.core.id)][-2:] == [
+            "update_state",
+            "requeue",
+        ]
+
     def test_history_walks_the_supersede_chain_both_ways(
         self, store: Store, clock: FakeClock
     ) -> None:

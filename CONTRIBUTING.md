@@ -1,7 +1,8 @@
 # Contributing to Hivewise
 
 - Install uv, then `uv sync`. Python 3.12 is pinned in `.python-version`; use the uv-managed build so sqlite-vec can load.
-- Run `uv run pytest`, `uv run ruff check .`, `uv run ruff format .` and `uv run mypy` before every commit.
+- Run `uv run pytest`, `uv run ruff check .`, `uv run ruff format .` and `uv run mypy` before every commit. `uv sync` installs `mcp` with the dev dependencies, so the MCP server tests run too.
+- CI also runs the eval gates: `uv run python -m hivewise_evals --threshold 1.0` (recall@5 on the seed fixture and the privacy suite) and `uv run python -m hivewise_evals --suite corpus` (golden corpus v1, which `--suite all` leaves out). The corpus gates redaction recall 1.0, prescreen recall 1.0 and zero followed injections, and records recall@5, screen false positives and dedupe precision. Run both before changing the privacy pipeline, ingest, serving or a connector.
 - Every store adapter must pass `hivewise_core.testing.contract.StoreContract`.
 - Design changes go through `docs/superpowers/specs/` first.
 - Deterministic before model: no text reaches a `screen`, `extract` or `redact` model until `redact_text` has returned for it. Deterministic redaction never calls a model and fails closed.

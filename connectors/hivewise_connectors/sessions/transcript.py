@@ -1,4 +1,4 @@
-"""The parsed shape of an AI session transcript, and the helpers both native parsers share.
+"""The parsed shape of an AI session transcript, and the helpers the native parsers share.
 
 A transcript keeps only what the user typed and the prose the assistant wrote back. Tool
 calls, tool output, thinking and sidechains are dropped by the parsers, so nothing here ever
@@ -28,7 +28,7 @@ class Transcript(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    cli: Literal["claude", "codex"]
+    cli: Literal["claude", "codex", "copilot", "opencode"]
     session_id: str
     path: str
     cwd: str | None

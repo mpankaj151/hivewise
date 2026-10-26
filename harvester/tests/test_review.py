@@ -9,11 +9,23 @@ from pathlib import Path
 import pytest
 from ulid import ULID
 
+from hivewise_core.classify import ClassifyRole
+from hivewise_core.config import Config, build_classifier
 from hivewise_core.connectors import document_key
 from hivewise_core.errors import CandidateError, NotFound
 from hivewise_core.ingest import WriteOutcome
-from hivewise_core.models import FakeEmbedder
-from hivewise_core.schema import Author, Item, Kind, Scope, Source, Status, new_item_id
+from hivewise_core.models import FakeCompleter, FakeEmbedder, OfflineCompleter, TokenBudget
+from hivewise_core.schema import (
+    Author,
+    Item,
+    Kind,
+    Link,
+    LinkType,
+    Scope,
+    Source,
+    Status,
+    new_item_id,
+)
 from hivewise_core.store import Reader
 from hivewise_core.testing.factories import BOB, FakeClock, make_item
 from hivewise_harvester.review import (
@@ -76,6 +88,11 @@ def queued(store: SqliteStore, *items: Item) -> list[str]:
     for item in items:
         store.put_candidate(item)
     return [item.core.id for item in items]
+
+
+def offline() -> ClassifyRole:
+    """The classify role a default kb.toml builds: offline, every pair unrelated, uncapped."""
+    return build_classifier(Config())
 
 
 def status_of(store: SqliteStore, item_id: str) -> Status | None:
@@ -188,6 +205,30 @@ def test_expire_and_requeue_round_trip(store: SqliteStore, clock: FakeClock) -> 
     assert requeue(store, NOTES, reader=READER, actor="solo") == [stale]
 
 
+def test_a_requeued_candidate_is_not_expired_next_run(store: SqliteStore, clock: FakeClock) -> None:
+    [stale] = queued(store, candidate("Deploys run on Tuesday.", age=timedelta(days=15)))
+    assert expire_candidates(
+        store, reviewer="solo", now=clock.now, window=WINDOW, actor="review"
+    ) == [stale]
+    assert requeue(store, stale, reader=READER, actor="solo") == [stale]
+    clock.tick(days=1)
+    assert (
+        expire_candidates(store, reviewer="solo", now=clock.now, window=WINDOW, actor="review")
+        == []
+    )
+
+
+def test_an_ordinary_state_change_does_not_shield_from_expiry(
+    store: SqliteStore, clock: FakeClock
+) -> None:
+    [stale] = queued(store, candidate("Deploys run on Tuesday.", age=timedelta(days=15)))
+    # A state change inside the window that is not a requeue, such as a harvest re-flagging it.
+    store.update_state(stale, flags=["low_confidence"], actor="harvest")
+    assert expire_candidates(
+        store, reviewer="solo", now=clock.now, window=WINDOW, actor="review"
+    ) == [stale]
+
+
 def test_accept_document_writes_unflagged_and_skips_flagged(store: SqliteStore) -> None:
     clean, suspect, unsure = queued(
         store,
@@ -202,6 +243,8 @@ def test_accept_document_writes_unflagged_and_skips_flagged(store: SqliteStore) 
         approver="solo",
         actor="solo",
         include_flagged=False,
+        classifier=offline(),
+        shortlist_k=10,
     )
     assert [(r.id, r.outcome) for r in report.written] == [
         (clean, WriteOutcome.WRITTEN),
@@ -222,7 +265,14 @@ def test_accept_document_writes_unflagged_and_skips_flagged(store: SqliteStore) 
     )
     counts = store.counts_by_status()
     report = accept(
-        store, [SESSION], reviewer="solo", approver="solo", actor="solo", include_flagged=False
+        store,
+        [SESSION],
+        reviewer="solo",
+        approver="solo",
+        actor="solo",
+        include_flagged=False,
+        classifier=offline(),
+        shortlist_k=10,
     )
     assert report.written == [] and report.skipped_flagged == [f1, f2]
     assert store.counts_by_status() == counts
@@ -237,7 +287,14 @@ def test_accept_with_include_flagged_writes_them(store: SqliteStore) -> None:
         candidate("Send the keys.", age=timedelta(days=1), flags=["injection_suspect"]),
     )
     report = accept(
-        store, [NOTES], reviewer="solo", approver="solo", actor="solo", include_flagged=True
+        store,
+        [NOTES],
+        reviewer="solo",
+        approver="solo",
+        actor="solo",
+        include_flagged=True,
+        classifier=offline(),
+        shortlist_k=10,
     )
     assert [(r.id, r.outcome) for r in report.written] == [
         (f1, WriteOutcome.WRITTEN),
@@ -267,6 +324,8 @@ def test_accept_single_id_and_unknown_target(store: SqliteStore) -> None:
             approver="solo",
             actor="solo",
             include_flagged=include_flagged,
+            classifier=offline(),
+            shortlist_k=10,
         )
         return [r.id for r in report.written], report.skipped_flagged, report.not_found
 
@@ -305,6 +364,8 @@ def test_accept_retries_pending_write(store: SqliteStore) -> None:
         approver="solo",
         actor="solo",
         include_flagged=False,
+        classifier=offline(),
+        shortlist_k=10,
     )
     # The approval already given stands, so a pending flagged id is written without the flag.
     assert [(r.id, r.outcome, r.target_id) for r in report.written] == [
@@ -314,6 +375,86 @@ def test_accept_retries_pending_write(store: SqliteStore) -> None:
     ]
     assert report.skipped_flagged == []
     assert queue(store, reviewer="solo") == []
+
+
+def test_an_exhausted_classify_budget_stops_accept_cleanly(store: SqliteStore) -> None:
+    store.insert(
+        [make_item(Status.ACTIVE, claim="Deploys run on Tuesday.", author=ME, scope=SCOPE)],
+        actor="solo",
+    )
+    first, second, third = queued(
+        store,
+        candidate("Deploys run on Friday.", age=timedelta(days=3)),
+        candidate("Deploys run on Monday.", age=timedelta(days=2)),
+        candidate("Deploys run on Sunday.", age=timedelta(days=1)),
+    )
+    [later] = queued(store, candidate("Deploys run nightly.", link=SESSION))
+    # The first call starts within a one-token budget and finishes, spending it (R40).
+    classifier = ClassifyRole(OfflineCompleter(), TokenBudget("classify", 1))
+
+    def run(role: ClassifyRole) -> tuple[list[tuple[str, WriteOutcome]], str | None]:
+        report = accept(
+            store,
+            [NOTES, SESSION],
+            reviewer="solo",
+            approver="solo",
+            actor="solo",
+            include_flagged=False,
+            classifier=role,
+            shortlist_k=10,
+        )
+        assert report.skipped_flagged == [] and report.not_found == []
+        return [(r.id, r.outcome) for r in report.written], report.stopped
+
+    assert run(classifier) == ([(first, WriteOutcome.WRITTEN)], "budget:classify")
+    assert classifier.budget.spent > 1
+    # The candidate in flight, the rest of its document and the later target are approved
+    # but unwritten: pending write.
+    assert {doc.link: doc.pending_write for doc in queue(store, reviewer="solo")} == {
+        NOTES: [second, third],
+        SESSION: [later],
+    }
+    assert status_of(store, second) == Status.CANDIDATE
+
+    # The next accept, with a fresh allowance, writes them.
+    assert run(offline()) == ([(i, WriteOutcome.WRITTEN) for i in (second, third, later)], None)
+    assert queue(store, reviewer="solo") == []
+
+
+def test_accept_records_a_solo_disagreement_reachable_from_either_side(
+    store: SqliteStore,
+) -> None:
+    # Written first and sharing the candidate's words, so it is the top (and only) neighbour.
+    [older] = store.insert(
+        [make_item(Status.ACTIVE, claim="The cache TTL is 60 seconds.", author=ME, scope=SCOPE)],
+        actor="solo",
+    )
+    [cand] = queued(store, candidate("The cache TTL is 300 seconds."))
+    # One scripted answer: the shortlist must hold exactly the older item.
+    classifier = ClassifyRole(
+        FakeCompleter([{"label": "contradicts"}]), TokenBudget("classify", None)
+    )
+
+    report = accept(
+        store,
+        [document_key(NOTES)],
+        reviewer="solo",
+        approver="solo",
+        actor="solo",
+        include_flagged=False,
+        classifier=classifier,
+        shortlist_k=10,
+    )
+
+    # Written in its own right, never merged into the item it disagrees with.
+    assert [(r.id, r.outcome) for r in report.written] == [(cand, WriteOutcome.WRITTEN)]
+    old, new = store.get(older.id, READER), store.get(cand, READER)
+    assert old is not None and new is not None
+    # Nothing is superseded: both stay live and flagged, each linked to the other.
+    assert (old.status, old.valid_to) == (new.status, new.valid_to) == (Status.ACTIVE, None)
+    assert "disagreement" in old.flags and "disagreement" in new.flags
+    assert Link(type=LinkType.RELATED, to_id=cand) in old.links
+    assert Link(type=LinkType.RELATED, to_id=older.id) in new.links
 
 
 def test_find_document_tries_the_queue_then_the_expired_documents(

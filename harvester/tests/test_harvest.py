@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import tomllib
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -854,6 +855,41 @@ def test_status_file_round_trips_and_accumulates_spend(solo: Solo, tmp_path: Pat
     assert load_status(solo.directory) == second.status
 
 
+def test_a_status_file_saved_during_a_run_keeps_both_writers_spend(solo: Solo) -> None:
+    # A kb add or kb review accept that saves the status file while a harvest runs: the
+    # harvest adds its own spend and health to what the file then holds.
+    save_status(
+        solo.directory, HarvestStatus(spend={"extract": 5}, sources={"memory": SourceHealth()})
+    )
+    other = SourceHealth(last_run=NOW, documents=9)
+
+    class SavesMeanwhile(StaticConnector):
+        def fetch_since(self, cursor: str | None, *, now: datetime, limit: int) -> FetchResult:
+            status = load_status(solo.directory)
+            status.spend["classify"] = status.spend.get("classify", 0) + 7
+            status.sources["sessions"] = other
+            save_status(solo.directory, status)
+            return super().fetch_since(cursor, now=now, limit=limit)
+
+    run_roles = roles()
+    result = harvest(
+        solo,
+        connectors=[SavesMeanwhile("memory", [doc("alpha")])],
+        roles=run_roles,
+        now=NOW,
+        log=quiet,
+    )
+
+    saved = load_status(solo.directory)
+    assert saved == result.status
+    spent = {role: run_roles.budgets[role].spent for role in ROLES}
+    assert spent["extract"] > 0
+    assert saved.spend == {**spent, "extract": 5 + spent["extract"], "classify": 14}
+    # This run's health for the source it ran; the other writer's for the one it did not.
+    assert saved.sources["sessions"] == other
+    assert (saved.sources["memory"].documents, saved.sources["memory"].last_ok) == (1, NOW)
+
+
 def test_an_unreadable_status_file_is_a_clean_error(tmp_path: Path) -> None:
     (tmp_path / STATUS_FILENAME).write_text('{"sources": "sk-ant-api03-not-a-real-key"}')
     with pytest.raises(HivewiseError) as caught:
@@ -935,6 +971,8 @@ def test_build_connectors_follows_the_config(
     assert isinstance(sessions, SessionsConnector)
     assert sessions.claude_projects_dir == tmp_path / ".claude" / "projects"
     assert sessions.codex_sessions_dir == tmp_path / ".codex" / "sessions"
+    assert sessions.copilot_state_dir == tmp_path / ".copilot" / "session-state"
+    assert sessions.opencode_db == tmp_path / ".local" / "share" / "opencode" / "opencode.db"
     assert sessions.session_browser_dir == tmp_path / ".session-browser"
     assert sessions.settle == timedelta(hours=2)
     assert sessions.facet_grace == timedelta(hours=48)
@@ -951,6 +989,17 @@ def test_build_connectors_follows_the_config(
     assert [c.name for c in build_connectors(no_memory)] == ["sessions"]
     with pytest.raises(ConfigError, match="bogus"):
         build_connectors(Config(), only=["memory", "bogus"])
+
+
+def test_build_connectors_harvests_only_the_configured_session_clis() -> None:
+    # An M2a kb.toml (no clis) keeps Claude Code and Codex; the kb init template has all four.
+    [sessions] = build_connectors(Config(), only=["sessions"])
+    assert isinstance(sessions, SessionsConnector)
+    assert sessions.clis == ("claude", "codex")
+    template = Config.model_validate(tomllib.loads(default_config_toml()))
+    [sessions] = build_connectors(template, only=["sessions"])
+    assert isinstance(sessions, SessionsConnector)
+    assert sessions.clis == ("claude", "codex", "copilot", "opencode")
 
 
 def test_a_memory_root_names_files_when_it_ends_in_md_else_directories(

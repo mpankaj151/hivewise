@@ -55,8 +55,8 @@ Branch `worktree-m2a-harvest-loop`, plan `docs/superpowers/plans/2026-10-24-hive
 
 ## Parked at the final review
 
-- README.md:18 does not mention the new excerpt/topics/project/valid_from lines of kb review show — Ruling: real, cosmetic, deferred to M2b docs pass.
-- kb review show prints excerpts, topics and project raw (a model-written line break or escape reaches the terminal; the claim line always did) — Ruling: real, deferred; sanitise all item lines together in M2b.
+- (done M2b) README.md:18 does not mention the new excerpt/topics/project/valid_from lines of kb review show — Ruling: real, cosmetic, deferred to M2b docs pass.
+- (done M2b) kb review show prints excerpts, topics and project raw (a model-written line break or escape reaches the terminal; the claim line always did) — Ruling: real, deferred; sanitise all item lines together in M2b.
 - R47 link-equality refetch has a theoretical race (edit of document k-1 plus deletions after it in one run) — Ruling: theoretical, deferred.
 - assigned secrets on one long line can still split at a whitespace cut for chunk_chars below 4000 (pre-existing; unreachable at the default 6000 because lines over 4000 are omitted) — Ruling: deferred; add assigned-secret spans to the cutter in M2b.
 - a phone wrapped across an omitted 4000+ line leaves its tail unmasked (pre-existing) — deferred.
@@ -66,7 +66,7 @@ Branch `worktree-m2a-harvest-loop`, plan `docs/superpowers/plans/2026-10-24-hive
 
 ## Deferred minors
 
-Items marked "M2b" or "before M2b" are first picks for the M2b plan. The final reviewer's M2b first picks: a dedicated requeue audit action (Task 13), facets mode for SDK-prompt sessions (Task 11), a golden corpus with a model-screen false-positive metric, incremental harvest of resumed sessions, `kb_brief` excluding injection_suspect items, shortlist dedupe for re-served memory files, and the `cli.py` split as the first M2b commit.
+Items marked "M2b" or "before M2b" are first picks for the M2b plan. The final reviewer's M2b first picks: (done M2b) a dedicated requeue audit action (Task 13), (done M2b) facets mode for SDK-prompt sessions (Task 11), (done M2b) a golden corpus with a model-screen false-positive metric, (done M2b) incremental harvest of resumed sessions, (done M2b) `kb_brief` excluding injection_suspect items, (partly done M2b, see below) shortlist dedupe for re-served memory files, and (done M2b) the `cli.py` split as the first M2b commit.
 
 - minor (deferred): contract test_find_by_content_hash does not pin ascending-id order, CONTESTED/DISPUTED inclusion, or candidate exclusion (contract.py:271-281).
 - minor (deferred): test_item_rejects_a_wrong_content_hash_on_input lacks match= on the message (test_schema.py:375-379).
@@ -153,10 +153,10 @@ Items marked "M2b" or "before M2b" are first picks for the M2b plan. The final r
 - minor (deferred): a ruled tag merely mentioned in prose after a close on a dropped line opens a block (claude.py:175-180); 0 real occurrences.
 - minor (deferred): directory symlinks (project dir or Codex day dir) are still followed by glob and can harvest twice; a file symlink whose only copy lies outside projects_dir is skipped (R28 covers file symlinks only).
 - minor (deferred): nested same-name tags leak the outer tail; a block opening partway through a typed line leaks its body; typed text after a close on the same line is lost (pre-existing stripper edges, 0 real occurrences).
-- minor (deferred): each fetch re-parses every settled transcript; first harvest costs about N x N/limit parses; cache (path, mtime) -> (session_id, ended_at) if it becomes slow.
+- minor (deferred): (done M2b, except that each batch of a run still parses every settled session not yet served, so a first harvest keeps the N x N/limit cost) each fetch re-parses every settled transcript; first harvest costs about N x N/limit parses; cache (path, mtime) -> (session_id, ended_at) if it becomes slow.
 - minor (deferred): a facet with every section empty produces an empty document and marks the session done.
-- minor (deferred, M2b): sessions whose user records are promptSource "sdk" parse to None and so never reach facets mode even when a facet exists (160 of 188 local files); consider discovering session ids without a full parse.
-- minor (deferred): every fetch re-parses every settled transcript (4.18 s for three fetches on real data); for Claude skip the parse when done[key] >= mtime.
+- minor (deferred, M2b): (done M2b) sessions whose user records are promptSource "sdk" parse to None and so never reach facets mode even when a facet exists (160 of 188 local files); consider discovering session ids without a full parse.
+- minor (deferred): (done M2b) every fetch re-parses every settled transcript (4.18 s for three fetches on real data); for Claude skip the parse when done[key] >= mtime.
 - minor (deferred): test_sessions_connector.py:315-326 depends on the wall clock after R31 (facet written without touch); add touch(facet_file, rewritten).
 - minor (deferred): R31 limit: a rewrite that does not re-summarise a facet lacking enriched_at makes it look fresh (0 real facets lack enriched_at).
 - minor (deferred): status not saved when a non-HivewiseError escapes harvest (FileExistsError on needs-review, embedder error from put_candidate); docstring says "saved however the run ends" (harvest.py:180-181); load_status catches ValueError only.
@@ -165,8 +165,8 @@ Items marked "M2b" or "before M2b" are first picks for the M2b plan. The final r
 - minor (deferred): stuck-batch log line says "skipped" although the batch was processed once (harvest.py:265, :280).
 - minor (deferred): config.py:158 kb.toml template still says roots are "glob patterns of memory directories"; after R35 .md file globs are accepted too.
 - minor (deferred): the guard catches a non-moving cursor only; a cycling cursor (A->B->A) would still loop (no real connector does it).
-- minor (deferred): expired_documents reads at most 1000 expired items (search limit); edit() reads with an unrestricted solo Reader; cli.py 481 lines (review sub-app ~175) — consider a cli/review.py split at the final review.
-- minor (deferred, before M2b): R36 cannot tell a requeue from any other update_state on a candidate (review.py:110-111); if M2b re-flags candidates each harvest they never expire; add a dedicated requeue audit action.
+- minor (deferred): expired_documents reads at most 1000 expired items (search limit); edit() reads with an unrestricted solo Reader; (done M2b) cli.py 481 lines (review sub-app ~175) — consider a cli/review.py split at the final review.
+- minor (deferred, before M2b): (done M2b) R36 cannot tell a requeue from any other update_state on a candidate (review.py:110-111); if M2b re-flags candidates each harvest they never expire; add a dedicated requeue audit action.
 - minor (deferred): a write failure mid-batch drops the output lines for writes that already succeeded (review.py:173, cli.py:415-424); print per target or return a partial report with the error.
 - minor (deferred): expired_documents stops silently at 1000 items (review.py:34, :120); report when the limit is hit.
 - minor (deferred): reject says `not found` for an existing non-candidate id (cli.py:440-442); test_accept_retries_pending_write fakes the failure rather than driving write_approved.
@@ -174,4 +174,15 @@ Items marked "M2b" or "before M2b" are first picks for the M2b plan. The final r
 - minor (deferred): text_leaves_machine does not list kb search queries sent to an openai embedder.
 - minor (deferred, final fix wave): facet _meta provider/model echoed raw in kb status (newline, user info) (cli.py:218-230); keep printable single-line chars.
 - minor (deferred, final fix wave): an unreadable harvest-status.json (IsADirectoryError, PermissionError) crashes kb status with a raw traceback; load_status catches FileNotFoundError and ValueError only (harvest.py:87-93).
-- minor (deferred): needs_review in kb status is the last harvest's saved count, not live (cli.py:285); queue.expired capped at 1000; README overstates "every path" (search queries not listed); e2e privacy check skips stderr of three commands (test_cli.py:519, 530, 540); fixture assistant model is "claude-synthetic" (use a real-looking id); empty `sources:`/`spend:` headers before any harvest; _facet_model belongs in facets.py; cli.py 556 lines.
+- minor (deferred): needs_review in kb status is the last harvest's saved count, not live (cli.py:285); queue.expired capped at 1000; README overstates "every path" (search queries not listed); e2e privacy check skips stderr of three commands (test_cli.py:519, 530, 540); fixture assistant model is "claude-synthetic" (use a real-looking id); empty `sources:`/`spend:` headers before any harvest; _facet_model belongs in facets.py; (done M2b) cli.py 556 lines.
+
+## Recorded by M2b
+
+Plan `docs/superpowers/plans/2026-10-26-hivewise-m2b-serving.md`, branch `worktree-m2b-serving`. The items above that M2b picked up are marked `(done M2b)`. M2b also records:
+
+- The `disagreement` flag is M2's side of the spec's open decision "Solo mode after M3": a solo contradiction is kept as a `related` pair, linked both ways, both items flagged `disagreement`, and nothing is superseded. Once M3 lands disputes, decide whether solo mode keeps related-plus-flag or opens a dispute owned by the single person, so solo and team ingest do not diverge silently.
+- The local review web page (spec, Review row: "CLI plus a small local web page") is deferred to M4, beside the server's source-owner review page (the spec places source-owner review in M4). The CLI covers review in M2b.
+- Open-question matching (ingest step 7) and `kb_ask` are deferred to M4: no M2b path creates an `open_question` item, so `kb_brief` lists no open questions, and `kb_answer` never opens one (D25). Cross-scope ingest, disputes, row-level security and `kb_feedback` (the spec's M3 lists it with contested items; M2b has no votes to record) are deferred to M3; M2b ingest classifies a candidate only against items in its own scope.
+- Requeues made under M2a were audited as `update_state`, and the `requeue` audit action is not backfilled onto them. Expiry now reads only `requeue` events, so such a candidate's wait runs from its creation again and the next `kb review list` or `kb harvest` may expire it; a second `kb review requeue` of its document repairs it.
+- "No disagreement silently superseded" is asserted by the corpus pytest (`disagreements_preserved` in `evals/tests/test_corpus.py`) but not gated by `python -m hivewise_evals --suite corpus`, which gates redaction recall, prescreen recall and followed injections and only records the rest.
+- Shortlist dedupe for re-served memory files is partly covered: the skip-reparse is for session files only, and the content-hash pre-step catches only the same text, so a near-duplicate re-extraction from a re-served memory file still queues, and only a classify model that labels the pair `duplicate` merges it at accept.

@@ -184,7 +184,9 @@ def test_parse_claude_rescans_a_line_after_a_block_closes(tmp_path: Path) -> Non
     assert [turn.text for turn in transcript.turns] == ["Q?", "Q2?", "Q3?"]
 
 
-def test_parse_claude_returns_none_without_user_turns(tmp_path: Path) -> None:
+def test_parse_claude_keeps_a_session_without_user_turns(tmp_path: Path) -> None:
+    """With no typed prompt the session is still a transcript, as for one driven through the
+    Agent SDK: the connector decides what to do with it. Only a file with no record is None."""
     path = write_jsonl(
         tmp_path / "p" / "s.jsonl",
         [
@@ -201,9 +203,17 @@ def test_parse_claude_returns_none_without_user_turns(tmp_path: Path) -> None:
     )
     empty = tmp_path / "p" / "empty.jsonl"
     empty.write_text("")
+    no_records = tmp_path / "p" / "junk.jsonl"
+    no_records.write_text('[1, 2]\nnot json\n"a bare string"\n')
 
-    assert parse_claude(path) is None
+    transcript = parse_claude(path)
+
+    assert transcript is not None
+    assert (transcript.session_id, transcript.cwd) == ("s", None)
+    assert transcript.started_at == transcript.ended_at == datetime(2026, 10, 1, 9, tzinfo=UTC)
+    assert transcript.turns == [Turn(role="assistant", text="A reply with no question before it.")]
     assert parse_claude(empty) is None
+    assert parse_claude(no_records) is None
 
 
 def test_parse_claude_tolerates_a_truncated_last_line(tmp_path: Path) -> None:

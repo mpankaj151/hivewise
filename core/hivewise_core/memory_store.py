@@ -384,6 +384,7 @@ class MemoryStore:
         valid_to: datetime | None | Literal["clear"] = None,
         trust: float | None = None,
         flags: Sequence[str] | None = None,
+        audit_action: str = "update_state",
         actor: str,
     ) -> Item:
         row = self._row(item_id)
@@ -399,7 +400,7 @@ class MemoryStore:
         if flags is not None:
             update["flags"] = list(flags)
         row.item = row.item.replace(**update)
-        self._audit_write(actor, "update_state", item_id)
+        self._audit_write(actor, audit_action, item_id)
         return row.item
 
     # --- history -------------------------------------------------------------------

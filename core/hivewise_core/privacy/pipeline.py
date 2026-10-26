@@ -47,6 +47,9 @@ from hivewise_core.schema import Author, Item, Scope, SignedCore, Source, Status
 INJECTION_SUSPECT = "injection_suspect"
 LOW_CONFIDENCE = "low_confidence"
 REDACTION_UNVERIFIED = "redaction_unverified"
+# M3 sets it on items ingested from a key after its reported compromise time. Nothing writes
+# it yet; kb_brief excludes it.
+KEY_COMPROMISED = "key_compromised"
 
 _ROLES = frozenset({"extract", "redact", "screen"})
 # The roles whose spent budget stops a run, in the order a chunk meets them. A spent

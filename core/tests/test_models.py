@@ -277,8 +277,48 @@ def test_offline_completer_screen_is_never_flagged_and_redaction_echoes_items() 
     assert redaction.usage.prompt_tokens == len(prompt) // 4
     garbled = c.complete_json("Redact.\n" + data_block("not json"), {"title": "ModelRedaction"})
     assert garbled.data == {}
-    assert c.complete_json("p", {"title": "Classification"}).data == {}
+    assert c.complete_json("p", {"title": "Mystery"}).data == {}
     assert c.complete_json("p", {"type": "object"}).data == {}
+
+
+def _offline_answer(prompt: str) -> dict[str, Any]:
+    return OfflineCompleter().complete_json(prompt, {"title": "ModelAnswer"}).data
+
+
+def test_offline_answers_classification_and_modelanswer() -> None:
+    oc = OfflineCompleter()
+    assert oc.complete_json("x", {"title": "Classification"}).data == {"label": "unrelated"}
+    prompt = "...\n" + data_block(json.dumps([{"id": "01ABC", "claim": "Deploys on Tuesday."}]))
+    ans = oc.complete_json(prompt, {"title": "ModelAnswer"}).data
+    assert ans == {"status": "answered", "answer": "Deploys on Tuesday.", "citation_ids": ["01ABC"]}
+    assert oc.complete_json(data_block("[]"), {"title": "ModelAnswer"}).data["status"] == "unknown"
+
+
+def test_offline_modelanswer_cites_the_first_citation_of_the_first_block() -> None:
+    citations = [{"id": "01AAA", "claim": "First."}, {"id": "01BBB", "claim": "Second."}]
+    # The question comes after the citations block; only the first block is read.
+    prompt = "Answer.\n" + data_block(json.dumps(citations)) + "\n" + data_block("[]")
+    out = OfflineCompleter().complete_json(prompt, {"title": "ModelAnswer"})
+    assert out.data == {"status": "answered", "answer": "First.", "citation_ids": ["01AAA"]}
+    assert out.usage == Usage(
+        prompt_tokens=len(prompt) // 4, completion_tokens=len(json.dumps(out.data)) // 4
+    )
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        data_block("[]"),
+        data_block("not json"),
+        data_block('{"id": "01AAA", "claim": "Not a list."}'),
+        data_block('["01AAA"]'),
+        data_block('[{"id": "01AAA"}]'),
+        data_block('[{"claim": "No id."}]'),
+        "No block here.",
+    ],
+)
+def test_offline_modelanswer_is_unknown_without_a_citation(prompt: str) -> None:
+    assert _offline_answer(prompt) == {"status": "unknown", "answer": None, "citation_ids": []}
 
 
 def _chat_response(content: object, usage: dict[str, int] | None = None) -> httpx.Response:

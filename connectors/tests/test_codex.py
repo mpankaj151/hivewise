@@ -131,9 +131,12 @@ def test_parse_codex_session_id_from_meta_else_filename(tmp_path: Path) -> None:
     assert (second.session_id, second.cwd) == (PAGINATED_ID, None)
 
 
-def test_parse_codex_returns_none_without_user_turns(tmp_path: Path) -> None:
+def test_parse_codex_keeps_a_rollout_without_user_turns(tmp_path: Path) -> None:
+    """With nothing the user said the rollout is still a transcript: the connector decides
+    what to do with it. Only a rollout with no record is None."""
+    day = tmp_path / "2026" / "10" / "02"
     path = write_jsonl(
-        tmp_path / "2026" / "10" / "02" / f"rollout-2026-10-02T08-00-00-{LEGACY_ID}.jsonl",
+        day / f"rollout-2026-10-02T08-00-00-{LEGACY_ID}.jsonl",
         [
             {"type": "session_meta", "payload": {"id": LEGACY_ID, "cwd": "/w"}},
             event({"type": "user_message", "message": "   "}),
@@ -141,8 +144,15 @@ def test_parse_codex_returns_none_without_user_turns(tmp_path: Path) -> None:
             "a bare string",
         ],
     )
+    empty = write_jsonl(day / f"rollout-2026-10-02T09-00-00-{PAGINATED_ID}.jsonl", ["a string"])
 
-    assert parse_codex(path) is None
+    transcript = parse_codex(path)
+
+    assert transcript is not None
+    assert (transcript.session_id, transcript.cwd) == (LEGACY_ID, "/w")
+    assert transcript.ended_at == datetime(2026, 10, 1, 9, tzinfo=UTC)
+    assert transcript.turns == [Turn(role="assistant", text="Nobody asked.")]
+    assert parse_codex(empty) is None
 
 
 def test_discover_codex_skips_zst_when_zstandard_is_missing(
