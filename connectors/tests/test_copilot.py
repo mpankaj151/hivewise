@@ -15,6 +15,9 @@ DROPPED = (
     "TOOL-ARGUMENT-ONLY",
     "TOOL-OUTPUT-ONLY",
     "SUB-AGENT-PROMPT-ONLY",
+    "SKILL-BODY-ONLY",
+    "<skill-context",
+    "SUB-AGENT-REPLY-ONLY",
     "half a rec",
 )
 
@@ -85,6 +88,59 @@ def test_drops_sub_agent_prompts_and_prefers_content_over_transformed(tmp_path: 
             event("user.message", "data that is not an object"),
             event("assistant.message", {"content": "Reply.", "reasoningText": "DROP: thinking"}),
             event("system.message", {"content": "DROP: system"}),
+        ],
+    )
+
+    transcript = parse_copilot(path)
+
+    assert transcript is not None
+    assert transcript.turns == [
+        Turn(role="user", text="Typed prompt."),
+        Turn(role="assistant", text="Reply."),
+    ]
+
+
+def test_drops_injected_skill_bodies(tmp_path: Path) -> None:
+    path = write_events(
+        tmp_path / SESSION / "events.jsonl",
+        [
+            event("user.message", {"content": "Typed prompt."}),
+            event(
+                "user.message",
+                {
+                    "content": '<skill-context name="foo">\nDROP: skill body\n</skill-context>',
+                    "source": "skill-foo",
+                },
+            ),
+            # Only a non-empty string source marks an injection.
+            event("user.message", {"content": "Empty source.", "source": ""}),
+            event("assistant.message", {"content": "Reply."}),
+        ],
+    )
+
+    transcript = parse_copilot(path)
+
+    assert transcript is not None
+    assert transcript.turns == [
+        Turn(role="user", text="Typed prompt."),
+        Turn(role="user", text="Empty source."),
+        Turn(role="assistant", text="Reply."),
+    ]
+
+
+def test_drops_sub_agent_replies(tmp_path: Path) -> None:
+    sub_agent_reply = event(
+        "assistant.message", {"content": "DROP: sub-agent reply", "parentToolCallId": "call-1"}
+    )
+    sub_agent_reply["agentId"] = "agent-1"
+    path = write_events(
+        tmp_path / SESSION / "events.jsonl",
+        [
+            event("user.message", {"content": "Typed prompt."}),
+            event("subagent.started", {"toolCallId": "call-1", "agentName": "reviewer"}),
+            sub_agent_reply,
+            event("subagent.completed", {"toolCallId": "call-1"}),
+            event("assistant.message", {"content": "Reply."}),
         ],
     )
 

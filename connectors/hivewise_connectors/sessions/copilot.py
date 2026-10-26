@@ -9,9 +9,14 @@ event, ``{"type", "data": {...}, "id", "timestamp", "parentId"}``:
 - ``session.start``: the session's working directory in ``data.context.cwd``;
 - ``user.message``: what the user typed in ``data.content``. ``data.transformedContent`` is
   the same text wrapped in context the CLI injects, and is dropped. A message carrying
-  ``data.parentAgentTaskId`` is a sub-agent's prompt, Copilot's sidechain, and is dropped;
+  ``data.parentAgentTaskId`` is a sub-agent's prompt, Copilot's sidechain, and is dropped.
+  A message whose ``data.source`` is a non-empty string (``skill-<name>``) is a skill body
+  the CLI injected, ``<skill-context name="...">``, and is dropped; a typed prompt carries no
+  ``source``;
 - ``assistant.message``: the reply's prose in ``data.content``. Its ``reasoningText`` and
-  its ``toolRequests`` (with their arguments) are dropped.
+  its ``toolRequests`` (with their arguments) are dropped. A message carrying
+  ``data.parentToolCallId`` (and a top-level ``agentId``) is a sub-agent's reply, the other
+  half of the sidechain, and is dropped.
 
 Every other event (``session.model_change``, ``system.message``, tool execution, hooks) is
 dropped.
@@ -98,13 +103,18 @@ def parse_copilot(path: Path) -> Transcript | None:
 
 def _turn(kind: str, data: dict[str, Any]) -> Turn | None:
     if kind == "user.message":
-        # A sub-agent's prompt: the CLI wrote it, the user never typed it.
-        if data.get("parentAgentTaskId") is not None:
+        # A sub-agent's prompt or an injected skill body: the CLI wrote it, the user never
+        # typed it.
+        source = data.get("source")
+        if data.get("parentAgentTaskId") is not None or (isinstance(source, str) and source):
             return None
         text = _text(data.get("content"))
         return Turn(role="user", text=text) if text else None
     if kind == "assistant.message":
-        # A reply that only requested tools has no prose, and so is not a turn.
+        # A sub-agent's reply is sidechain. A reply that only requested tools has no prose,
+        # and so is not a turn.
+        if data.get("parentToolCallId") is not None:
+            return None
         text = _text(data.get("content"))
         return Turn(role="assistant", text=text) if text else None
     return None
