@@ -367,9 +367,11 @@ def kb_brief(
 
     Decisions are the newest decision items ingested since `since`, by default 14 days
     before `now`, itself the current time by default. Disputes are the servable items
-    flagged `disagreement`, whenever ingested; no search filters on flags, so they are
-    sought among up to SEARCH_MAX items. Items flagged injection_suspect or key_compromised
-    are dropped after the search's k, so a brief can list fewer than k.
+    flagged `disagreement`, whenever ingested, that still have another side `kb_answer`
+    would cite: a dispute left with one member is closed (spec Withdrawal), though the
+    survivor keeps its flag. No search filters on flags, so they are sought among up to
+    SEARCH_MAX items. Items flagged injection_suspect or key_compromised are dropped after
+    the search's k, so a brief can list fewer than k.
     """
     now = datetime.now(UTC) if now is None else now
     since = now - BRIEF_SINCE if since is None else since
@@ -386,7 +388,10 @@ def kb_brief(
         decisions=_briefed(hit.item for hit in store.search(decisions, reader)),
         open_questions=[],
         disputes=_briefed(
-            hit.item for hit in store.search(servable, reader) if DISAGREEMENT in hit.item.flags
+            hit.item
+            for hit in store.search(servable, reader)
+            if DISAGREEMENT in hit.item.flags
+            and _other_sides(store, hit.item, reader=reader, scope=scope, as_of=None)
         ),
     )
 
@@ -422,17 +427,21 @@ def kb_add(
     holds (by content hash, as `kb add` checks) is `present`, so a retry queues nothing and
     costs no screen call. A tombstoned claim is blocked before any write and before the
     screen sees it. The source link is stored deterministically redacted too, masks and
-    all (R42). A flagged claim waits as `injection_suspect`, for explicit review. Raises
-    `ValueError` for an open_question or an empty claim, and `BudgetExhausted`, making no
-    screen call, once `screen_budget` is spent; a call that starts within it finishes (R40).
-    A `RedactionError` or a screen outage propagates, so nothing unscreened is queued.
+    all (R42), and as one safe line, since a reviewer's terminal prints it. A flagged claim
+    waits as `injection_suspect`, for explicit review. Raises `ValueError` for an
+    open_question, an empty claim or a link that cleans to nothing, and `BudgetExhausted`,
+    making no screen call, once `screen_budget` is spent; a call that starts within it
+    finishes (R40). A `RedactionError` or a screen outage propagates, so nothing unscreened
+    is queued.
     """
     check_person_input(claim=claim, kind=kind)
     redacted = redact_text(claim, blocklist=blocklist).text
     now = datetime.now(UTC)
     # The link is tool input too, so it is stored redacted (R42), even if a masked link no
-    # longer resolves. Redaction only replaces text, so a link never comes out empty.
-    link = redact_text(source_link, blocklist=blocklist).text
+    # longer resolves, and with no control or format character left in it.
+    link = one_line_safe(redact_text(source_link, blocklist=blocklist).text)
+    if not link:
+        raise ValueError("source_link must not be empty")
     source = Source(type="manual", link=link, excerpt=redacted[:EXCERPT_MAX], captured_at=now)
     core = SignedCore(
         id=new_item_id(),

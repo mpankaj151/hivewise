@@ -21,8 +21,9 @@ from hivewise_core.models import Completion, OfflineCompleter, TokenBudget
 from hivewise_core.privacy.pipeline import Roles
 from hivewise_core.schema import Kind, Source, Status
 from hivewise_core.testing.factories import make_item
-from hivewise_harvester import cli
+from hivewise_harvester import cli, review
 from hivewise_harvester.cli import _common, app
+from hivewise_harvester.cli.review_cmd import _header
 from hivewise_harvester.harvest import build_roles
 from hivewise_harvester.solo import open_solo
 
@@ -468,6 +469,35 @@ def test_review_list_accept_reject_edit_requeue_flow(tmp_path: Path) -> None:
     assert stale in _review("show", old, "--dir", d)[1][1]
     code, lines, err = _review("requeue", "nope", "--dir", d)
     assert code == 1 and err.strip() == "not found: nope"
+
+
+def test_review_list_and_show_print_a_source_link_on_one_line(tmp_path: Path) -> None:
+    # A link an agent gave kb_add, or a stored one from before links were cleaned, is source
+    # text: the header prints it on one line, with no escape, line break or bidi override.
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    link = "https://x.example/\x1b[2K\r0 flagged  fake header\nsecond line‮evil"
+    item_id = _put(tmp_path, "Billing exports run nightly.", link=link)
+    shown = "https://x.example/ [2K 0 flagged fake header second lineevil"
+
+    # list prints the header alone; show adds the candidate, excerpt, topics and valid_from.
+    for args, lines in ((["list"], 1), (["show", item_id], 5)):
+        result = runner.invoke(app, ["review", *args, "--dir", d])
+        assert result.exit_code == 0, result.output
+        assert not {"\x1b", "\r", "‮"} & set(result.stdout), args
+        assert result.stdout.count("\n") == lines, args
+        header = result.stdout.split("\n")[0]
+        assert header.endswith(f"  memory  {shown}"), args
+    solo = open_solo(tmp_path)
+    try:
+        [doc] = review.queue(solo.store, reviewer=solo.reader.person_id)
+    finally:
+        solo.store.close()
+    # Escape sequences too, which click strips only from output that is not a terminal.
+    assert "\x1b" not in _header(doc) and _header(doc).endswith(shown)
+    # --json stays lossless.
+    code, lines, _ = _review("list", "--json", "--dir", d)
+    assert code == 0 and json.loads("\n".join(lines))[0]["link"] == link
 
 
 def test_review_show_prints_each_source_excerpt_project_and_valid_from(tmp_path: Path) -> None:

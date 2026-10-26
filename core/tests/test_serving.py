@@ -127,18 +127,23 @@ def test_kb_brief_excludes_injection_suspect_items(store: Store, clock: FakeCloc
     _kept(store, "Deploys happen on Tuesday.", project=app)  # a fact, not a decision
     _kept(store, "We chose Rust for the CLI.", kind=Kind.DECISION, project="github.com/acme/cli")
     dispute = _kept(store, "The cache TTL is 300 seconds.", project=app, flags=[DISAGREEMENT])
-    _kept(
+    injected = _kept(
         store,
         "The cache TTL is 5 seconds.",
         project=app,
         flags=[DISAGREEMENT, INJECTION_SUSPECT],
     )
-    _kept(
+    compromised = _kept(
         store,
         "The cache TTL is 9 seconds.",
         project=app,
         flags=[DISAGREEMENT, KEY_COMPROMISED],
     )
+    # Each side of a dispute is linked `related` to another, as ingest records one; the
+    # flagged sides have a partner too, so only their flags keep them out.
+    for one, other in ((old_dispute, dispute), (injected, dispute), (compromised, dispute)):
+        store.link(one.core.id, LinkType.RELATED, other.core.id, actor="test")
+        store.link(other.core.id, LinkType.RELATED, one.core.id, actor="test")
 
     brief = kb_brief(store, reader=SOLO, project=app, now=clock.now)
 
@@ -311,6 +316,54 @@ def _contradicting(store: Store, older_claim: str, newer_claim: str) -> tuple[It
     return older, candidate.core.id
 
 
+class _LabelsPairsNaming:
+    """A classify completer: `label` for a pair whose data block names `claim`, else unrelated."""
+
+    model_id = "labels-pairs-naming"
+
+    def __init__(self, claim: str, label: str) -> None:
+        self._claim, self._label = claim, label
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        label = self._label if self._claim in data_payload(prompt) else "unrelated"
+        return Completion(data={"label": label}, usage=Usage())
+
+
+@pytest.mark.parametrize("leaves", ["superseded", "forgotten"])
+def test_kb_brief_lists_a_dispute_only_while_another_side_is_servable(
+    store: Store, clock: FakeClock, leaves: str
+) -> None:
+    ttl = "The cache TTL is 60 seconds."
+    older, newer = _contradicting(store, ttl, "The cache TTL is 300 seconds.")
+    # A second, intact contradiction, recorded as ingest records one.
+    eu = _kept(store, "Staging is EU-only.", flags=[DISAGREEMENT])
+    us = _kept(store, "Staging is US-only.", flags=[DISAGREEMENT])
+    store.link(eu.core.id, LinkType.RELATED, us.core.id, actor="test")
+    store.link(us.core.id, LinkType.RELATED, eu.core.id, actor="test")
+    both = sorted([older.core.id, newer, eu.core.id, us.core.id])
+    assert sorted(c.id for c in kb_brief(store, reader=SOLO).disputes) == both
+
+    if leaves == "superseded":
+        clock.tick(days=1)
+        later = make_item(
+            Status.CANDIDATE, claim="The cache TTL moved to 120 seconds.", valid_from=clock.now
+        )
+        store.put_candidate(later)
+        approved = store.approve(later.core.id, "p1")
+        role = ClassifyRole(_LabelsPairsNaming(ttl, "supersedes"), TokenBudget("classify", None))
+        ingest(store, [approved], actor="test", classifier=role, shortlist_k=5)
+        gone = store.get(older.core.id, SOLO)
+        assert gone is not None and gone.status is Status.SUPERSEDED
+    else:
+        store.forget(older.core.id, actor="test")
+    survivor = store.get(newer, SOLO)
+    assert survivor is not None and DISAGREEMENT in survivor.flags  # the flag stays in M2b
+
+    # A dispute left with one member is closed (spec Withdrawal), as kb_answer judges it.
+    disputes = kb_brief(store, reader=SOLO).disputes
+    assert sorted(c.id for c in disputes) == sorted([eu.core.id, us.core.id])
+
+
 def test_kb_answer_reports_disputed_with_both_sides_when_older_ranks_first(store: Store) -> None:
     older, newer = _contradicting(
         store, "The cache TTL is 60 seconds.", "The cache TTL is 300 seconds."
@@ -450,6 +503,34 @@ def test_kb_add_stores_its_source_link_redacted(store: Store) -> None:
     [source] = stored.core.sources
     assert "[REDACTED:" in source.link and "s3cret" not in source.link
     assert source.link.endswith("@example.com/runbook")  # only the secret is masked
+
+
+def test_kb_add_stores_its_source_link_as_one_safe_line(store: Store) -> None:
+    # An agent's link reaches a reviewer's terminal: no escape, line break or bidi override.
+    link = "https://wiki.example/runbook\x1b[2K\r0 flagged\nsecond line‮evil"
+
+    def add(source_link: str, claim: str) -> AddResult:
+        return kb_add(
+            store,
+            claim=claim,
+            source_link=source_link,
+            scope=Scope(kind="person", id="p1"),
+            author=ALICE,
+            screen_completer=OfflineCompleter(),
+            screen_budget=TokenBudget("screen", None),
+            blocklist=[],
+        )
+
+    added = add(link, "Deploys happen on Tuesday.")
+    assert added.id is not None
+    stored = store.get(added.id, SOLO)
+    assert stored is not None
+    [source] = stored.core.sources
+    assert source.link == "https://wiki.example/runbook [2K 0 flagged second lineevil"
+    # A link that is nothing but control characters cleans to nothing, which is refused.
+    with pytest.raises(ValueError, match="^source_link must not be empty$"):
+        add("\x1b\r\n‮", "Billing exports run nightly.")
+    assert [c.core.id for c in store.list_candidates("p1")] == [added.id]
 
 
 def _add_as_alice(

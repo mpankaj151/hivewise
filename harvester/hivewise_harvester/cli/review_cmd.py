@@ -41,9 +41,11 @@ def _expire(solo: Solo) -> None:
 
 
 def _header(doc: review.QueueDocument) -> str:
+    # The link is source text, or a kb_add caller's: each text field prints as one safe line.
     return (
-        f"{doc.key}  {len(doc.items)} candidates  {len(doc.flagged)} flagged  "
-        f"{len(doc.pending_write)} pending write  {doc.source_type}  {doc.link}"
+        f"{one_line_safe(doc.key)}  {len(doc.items)} candidates  {len(doc.flagged)} flagged  "
+        f"{len(doc.pending_write)} pending write  {one_line_safe(doc.source_type)}  "
+        f"{one_line_safe(doc.link)}"
     )
 
 
