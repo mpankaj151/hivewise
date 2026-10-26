@@ -57,9 +57,11 @@ class StaticConnector:
         self.waiting = waiting
         self.ignored = ignored
         self.cursors: list[str | None] = []  # the cursor each fetch was given
+        self.limits: list[int] = []  # and the limit
 
     def fetch_since(self, cursor: str | None, *, now: datetime, limit: int) -> FetchResult:
         self.cursors.append(cursor)
+        self.limits.append(limit)
         start = int(cursor) if cursor is not None else 0  # ValueError on a malformed cursor
         batch = self.documents[start : start + limit]
         return FetchResult(
@@ -415,6 +417,105 @@ def test_a_document_costing_more_than_the_whole_budget_is_queued_and_the_next_ru
     assert stored_cursor(solo, "memory") == "2"
 
 
+def _big(word: str) -> Document:
+    """Three chunks, each its own claim: far more tokens than one small document."""
+    padding = "Padding words for this chunk.\n" * 180  # short lines: clean_text keeps them
+    parts = [f"{claim(f'{word}-{i}')}\n{padding}" for i in range(3)]
+    return doc(word, text="\n\n".join(parts))
+
+
+def test_a_stop_mid_batch_moves_the_cursor_past_the_documents_already_queued(
+    solo: Solo,
+) -> None:
+    # R47, at the default batch limit: documents 0 and 1 spend the screen budget, so the run
+    # stops before document 2, which alone costs more than the whole budget.
+    delta, echo, big = doc("delta"), doc("echo"), _big("big")
+    limit = _one_document_spend(solo, "screen", delta) + _one_document_spend(solo, "screen", echo)
+    assert _one_document_spend(solo, "screen", big) > limit
+    connector = StaticConnector("memory", [delta, echo, big])
+    lines: list[str] = []
+
+    first = harvest(
+        solo,
+        connectors=[connector],
+        roles=roles(limits={"screen": limit}),
+        now=NOW,
+        log=lines.append,
+    )
+
+    assert first.stopped_early == "budget:screen"
+    assert queued(solo) == [claim("delta"), claim("echo")]
+    # The batch from the stored cursor, then the same cursor again for the two queued.
+    assert (connector.cursors, connector.limits) == ([None, None], [20, 2])
+    assert stored_cursor(solo, "memory") == "2"
+    assert "memory: cursor advanced past 2 queued documents after stop" in lines
+
+    again = StaticConnector("memory", [delta, echo, big])
+    second = harvest(
+        solo, connectors=[again], roles=roles(limits={"screen": limit}), now=NOW, log=quiet
+    )
+
+    # Run 2 starts at document 2: documents 0 and 1 are not run through the pipeline again.
+    assert again.cursors == ["2", "3"]
+    assert second.stopped_early is None
+    this_run = second.sources["memory"]
+    assert (this_run.documents, this_run.queued, this_run.skipped_known) == (1, 3, 0)
+    assert stored_cursor(solo, "memory") == "3"
+
+
+def test_after_a_stop_the_cursor_stays_put_when_the_source_changed_meanwhile(
+    solo: Solo,
+) -> None:
+    class Changing(StaticConnector):
+        """A source that gains a document between the batch and the refetch."""
+
+        def fetch_since(self, cursor: str | None, *, now: datetime, limit: int) -> FetchResult:
+            if self.cursors:  # every fetch after the first
+                self.documents = [doc("newcomer"), *self.documents[-2:]]
+            return super().fetch_since(cursor, now=now, limit=limit)
+
+    one = _one_document_spend(solo, "extract", doc("alpha"))
+    docs = [doc("alpha"), doc("bravo")]
+    changing = Changing("memory", docs)
+    lines: list[str] = []
+
+    stopped = harvest(
+        solo,
+        connectors=[changing],
+        roles=roles(limits={"extract": one}),
+        now=NOW,
+        log=lines.append,
+    )
+
+    assert stopped.stopped_early == "budget:extract"
+    assert changing.limits == [20, 1]  # it asked again for the one queued document
+    assert stored_cursor(solo, "memory") is None  # but got another one back, so no move
+    assert not any("cursor advanced" in line for line in lines)
+
+    # Review Focus 3: the rerun fetches alpha again and skips its queued candidate.
+    rerun = harvest(
+        solo, connectors=[StaticConnector("memory", docs)], roles=roles(), now=NOW, log=quiet
+    )
+    assert (rerun.sources["memory"].queued, rerun.sources["memory"].skipped_known) == (1, 1)
+    assert queued(solo) == [claim("alpha"), claim("bravo")]
+
+
+def test_a_dry_run_that_stops_mid_batch_stores_no_cursor(solo: Solo) -> None:
+    one = _one_document_spend(solo, "extract", doc("alpha"))
+    connector = StaticConnector("memory", [doc("alpha"), doc("bravo")])
+    result = harvest(
+        solo,
+        connectors=[connector],
+        roles=roles(limits={"extract": one}),
+        now=NOW,
+        dry_run=True,
+        log=quiet,
+    )
+    assert result.stopped_early == "budget:extract"
+    assert connector.limits == [20]  # no refetch either
+    assert stored_cursor(solo, "memory") is None
+
+
 def test_a_document_that_starts_within_budget_is_finished_and_the_next_one_waits(
     solo: Solo,
 ) -> None:
@@ -433,7 +534,7 @@ def test_a_document_that_starts_within_budget_is_finished_and_the_next_one_waits
     assert result.stopped_early == "budget:extract"
     assert queued(solo) == [claim("alpha"), claim("bravo")]
     assert result.status.spend["extract"] > one + 1
-    assert stored_cursor(solo, "memory") is None  # the batch was not finished
+    assert stored_cursor(solo, "memory") == "2"  # past the two queued, not charlie (R47)
 
 
 def test_rerun_after_a_stop_queues_no_duplicate_candidates(solo: Solo) -> None:
@@ -458,13 +559,15 @@ def test_rerun_after_a_stop_queues_no_duplicate_candidates(solo: Solo) -> None:
     )
     assert stopped.stopped_early == "budget:extract"
     assert queued(solo) == [claim("alpha")]
-    assert stored_cursor(solo, "memory") is None
+    # The cursor moves past alpha, which was queued, and never past bravo, in flight (R47).
+    assert stored_cursor(solo, "memory") == "1"
 
     rerun = harvest(
         solo, connectors=[StaticConnector("memory", docs)], roles=roles(), now=NOW, log=quiet
     )
     assert rerun.stopped_early is None
-    assert (rerun.sources["memory"].queued, rerun.sources["memory"].skipped_known) == (1, 1)
+    # alpha is not fetched again; the stale-source case keeps the dedupe check (see above).
+    assert (rerun.sources["memory"].queued, rerun.sources["memory"].skipped_known) == (1, 0)
     assert queued(solo) == [claim("alpha"), claim("bravo")]
     assert stored_cursor(solo, "memory") == "2"
     assert rerun.status.sources["memory"].paused is None
@@ -564,10 +667,11 @@ def test_model_outage_pauses_the_source_and_reports(solo: Solo, title: str) -> N
     assert result.stopped_early == "model:HivewiseError"
     health = result.status.sources["memory"]
     assert health.paused == "model:HivewiseError" and health.last_ok is None
-    # alpha, queued before the outage, stays; the cursor waits, so bravo is fetched again.
+    # alpha, queued before the outage, stays; the cursor moves past alpha only (R47), so
+    # bravo is fetched again.
     assert queued(solo) == [claim("alpha")] and result.queued == 1
     assert health.documents == 1 and health.candidates == 1
-    assert stored_cursor(solo, "memory") is None
+    assert stored_cursor(solo, "memory") == "1"
     assert second.cursors == []
     assert load_status(solo.directory) == result.status
     assert any(document_key(docs[1].link) in line and "HivewiseError" in line for line in lines)

@@ -8,6 +8,12 @@ needs-review record from it has been written. So a run that stops partway, on a 
 outage or a crash, fetches the document in flight again next time, and the known-claim
 check skips whatever of its batch was already queued.
 
+When a budget or an outage stops a run at document k > 0 of a batch, the first k documents
+are fully queued, so the connector is asked again from the same cursor for exactly k
+documents. When it serves the same k, by link, its cursor is stored, and the next run starts
+at the document in flight instead of running the first k through the pipeline again; a
+source that changed in between moves nothing (ruling R47).
+
 Health per source, cumulative across runs, and the tokens each role has spent live in
 `harvest-status.json` beside kb.toml, saved however a run ends, a crash included.
 
@@ -194,11 +200,13 @@ def harvest(
     """Harvest each connector in turn into the candidate queue; see the module docstring.
 
     A `BudgetExhausted`, or any other `HivewiseError`, from the pipeline pauses that source
-    and ends the whole run, named in `stopped_early`. A fetch that raises `ValueError` (a
-    malformed cursor) or `OSError`, a batch of documents whose cursor did not move, or a
-    `HivewiseError` while queuing a document's candidates (`store:<Type>`, an embedder
-    outage say), pauses its source and the run goes on to the next. A pause or stop reason
-    reads `<kind>:<detail>`, such as `budget:extract` or `cursor:ValidationError` (R34).
+    and ends the whole run, named in `stopped_early`; the cursor moves past the documents
+    of the batch already queued, as the module docstring says (R47). A fetch that raises
+    `ValueError` (a malformed cursor) or `OSError`, a batch of documents whose cursor did
+    not move, or a `HivewiseError` while queuing a document's candidates (`store:<Type>`,
+    an embedder outage say), pauses its source and the run goes on to the next. A pause or
+    stop reason reads `<kind>:<detail>`, such as `budget:extract` or
+    `cursor:ValidationError` (R34).
 
     A candidate is skipped as known when its claim is live, queued or forgotten (R33). A
     candidate discarded in review is not remembered, so one refetched after a stop is queued
@@ -279,7 +287,7 @@ class _Harvest:
                 return None
             tally.waiting = health.waiting = batch.waiting
             tally.ignored = health.ignored = batch.ignored
-            for doc in batch.documents:
+            for k, doc in enumerate(batch.documents):
                 try:
                     reason = self._document(doc, health, tally)
                 except _SourcePaused as paused:
@@ -288,6 +296,8 @@ class _Harvest:
                 if reason is not None:
                     health.paused = reason
                     self.log(f"{name}: stopped at {document_key(doc.link)}, {reason}")
+                    if k > 0 and not self.dry_run:
+                        self._advance_past(connector, cursor, batch.documents[:k])
                     return reason
             next_cursor = batch.next_cursor
             if batch.documents and next_cursor in (None, cursor):
@@ -302,6 +312,27 @@ class _Harvest:
                 break
         health.last_ok = self.now
         return None
+
+    def _advance_past(
+        self, connector: Connector, cursor: str | None, queued: Sequence[Document]
+    ) -> None:
+        """After a stop, store the cursor just past `queued`, the batch's documents that were
+        fully queued before it (ruling R47).
+
+        The connector is asked again from the same `cursor` for exactly that many documents.
+        Its cursor is stored only when it serves those same documents, by link; a source that
+        changed in between, or a fetch that fails, stores nothing.
+        """
+        name = connector.name
+        try:
+            again = connector.fetch_since(cursor, now=self.now, limit=len(queued))
+        except (ValueError, OSError):
+            return
+        same = [d.link for d in again.documents] == [d.link for d in queued]
+        if not same or again.next_cursor is None or again.next_cursor == cursor:
+            return
+        self.solo.store.set_cursor(name, str(self.solo.scope), again.next_cursor)
+        self.log(f"{name}: cursor advanced past {len(queued)} queued documents after stop")
 
     def _fail(self, name: str, health: SourceHealth, reason: str) -> None:
         """Count a failure of the source itself and pause it; its cursor stays where it is."""
