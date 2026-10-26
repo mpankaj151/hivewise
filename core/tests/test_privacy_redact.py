@@ -1,0 +1,433 @@
+"""Deterministic redaction. Every value in this file is synthetic."""
+
+import pytest
+
+from hivewise_core.errors import RedactionError
+from hivewise_core.privacy import redact
+from hivewise_core.privacy.redact import (
+    RULES,
+    iban_ok,
+    luhn_ok,
+    mask,
+    redact_text,
+    shannon_entropy,
+)
+from hivewise_core.schema import new_item_id
+
+SHA = "3031ee38" + "c0ffee12" + "34abcdef" + "5678dead" + "beef9012"  # 40 hex
+DIGEST = "9f86d081" * 8  # 64 hex
+
+
+def assert_stable(text: str) -> None:
+    """A second pass over redacted text changes nothing and counts nothing."""
+    once = redact_text(text)
+    twice = redact_text(once.text)
+    assert twice.text == once.text
+    assert twice.counts == {}
+
+
+@pytest.mark.parametrize(
+    ("text", "label", "gone"),
+    [
+        ("ANTHROPIC_API_KEY=sk-ant-api03-" + "a1" * 16, "anthropic-key", "sk-ant-api03-"),
+        ("token ghp_" + "Ab1" * 8 + "x", "github-token", "ghp_"),
+        ("AKIA" + "Q7Z2" * 4 + " in the logs", "aws-key", "AKIA"),
+        ("postgres://admin:hunter22@db.internal/x", "url-credentials", "hunter22"),
+        ("mail alice.smith@example.com", "email", "alice.smith"),
+        ("call +44 20 7946 0958 today", "phone", "7946"),
+        ("host 203.0.113.9", "ipv4", "203.0.113.9"),
+        ("IBAN GB82WEST12345698765432", "iban", "GB82WEST"),
+        ("card 4111 1111 1111 1111", "card", "4111 1111"),
+        ("export X=" + "Zq9" * 10 + "aB3", "assigned-secret", "Zq9Zq9"),
+    ],
+)
+def test_rules_mask_their_shapes(text: str, label: str, gone: str) -> None:
+    out = redact_text(text)
+    assert gone not in out.text
+    assert out.counts.get(label, 0) >= 1
+
+
+@pytest.mark.parametrize(
+    ("text", "label"),
+    [
+        ("peer 198.51.100.42 answered", "ipv4"),  # a dotted quad is never taken as a phone
+        ("peer 172.32.0.1 answered", "ipv4"),  # just outside 172.16/12
+        ("ring 020 7946 0958.", "phone"),  # a sentence's full stop does not hide it
+        ("ring +447946095800 or 07946095800", "phone"),  # unbroken, with a leading + or 0
+        ("OPENAI_API_KEY=sk-proj-" + "Fake0" * 5 + "; next", "openai-key"),
+        ("card 5555-5555-5555-4444", "card"),
+        ("export DB_PASSWORD=hunter22", "assigned-secret"),  # a secret name takes any value
+        ("export OPTS=--password=FAKEpass1/x", "assigned-secret"),
+        ('{"sha": "' + SHA[:32] + '"}', "assigned-hex"),  # only 40 or 64 hex is a hash
+        ("SIGNING_SALT=" + SHA, "assigned-hex"),  # a salt is not a hash name
+    ],
+)
+def test_more_shapes_land_on_their_own_rule(text: str, label: str) -> None:
+    out = redact_text(text)
+    assert set(out.counts) == {label}
+
+
+@pytest.mark.parametrize(
+    ("text", "label", "gone", "kept"),
+    [
+        ("paid 4111 1111 1111 1111 12/28", "card", "1111 1111 1111", " 12/28"),
+        ("cvv 4111111111111111 123", "card", "4111111111111111", " 123"),
+        ("step 3 4111 1111 1111 1111", "card", "4111 1111", "step 3 "),
+        ("4111-1111-1111-1111 123", "card", "4111-1111", " 123"),
+        ("ref 1234 4111 1111 1111 1111", "card", "4111 1111", "ref 1234 "),
+        ("amex 3782 822463 10005", "card", "822463", "amex "),
+        ("desk +44 20 7946 0958 1234", "phone", "7946 0958", " 1234"),
+        ("IBAN DE19 9999 9999 0000 1234 56 by Friday", "iban", "9999 9999 0000", " by Friday"),
+        ("IBAN FR44 9999 9000 010F AKE0 0000 142.", "iban", "010F AKE0", "."),
+        ("IBAN GB82 WEST 1234 5698 7654 32", "iban", "WEST 1234", "IBAN "),
+        ("IBAN BE84 9990 0001 2345 2026", "iban", "9990 0001", " 2026"),
+    ],
+)
+def test_validated_candidates_find_the_shape_inside(
+    text: str, label: str, gone: str, kept: str
+) -> None:
+    out = redact_text(text)
+    assert gone not in out.text
+    assert kept in out.text
+    assert out.counts == {label: 1}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ext 12 345 678",  # 8 digits is not a phone
+        "card 4111 1111 1111 1112",  # fails Luhn
+        "released 2026-10-24 at 09:30",
+        "export X=short",
+        "the ULID-free word abcdefghijklmnopqrstuvwxyzABCDEF has no digit",
+    ],
+)
+def test_lookalikes_are_kept(text: str) -> None:
+    out = redact_text(text)
+    assert out.text == text
+    assert out.counts == {}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "TESTS_PASSED=128/130 on the nightly run",
+        "PASSED: tests/test_api.py::test_login",
+        "BYPASS_CACHE: enabled-for-ci",
+        "COMPASS_HEADING=north-north-west",
+        "passport_number: on-file-with-hr",
+        "tests pass=3 of 3",
+        "Second pass: refactored the parser",
+    ],
+)
+def test_words_that_only_contain_pass_are_kept(text: str) -> None:
+    # `pass` names a secret only as its own part of a name (DB_PASS, PGPASS), never inside
+    # a word such as PASSED, BYPASS, COMPASS or passport, and never as a bare word.
+    out = redact_text(text)
+    assert out.text == text
+    assert out.counts == {}
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        ("DB_PASS=FAKEdb0000pw", "FAKEdb0000pw"),
+        ("REDIS_PASS: FAKEredis00", "FAKEredis00"),
+        ("export PGPASS=pgFAKE0000", "pgFAKE0000"),
+        ("SMTP_PASS=FAKEmail000", "FAKEmail000"),
+        ('{"db_pass": "FAKEdbpass00"}', "FAKEdbpass00"),
+        ("MYSQL_PWD=FAKEmysql00", "FAKEmysql00"),
+        ("SSHPASS=FAKEssh0000 sshpass -e ssh host", "FAKEssh0000"),
+    ],
+)
+def test_pass_and_pwd_names_mask_their_value(text: str, value: str) -> None:
+    out = redact_text(text)
+    assert value not in out.text
+    assert out.counts == {"assigned-secret": 1}
+
+
+def test_iban_needs_mod_97() -> None:
+    assert "iban" not in redact_text("IBAN GB83WEST12345698765432").counts
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "epoch 1729764000 and 1729764000123 ms",
+        "processed 1500000000 events, wrote 1073741824 bytes",
+        "account 123456789012 in arn:aws:iam::123456789012:role/deploy",
+        "Order #20261024123 shipped",
+        "logged at 2026-10-24 09:30:00 by the worker",
+    ],
+)
+def test_plain_numbers_are_not_phones(text: str) -> None:
+    out = redact_text(text)
+    assert out.text == text
+    assert out.counts == {}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"Fixed in commit: {SHA}",
+        '{"sha": "' + SHA + '", "rev": "' + SHA + '"}',
+        f"image: registry.example.com/api@sha256:{DIGEST}",
+        f"GIT_COMMIT={SHA}",
+        f"GITHUB_SHA={SHA} CI_COMMIT_SHA={SHA}",
+        '{"commit_sha": "' + SHA + '", "head_sha": "' + SHA + '", "base_sha": "' + SHA + '"}',
+    ],
+)
+def test_hash_values_named_like_hashes_are_kept(text: str) -> None:
+    out = redact_text(text)
+    assert out.text == text
+    assert out.counts == {}
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        (f"WEBHOOK_HASH={DIGEST}", DIGEST),
+        (f"ADMIN_PW_HASH={DIGEST}", DIGEST),
+        (f"HMAC_SHA256={DIGEST}", DIGEST),
+        ('{"hmac_digest": "' + DIGEST + '"}', DIGEST),
+        (f"SIGNING_REF={SHA}", SHA),
+    ],
+)
+def test_names_that_only_end_in_a_hash_word_are_masked(text: str, value: str) -> None:
+    out = redact_text(text)
+    assert value not in out.text
+    assert out.counts == {"assigned-hex": 1}
+    assert_stable(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "export NODE_ENV=production",
+        "export AWS_REGION=eu-west-1",
+        "export PATH=/usr/local/bin:$PATH",
+        "export WORKDIR=~/projects/hivewise-2026",
+        "export DATABASE_HOST=db.internal.example.com",
+    ],
+)
+def test_plain_exports_are_kept(text: str) -> None:
+    out = redact_text(text)
+    assert out.text == text
+    assert out.counts == {}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ENG-4821-followup-v2",
+        "ubuntu-22.04-x86_64",
+        "2026-10-01T12:00:00Z",
+        "/Users/priya/projects/hivewise/core/hivewise_core/privacy/redact.py",
+        "src/components/v2/UserProfile2024/index.tsx",
+        "docs/superpowers/plans/2026-10-24-hivewise-m2a-harvest-loop.md",
+        "/opt/homebrew/Cellar/python@3.12/3.12.4 and /tmp/pytest-of-priya/pytest-42",
+        "/home/runner/work/acme/acme/build-2026",
+        "UserProfile2024Component and base64Encoded2Strings",
+    ],
+)
+def test_ordinary_mixed_tokens_are_not_high_entropy(text: str) -> None:
+    out = redact_text(f"see {text} for details")
+    assert out.counts == {}
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        # random.Random(11): per shape, the first draw the entropy threshold flags (the
+        # threshold alone catches about 80% of these shapes; the exemption hid no draw).
+        "acct-billing-CtjfIZ4SOcMz",  # <word>-<word>-<12 base62>
+        "ledger_acct_Na1Hedcm_4pMbXDuC",  # <word>_<word>_<8>_<8>
+        "L1mH-oOsF-aQfD-PrAJ-71fT",  # five 4-character base62 groups
+    ],
+)
+def test_segmented_random_tokens_are_masked(token: str) -> None:
+    text = f"the token {token} leaked"
+    out = redact_text(text)
+    assert out.text == "the token [REDACTED:high-entropy] leaked"
+    assert out.counts == {"high-entropy": 1}
+    assert_stable(text)
+
+
+def test_private_ip_loopback_and_commit_sha_are_kept() -> None:
+    text = (
+        "dev box 192.168.1.10, vpn 10.0.0.7, docker 172.20.1.1, loopback 127.0.0.1 "
+        f"bound to 0.0.0.0; commit {SHA} fixed it and the blob is {DIGEST}."
+    )
+    out = redact_text(text)
+    assert out.text == text
+    assert out.counts == {}
+
+
+def test_ulid_and_uuid_are_not_high_entropy() -> None:
+    ulid = "01HQ7Z2K9MNPRSTVWXYABCDEFG"
+    assert shannon_entropy(ulid) >= 4.5  # only the ULID skip keeps it
+    uuid = "550e8400-e29b-41d4-a716-446655440000"
+    ids = " ".join(new_item_id() for _ in range(20))
+    text = f"item {ulid} links {uuid} and {ids}"
+    out = redact_text(text)
+    assert out.text == text
+    assert out.counts == {}
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        # Drawn with random.Random(7): base62 of 24 and 32, hex of 32, base64 of 40.
+        "u8jzPde0IgxLd6GncfBAepfJ",
+        "Bd0Kh8oOOL8dKLzdocJ2isAjIhKtJ0Rl",
+        "36b3216fdaeeb975729fae923d5a4fd1",
+        "jORS/6ilI8ihN5KXSc7Tvo/hBKqFYY/kv5ZJr3J1",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",  # AWS's documentation example secret
+    ],
+)
+def test_high_entropy_token_is_masked(token: str) -> None:
+    out = redact_text(f"the blob {token} came back")
+    assert out.text == "the blob [REDACTED:high-entropy] came back"
+    assert out.counts == {"high-entropy": 1}
+
+
+def test_unterminated_private_key_is_masked_to_the_end() -> None:
+    text = "key:\n-----BEGIN PRIVATE KEY-----\nFAKEtruncatedBODYline0000\nFAKEmore1111"
+    out = redact_text(text)
+    assert out.text == "key:\n[REDACTED:private-key-block]"
+    assert out.counts == {"private-key-block": 1}
+
+
+def test_blocklist_is_whole_word_and_case_insensitive() -> None:
+    out = redact_text("priya's notes, cc Priyanka and PRIYA", blocklist=["Priya", "", "  "])
+    assert out.text == "[REDACTED:blocklist]'s notes, cc Priyanka and [REDACTED:blocklist]"
+    assert out.counts == {"blocklist": 2}
+    assert redact_text("priya's notes").counts == {}
+    literal = redact_text("ping a.b, not axb", blocklist=["a.b"])
+    assert literal.text == "ping [REDACTED:blocklist], not axb"
+
+
+def test_redaction_is_idempotent() -> None:
+    text = (
+        "export X=" + "Zq9" * 10 + "aB3\n"
+        "OPENAI_API_KEY=sk-proj-" + "Fake0" * 5 + "\n"
+        '{"password": "correct-horse-battery", "email": "priya@example.org"}\n'
+        "curl -H 'Authorization: Bearer abcdef0123456789' https://u:pw1234@api.example.com\n"
+        "curl -u admin:FAKEpass9 https://api.example.com\n"
+        "Priya paid with 4111 1111 1111 1111 12/28 from DE19 9999 9999 0000 1234 56 at "
+        "203.0.113.9; the blob u8jzPde0IgxLd6GncfBAepfJ, call +44 20 7946 0958 1234.\n"
+        "-----BEGIN PRIVATE KEY-----\nFAKEtruncatedBODYline0000"
+    )
+    blocklist = ["Priya", "REDACTED", "secret", "key", "assigned-secret"]
+    once = redact_text(text, blocklist=blocklist)
+    assert "[REDACTED:assigned-secret]" in once.text and "[REDACTED:openai-key]" in once.text
+    assert once.counts["blocklist"] == 1
+    twice = redact_text(once.text, blocklist=blocklist)
+    assert twice.text == once.text
+    assert twice.counts == {}
+
+
+def test_rule_failure_raises_redaction_error_without_the_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Exploding:
+        def sub(self, *args: object, **kwargs: object) -> str:
+            raise RuntimeError("boom <secret>")
+
+    monkeypatch.setattr(redact, "RULES", (RULES[0]._replace(pattern=Exploding()), *RULES[1:]))
+    with pytest.raises(RedactionError) as info:
+        redact_text("token <secret> here")
+    assert "<secret>" not in str(info.value)
+    assert str(info.value) == "redaction failed: RuntimeError"
+    assert info.value.__cause__ is None and info.value.__context__ is None
+
+
+def test_non_text_input_fails_closed() -> None:
+    with pytest.raises(RedactionError, match=r"^redaction failed: TypeError$"):
+        redact_text(b"bytes are not text")  # type: ignore[arg-type]
+
+
+def test_prefix_rules_keep_the_name() -> None:
+    def text(s: str) -> str:
+        return redact_text(s).text
+
+    assert (
+        text("Authorization: Bearer abcdef0123456789")
+        == "Authorization: Bearer [REDACTED:auth-header]"
+    )
+    assert (
+        text("postgres://admin:hunter22@db.internal/x")
+        == "postgres://admin:[REDACTED:url-credentials]@db.internal/x"
+    )
+    assert (
+        text("curl -u admin:FAKEpass9 https://api.example.com")
+        == "curl -u admin:[REDACTED:basic-auth] https://api.example.com"
+    )
+    assert text("curl --user=svc:FAKEpw99 x") == "curl --user=svc:[REDACTED:basic-auth] x"
+    assert text("curl -u bob.smith:FAKEpw99 x") == "curl -u bob.smith:[REDACTED:basic-auth] x"
+    assert text("docker run -u 1000:1000 img") == "docker run -u 1000:1000 img"
+    assert text('API_TOKEN="FakeValue00"') == 'API_TOKEN="[REDACTED:assigned-secret]"'
+    assert text("digest: 0123456789abcdef0123456789abcdef") == "digest: [REDACTED:assigned-hex]"
+
+
+def test_basic_auth_username_may_be_an_email() -> None:
+    text = "curl -u alice@example.com:FAKEapiToken42 https://acme.example.com/rest/api/3/myself"
+    out = redact_text(text)
+    assert out.text == (
+        "curl -u [REDACTED:email]:[REDACTED:basic-auth] https://acme.example.com/rest/api/3/myself"
+    )
+    assert out.counts == {"basic-auth": 1, "email": 1}
+    assert_stable(text)
+
+
+def test_helpers() -> None:
+    assert mask("email") == "[REDACTED:email]"
+    assert luhn_ok("4111111111111111") and luhn_ok("5555555555554444")
+    assert not luhn_ok("4111111111111112") and not luhn_ok("") and not luhn_ok("4111 1111")
+    assert iban_ok("GB82WEST12345698765432") and iban_ok("GB82 WEST 1234 5698 7654 32")
+    assert not iban_ok("GB83WEST12345698765432") and not iban_ok("GB82WEST!")
+    assert shannon_entropy("") == 0.0 and shannon_entropy("aaaa") == 0.0
+    assert shannon_entropy("ab") == 1.0
+
+
+def test_rules_are_ordered_and_labelled() -> None:
+    assert [rule.label for rule in RULES] == [
+        "tavily-key",
+        "context7-key",
+        "anthropic-key",
+        "openai-key",
+        "github-fine-pat",
+        "github-token",
+        "npm-token",
+        "slack-token",
+        "google-key",
+        "aws-key",
+        "stripe-key",
+        "stripe-webhook-secret",
+        "slack-webhook",
+        "huggingface-token",
+        "gitlab-pat",
+        "pypi-token",
+        "auth-header",
+        "bearer",
+        "url-credentials",
+        "basic-auth",
+        "jwt",
+        "private-key-block",
+        "assigned-secret",
+        "assigned-hex",
+        "email",
+        "phone",
+        "ipv4",
+        "iban",
+        "card",
+        "high-entropy",
+    ]
+    prefixed = {rule.label for rule in RULES if rule.keep_prefix}
+    assert prefixed == {
+        "auth-header",
+        "url-credentials",
+        "basic-auth",
+        "assigned-secret",
+        "assigned-hex",
+    }

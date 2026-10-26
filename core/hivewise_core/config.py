@@ -10,7 +10,14 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from hivewise_core.errors import ConfigError
-from hivewise_core.models import Embedder, FakeEmbedder, OpenAICompatibleEmbedder
+from hivewise_core.models import (
+    Completer,
+    Embedder,
+    FakeEmbedder,
+    OfflineCompleter,
+    OpenAICompatibleCompleter,
+    OpenAICompatibleEmbedder,
+)
 
 CONFIG_FILENAME = "kb.toml"
 
@@ -32,8 +39,21 @@ class EmbedConfig(_Section):
     api_key_env: str = "HIVEWISE_EMBED_API_KEY"
 
 
+class RoleConfig(_Section):
+    """One completion role: extract, redact or screen."""
+
+    provider: Literal["fake", "openai"] = "fake"
+    model: str = "offline-rules-v1"
+    base_url: str = "http://localhost:11434/v1"
+    api_key_env: str = "HIVEWISE_MODEL_API_KEY"
+    max_output_tokens: int = Field(default=2048, ge=64)
+
+
 class ModelsConfig(_Section):
     embed: EmbedConfig = Field(default_factory=EmbedConfig)
+    extract: RoleConfig = Field(default_factory=RoleConfig)
+    redact: RoleConfig = Field(default_factory=RoleConfig)
+    screen: RoleConfig = Field(default_factory=RoleConfig)
 
 
 class SoloConfig(_Section):
@@ -43,10 +63,53 @@ class SoloConfig(_Section):
     scope: str = "person:solo"
 
 
+class BudgetConfig(_Section):
+    """Tokens each completion role may spend in one harvest run.
+
+    A document that starts within budget is finished, so a run can overspend by one
+    document; a "fake" role is never capped (R40). Screen reads every chunk, as extract
+    does, so it gets the same default.
+    """
+
+    extract: int = Field(default=200_000, ge=0)
+    redact: int = Field(default=50_000, ge=0)
+    screen: int = Field(default=200_000, ge=0)
+
+
+class SessionsConfig(_Section):
+    enabled: bool = True
+    claude_projects_dir: str = "~/.claude/projects"
+    codex_sessions_dir: str = "~/.codex/sessions"
+    session_browser_dir: str = "~/.session-browser"
+    settle_hours: int = Field(default=2, ge=0)
+    facet_grace_hours: int = Field(default=48, ge=0)
+
+
+class MemoryConfig(_Section):
+    enabled: bool = True
+    roots: list[str] = ["~/.claude/projects/*/memory"]
+
+
+class HarvestConfig(_Section):
+    chunk_chars: int = Field(default=6000, ge=500)
+    low_confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    review_expiry_days: int = Field(default=14, ge=1)
+    budget_tokens: BudgetConfig = Field(default_factory=BudgetConfig)
+    sessions: SessionsConfig = Field(default_factory=SessionsConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
+
+
+class PrivacyConfig(_Section):
+    blocklist: list[str] = []
+
+
 class Config(_Section):
     store: StoreConfig = Field(default_factory=StoreConfig)
     models: ModelsConfig = Field(default_factory=ModelsConfig)
     solo: SoloConfig = Field(default_factory=SoloConfig)
+    # Defaulted so an M1 kb.toml without these sections still loads.
+    harvest: HarvestConfig = Field(default_factory=HarvestConfig)
+    privacy: PrivacyConfig = Field(default_factory=PrivacyConfig)
 
 
 def default_config_toml() -> str:
@@ -65,11 +128,59 @@ def default_config_toml() -> str:
         'base_url = "http://localhost:11434/v1"\n'
         'api_key_env = "HIVEWISE_EMBED_API_KEY"\n'
         "\n"
-        "[solo]\n"
+        "# The three completion roles. A key is read only from the environment variable\n"
+        "# api_key_env names; never write a key in this file.\n"
+        + _role_toml("extract", "Turns redacted session and memory text into candidate items.")
+        + _role_toml("redact", "Masks personal details the deterministic rules miss.")
+        + _role_toml("screen", "Flags text that tries to give the model instructions.")
+        + "[solo]\n"
         'person_id = "solo"\n'
         'display_name = "Me"\n'
         'harvester_id = "kb-cli"\n'
         'scope = "person:solo"\n'
+        "\n"
+        "[harvest]\n"
+        "chunk_chars = 6000  # most characters of source text per model call (at least 500)\n"
+        "low_confidence = 0.5  # candidates below this extraction confidence get flagged\n"
+        "review_expiry_days = 14  # unreviewed candidates expire after this many days\n"
+        "\n"
+        "[harvest.budget_tokens]\n"
+        "# Tokens each role may spend in one `kb harvest` run. A document that starts within\n"
+        '# budget is finished, so a run may overspend by one document. A "fake" role is free\n'
+        "# and never capped.\n"
+        "extract = 200000  # extract role; when spent, the run stops and resumes next time\n"
+        "redact = 50000  # redact role; when spent, candidates are flagged redaction_unverified\n"
+        "screen = 200000  # screen role; reads every chunk, as extract does; when spent, the run\n"
+        "# stops and resumes next time\n"
+        "\n"
+        "[harvest.sessions]\n"
+        "enabled = true  # harvest Claude Code and Codex session transcripts\n"
+        'claude_projects_dir = "~/.claude/projects"  # where Claude Code keeps transcripts\n'
+        'codex_sessions_dir = "~/.codex/sessions"  # where Codex keeps rollouts\n'
+        'session_browser_dir = "~/.session-browser"  # session-browser facets, used when present\n'
+        "settle_hours = 2  # a transcript modified within this many hours waits\n"
+        "facet_grace_hours = 48  # hours to wait for a session's facet before parsing it natively\n"
+        "\n"
+        "[harvest.memory]\n"
+        "enabled = true  # harvest agent memory files\n"
+        "# Glob patterns of memory directories (a pattern ending in .md matches files directly).\n"
+        'roots = ["~/.claude/projects/*/memory"]\n'
+        "\n"
+        "[privacy]\n"
+        "blocklist = []  # names and words always redacted, whole word, any case\n"
+    )
+
+
+def _role_toml(role: str, purpose: str) -> str:
+    return (
+        f"[models.{role}]\n"
+        f"# {purpose}\n"
+        'provider = "fake"  # "fake" = offline rules, "openai" = any OpenAI-compatible server\n'
+        'model = "offline-rules-v1"  # model name sent to the server\n'
+        'base_url = "http://localhost:11434/v1"  # the server\'s OpenAI-compatible base URL\n'
+        'api_key_env = "HIVEWISE_MODEL_API_KEY"  # environment variable holding the key\n'
+        "max_output_tokens = 2048  # longest answer the model may write (at least 64)\n"
+        "\n"
     )
 
 
@@ -99,4 +210,15 @@ def build_embedder(config: EmbedConfig) -> Embedder:
         model=config.model,
         dimension=config.dimension,
         api_key=os.environ.get(config.api_key_env),
+    )
+
+
+def build_completer(config: RoleConfig) -> Completer:
+    if config.provider == "fake":
+        return OfflineCompleter()
+    return OpenAICompatibleCompleter(
+        base_url=config.base_url,
+        model=config.model,
+        api_key=os.environ.get(config.api_key_env),
+        max_output_tokens=config.max_output_tokens,
     )

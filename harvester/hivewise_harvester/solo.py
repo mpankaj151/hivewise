@@ -21,6 +21,7 @@ class Solo:
     reader: Reader
     author: Author
     scope: Scope
+    directory: Path  # holds kb.toml, the harvest status and the needs-review records
 
 
 def open_solo(directory: Path) -> Solo:
@@ -50,4 +51,5 @@ def open_solo(directory: Path) -> Solo:
         reader=Reader(person_id=solo.person_id, scopes=None),
         author=author,
         scope=scope,
+        directory=directory,
     )

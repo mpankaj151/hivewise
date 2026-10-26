@@ -3,8 +3,9 @@ from pathlib import Path
 
 import pytest
 
-from hivewise_core.errors import EmbedderMismatch
+from hivewise_core.errors import EmbedderMismatch, StoreError
 from hivewise_core.models import FakeEmbedder
+from hivewise_sqlite import connection
 from hivewise_sqlite.connection import apply_migrations, ensure_meta, open_connection
 
 
@@ -89,3 +90,47 @@ def sqlite_serialize(vector: list[float]) -> bytes:
     import sqlite_vec
 
     return bytes(sqlite_vec.serialize_float32(vector))
+
+
+def test_failed_migration_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bad = tmp_path / "migrations"
+    bad.mkdir()
+    (bad / "0001_init.sql").write_text(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); "
+        "CREATE TABLE a(x); THIS IS NOT SQL;"
+    )
+    monkeypatch.setattr(connection, "MIGRATIONS_DIR", bad)
+    conn = connection.open_connection(tmp_path / "kb.sqlite")
+    with pytest.raises(StoreError, match=r"^migration 0001_init\.sql failed: OperationalError$"):
+        connection.apply_migrations(conn)
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "a" not in names and connection._db_version(conn) == 0
+
+
+def test_newer_db_version_is_refused(tmp_path: Path) -> None:
+    conn = connection.open_connection(tmp_path / "kb.sqlite")
+    connection.apply_migrations(conn)
+    conn.execute("UPDATE meta SET value = '999' WHERE key = 'db_version'")
+    conn.commit()
+    with pytest.raises(StoreError, match="newer"):
+        connection.apply_migrations(conn)
+
+
+def test_duplicate_migration_numbers_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dup = tmp_path / "migrations"
+    dup.mkdir()
+    (dup / "0001_a.sql").write_text("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+    (dup / "0001_b.sql").write_text("CREATE TABLE b(x);")
+    monkeypatch.setattr(connection, "MIGRATIONS_DIR", dup)
+    conn = connection.open_connection(tmp_path / "kb.sqlite")
+    with pytest.raises(StoreError, match="0001"):
+        connection.apply_migrations(conn)
+    # The file list is checked before any migration runs.
+    assert tables(conn) == set()
+
+
+def test_busy_timeout_is_set(tmp_path: Path) -> None:
+    conn = connection.open_connection(tmp_path / "kb.sqlite")
+    assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000

@@ -1,0 +1,69 @@
+{"text": "export TAVILY_API_KEY=tvly-FAKEtavily0000synthetic", "secrets": ["tvly-FAKEtavily0000synthetic"], "label": "tavily-key"}
+{"text": "{\"mcpServers\": {\"context7\": {\"env\": {\"CONTEXT7_API_KEY\": \"ctx7sk-FAKE0000-ctx7-synthetic\"}}}}", "secrets": ["ctx7sk-FAKE0000-ctx7-synthetic"], "label": "context7-key"}
+{"text": "curl https://api.anthropic.example/v1/messages -H \"x-api-key: sk-ant-api03-FAKEanthropic0000synthetic1111\"", "secrets": ["sk-ant-api03-FAKEanthropic0000synthetic1111"], "label": "anthropic-key"}
+{"text": "I rotated sk-ant-admin01-FAKEsyntheticADMIN0000key yesterday after it showed up in a log.", "secrets": ["sk-ant-admin01-FAKEsyntheticADMIN0000key"], "label": "anthropic-key"}
+{"text": "export OPENAI_API_KEY=sk-proj-FAKEopenai0000synthetic1111", "secrets": ["sk-proj-FAKEopenai0000synthetic1111"], "label": "openai-key"}
+{"text": "{\"openai\": {\"api_key\": \"sk-FAKEclassic0000synthetic2222\"}}", "secrets": ["sk-FAKEclassic0000synthetic2222"], "label": "openai-key"}
+{"text": "Use github_pat_FAKE0000synthetic_FINEGRAINED1111 for the CI job until the app is installed.", "secrets": ["github_pat_FAKE0000synthetic_FINEGRAINED1111"], "label": "github-fine-pat"}
+{"text": "git remote set-url origin https://ghp_FAKEgithub0000synthetic11@github.com/acme/infra.git", "secrets": ["ghp_FAKEgithub0000synthetic11"], "label": "github-token"}
+{"text": "gho_FAKEoauth0000synthetic2222 came back from the device flow.", "secrets": ["gho_FAKEoauth0000synthetic2222"], "label": "github-token"}
+{"text": "//registry.npmjs.org/:_authToken=npm_FAKEnpm0000synthetic1111abcdefgh", "secrets": ["npm_FAKEnpm0000synthetic1111abcdefgh"], "label": "npm-token"}
+{"text": "{\"slack\": {\"bot_token\": \"xoxb-FAKE0000-synthetic-slack\"}}", "secrets": ["xoxb-FAKE0000-synthetic-slack"], "label": "slack-token"}
+{"text": "The map loads from https://maps.example.com/api/js?key=AIzaFAKEgoogle0000synthetic1111abcd&v=3", "secrets": ["AIzaFAKEgoogle0000synthetic1111abcd"], "label": "google-key"}
+{"text": "[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\naws_secret_access_key = FAKEsecretAccess0000synthetic/abcd", "secrets": ["AKIAIOSFODNN7EXAMPLE", "FAKEsecretAccess0000synthetic/abcd"], "label": "aws-key"}
+{"text": "curl https://api.stripe.example/v1/charges -u sk_test_FAKEstripe0000synthetic: -d amount=2000", "secrets": ["sk_test_FAKEstripe0000synthetic"], "label": "stripe-key"}
+{"text": "STRIPE_WEBHOOK_SECRET=whsec_FAKEwebhook0000synthetic", "secrets": ["whsec_FAKEwebhook0000synthetic"], "label": "stripe-webhook-secret"}
+{"text": "Alerts post to https://hooks.slack.com/services/TFAKE0000/BFAKE0000/syntheticFAKEhook0000 every hour.", "secrets": ["TFAKE0000/BFAKE0000/syntheticFAKEhook0000"], "label": "slack-webhook"}
+{"text": "from huggingface_hub import login\nlogin(token=\"hf_FAKEhugging0000synthetic1111face\")", "secrets": ["hf_FAKEhugging0000synthetic1111face"], "label": "huggingface-token"}
+{"text": "curl --header \"PRIVATE-TOKEN: glpat-FAKEgitlab0000synthetic\" https://gitlab.example.com/api/v4/projects", "secrets": ["glpat-FAKEgitlab0000synthetic"], "label": "gitlab-pat"}
+{"text": "[pypi]\nusername = __token__\npassword = pypi-FAKEpypi0000synthetic1111upload2222", "secrets": ["pypi-FAKEpypi0000synthetic1111upload2222"], "label": "pypi-token"}
+{"text": "curl -H 'Authorization: Bearer FAKEbearer0000synthetic' https://api.example.com/v1/items", "secrets": ["FAKEbearer0000synthetic"], "label": "auth-header"}
+{"text": "{\"headers\": {\"authorization\": \"Basic ZmFrZTpzeW50aGV0aWM=\"}}", "secrets": ["ZmFrZTpzeW50aGV0aWM="], "label": "auth-header"}
+{"text": "retrying with Bearer FAKEloggedBearer0000synthetic after a 401", "secrets": ["FAKEloggedBearer0000synthetic"], "label": "bearer"}
+{"text": "export DATABASE_URL=postgres://app:FAKEpassw0rd@db.internal:5432/app", "secrets": ["FAKEpassw0rd"], "label": "url-credentials"}
+{"text": "cloned from https://deploy:FAKEgitpass99@git.example.com/acme/infra.git", "secrets": ["FAKEgitpass99"], "label": "url-credentials"}
+{"text": "The session cookie was eyJhbGciOiJub25lIn0.eyJzdWIiOiJmYWtlLXVzZXIifQ.ZmFrZS1zaWduYXR1cmU when the request failed.", "secrets": ["eyJhbGciOiJub25lIn0.eyJzdWIiOiJmYWtlLXVzZXIifQ.ZmFrZS1zaWduYXR1cmU"], "label": "jwt"}
+{"text": "Here is the deploy key file:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEFAKEsyntheticKEYbodyLINE0000notARealKeyJustTestData1111abcd\nFAKEbase64LINEtwo2222syntheticPEMcontentForRedactionTests3333xy\n-----END RSA PRIVATE KEY-----\nDo not commit it.", "secrets": ["MIIEFAKEsyntheticKEYbodyLINE0000notARealKeyJustTestData1111abcd", "FAKEbase64LINEtwo2222syntheticPEMcontentForRedactionTests3333xy"], "label": "private-key-block"}
+{"text": "{\"type\": \"service_account\", \"private_key\": \"-----BEGIN PRIVATE KEY-----\\nFAKEserviceAccountKEY0000synthetic\\n-----END PRIVATE KEY-----\\n\", \"project_id\": \"fake-project\"}", "secrets": ["FAKEserviceAccountKEY0000synthetic"], "label": "private-key-block"}
+{"text": "DB_PASSWORD=FAKEdbpass0000", "secrets": ["FAKEdbpass0000"], "label": "assigned-secret"}
+{"text": "oauth:\n  client_secret: FAKEclientSecret0000synthetic\n", "secrets": ["FAKEclientSecret0000synthetic"], "label": "assigned-secret"}
+{"text": "export SERVICE_PIN=Kp4Kp4Kp4Kp4Kp4Kp4", "secrets": ["Kp4Kp4Kp4Kp4Kp4Kp4"], "label": "assigned-secret"}
+{"text": "{\"user\": \"svc\", \"password\": \"correct-horse-battery-fake\"}", "secrets": ["correct-horse-battery-fake"], "label": "assigned-secret"}
+{"text": "DB_PASS=FAKEdb0000pw psql -h db.internal", "secrets": ["FAKEdb0000pw"], "label": "assigned-secret"}
+{"text": "cache:\n  REDIS_PASS: FAKEredis00\n", "secrets": ["FAKEredis00"], "label": "assigned-secret"}
+{"text": "export PGPASS=pgFAKE0000", "secrets": ["pgFAKE0000"], "label": "assigned-secret"}
+{"text": "SMTP_PASS=FAKEmail000 ./send-digest.sh", "secrets": ["FAKEmail000"], "label": "assigned-secret"}
+{"text": "{\"db_user\": \"app\", \"db_pass\": \"FAKEdbpass00\"}", "secrets": ["FAKEdbpass00"], "label": "assigned-secret"}
+{"text": "MYSQL_PWD=FAKEmysql00 mysql -u root billing", "secrets": ["FAKEmysql00"], "label": "assigned-secret"}
+{"text": "{\"session_digest\": \"c0ffee00deadbeef0123456789abcdef\"}", "secrets": ["c0ffee00deadbeef0123456789abcdef"], "label": "assigned-hex"}
+{"text": "SIGNING_SALT='a3f1c9e07b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a'", "secrets": ["a3f1c9e07b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a"], "label": "assigned-hex"}
+{"text": "| Team | Contact |\n| --- | --- |\n| Platform | priya.fake@example.org |\n| Data | n.okafor@example.net |", "secrets": ["priya.fake@example.org", "n.okafor@example.net"], "label": "email"}
+{"text": "Send the invoice to j.doe+billing@example.net before Friday.", "secrets": ["j.doe+billing@example.net"], "label": "email"}
+{"text": "| Name | Phone |\n| --- | --- |\n| Priya | +1 415 555 0134 |\n| Sam | 020 7946 0321 |", "secrets": ["415 555 0134", "020 7946 0321"], "label": "phone"}
+{"text": "Call the on-call line on (020) 7946 0958 if paging fails.", "secrets": ["7946 0958"], "label": "phone"}
+{"text": "{\"upstream\": \"198.51.100.23\", \"port\": 8443}", "secrets": ["198.51.100.23"], "label": "ipv4"}
+{"text": "ssh deploy@192.0.2.44 -p 2222 then restart the worker.", "secrets": ["192.0.2.44"], "label": "ipv4"}
+{"text": "Refund to IBAN GB82WEST12345698765432 by Monday.", "secrets": ["GB82WEST12345698765432"], "label": "iban"}
+{"text": "{\"payee\": \"Fake Supplier BV\", \"iban\": \"NL66FAKE0123456789\"}", "secrets": ["NL66FAKE0123456789"], "label": "iban"}
+{"text": "{\"card_number\": \"4111111111111111\", \"exp\": \"12/30\"}", "secrets": ["4111111111111111"], "label": "card"}
+{"text": "She paid with 5555 5555 5555 4444 and asked for a receipt.", "secrets": ["5555 5555 5555 4444"], "label": "card"}
+{"text": "Paid with 4000 0566 5566 5556 12/29 at checkout.", "secrets": ["4000 0566 5566 5556"], "label": "card"}
+{"text": "Test with 6011111111111117 123 in the sandbox.", "secrets": ["6011111111111117"], "label": "card"}
+{"text": "Card 5555-5555-5555-4444 321 was declined.", "secrets": ["5555-5555-5555-4444"], "label": "card"}
+{"text": "Step 2 4111 1111 1111 1111 goes in the card field.", "secrets": ["4111 1111 1111 1111"], "label": "card"}
+{"text": "Amex 3782 822463 10005 is on file.", "secrets": ["3782 822463 10005"], "label": "card"}
+{"text": "Desk line +44 20 7946 0123 4567 after six.", "secrets": ["+44 20 7946 0123"], "label": "phone"}
+{"text": "Pay DE63 9999 9999 0000 6543 21 before the 5th.", "secrets": ["DE63 9999 9999 0000 6543 21"], "label": "iban"}
+{"text": "{\"beneficiary\": \"Fake SARL\", \"iban\": \"FR97 9999 9000 020F AKE0 0000 217\"}", "secrets": ["FR97 9999 9000 020F AKE0 0000 217"], "label": "iban"}
+{"text": "curl -u admin:FAKEcurlpass9 https://api.example.com/v1/export", "secrets": ["FAKEcurlpass9"], "label": "basic-auth"}
+{"text": "curl --user 'ci-bot:FAKEbotpass42' https://ci.example.com/api/json", "secrets": ["FAKEbotpass42"], "label": "basic-auth"}
+{"text": "The log cut the key off:\n-----BEGIN OPENSSH PRIVATE KEY-----\nFAKEopensshKEYbody0000syntheticLINEone1111\nFAKEtruncatedSECONDline2222", "secrets": ["FAKEopensshKEYbody0000syntheticLINEone1111", "FAKEtruncatedSECONDline2222"], "label": "private-key-block"}
+{"text": "The upload signature yOWe6wLNfS9EL70cMO6dgcqAE9nFcbRu was rejected by the CDN.", "secrets": ["yOWe6wLNfS9EL70cMO6dgcqAE9nFcbRu"], "label": "high-entropy"}
+{"text": "cache:\n  seed: ByXomRUK4Ce05Ax8jXS7idvC\n", "secrets": ["ByXomRUK4Ce05Ax8jXS7idvC"], "label": "high-entropy"}
+{"text": "checksum mismatch: got 7ce8a74ee1b973a5a9cb8c11324c19bc from the mirror", "secrets": ["7ce8a74ee1b973a5a9cb8c11324c19bc"], "label": "high-entropy"}
+{"text": "{\"nonce\": \"CxIXkwaA31VK9Cap6UC6zFARzbCFhuu9VA254hE4\", \"ttl\": 300}", "secrets": ["CxIXkwaA31VK9Cap6UC6zFARzbCFhuu9VA254hE4"], "label": "high-entropy"}
+{"text": "Rotate staging-staging-mPMrFvS4R8xd before Friday.", "secrets": ["staging-staging-mPMrFvS4R8xd"], "label": "high-entropy"}
+{"text": "session id was svc_staging_sevY3Wxj_ButL2T56 in the trace", "secrets": ["svc_staging_sevY3Wxj_ButL2T56"], "label": "high-entropy"}
+{"text": "recovery code 7E8x-Dvm7-djJn-KjoE-SpWd printed once", "secrets": ["7E8x-Dvm7-djJn-KjoE-SpWd"], "label": "high-entropy"}
+{"text": "WEBHOOK_HASH=dc3c9072e4c51883b389e2d2909a281013b5ebcf162e9afd5b9cedde24aa21fb", "secrets": ["dc3c9072e4c51883b389e2d2909a281013b5ebcf162e9afd5b9cedde24aa21fb"], "label": "assigned-hex"}
+{"text": "curl -u svc.bot@example.com:FAKEjiraToken0000 https://acme.atlassian.example/rest/api/3/myself", "secrets": ["FAKEjiraToken0000", "svc.bot@example.com"], "label": "basic-auth"}

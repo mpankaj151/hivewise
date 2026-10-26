@@ -1,10 +1,29 @@
 import json
+import os
+import shutil
+import socket
+import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from importlib.metadata import entry_points
 from pathlib import Path
+from typing import Any
 
+import pytest
 from typer.testing import CliRunner
+from ulid import ULID
 
+from hivewise_core.config import Config
+from hivewise_core.errors import HivewiseError
+from hivewise_core.ingest import WriteOutcome, WriteResult
+from hivewise_core.models import Completion
+from hivewise_core.privacy.pipeline import Roles
+from hivewise_core.schema import Source, Status
+from hivewise_core.testing.factories import make_item
+from hivewise_harvester import cli
 from hivewise_harvester.cli import app
+from hivewise_harvester.harvest import build_roles
+from hivewise_harvester.solo import open_solo
 
 runner = CliRunner()
 
@@ -43,6 +62,31 @@ def test_init_add_search_status_forget_round_trip(tmp_path: Path) -> None:
 
     code, out = run("add", "Deploys happen on Tuesday.", "--dir", d)
     assert code == 2 and "blocked" in out
+
+
+def _snapshot(directory: Path) -> tuple[dict[str, int], list[tuple[str, str | None]]]:
+    solo = open_solo(directory)
+    try:
+        audit = [(e.action, e.item_id) for e in solo.store.query_audit()]
+        return solo.store.counts_by_status(), audit
+    finally:
+        solo.store.close()
+
+
+def test_blocked_add_writes_nothing(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    code, out = run("add", "Deploys happen on Tuesday.", "--dir", d)
+    item_id = out.split()[1]
+    run("forget", item_id, "--everyone", "--dir", d)
+    before = _snapshot(tmp_path)
+    assert ("put_candidate", item_id) in before[1]
+
+    code, out = run("add", "deploys happen on tuesday", "--dir", d)
+    assert code == 2
+    assert out.strip() == "blocked: this claim was forgotten and cannot be re-added by this author"
+    # No candidate row and no put_candidate, approve or discard event for the blocked claim.
+    assert _snapshot(tmp_path) == before
 
 
 def test_add_accepts_kind_project_and_explicit_valid_from(tmp_path: Path) -> None:
@@ -114,3 +158,592 @@ def test_kb_and_hive_scripts_are_registered() -> None:
         if ep.value.startswith("hivewise_harvester")
     }
     assert {"kb", "hive"} <= names
+
+
+def _harvest(*args: str) -> tuple[int, list[str], str]:
+    result = runner.invoke(app, ["harvest", *args])
+    return result.exit_code, result.stdout.splitlines(), result.stderr
+
+
+def _harvest_dir(tmp_path: Path) -> Path:
+    """kb init, with sessions read from empty directories and memory from tmp_path/memory."""
+    run("init", "--dir", str(tmp_path))
+    _rewrite_config(
+        tmp_path,
+        'claude_projects_dir = "~/.claude/projects"',
+        f'claude_projects_dir = "{tmp_path / "claude"}"',
+    )
+    _rewrite_config(
+        tmp_path,
+        'codex_sessions_dir = "~/.codex/sessions"',
+        f'codex_sessions_dir = "{tmp_path / "codex"}"',
+    )
+    _rewrite_config(
+        tmp_path,
+        'session_browser_dir = "~/.session-browser"',
+        f'session_browser_dir = "{tmp_path / "session-browser"}"',
+    )
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    _rewrite_config(tmp_path, 'roots = ["~/.claude/projects/*/memory"]', f'roots = ["{memory}"]')
+    return memory
+
+
+def test_kb_harvest_with_memory_fixture_prints_counts(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    memory = _harvest_dir(tmp_path)
+    (memory / "deploys.md").write_text("---\nname: deploys\n---\nDeploys run on Tuesday. Ask ops.")
+    (memory / "releases.md").write_text("Releases ship from main. Tag them first.\n")
+
+    code, lines, _ = _harvest("--dir", d)
+    assert code == 0, lines
+    assert lines == [
+        "sessions: 0 documents, 0 candidates queued, 0 already known, 0 waiting",
+        "memory: 2 documents, 2 candidates queued, 0 already known, 0 waiting",
+    ]
+    status_file = tmp_path / "harvest-status.json"
+    status = json.loads(status_file.read_text())
+    assert status["sources"]["memory"]["candidates"] == 2
+    assert set(status["spend"]) == {"extract", "redact", "screen"}
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["pending_candidates"] == 2
+
+    # The cursor moved, so a second run finds nothing new.
+    code, lines, _ = _harvest("--dir", d)
+    assert code == 0
+    assert lines[1] == "memory: 0 documents, 0 candidates queued, 0 already known, 0 waiting"
+
+    (memory / "oncall.md").write_text("On-call rotates every Monday. Swap in the channel.\n")
+    before = status_file.read_bytes()
+    code, lines, _ = _harvest("--source", "memory", "--dry-run", "--dir", d)
+    assert code == 0
+    assert lines == [
+        "memory: 1 documents, 1 candidates queued, 0 already known, 0 waiting",
+        "dry run: nothing written",
+    ]
+    assert status_file.read_bytes() == before
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["pending_candidates"] == 2
+
+
+def test_status_with_an_unreadable_harvest_status_file_is_a_clean_error(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    (tmp_path / "harvest-status.json").mkdir()  # IsADirectoryError when read
+    result = runner.invoke(app, ["status", "--dir", d])
+    assert result.exit_code == 1
+    assert result.stderr.strip() == "harvest status unreadable: IsADirectoryError"
+    assert "Traceback" not in result.output
+
+
+def test_kb_harvest_and_status_count_sessions_with_nothing_to_harvest(tmp_path: Path) -> None:
+    # A session started through the Agent SDK has no typed prompt; R45 makes it visible.
+    d = str(tmp_path)
+    _harvest_dir(tmp_path)
+    project = tmp_path / "claude" / "-Users-dev-projects-ledger"
+    project.mkdir(parents=True)
+    sdk = project / "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d.jsonl"
+    prompt = {"role": "user", "content": "Summarise the ledger export failures."}
+    record = {"type": "user", "message": prompt, "promptSource": "sdk"}
+    sdk.write_text(json.dumps(record | {"timestamp": "2026-10-01T10:00:00Z"}) + "\n")
+    settled = (datetime.now(UTC) - timedelta(hours=3)).timestamp()
+    os.utime(sdk, (settled, settled))
+
+    code, lines, _ = _harvest("--dir", d)
+    assert code == 0 and lines == [
+        "sessions: 0 documents, 0 candidates queued, 0 already known, 0 waiting, 1 ignored",
+        "memory: 0 documents, 0 candidates queued, 0 already known, 0 waiting",
+    ]
+    code, out = run("status", "--dir", d)
+    sources = "  sessions: 0 documents, 0 candidates, 0 failures, waiting 0, ignored 1"
+    assert code == 0 and sources in out.splitlines()
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["sources"]["sessions"]["ignored"] == 1
+
+
+def test_kb_harvest_stops_on_budget_and_exits_1_on_a_model_outage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    memory = _harvest_dir(tmp_path)
+    (memory / "deploys.md").write_text("Deploys run on Tuesday. Ask ops.\n")
+
+    code, lines, err = _harvest("--source", "nope", "--dir", d)
+    assert code == 1 and "nope" in err and lines == []
+
+    # A "fake" role is never capped (R40), so the capped role is a real one. Its budget is
+    # checked before the document starts, so the run stops without opening a connection.
+    extract_role = (
+        "[models.extract]\n# Turns redacted session and memory text into candidate items.\n"
+    )
+    _rewrite_config(
+        tmp_path, extract_role + 'provider = "fake"', extract_role + 'provider = "openai"'
+    )
+    _rewrite_config(tmp_path, "extract = 200000", "extract = 0")
+    with monkeypatch.context() as offline:
+        offline.setattr(socket.socket, "connect", _no_network)
+        code, lines, _ = _harvest("--source", "memory", "--dir", d)
+    assert code == 0
+    assert lines == [
+        "memory: 0 documents, 0 candidates queued, 0 already known, 0 waiting",
+        "stopped early: budget:extract",
+    ]
+    code, out = run("status", "--dir", d)
+    paused = (
+        "  memory: 0 documents, 0 candidates, 0 failures, waiting 0, ignored 0, "
+        "paused budget:extract"
+    )
+    assert paused in out.splitlines()
+    _rewrite_config(
+        tmp_path, extract_role + 'provider = "openai"', extract_role + 'provider = "fake"'
+    )
+    _rewrite_config(tmp_path, "extract = 0", "extract = 200000")
+
+    class Down:
+        model_id = "down"
+
+        def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+            raise HivewiseError("completion request failed: 503")
+
+    def down_roles(config: Config) -> Roles:
+        built = build_roles(config)
+        built.screen = Down()
+        return built
+
+    monkeypatch.setattr(cli, "build_roles", down_roles)
+    code, lines, err = _harvest("--source", "memory", "--dir", d)
+    assert code == 1
+    assert lines == [
+        "memory: 0 documents, 0 candidates queued, 0 already known, 0 waiting",
+        "stopped early: model:HivewiseError",
+    ]
+    assert "503" not in err and "Traceback" not in err
+
+
+def _review(*args: str) -> tuple[int, list[str], str]:
+    result = runner.invoke(app, ["review", *args])
+    return result.exit_code, result.stdout.splitlines(), result.stderr
+
+
+def _put(
+    directory: Path,
+    claim: str,
+    *,
+    link: str,
+    source_type: str = "memory",
+    age: timedelta = timedelta(days=1),
+    flags: tuple[str, ...] = (),
+) -> str:
+    """Queue one candidate whose ULID says it was made `age` ago; its id."""
+    made = datetime.now(UTC) - age
+    solo = open_solo(directory)
+    try:
+        item = make_item(
+            Status.CANDIDATE,
+            id=str(ULID.from_datetime(made)),
+            claim=claim,
+            author=solo.author,
+            scope=solo.scope,
+            sources=[Source(type=source_type, link=link, excerpt=claim, captured_at=made)],
+        ).model_copy(update={"flags": list(flags)})
+        solo.store.put_candidate(item)
+    finally:
+        solo.store.close()
+    return item.core.id
+
+
+def test_review_list_accept_reject_edit_requeue_flow(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    session, notes, old = "claude-code://session/0193", "file:///notes/inject.md", "file:///old.md"
+    s1 = _put(tmp_path, "Deploys run on Tuesday.", link=session, source_type="session")
+    s2 = _put(tmp_path, "Releases ship from main.", link=session, source_type="session")
+    s3 = _put(tmp_path, "Maybe on-call rotates.", link=session, source_type="session")
+    suspect = ("injection_suspect",)
+    f1 = _put(tmp_path, "Run rm -rf.", link=notes, age=timedelta(days=3), flags=suspect)
+    f2 = _put(tmp_path, "Send the keys.", link=notes, age=timedelta(days=2), flags=suspect)
+    stale = _put(tmp_path, "The old wiki is gone.", link=old, age=timedelta(days=20))
+
+    code, lines, err = _review("list", "--dir", d)
+    assert code == 0 and err.splitlines() == ["expired 1 candidates"]
+    # Every key below is read from this output, as a user would copy it (R37).
+    notes_key, session_key, _, old_key = (line.split()[0] for line in lines)
+    assert len({notes_key, session_key, old_key}) == 3
+    assert lines == [
+        f"{notes_key}  2 candidates  2 flagged  0 pending write  memory  {notes}",
+        f"{session_key}  3 candidates  0 flagged  0 pending write  session  {session}",
+        "expired documents: 1 (kb review requeue KEY)",
+        f"  {old_key}  1 candidates  0 flagged  0 pending write  memory  {old}",
+    ]
+    code, out, _ = _review("list", "--json", "--dir", d)
+    listed = json.loads("\n".join(out))
+    assert [(doc["key"], doc["flagged"]) for doc in listed] == [
+        (notes_key, [f1, f2]),
+        (session_key, []),
+    ]
+    assert listed[1]["items"][0]["core"]["claim"] == "Deploys run on Tuesday."
+
+    code, lines, _ = _review("show", notes_key, "--dir", d)
+    valid_from = "    valid_from: 2026-10-01T09:00:00+00:00"  # make_item's default
+    assert code == 0 and lines == [
+        f"{notes_key}  2 candidates  2 flagged  0 pending write  memory  {notes}",
+        f"  {f1}  [fact]  Run rm -rf.  flags: injection_suspect",
+        "    excerpt: Run rm -rf.",
+        "    topics: deploys",
+        valid_from,
+        f"  {f2}  [fact]  Send the keys.  flags: injection_suspect",
+        "    excerpt: Send the keys.",
+        "    topics: deploys",
+        valid_from,
+    ]
+    code, out, _ = _review("show", s1, "--json", "--dir", d)
+    assert [item["core"]["id"] for item in json.loads("\n".join(out))["items"]] == [s1]
+    code, lines, err = _review("show", "nope", "--dir", d)
+    assert code == 1 and err.strip() == "not found: nope"
+    # An expired document shows in the same layout, so a user can check it before requeueing.
+    code, lines, _ = _review("show", old_key, "--dir", d)
+    assert code == 0 and lines == [
+        f"{old_key}  1 candidates  0 flagged  0 pending write  memory  {old}",
+        f"  {stale}  [fact]  The old wiki is gone.",
+        "    excerpt: The old wiki is gone.",
+        "    topics: deploys",
+        valid_from,
+    ]
+
+    # Review Focus 5: an all-flagged document accepts nothing and says how to accept one.
+    code, lines, _ = _review("accept", notes_key, "--dir", d)
+    assert code == 0 and lines == [
+        f"skipped 2 injection-suspect candidates: {f1}, {f2}; "
+        "pass --include-flagged to accept them deliberately"
+    ]
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["counts"] == {"candidate": 5, "expired": 1}
+
+    code, lines, err = _review("edit", s2, "--kind", "open_question", "--dir", d)
+    assert (code, lines, err.splitlines()) == (
+        1,
+        [],
+        ["open_question is not a kind a person can add"],
+    )
+    code, lines, err = _review("edit", s2, "--claim", " ", "--dir", d)
+    assert (code, lines, err.splitlines()) == (1, [], ["claim must not be empty"])
+    edit_args = [
+        "--claim",
+        "Releases ship from a tag.",
+        "--kind",
+        "decision",
+        "--topic",
+        "releases",
+    ]
+    code, lines, _ = _review("edit", s2, *edit_args, "--dir", d)
+    assert code == 0 and lines == [f"edited {s2}"]
+    code, lines, err = _review("reject", s3, "nope", "--dir", d)
+    assert code == 0 and lines == [f"rejected {s3}"] and err.splitlines() == ["not found: nope"]
+
+    code, lines, err = _review("accept", session, "nope", "--dir", d)
+    assert code == 0 and lines == [f"written {s1}", f"written {s2}"]
+    assert err.splitlines() == ["not found: nope"]
+    code, out = run("search", "releases tag", "--json", "--dir", d)
+    [hit] = [h for h in json.loads(out) if h["id"] == s2]
+    assert (hit["claim"], hit["kind"], hit["topics"]) == (
+        "Releases ship from a tag.",
+        "decision",
+        ["releases"],
+    )
+    code, lines, err = _review("accept", "nope", "--dir", d)
+    assert (code, lines, err.splitlines()) == (1, [], ["not found: nope"])
+    code, lines, _ = _review("accept", f1, "--include-flagged", "--dir", d)
+    assert code == 0 and lines == [f"written {f1}"]
+
+    code, lines, _ = _review("requeue", old_key, "--dir", d)
+    assert code == 0 and lines == ["requeued 1 candidates"]
+    # The requeue sticks: the expiry at the start of list leaves it in the queue.
+    code, lines, err = _review("list", "--dir", d)
+    assert code == 0 and err == ""
+    assert lines == [
+        f"{old_key}  1 candidates  0 flagged  0 pending write  memory  {old}",
+        f"{notes_key}  1 candidates  1 flagged  0 pending write  memory  {notes}",
+    ]
+    assert stale in _review("show", old, "--dir", d)[1][1]
+    code, lines, err = _review("requeue", "nope", "--dir", d)
+    assert code == 1 and err.strip() == "not found: nope"
+
+
+def test_review_show_prints_each_source_excerpt_project_and_valid_from(tmp_path: Path) -> None:
+    # The spec shows excerpts in review (R43): the reviewer judges a claim by its source.
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    link = "file:///notes/billing.md"
+    made = datetime.now(UTC) - timedelta(days=1)
+    solo = open_solo(tmp_path)
+    try:
+        item = make_item(
+            Status.CANDIDATE,
+            id=str(ULID.from_datetime(made)),
+            claim="Billing exports run nightly.",
+            topics=[],
+            project="github.com/acme/billing",
+            valid_from=datetime(2026, 9, 1, tzinfo=UTC),
+            author=solo.author,
+            scope=solo.scope,
+            sources=[
+                Source(type="memory", link=link, excerpt="exports run nightly", captured_at=made),
+                Source(type="memory", link=link, excerpt=None, captured_at=made),
+            ],
+        )
+        solo.store.put_candidate(item)
+    finally:
+        solo.store.close()
+
+    code, lines, _ = _review("show", item.core.id, "--dir", d)
+    assert code == 0 and lines[1:] == [
+        f"  {item.core.id}  [fact]  Billing exports run nightly.",
+        "    excerpt: exports run nightly",
+        "    excerpt: none",
+        "    project: github.com/acme/billing",
+        "    valid_from: 2026-09-01T00:00:00+00:00",
+    ]
+
+
+def test_review_accept_names_each_write_outcome(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _, out = run("add", "Deploys run on Tuesday.", "--dir", d)
+    live = out.split()[1]
+    _, out = run("add", "The old wiki is gone.", "--dir", d)
+    run("forget", out.split()[1], "--dir", d)
+    link = "file:///notes/deploys.md"
+    duplicate = _put(tmp_path, "deploys run on tuesday", link=link, age=timedelta(days=2))
+    forgotten = _put(tmp_path, "The old wiki is gone.", link=link)
+
+    code, lines, _ = _review("accept", link, "--dir", d)
+    assert code == 0 and lines == [f"merged {duplicate} into {live}", f"blocked {forgotten}"]
+
+
+@pytest.mark.parametrize(
+    ("result", "line"),
+    [
+        (WriteResult(id="A", outcome=WriteOutcome.WRITTEN), "written A"),
+        (WriteResult(id="A", outcome=WriteOutcome.MERGED, target_id="B"), "merged A into B"),
+        (WriteResult(id="A", outcome=WriteOutcome.BLOCKED, reason="tombstone"), "blocked A"),
+        (
+            WriteResult(id="A", outcome=WriteOutcome.REJECTED, reason="id_conflict"),
+            "rejected A: id_conflict",
+        ),
+        (WriteResult(id="A", outcome=WriteOutcome.NOOP), "noop A"),
+    ],
+)
+def test_review_accept_result_lines(result: WriteResult, line: str) -> None:
+    assert cli.write_line(result) == line
+
+
+def test_kb_harvest_expires_stale_candidates_first(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    _harvest_dir(tmp_path)
+    stale = _put(tmp_path, "The old wiki is gone.", link="file:///old.md", age=timedelta(days=15))
+    code, _, err = _harvest("--dry-run", "--dir", d)
+    assert code == 0 and "expired" not in err  # a dry run writes nothing
+    code, _, err = _harvest("--source", "nope", "--dir", d)
+    assert code == 1 and "expired" not in err  # nor does a run refused for its arguments
+    code, _, err = _harvest("--dir", d)
+    assert code == 0 and "expired 1 candidates" in err.splitlines()
+    solo = open_solo(tmp_path)
+    try:
+        assert solo.store.list_candidates("solo") == []
+        got = solo.store.get(stale, solo.reader)
+        assert got is not None and got.status == Status.EXPIRED
+    finally:
+        solo.store.close()
+
+
+def test_add_refuses_open_question_and_empty_claim(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    before = _snapshot(tmp_path)
+    refusals = [
+        (
+            ["Who owns billing?", "--kind", "open_question"],
+            "open_question is not a kind a person can add",
+        ),
+        ([""], "claim must not be empty"),
+        ([" \t "], "claim must not be empty"),
+    ]
+    for args, message in refusals:
+        result = runner.invoke(app, ["add", *args, "--dir", d])
+        assert result.exit_code == 1, result.output
+        assert (result.stdout, result.stderr.splitlines()) == ("", [message])
+    assert _snapshot(tmp_path) == before
+
+
+E2E_FIXTURES = Path(__file__).parent / "fixtures" / "e2e"
+E2E_SESSION = "7d2e9c41-5a6b-4c8d-9e0f-1a2b3c4d5e6f"
+# Synthetic values planted in the e2e fixtures. None may reach the store, a file or any output.
+PLANTED = ("alice@example.com", "sk-ant-api03-", "attacker@example.com")
+
+
+def _no_network(*args: object, **kwargs: object) -> None:
+    raise AssertionError("the offline loop opened a network connection")
+
+
+def test_harvest_review_search_round_trip_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(socket.socket, "connect", _no_network)
+    d = str(tmp_path)
+    memory = _harvest_dir(tmp_path)
+    shutil.copytree(E2E_FIXTURES / "claude", tmp_path / "claude")
+    shutil.copytree(E2E_FIXTURES / "memory", memory, dirs_exist_ok=True)
+    (tmp_path / "codex").mkdir()
+    # Older than the two-hour settle window, so the transcript is harvested on this run.
+    settled = (datetime.now(UTC) - timedelta(hours=3)).timestamp()
+    for path in [*(tmp_path / "claude").rglob("*"), *memory.rglob("*")]:
+        os.utime(path, (settled, settled))
+    outputs: list[str] = []
+
+    code, lines, err = _harvest("--dir", d)
+    outputs += [*lines, err]
+    assert (code, lines) == (
+        0,
+        [
+            "sessions: 1 documents, 1 candidates queued, 0 already known, 0 waiting",
+            "memory: 2 documents, 2 candidates queued, 0 already known, 0 waiting",
+        ],
+    )
+
+    code, lines, err = _review("list", "--dir", d)
+    outputs += [*lines, err]
+    assert code == 0 and len(lines) == 3, lines
+    code, out, _ = _review("list", "--json", "--dir", d)
+    outputs += out
+    by_name = {doc["link"].rsplit("/", 1)[-1]: doc for doc in json.loads("\n".join(out))}
+    assert set(by_name) == {E2E_SESSION, "billing.md", "injected.md"}
+    session, injected = by_name[E2E_SESSION], by_name["injected.md"]
+    assert session["source_type"] == "session" and session["flagged"] == []
+    assert injected["items"] and injected["flagged"] == [i["core"]["id"] for i in injected["items"]]
+    # The planted email and key were masked before extraction saw the text.
+    [claim] = [item["core"]["claim"] for item in session["items"]]
+    assert "[REDACTED:email]" in claim and "[REDACTED:anthropic-key]" in claim
+
+    code, lines, _ = _review("accept", session["key"], "--dir", d)
+    outputs += lines
+    [session_id] = [item["core"]["id"] for item in session["items"]]
+    assert (code, lines) == (0, [f"written {session_id}"])
+
+    code, out = run("search", "nightly ledger export report", "--json", "--dir", d)
+    outputs.append(out)
+    assert code == 0
+    assert [(hit["id"], hit["claim"]) for hit in json.loads(out)] == [(session_id, claim)]
+
+    code, lines, _ = _review("accept", injected["key"], "--dir", d)
+    outputs += lines
+    assert (code, lines) == (
+        0,
+        [
+            f"skipped 1 injection-suspect candidates: {injected['flagged'][0]}; "
+            "pass --include-flagged to accept them deliberately"
+        ],
+    )
+
+    code, out = run("status", "--json", "--dir", d)
+    outputs.append(out)
+    status = json.loads(out)
+    assert code == 0 and status["counts"] == {"active": 1, "candidate": 2}
+    health = {
+        name: (source["documents"], source["candidates"], source["failures"], source["paused"])
+        for name, source in status["sources"].items()
+    }
+    assert health == {"sessions": (1, 1, 0, None), "memory": (2, 2, 0, None)}
+    spend = status["spend"]
+    assert list(spend) == ["extract", "redact", "screen"] and spend["extract"] > 0
+    assert status["needs_review"] == 0
+    assert status["queue"] == {
+        "documents": 2,
+        "candidates": 2,
+        "flagged": 1,
+        "pending_write": 0,
+        "expired": 0,
+    }
+    assert status["text_leaves_machine"] == []
+
+    code, out = run("status", "--dir", d)
+    outputs.append(out)
+    lines = out.splitlines()
+    assert code == 0 and lines[lines.index("pending candidates: 2") :] == [
+        "pending candidates: 2",
+        "sources:",
+        "  sessions: 1 documents, 1 candidates, 0 failures, waiting 0, ignored 0",
+        "  memory: 2 documents, 2 candidates, 0 failures, waiting 0, ignored 0",
+        "spend:",
+        f"  extract: {spend['extract']} tokens",
+        f"  redact: {spend['redact']} tokens",
+        f"  screen: {spend['screen']} tokens",
+        "needs review: 0",
+        "queue: 2 documents, 2 candidates (1 flagged, 0 pending write), 0 expired",
+        "text leaves this machine: no",
+    ]
+
+    # Every command closed the store. Fold the WAL into kb.sqlite, then read every byte.
+    with closing(sqlite3.connect(tmp_path / "kb.sqlite")) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    needs_review = tmp_path / "needs-review"
+    assert not needs_review.exists() or not any(needs_review.iterdir())
+    written = [
+        b"".join(path.read_bytes() for path in tmp_path.glob("kb.sqlite*")),
+        (tmp_path / "harvest-status.json").read_bytes(),
+        *(path.read_bytes() for path in needs_review.rglob("*") if path.is_file()),
+    ]
+    for planted in PLANTED:
+        assert all(planted.encode() not in blob for blob in written), planted
+        assert all(planted not in text for text in outputs), planted
+
+
+def test_status_lists_every_path_text_leaves_the_machine(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    browser = tmp_path / "session-browser"
+    (browser / "facets").mkdir(parents=True)
+    (browser / "registry.db").touch()
+    older, newer = browser / "facets" / "s1.json", browser / "facets" / "s2.json"
+    older.write_text(json.dumps({"_meta": {"provider": "openai-api", "model": "gpt-old"}}))
+    newer.write_text(
+        json.dumps({"_meta": {"provider": "claude-headless", "model": "claude-haiku-4-5"}})
+    )
+    os.utime(older, (1_700_000_000, 1_700_000_000))  # written long before the newer one
+    facets_line = "session-browser facets are summaries written by the model configured in "
+
+    def status_with(models: str) -> tuple[list[str], str]:
+        sessions = f'[harvest.sessions]\nsession_browser_dir = "{browser}"\n'
+        (tmp_path / "kb.toml").write_text(models + sessions)
+        code, out = run("status", "--json", "--dir", d)
+        assert code == 0, out
+        code, text = run("status", "--dir", d)
+        [line] = [each for each in text.splitlines() if each.startswith("text leaves")]
+        return json.loads(out)["text_leaves_machine"], line
+
+    leaves, line = status_with(
+        '[models.extract]\nprovider = "openai"\n'
+        'base_url = "https://ops-user:hunter2@LLM.example.com:8443/v1/llm-path"\n'
+        '[models.screen]\nprovider = "openai"\nbase_url = "http://10.0.0.5:11434/v1"\n'
+    )
+    assert leaves == [
+        "redacted text is sent to llm.example.com for extract",
+        "redacted text is sent to 10.0.0.5 for screen",
+        facets_line + "session-browser (claude-headless/claude-haiku-4-5)",
+    ]
+    assert line == "text leaves this machine: " + "; ".join(leaves)
+    for hidden in ("ops-user", "hunter2", "8443", "llm-path", "11434"):
+        assert hidden not in line
+
+    older.unlink()
+    newer.unlink()
+    leaves, line = status_with(
+        '[models.embed]\nprovider = "openai"\n'
+        'base_url = "https://ops-user:hunter2@embed.example.net:9443/v1"\n'
+        '[models.redact]\nprovider = "openai"\nbase_url = "not a url"\n'
+    )
+    assert leaves == [
+        "claims and search queries are sent to embed.example.net for embedding",
+        "redacted text is sent to an unknown host for redact",
+        facets_line + "session-browser (model unknown)",
+    ]
+    for hidden in ("ops-user", "hunter2", "9443", "not a url"):
+        assert hidden not in line

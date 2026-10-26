@@ -1,0 +1,240 @@
+"""The per-document review queue over harvested candidates.
+
+`queue` groups a reviewer's candidates by the document they came from (`sources[0].link`),
+oldest document first. A target names what to act on: an exact item id, else a document key,
+else a document link; an item id stands for a document holding that item alone.
+
+`accept` approves every unapproved candidate a target names, except an injection-suspect
+one unless `include_flagged`, then writes the document's approved candidates through
+`write_approved` in one call. That includes candidates approved earlier whose write never
+happened (`pending_write`): their approval was the human's decision, so they are written
+without `include_flagged`. An unapproved candidate is never written.
+
+A candidate that waits longer than the expiry window without approval moves to EXPIRED.
+It waits from when it was made, the time in its ULID id, or from its latest state change
+when that is later, which for a candidate is a requeue, so a requeued candidate is not
+expired again on the next run.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from datetime import datetime, timedelta
+
+from pydantic import AwareDatetime, BaseModel, Field
+from ulid import ULID
+
+from hivewise_core.connectors import document_key
+from hivewise_core.errors import CandidateError, NotFound
+from hivewise_core.ingest import WriteResult, write_approved
+from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
+from hivewise_core.schema import Item, Kind, SignedCore, Status
+from hivewise_core.store import Reader, SearchQuery, Store
+
+_SEARCH_MAX = 1000  # SearchQuery.k's ceiling
+# edit() reads the candidate it rewrites; review runs in solo mode, where reads are unrestricted.
+_SOLO_READER = Reader(person_id="review", scopes=None)
+
+
+class QueueDocument(BaseModel):
+    key: str
+    link: str
+    source_type: str
+    items: list[Item]
+    flagged: list[str]  # ids carrying injection_suspect
+    pending_write: list[str]  # ids already approved but not written
+    oldest: AwareDatetime
+
+
+class AcceptReport(BaseModel):
+    written: list[WriteResult] = Field(default_factory=list)
+    skipped_flagged: list[str] = Field(default_factory=list)
+    not_found: list[str] = Field(default_factory=list)
+
+
+def candidate_created_at(item: Item) -> datetime:
+    """When the candidate was made: the millisecond time in its ULID id, in UTC."""
+    return ULID.from_str(item.core.id).datetime
+
+
+def _documents(items: Iterable[Item]) -> list[QueueDocument]:
+    by_link: dict[str, list[Item]] = {}
+    for item in items:
+        by_link.setdefault(item.core.sources[0].link, []).append(item)
+    documents = []
+    for link, members in by_link.items():
+        members.sort(key=lambda each: each.core.id)
+        documents.append(
+            QueueDocument(
+                key=document_key(link),
+                link=link,
+                source_type=members[0].core.sources[0].type,
+                items=members,
+                flagged=[i.core.id for i in members if INJECTION_SUSPECT in i.flags],
+                pending_write=[i.core.id for i in members if i.core.approval is not None],
+                oldest=min(candidate_created_at(i) for i in members),
+            )
+        )
+    documents.sort(key=lambda doc: (doc.oldest, doc.key))
+    return documents
+
+
+def queue(store: Store, *, reviewer: str) -> list[QueueDocument]:
+    """The reviewer's candidates, one entry per document, oldest document first."""
+    return _documents(store.list_candidates(reviewer))
+
+
+def resolve(documents: Sequence[QueueDocument], target: str) -> QueueDocument | None:
+    """What `target` names among `documents`: an item id, else a document key, else a link."""
+    for document in documents:
+        for item in document.items:
+            if item.core.id == target:
+                return _documents([item])[0]
+    by_key = next((document for document in documents if document.key == target), None)
+    return by_key or next((document for document in documents if document.link == target), None)
+
+
+def expire_candidates(
+    store: Store, *, reviewer: str, now: datetime, window: timedelta, actor: str
+) -> list[str]:
+    """Move each unapproved candidate that has waited longer than `window` to EXPIRED.
+
+    An approved candidate is pending write and never expires. The ids moved, in id order.
+    """
+    cutoff = now - window
+    expired = []
+    for item in store.list_candidates(reviewer):
+        item_id = item.core.id
+        if item.core.approval is not None or candidate_created_at(item) >= cutoff:
+            continue
+        changes = store.query_audit(item_id=item_id, since=cutoff)
+        if any(event.action == "update_state" for event in changes):
+            continue  # requeued within the window
+        store.update_state(item_id, status=Status.EXPIRED, actor=actor)
+        expired.append(item_id)
+    return expired
+
+
+def expired_documents(store: Store, *, reader: Reader) -> list[QueueDocument]:
+    """The expired items `reader` can read, grouped like the queue."""
+    hits = store.search(SearchQuery(statuses={Status.EXPIRED}, k=_SEARCH_MAX), reader)
+    return _documents(hit.item for hit in hits)
+
+
+def find_document(store: Store, target: str, *, reviewer: str, reader: Reader) -> QueueDocument:
+    """What `target` names in the queue, else among the expired documents (R37).
+
+    Raises `NotFound` when it names neither.
+    """
+    document = resolve(queue(store, reviewer=reviewer), target)
+    if document is None:
+        document = resolve(expired_documents(store, reader=reader), target)
+    if document is None:
+        raise NotFound(target)
+    return document
+
+
+def requeue(store: Store, target: str, *, reader: Reader, actor: str) -> list[str]:
+    """Move every expired item `target` names back to CANDIDATE; the ids moved.
+
+    Raises `NotFound` when no expired item matches.
+    """
+    document = resolve(expired_documents(store, reader=reader), target)
+    if document is None:
+        raise NotFound(target)
+    ids = [item.core.id for item in document.items]
+    for item_id in ids:
+        store.update_state(item_id, status=Status.CANDIDATE, actor=actor)
+    return ids
+
+
+def accept(
+    store: Store,
+    targets: Sequence[str],
+    *,
+    reviewer: str,
+    approver: str,
+    actor: str,
+    include_flagged: bool,
+) -> AcceptReport:
+    """Approve and write what each target names; see the module docstring.
+
+    A target that names nothing in the queue is listed in `not_found`. An item named twice,
+    by a document and by its id, is handled once. A write that fails partway raises and
+    leaves its approved candidates pending write, to be retried by the next accept.
+    """
+    documents = queue(store, reviewer=reviewer)
+    report = AcceptReport()
+    seen: set[str] = set()
+    for target in targets:
+        document = resolve(documents, target)
+        if document is None:
+            report.not_found.append(target)
+            continue
+        approved: list[Item] = []
+        for item in document.items:
+            if item.core.id in seen:
+                continue
+            seen.add(item.core.id)
+            if item.core.approval is not None:
+                approved.append(item)
+            elif INJECTION_SUSPECT in item.flags and not include_flagged:
+                report.skipped_flagged.append(item.core.id)
+            else:
+                approved.append(store.approve(item.core.id, approver))
+        if approved:
+            report.written.extend(write_approved(store, approved, actor=actor))
+    return report
+
+
+def reject(store: Store, item_ids: Sequence[str], *, actor: str) -> list[str]:
+    """Discard each candidate; the ids discarded. An id that is not a candidate is skipped."""
+    discarded = []
+    for item_id in item_ids:
+        try:
+            store.discard_candidate(item_id, actor=actor)
+        except (NotFound, CandidateError):
+            continue
+        discarded.append(item_id)
+    return discarded
+
+
+def check_person_input(*, claim: str | None, kind: Kind | None) -> None:
+    """Refuse a claim or kind a person may not give, before anything is written.
+
+    An open_question item needs question fields that neither `kb add` nor `kb review edit`
+    collects.
+    """
+    if kind == Kind.OPEN_QUESTION:
+        raise ValueError("open_question is not a kind a person can add")
+    if claim is not None and not claim.strip():
+        raise ValueError("claim must not be empty")
+
+
+def edit(
+    store: Store,
+    item_id: str,
+    *,
+    claim: str | None,
+    kind: Kind | None,
+    topics: Sequence[str] | None,
+) -> Item:
+    """Rewrite an unapproved candidate's claim, kind or topics; None leaves a field as it is.
+
+    The edited core is validated afresh. Raises `ValueError` for a refused claim or kind,
+    `NotFound` for an unknown id and `CandidateError` for an item that is not an unapproved
+    candidate.
+    """
+    check_person_input(claim=claim, kind=kind)
+    item = store.get(item_id, _SOLO_READER)
+    if item is None:
+        raise NotFound(item_id)
+    changes: dict[str, object] = {}
+    if claim is not None:
+        changes["claim"] = claim
+    if kind is not None:
+        changes["kind"] = kind
+    if topics is not None:
+        changes["topics"] = list(topics)
+    core = SignedCore.model_validate(item.core.model_dump() | changes)
+    return store.edit_candidate(item_id, core)

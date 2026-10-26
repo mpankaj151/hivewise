@@ -1,16 +1,38 @@
 """SQLite implementation of the Hivewise Store: FTS5 keywords, sqlite-vec vectors, RRF fusion.
 
-Transactions: Python's sqlite3 commits at the exit of every `with self._conn:` block, nested
-or not. So each public mutating method opens exactly one such block, and every write it makes
-goes through a helper (`_write`, `_delete_rows`, `_audit_row`, `_put_tombstone_row`) that
-never commits on its own.
+Transactions: each public mutating method runs in exactly one `with self._tx():` block, which
+issues BEGIN IMMEDIATE, commits on a clean exit and rolls back on any exception. BEGIN
+IMMEDIATE takes the database's write lock before the block's first read, so a mutator's
+existence checks (`_fetch`, `_require`, `_candidate`, insert's deciding outcome pass) run
+inside the block and no other connection can write between the check and the write. Another
+process waits on the connection's busy_timeout instead of racing; if the wait runs out, the
+BEGIN fails and `_tx()` raises StoreError naming only the exception type. Every write goes
+through a helper (`_write`, `_delete_rows`, `_audit_row`, `_put_tombstone_row`) that never
+commits on its own.
+
+The connection keeps sqlite3's legacy transaction control (isolation_level DEFERRED), under
+which the module opens a transaction implicitly only before an INSERT, UPDATE, DELETE or
+REPLACE that runs while none is open. Inside `_tx()` one is always open, so the module adds
+no BEGIN of its own, and `commit()` and `rollback()` end the transaction `_tx()` began.
+`_tx()` blocks do not nest, and a write outside one would leave an implicit transaction open,
+so the next `_tx()`'s BEGIN fails (sqlite3's "cannot start a transaction within a
+transaction", chained under the StoreError) rather than let the write go unnoticed.
+
+The embedder never runs while the write lock is held on the common path. `put_candidate` and
+`edit_candidate` embed before `_tx()`, since the vector depends only on the arguments.
+`insert` plans its batch once outside `_tx()` to embed the claims it would create, then
+plans again inside to decide; only an item created by the second pass and not the first
+(another writer removed its row in between) is embedded under the lock. A promoted row is
+never re-embedded: its canonical bytes equal the stored ones, so its vector still fits.
 """
 
 from __future__ import annotations
 
 import sqlite3
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -88,6 +110,16 @@ def _marks(count: int) -> str:
     return ",".join("?" * count)
 
 
+@dataclass
+class _InsertPlan:
+    """What one pass of insert decided for its batch, before anything is written."""
+
+    results: list[InsertResult] = field(default_factory=list)
+    created: dict[str, Item] = field(default_factory=dict)
+    promoted: list[Item] = field(default_factory=list)
+    actions: list[tuple[str, str]] = field(default_factory=list)
+
+
 class SqliteStore:
     def __init__(self, path: str | Path, embedder: Embedder, *, clock: Clock | None = None) -> None:
         self._conn = open_connection(path)
@@ -103,6 +135,22 @@ class SqliteStore:
 
     def _now(self) -> datetime:
         return self._clock()
+
+    @contextmanager
+    def _tx(self) -> Iterator[None]:
+        """One write transaction: BEGIN IMMEDIATE, commit on exit, roll back on any error."""
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            # Chiefly a lock wait that outlasted busy_timeout. Callers handle StoreError, not
+            # the driver's exception, and the message carries no SQL.
+            raise StoreError(f"knowledge base is busy: {type(exc).__name__}") from exc
+        try:
+            yield
+        except BaseException:
+            self._conn.rollback()
+            raise
+        self._conn.commit()
 
     def _audit_event(
         self, actor: str, action: str, item_id: str | None, related_id: str | None = None
@@ -248,10 +296,10 @@ class SqliteStore:
         if item.status != Status.CANDIDATE or item.core.approval is not None:
             raise CandidateError("put_candidate takes an unapproved item with status candidate")
         refuse_managed_collections(item, "put_candidate")
-        if self._fetch(item.core.id) is not None:
-            raise CandidateError(f"{item.core.id} already exists")
         [vector] = self._vectors([item.core.claim])
-        with self._conn:
+        with self._tx():
+            if self._fetch(item.core.id) is not None:
+                raise CandidateError(f"{item.core.id} already exists")
             self._write(item, vector)
             self._audit_write(
                 item.core.author.person_id or item.core.author.harvester_id,
@@ -266,16 +314,16 @@ class SqliteStore:
         return item
 
     def edit_candidate(self, item_id: str, core: SignedCore) -> Item:
-        item = self._candidate(item_id)
-        if item.core.approval is not None:
-            raise CandidateError("only unapproved candidates can be edited")
-        if core.id != item_id:
-            raise CandidateError("edit_candidate cannot change the id")
-        if core.approval is not None:
-            raise CandidateError("edit_candidate cannot set an approval; use approve")
-        edited = item.model_copy(update={"core": core})
         [vector] = self._vectors([core.claim])
-        with self._conn:
+        with self._tx():
+            item = self._candidate(item_id)
+            if item.core.approval is not None:
+                raise CandidateError("only unapproved candidates can be edited")
+            if core.id != item_id:
+                raise CandidateError("edit_candidate cannot change the id")
+            if core.approval is not None:
+                raise CandidateError("edit_candidate cannot set an approval; use approve")
+            edited = item.model_copy(update={"core": core})
             self._write(edited, vector)
             self._audit_write(
                 core.author.person_id or core.author.harvester_id, "edit_candidate", item_id
@@ -290,20 +338,20 @@ class SqliteStore:
         return [self._load(r, None) for r in rows]
 
     def discard_candidate(self, item_id: str, *, actor: str) -> None:
-        self._candidate(item_id)
-        with self._conn:
+        with self._tx():
+            self._candidate(item_id)
             self._delete_rows(item_id)
             self._audit_write(actor, "discard_candidate", item_id)
 
     def approve(self, item_id: str, approver: str) -> Item:
-        item = self._candidate(item_id)
-        if item.core.approval is not None:
-            raise CandidateError("approve takes an unapproved candidate")
-        core = item.core.model_copy(
-            update={"approval": Approval(approver=approver, approved_at=self._now())}
-        )
-        approved = item.model_copy(update={"core": core})
-        with self._conn:
+        with self._tx():
+            item = self._candidate(item_id)
+            if item.core.approval is not None:
+                raise CandidateError("approve takes an unapproved candidate")
+            core = item.core.model_copy(
+                update={"approval": Approval(approver=approver, approved_at=self._now())}
+            )
+            approved = item.model_copy(update={"core": core})
             self._write(approved)
             self._audit_write(approver, "approve", item_id)
         return approved
@@ -315,32 +363,56 @@ class SqliteStore:
             if item.status == Status.CANDIDATE:
                 raise CandidateError("insert takes items whose status ingest already decided")
         now = self._now()
+        # A planning pass outside the write lock embeds the claims it would create, so the
+        # embedder (an HTTP call for a real model) never runs while the lock is held. The pass
+        # inside _tx() decides. It embeds only an item it creates and the first pass did not,
+        # which happens when another writer removes a row in between.
+        vectors = self._vectors_by_id(self._plan_insert(items, now).created)
+        with self._tx():
+            plan = self._plan_insert(items, now)
+            missing = {k: item for k, item in plan.created.items() if k not in vectors}
+            vectors |= self._vectors_by_id(missing)
+            # Event validation runs before any write; a failure anywhere rolls the batch back.
+            events = [self._audit_event(actor, action, item_id) for action, item_id in plan.actions]
+            for item_id, created in plan.created.items():
+                self._write(created, vectors[item_id])
+            for promoted in plan.promoted:
+                # Its canonical bytes equal the stored row's, so the claim and topics are
+                # unchanged and the stored FTS and vector entries stay as they are.
+                self._write(promoted)
+            for event in events:
+                self._audit_row(event)
+        return plan.results
+
+    def _plan_insert(self, items: Sequence[Item], now: datetime) -> _InsertPlan:
+        """Each item's outcome against the stored rows. Reads only; never writes.
+
+        A created item is always the first item in the batch with its id, so a vector keyed by
+        id in one pass fits the same id in another.
+        """
+        plan = _InsertPlan()
         staged: dict[str, Item] = {}
-        results: list[InsertResult] = []
-        actions: list[tuple[str, str]] = []
         for item in items:
             outcome, reason = self._insert_outcome(item, staged)
-            results.append(InsertResult(id=item.core.id, outcome=outcome, reason=reason))
+            plan.results.append(InsertResult(id=item.core.id, outcome=outcome, reason=reason))
             if outcome == InsertOutcome.CREATED:
                 refuse_managed_collections(item, "insert")
             if outcome in (InsertOutcome.CREATED, InsertOutcome.PROMOTED):
                 # A promoted row keeps its stored collections: _write touches only the item
                 # row, so the incoming copy's links, merges and corroborations are ignored.
-                staged[item.core.id] = item.model_copy(update={"ingested_at": now})
-                actions.append(("insert", item.core.id))
+                stamped = item.model_copy(update={"ingested_at": now})
+                staged[item.core.id] = stamped
+                if outcome == InsertOutcome.CREATED:
+                    plan.created[item.core.id] = stamped
+                else:
+                    plan.promoted.append(stamped)
+                plan.actions.append(("insert", item.core.id))
             elif outcome == InsertOutcome.REJECTED:
-                actions.append((f"reject_{reason}", item.core.id))
-        # Everything that can fail (managed collections, embedding, event validation) runs
-        # before any write.
-        writes = list(staged.values())
-        rows = list(zip(writes, self._vectors([i.core.claim for i in writes]), strict=True))
-        events = [self._audit_event(actor, action, item_id) for action, item_id in actions]
-        with self._conn:
-            for staged_item, vector in rows:
-                self._write(staged_item, vector)
-            for event in events:
-                self._audit_row(event)
-        return results
+                plan.actions.append((f"reject_{reason}", item.core.id))
+        return plan
+
+    def _vectors_by_id(self, items: dict[str, Item]) -> dict[str, bytes]:
+        return dict(zip(items, self._vectors([i.core.claim for i in items.values()]), strict=True))
 
     def _insert_outcome(
         self, item: Item, staged: dict[str, Item]
@@ -365,11 +437,11 @@ class SqliteStore:
     # --- links and state -----------------------------------------------------------
 
     def link(self, from_id: str, type: LinkType, to_id: str, *, actor: str) -> None:
-        self._require(from_id)
-        self._require(to_id)
-        if from_id == to_id:
-            raise StoreError("an item cannot link to itself")
-        with self._conn:
+        with self._tx():
+            self._require(from_id)
+            self._require(to_id)
+            if from_id == to_id:
+                raise StoreError("an item cannot link to itself")
             cursor = self._conn.execute(
                 "INSERT OR IGNORE INTO links(from_id, type, to_id) VALUES (?, ?, ?)",
                 (from_id, type.value, to_id),
@@ -378,8 +450,8 @@ class SqliteStore:
                 self._audit_write(actor, f"link:{type}", from_id, related_id=to_id)
 
     def unlink(self, from_id: str, type: LinkType, to_id: str, *, actor: str) -> None:
-        self._require(from_id)
-        with self._conn:
+        with self._tx():
+            self._require(from_id)
             cursor = self._conn.execute(
                 "DELETE FROM links WHERE from_id = ? AND type = ? AND to_id = ?",
                 (from_id, type.value, to_id),
@@ -397,7 +469,6 @@ class SqliteStore:
         flags: Sequence[str] | None = None,
         actor: str,
     ) -> Item:
-        item = self._load(self._require(item_id), None)
         update: dict[str, object] = {}
         if status is not None:
             update["status"] = status
@@ -409,8 +480,9 @@ class SqliteStore:
             update["trust"] = trust
         if flags is not None:
             update["flags"] = list(flags)
-        changed = item.replace(**update)
-        with self._conn:
+        with self._tx():
+            item = self._load(self._require(item_id), None)
+            changed = item.replace(**update)
             self._write(changed)
             self._audit_write(actor, "update_state", item_id)
         return changed
@@ -633,16 +705,16 @@ class SqliteStore:
         signer_key_id: str | None = None,
         actor: str,
     ) -> list[str]:
-        self._require(target_id)
-        already = self._conn.execute(
-            "SELECT 1 FROM merged_sources WHERE target_id = ? AND item_id = ?",
-            (target_id, item_id),
-        ).fetchone()
-        if already:
-            return []
         now = dt_to_s(self._now())
         entry_ids: list[str] = []
-        with self._conn:
+        with self._tx():
+            self._require(target_id)
+            already = self._conn.execute(
+                "SELECT 1 FROM merged_sources WHERE target_id = ? AND item_id = ?",
+                (target_id, item_id),
+            ).fetchone()
+            if already:
+                return []
             for source in sources:
                 entry_id = uuid.uuid4().hex
                 self._conn.execute(
@@ -673,9 +745,9 @@ class SqliteStore:
         return entry_ids
 
     def unmerge(self, target_id: str, entry_ids: Sequence[str], *, actor: str) -> None:
-        self._require(target_id)
         marks = _marks(len(entry_ids))
-        with self._conn:
+        with self._tx():
+            self._require(target_id)
             if entry_ids:
                 self._conn.execute(
                     f"DELETE FROM merged_sources WHERE target_id = ? AND entry_id IN ({marks})",
@@ -690,14 +762,14 @@ class SqliteStore:
     # --- erasure -------------------------------------------------------------------
 
     def forget(self, item_id: str, *, actor: str, everyone: bool = False) -> ErasureReport:
-        item = self._load(self._require(item_id), None)
-        predecessors = [link.to_id for link in item.links if link.type == LinkType.SUPERSEDES]
-        keys: list[str | None] = [*author_keys(item.core.author)]
-        if everyone:
-            keys.append(None)
         live = sorted(s.value for s in LIVE_STATUSES)
         restored: list[str] = []
-        with self._conn:
+        with self._tx():
+            item = self._load(self._require(item_id), None)
+            predecessors = [link.to_id for link in item.links if link.type == LinkType.SUPERSEDES]
+            keys: list[str | None] = [*author_keys(item.core.author)]
+            if everyone:
+                keys.append(None)
             outgoing = self._conn.execute("DELETE FROM links WHERE from_id = ?", (item_id,))
             incoming = self._conn.execute("DELETE FROM links WHERE to_id = ?", (item_id,))
             unlinked = outgoing.rowcount + incoming.rowcount
@@ -750,7 +822,7 @@ class SqliteStore:
         state = ConnectorState(
             connector=connector, scope=scope, cursor=cursor, updated_at=self._now()
         )
-        with self._conn:
+        with self._tx():
             self._conn.execute(
                 "INSERT INTO cursors(connector, scope, cursor, updated_at) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(connector, scope) DO UPDATE SET cursor = excluded.cursor, "
@@ -760,7 +832,7 @@ class SqliteStore:
         return state
 
     def append_audit(self, event: AuditEvent) -> None:
-        with self._conn:
+        with self._tx():
             self._audit_row(event)
 
     def query_audit(
@@ -801,7 +873,7 @@ class SqliteStore:
         return stone
 
     def put_tombstone(self, item_id: str, keyed_hash: str, kind: TombstoneKind) -> Tombstone:
-        with self._conn:
+        with self._tx():
             return self._put_tombstone_row(item_id, keyed_hash, kind)
 
     @staticmethod
@@ -840,7 +912,7 @@ class SqliteStore:
         return {str(r["status"]): int(r["n"]) for r in rows}
 
     def find_by_content_hash(self, content_hash: str, scope: str) -> list[Item]:
-        """Live items in `scope` whose content_hash matches, by id. Adapter-specific."""
+        """Live items in `scope` whose content_hash matches, ascending id."""
         live = sorted(s.value for s in LIVE_STATUSES)
         rows = self._conn.execute(
             "SELECT * FROM items WHERE content_hash = ? AND scope = ? "

@@ -6,7 +6,7 @@ import hashlib
 import hmac
 from enum import StrEnum
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from hivewise_core.schema import Author, normalise_claim
 
@@ -49,7 +49,7 @@ class KBMeta(_Record):
     embedding_model: str
     embedding_dimension: int
     schema_version: int
-    secret: str
+    secret: str = Field(repr=False)
 
 
 def author_keys(author: Author) -> list[str]:

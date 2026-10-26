@@ -24,6 +24,7 @@ from hivewise_core.schema import (
     new_item_id,
     normalise_claim,
 )
+from hivewise_core.testing.factories import make_item
 
 T0 = datetime(2026, 10, 1, 9, 0, tzinfo=UTC)
 
@@ -93,6 +94,19 @@ def test_item_content_hash_is_computed_and_serialised() -> None:
     item = Item(core=core(), status=Status.CANDIDATE)
     assert item.content_hash == content_hash(item.core.claim, item.core.scope)
     assert item.model_dump(mode="json")["content_hash"] == item.content_hash
+
+
+def test_item_rebuilds_from_its_own_dump() -> None:
+    item = make_item()
+    assert Item.model_validate(item.model_dump()) == item
+    assert Item.model_validate_json(item.model_dump_json()) == item
+
+
+def test_item_rejects_a_wrong_content_hash_on_input() -> None:
+    data = make_item().model_dump()
+    data["content_hash"] = "0" * 64
+    with pytest.raises(ValidationError):
+        Item.model_validate(data)
 
 
 def test_canonical_json_is_stable_under_key_order_and_whitespace() -> None:

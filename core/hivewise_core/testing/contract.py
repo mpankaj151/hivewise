@@ -115,6 +115,25 @@ class StoreContract:
         store.put_candidate(cand)
         assert store.search(SearchQuery(text="deploys"), SOLO) == []
 
+    def test_put_candidate_keeps_flags(self, store: Store) -> None:
+        item = make_item(Status.CANDIDATE).model_copy(update={"flags": ["injection_suspect"]})
+        store.put_candidate(item)
+        [got] = store.list_candidates("p1")
+        assert got.flags == ["injection_suspect"]
+
+    def test_candidate_expires_and_requeues(self, store: Store) -> None:
+        item = make_item(Status.CANDIDATE)
+        store.put_candidate(item)
+        store.update_state(item.core.id, status=Status.EXPIRED, actor="review")
+        assert store.list_candidates("p1") == []
+        assert (
+            store.search(SearchQuery(statuses={Status.EXPIRED}), PLATFORM)[0].item.core.id
+            == item.core.id
+        )
+        store.update_state(item.core.id, status=Status.CANDIDATE, actor="review")
+        assert [i.core.id for i in store.list_candidates("p1")] == [item.core.id]
+        store.approve(item.core.id, "p1")
+
     # --- insert ------------------------------------------------------------------
 
     def test_insert_creates_and_stamps_ingested_at(self, store: Store, clock: FakeClock) -> None:
@@ -308,6 +327,19 @@ class StoreContract:
 
     def test_get_unknown_id_is_none(self, store: Store) -> None:
         assert store.get("01ARZ3NDEKTSV4RRFFQ69G5FAV", SOLO) is None
+
+    def test_find_by_content_hash_returns_live_items_in_scope(self, store: Store) -> None:
+        a = make_item(claim="Deploys happen on Tuesday.")
+        b = make_item(claim="deploys happen on tuesday", scope=Scope(kind="team", id="finance"))
+        gone = make_item(claim="Deploys happen on Tuesday.", status=Status.SUPERSEDED)
+        store.insert([a, b, gone], actor="t")
+        found = store.find_by_content_hash(a.content_hash, "team:platform")
+        assert [i.core.id for i in found] == [a.core.id]
+        assert [i.core.id for i in store.find_by_content_hash(b.content_hash, "team:finance")] == [
+            b.core.id
+        ]
+        assert store.find_by_content_hash("f" * 64, "team:platform") == []
+        assert store.find_by_content_hash(a.content_hash, "team:finance") == []
 
     def test_search_respects_reader_scopes_even_on_exact_match(self, store: Store) -> None:
         item = make_item()
