@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import tomllib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -17,6 +18,7 @@ from hivewise_connectors.sessions.copilot import parse_copilot
 from hivewise_connectors.sessions.facets import Facet, load_facet, render_facet
 from hivewise_connectors.sessions.opencode import parse_opencode
 from hivewise_connectors.sessions.transcript import Transcript, file_mtime, render_turns
+from hivewise_core.config import Config, default_config_toml
 from hivewise_core.connectors import Connector, Document, FetchResult
 
 CLAUDE_ID = "5f0c1a2e-7b3d-4e8f-9a10-2b3c4d5e6f70"
@@ -775,6 +777,51 @@ def test_copilot_and_opencode_sessions_are_discovered(src: Sources, fixtures: Pa
     assert links(later) == [f"session://opencode/{V2_ONLY}"] and later.waiting == 0
     again = sessions.fetch_since(later.next_cursor, now=now + timedelta(seconds=1), limit=10)
     assert again.documents == [] and again.next_cursor == later.next_cursor
+
+
+# [harvest.sessions] as an M2a kb.toml wrote it: before Copilot CLI and OpenCode, no `clis`.
+M2A_SESSIONS = """
+[harvest.sessions]
+enabled = true
+claude_projects_dir = "~/.claude/projects"
+codex_sessions_dir = "~/.codex/sessions"
+session_browser_dir = "~/.session-browser"
+settle_hours = 2
+facet_grace_hours = 48
+"""
+
+
+@pytest.mark.parametrize(
+    ("toml", "clis"),
+    [
+        (M2A_SESSIONS, {"claude", "codex"}),
+        (default_config_toml(), {"claude", "codex", "copilot", "opencode"}),
+    ],
+    ids=["m2a-config", "default-template"],
+)
+def test_only_the_configured_clis_are_discovered(
+    src: Sources, fixtures: Path, toml: str, clis: set[str]
+) -> None:
+    # Each source is opt-in (D11): an M2a kb.toml keeps exactly the sessions it harvested.
+    configured = Config.model_validate(tomllib.loads(toml)).harvest.sessions.clis
+    assert set(configured) == clis
+    now = opencode_at(60) + timedelta(days=1)
+    copilot = add_copilot(src, fixtures)
+    build_opencode_db(src.opencode_db)
+    settle_all(src, now - SETTLE, copilot)
+    sessions = SessionsConnector(
+        claude_projects_dir=src.claude_dir,
+        codex_sessions_dir=src.codex_dir,
+        copilot_state_dir=src.copilot_dir,
+        opencode_db=src.opencode_db,
+        session_browser_dir=None,
+        settle=SETTLE,
+        facet_grace=GRACE,
+        clis=configured,
+    )
+    found = sessions.fetch_since(None, now=now, limit=100)
+    assert {link.split("/")[2] for link in links(found)} == clis
+    assert found.waiting == 0 and found.ignored == 0
 
 
 def test_a_harvested_transcript_is_not_reparsed_next_run(

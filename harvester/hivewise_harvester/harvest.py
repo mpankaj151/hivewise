@@ -176,6 +176,7 @@ def build_connectors(config: Config, *, only: Sequence[str] = ()) -> list[Connec
                 session_browser_dir=Path(sessions.session_browser_dir).expanduser(),
                 settle=timedelta(hours=sessions.settle_hours),
                 facet_grace=timedelta(hours=sessions.facet_grace_hours),
+                clis=sessions.clis,
             )
         )
     if memory.enabled and "memory" in wanted:

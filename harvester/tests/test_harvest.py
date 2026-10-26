@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import tomllib
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -988,6 +989,17 @@ def test_build_connectors_follows_the_config(
     assert [c.name for c in build_connectors(no_memory)] == ["sessions"]
     with pytest.raises(ConfigError, match="bogus"):
         build_connectors(Config(), only=["memory", "bogus"])
+
+
+def test_build_connectors_harvests_only_the_configured_session_clis() -> None:
+    # An M2a kb.toml (no clis) keeps Claude Code and Codex; the kb init template has all four.
+    [sessions] = build_connectors(Config(), only=["sessions"])
+    assert isinstance(sessions, SessionsConnector)
+    assert sessions.clis == ("claude", "codex")
+    template = Config.model_validate(tomllib.loads(default_config_toml()))
+    [sessions] = build_connectors(template, only=["sessions"])
+    assert isinstance(sessions, SessionsConnector)
+    assert sessions.clis == ("claude", "codex", "copilot", "opencode")
 
 
 def test_a_memory_root_names_files_when_it_ends_in_md_else_directories(

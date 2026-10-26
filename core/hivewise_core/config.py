@@ -85,8 +85,15 @@ class BudgetConfig(_Section):
     classify: int = Field(default=200_000, ge=0)
 
 
+SessionCli = Literal["claude", "codex", "copilot", "opencode"]
+
+
 class SessionsConfig(_Section):
     enabled: bool = True
+    # The CLIs whose sessions are harvested, each opt-in (D11). The default is the two an
+    # M2a kb.toml harvested, so one without this key harvests nothing new; `kb init` writes
+    # all four.
+    clis: list[SessionCli] = ["claude", "codex"]
     claude_projects_dir: str = "~/.claude/projects"
     codex_sessions_dir: str = "~/.codex/sessions"
     copilot_state_dir: str = "~/.copilot/session-state"
@@ -177,7 +184,10 @@ def default_config_toml() -> str:
         "# approved and pending write until a later accept writes them\n"
         "\n"
         "[harvest.sessions]\n"
-        "enabled = true  # harvest Claude Code, Codex, Copilot CLI and OpenCode sessions\n"
+        "enabled = true  # harvest the sessions of the CLIs below\n"
+        "# Claude Code, Codex, Copilot CLI and OpenCode; drop one to stop harvesting it. Without\n"
+        '# this line only "claude" and "codex" are harvested, as before Copilot and OpenCode.\n'
+        'clis = ["claude", "codex", "copilot", "opencode"]\n'
         'claude_projects_dir = "~/.claude/projects"  # where Claude Code keeps transcripts\n'
         'codex_sessions_dir = "~/.codex/sessions"  # where Codex keeps rollouts\n'
         'copilot_state_dir = "~/.copilot/session-state"  # where Copilot CLI keeps sessions\n'

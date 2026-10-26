@@ -11,7 +11,7 @@ This repo holds code only. Each team's knowledge lives in its own private store 
 
 ## Harvesting
 
-`kb harvest` reads your Claude Code, Codex, Copilot CLI and OpenCode sessions (or session-browser's summaries of them, when session-browser is installed) and your agent memory files. It puts each one through the privacy pipeline (filter, deterministic redaction, injection screen, extraction, model redaction) and queues the claims it finds as candidates. Nothing reaches the knowledge base until you accept it.
+`kb harvest` reads your Claude Code, Codex, Copilot CLI and OpenCode sessions, those of the CLIs `[harvest.sessions] clis` lists (or session-browser's summaries of them, when session-browser is installed), and your agent memory files. It puts each one through the privacy pipeline (filter, deterministic redaction, injection screen, extraction, model redaction) and queues the claims it finds as candidates. Nothing reaches the knowledge base until you accept it.
 
 A settled transcript whose file has not changed since a run last decided on it is not parsed again. A session with no typed prompt, such as one driven through the Agent SDK, is harvested from session-browser's summary when there is one, and is otherwise counted as ignored.
 
@@ -32,7 +32,9 @@ A candidate can carry three flags:
 
 A kept item can carry a fourth, `disagreement`: ingest found that it and another kept item contradict each other (see Ingest).
 
-In `kb.toml`, `[models.extract]`, `[models.redact]` and `[models.screen]` choose the model for each role (keep `provider = "fake"` to stay offline). `[harvest]` sets chunk size, the confidence threshold and review expiry, and `[harvest.budget_tokens]` caps the tokens each role may spend in one run (extract and screen 200000 each, redact 50000). A document that starts within budget is finished, so a run can overspend by one document, and a `fake` role is never capped. `[harvest.sessions]` holds where each CLI keeps its sessions (`copilot_state_dir` for Copilot CLI, and `opencode_db` for OpenCode's database, which is only ever opened read-only), where session-browser lives and how long a session must settle. `[harvest.memory]` lists the memory roots, and `[privacy] blocklist` lists the words always redacted.
+In `kb.toml`, `[models.extract]`, `[models.redact]` and `[models.screen]` choose the model for each role (keep `provider = "fake"` to stay offline). `[harvest]` sets chunk size, the confidence threshold and review expiry, and `[harvest.budget_tokens]` caps the tokens each role may spend in one run (extract and screen 200000 each, redact 50000). A document that starts within budget is finished, so a run can overspend by one document, and a `fake` role is never capped. `[harvest.sessions]` holds `clis`, the CLIs whose sessions are harvested (`"claude"`, `"codex"`, `"copilot"` and `"opencode"`; each is opt-in, and a name not in that list is a config error), where each CLI keeps its sessions (`copilot_state_dir` for Copilot CLI, and `opencode_db` for OpenCode's database, which is only ever opened read-only), where session-browser lives and how long a session must settle.
+
+Upgrading from M2a: `kb init` now writes `clis = ["claude", "codex", "copilot", "opencode"]`, but a `kb.toml` without `clis`, as every M2a one is, harvests Claude Code and Codex only, as it did before. Add the `clis` line under `[harvest.sessions]`, with the CLIs you want, to harvest Copilot CLI or OpenCode sessions too. `[harvest.memory]` lists the memory roots, and `[privacy] blocklist` lists the words always redacted.
 
 ## Ingest
 

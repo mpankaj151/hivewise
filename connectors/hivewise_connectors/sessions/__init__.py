@@ -40,7 +40,7 @@ Accepted caveats:
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
@@ -96,9 +96,13 @@ class _Cursor(BaseModel):
     done: dict[str, _Done]
 
 
+CLIS = ("claude", "codex", "copilot", "opencode")  # every CLI this connector can read
+
+
 class _Source(NamedTuple):
     """A CLI that writes one transcript file per session."""
 
+    cli: str
     discover: Callable[[], Iterable[Path]]
     key_for_path: Callable[[Path], str]  # the key of the session a file holds, unparsed
     parse: Callable[[Path], Transcript | None]
@@ -140,6 +144,9 @@ class SessionsConnector:
     skipped for this run and stays out of the cursor, so the next run tries it again. When
     one session is found in two files, as through a linked directory, the file with the
     later end time is served.
+
+    Only the CLIs named in ``clis`` are looked for, each source being opt-in (D11); a CLI
+    left out is never read.
     """
 
     name = "sessions"
@@ -154,7 +161,9 @@ class SessionsConnector:
         session_browser_dir: Path | None,
         settle: timedelta,
         facet_grace: timedelta,
+        clis: Collection[str] = CLIS,
     ) -> None:
+        self.clis = tuple(cli for cli in CLIS if cli in clis)
         self.claude_projects_dir = claude_projects_dir.expanduser()
         self.codex_sessions_dir = codex_sessions_dir.expanduser()
         self.copilot_state_dir = copilot_state_dir.expanduser()
@@ -216,25 +225,29 @@ class SessionsConnector:
         )
 
     def _sources(self) -> list[_Source]:
-        """The CLIs with a file per session. Each ``parse`` looks its parser up in this
-        module when it is called, so a parser patched here is the one used."""
-        return [
+        """The listed CLIs with a file per session. Each ``parse`` looks its parser up in
+        this module when it is called, so a parser patched here is the one used."""
+        sources = [
             _Source(
+                cli="claude",
                 discover=lambda: discover_claude(self.claude_projects_dir),
                 key_for_path=lambda path: f"claude:{path.stem}",
                 parse=lambda path: parse_claude(path),
             ),
             _Source(
+                cli="codex",
                 discover=lambda: discover_codex(self.codex_sessions_dir),
                 key_for_path=lambda path: f"codex:{_id_from_name(path)}",
                 parse=lambda path: parse_codex(path),
             ),
             _Source(
+                cli="copilot",
                 discover=lambda: discover_copilot(self.copilot_state_dir),
                 key_for_path=lambda path: f"copilot:{path.parent.name}",
                 parse=lambda path: parse_copilot(path),
             ),
         ]
+        return [source for source in sources if source.cli in self.clis]
 
     def _scan(
         self, cutoff: datetime, done: dict[str, _Done]
@@ -279,7 +292,10 @@ class SessionsConnector:
                 else:
                     settled.append((transcript, written))
         # An absent or unreadable database yields no session, never an error.
-        for session_id in discover_opencode(self.opencode_db):
+        opencode: Iterable[str] = (
+            discover_opencode(self.opencode_db) if "opencode" in self.clis else ()
+        )
+        for session_id in opencode:
             transcript = parse_opencode(self.opencode_db, session_id)
             if transcript is None:
                 continue

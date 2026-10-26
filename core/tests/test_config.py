@@ -28,6 +28,8 @@ from hivewise_core.models import (
     OpenAICompatibleEmbedder,
 )
 
+ALL_CLIS = ("claude", "codex", "copilot", "opencode")
+
 
 def test_default_config_round_trips(tmp_path: Path) -> None:
     (tmp_path / CONFIG_FILENAME).write_text(default_config_toml())
@@ -99,6 +101,7 @@ def test_default_config_has_every_role_and_harvest_section() -> None:
     assert cfg.ingest.model_dump() == {"shortlist_k": 10}
     assert harvest.sessions.model_dump() == {
         "enabled": True,
+        "clis": ["claude", "codex"],  # an M2a kb.toml has no clis: it keeps its two (D11)
         "claude_projects_dir": "~/.claude/projects",
         "codex_sessions_dir": "~/.codex/sessions",
         "copilot_state_dir": "~/.copilot/session-state",
@@ -119,7 +122,8 @@ def test_config_has_the_copilot_and_opencode_paths(tmp_path: Path) -> None:
     assert 'copilot_state_dir = "~/.copilot/session-state"' in text
     assert 'opencode_db = "~/.local/share/opencode/opencode.db"' in text
     sessions = Config.model_validate(tomllib.loads(text)).harvest.sessions
-    assert sessions == Config().harvest.sessions
+    # The template opts a new install in to every CLI; the default keeps an M2a kb.toml's.
+    assert sessions == Config().harvest.sessions.model_copy(update={"clis": list(ALL_CLIS)})
     assert (sessions.copilot_state_dir, sessions.opencode_db) == (
         "~/.copilot/session-state",
         "~/.local/share/opencode/opencode.db",
@@ -209,8 +213,27 @@ def test_build_completer_fake_and_openai(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_default_config_toml_parses_to_defaults() -> None:
-    # Every setting is written out, each holding its default, so kb.toml documents them all.
-    assert tomllib.loads(default_config_toml()) == Config().model_dump()
+    # Every setting is written out, each holding its default, so kb.toml documents them all;
+    # but clis, whose default keeps an M2a kb.toml's two CLIs, while a new install gets all.
+    written = tomllib.loads(default_config_toml())
+    assert written["harvest"]["sessions"].pop("clis") == list(ALL_CLIS)
+    defaults = Config().model_dump()
+    assert defaults["harvest"]["sessions"].pop("clis") == ["claude", "codex"]
+    assert written == defaults
+
+
+def test_session_clis_are_opt_in_and_a_new_install_gets_all_four(tmp_path: Path) -> None:
+    # Each source is opt-in (D11): an M2a kb.toml, which has no clis, keeps its two CLIs.
+    (tmp_path / CONFIG_FILENAME).write_text(
+        '[harvest.sessions]\nclaude_projects_dir = "~/.claude/projects"\nsettle_hours = 2\n'
+    )
+    assert load_config(tmp_path).harvest.sessions.clis == ["claude", "codex"]
+    (tmp_path / CONFIG_FILENAME).write_text(default_config_toml())
+    assert load_config(tmp_path).harvest.sessions.clis == list(ALL_CLIS)
+    (tmp_path / CONFIG_FILENAME).write_text('[harvest.sessions]\nclis = ["claude", "cursor"]\n')
+    with pytest.raises(ConfigError, match=r"harvest\.sessions\.clis\.1: ") as info:
+        load_config(tmp_path)
+    assert "cursor" not in str(info.value)
 
 
 def test_new_roles_budget_and_shortlist_k_default() -> None:
