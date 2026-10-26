@@ -55,7 +55,7 @@ def discover_codex(sessions_dir: Path) -> Iterator[Path]:
 
 
 def parse_codex(path: Path) -> Transcript | None:
-    """The rollout's user and assistant turns, or None when the user said nothing.
+    """The rollout's user and assistant turns, possibly none; None when it holds no record.
 
     The session id and ``cwd`` come from the first ``session_meta`` record, the id falling
     back to the one in the filename. ``started_at`` and ``ended_at`` are the first and last
@@ -69,7 +69,9 @@ def parse_codex(path: Path) -> Transcript | None:
     last: datetime | None = None
     turns: list[Turn] = []
     seen_meta = False
+    has_records = False
     for record in iter_records(_lines(path)):
+        has_records = True
         stamp = parse_timestamp(record.get("timestamp"))
         if stamp is not None:
             first = stamp if first is None else first
@@ -84,7 +86,7 @@ def parse_codex(path: Path) -> Transcript | None:
         turn = _turn(kind, payload)
         if turn is not None:
             turns.append(turn)
-    if not any(turn.role == "user" for turn in turns):
+    if not has_records:
         return None
     return Transcript(
         cli="codex",

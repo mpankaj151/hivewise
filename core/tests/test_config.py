@@ -101,6 +101,8 @@ def test_default_config_has_every_role_and_harvest_section() -> None:
         "enabled": True,
         "claude_projects_dir": "~/.claude/projects",
         "codex_sessions_dir": "~/.codex/sessions",
+        "copilot_state_dir": "~/.copilot/session-state",
+        "opencode_db": "~/.local/share/opencode/opencode.db",
         "session_browser_dir": "~/.session-browser",
         "settle_hours": 2,
         "facet_grace_hours": 48,
@@ -110,6 +112,24 @@ def test_default_config_has_every_role_and_harvest_section() -> None:
         "roots": ["~/.claude/projects/*/memory"],
     }
     assert cfg.privacy.blocklist == []
+
+
+def test_config_has_the_copilot_and_opencode_paths(tmp_path: Path) -> None:
+    text = default_config_toml()
+    assert 'copilot_state_dir = "~/.copilot/session-state"' in text
+    assert 'opencode_db = "~/.local/share/opencode/opencode.db"' in text
+    sessions = Config.model_validate(tomllib.loads(text)).harvest.sessions
+    assert sessions == Config().harvest.sessions
+    assert (sessions.copilot_state_dir, sessions.opencode_db) == (
+        "~/.copilot/session-state",
+        "~/.local/share/opencode/opencode.db",
+    )
+
+    (tmp_path / CONFIG_FILENAME).write_text(
+        '[harvest.sessions]\ncopilot_state_dir = "/c/state"\nopencode_db = "/o/opencode.db"\n'
+    )
+    overridden = load_config(tmp_path).harvest.sessions
+    assert (overridden.copilot_state_dir, overridden.opencode_db) == ("/c/state", "/o/opencode.db")
 
 
 def test_m1_config_without_harvest_or_privacy_sections_still_loads(tmp_path: Path) -> None:

@@ -73,18 +73,21 @@ def discover_claude(projects_dir: Path) -> Iterator[Path]:
 
 
 def parse_claude(path: Path) -> Transcript | None:
-    """The session's user and assistant turns, or None when the user typed nothing.
+    """The session's user and assistant turns, possibly none; None when it holds no record.
 
-    ``cwd`` is the first one any record carries. ``started_at`` and ``ended_at`` are the
-    first and last timestamps, ``ended_at`` falling back to the file's mtime. Lines that do
-    not parse are skipped; an ``OSError`` while reading propagates.
+    A session whose prompts came through the Agent SDK has no user turn, and is still a
+    transcript. ``cwd`` is the first one any record carries. ``started_at`` and ``ended_at``
+    are the first and last timestamps, ``ended_at`` falling back to the file's mtime. Lines
+    that do not parse are skipped; an ``OSError`` while reading propagates.
     """
     cwd: str | None = None
     first: datetime | None = None
     last: datetime | None = None
     turns: list[Turn] = []
+    has_records = False
     with path.open(encoding="utf-8", errors="replace") as lines:
         for record in iter_records(lines):
+            has_records = True
             stamp = parse_timestamp(record.get("timestamp"))
             if stamp is not None:
                 first = stamp if first is None else first
@@ -94,7 +97,7 @@ def parse_claude(path: Path) -> Transcript | None:
             turn = _turn(record)
             if turn is not None:
                 turns.append(turn)
-    if not any(turn.role == "user" for turn in turns):
+    if not has_records:
         return None
     return Transcript(
         cli="claude",

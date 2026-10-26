@@ -89,6 +89,8 @@ class SessionsConfig(_Section):
     enabled: bool = True
     claude_projects_dir: str = "~/.claude/projects"
     codex_sessions_dir: str = "~/.codex/sessions"
+    copilot_state_dir: str = "~/.copilot/session-state"
+    opencode_db: str = "~/.local/share/opencode/opencode.db"
     session_browser_dir: str = "~/.session-browser"
     settle_hours: int = Field(default=2, ge=0)
     facet_grace_hours: int = Field(default=48, ge=0)
@@ -175,9 +177,12 @@ def default_config_toml() -> str:
         "# approved and pending write until a later accept writes them\n"
         "\n"
         "[harvest.sessions]\n"
-        "enabled = true  # harvest Claude Code and Codex session transcripts\n"
+        "enabled = true  # harvest Claude Code, Codex, Copilot CLI and OpenCode sessions\n"
         'claude_projects_dir = "~/.claude/projects"  # where Claude Code keeps transcripts\n'
         'codex_sessions_dir = "~/.codex/sessions"  # where Codex keeps rollouts\n'
+        'copilot_state_dir = "~/.copilot/session-state"  # where Copilot CLI keeps sessions\n'
+        "# OpenCode's database, opened read-only; absent means no OpenCode sessions\n"
+        'opencode_db = "~/.local/share/opencode/opencode.db"\n'
         'session_browser_dir = "~/.session-browser"  # session-browser facets, used when present\n'
         "settle_hours = 2  # a transcript modified within this many hours waits\n"
         "facet_grace_hours = 48  # hours to wait for a session's facet before parsing it natively\n"

@@ -935,6 +935,8 @@ def test_build_connectors_follows_the_config(
     assert isinstance(sessions, SessionsConnector)
     assert sessions.claude_projects_dir == tmp_path / ".claude" / "projects"
     assert sessions.codex_sessions_dir == tmp_path / ".codex" / "sessions"
+    assert sessions.copilot_state_dir == tmp_path / ".copilot" / "session-state"
+    assert sessions.opencode_db == tmp_path / ".local" / "share" / "opencode" / "opencode.db"
     assert sessions.session_browser_dir == tmp_path / ".session-browser"
     assert sessions.settle == timedelta(hours=2)
     assert sessions.facet_grace == timedelta(hours=48)

@@ -171,6 +171,8 @@ def build_connectors(config: Config, *, only: Sequence[str] = ()) -> list[Connec
             SessionsConnector(
                 claude_projects_dir=Path(sessions.claude_projects_dir).expanduser(),
                 codex_sessions_dir=Path(sessions.codex_sessions_dir).expanduser(),
+                copilot_state_dir=Path(sessions.copilot_state_dir).expanduser(),
+                opencode_db=Path(sessions.opencode_db).expanduser(),
                 session_browser_dir=Path(sessions.session_browser_dir).expanduser(),
                 settle=timedelta(hours=sessions.settle_hours),
                 facet_grace=timedelta(hours=sessions.facet_grace_hours),
