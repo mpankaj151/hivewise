@@ -11,6 +11,7 @@ from opencode_fixture import (
     CWD,
     DROPPED,
     EARLY,
+    LEGACY_ONLY,
     ROOT,
     STARTED,
     V2_ONLY,
@@ -25,8 +26,6 @@ from hivewise_connectors.sessions.transcript import Turn, render_turns
 def test_reads_v2_when_present(tmp_path: Path) -> None:
     db = build_opencode_db(tmp_path / "opencode.db")
 
-    # V2_ONLY is in the v2 store alone: the roots come from v2.
-    assert list(discover_opencode(db)) == [EARLY, ROOT, V2_ONLY]
     transcript = parse_opencode(db, ROOT)
 
     assert transcript is not None
@@ -43,7 +42,6 @@ def test_reads_v2_when_present(tmp_path: Path) -> None:
         Turn(role="assistant", text="Renamed it in the schema and the queries."),
         Turn(role="user", text="Also update the migration."),
         Turn(role="assistant", text="Updated the migration too."),
-        Turn(role="user", text="Find every use of the old column name."),
         Turn(role="assistant", text="Found three uses, all in queries.py."),
     ]
     rendered = render_turns(transcript.turns)
@@ -55,7 +53,7 @@ def test_reads_v2_when_present(tmp_path: Path) -> None:
 def test_falls_back_to_legacy(tmp_path: Path) -> None:
     db = build_opencode_db(tmp_path / "opencode.db", v2=False)
 
-    assert list(discover_opencode(db)) == [EARLY, ROOT]
+    assert list(discover_opencode(db)) == [EARLY, ROOT, LEGACY_ONLY]
     transcript = parse_opencode(db, ROOT)
 
     assert transcript is not None
@@ -71,7 +69,6 @@ def test_falls_back_to_legacy(tmp_path: Path) -> None:
         Turn(role="assistant", text="LEGACY Renamed it in the schema.\nLEGACY The tests pass."),
         Turn(role="user", text="LEGACY Also update the migration."),
         Turn(role="assistant", text="LEGACY Updated the migration too."),
-        Turn(role="user", text="LEGACY Find every use of the old column name."),
         Turn(role="assistant", text="LEGACY Found three uses, all in queries.py."),
     ]
     rendered = render_turns(transcript.turns)
@@ -87,14 +84,34 @@ def test_sub_agent_child_folds_into_parent(tmp_path: Path, v2: bool) -> None:
     transcript = parse_opencode(db, ROOT)
 
     assert transcript is not None
-    # The child's turns follow the root's, though its prompt was sent before the root's
-    # last reply, and its reply, the latest message, ends the session.
-    assert [turn.text.removeprefix("LEGACY ") for turn in transcript.turns[-2:]] == [
-        "Find every use of the old column name.",
-        "Found three uses, all in queries.py.",
-    ]
-    assert len(transcript.turns) == 6
+    # The child's reply follows the root's turns and, the latest message, ends the session.
+    # Its prompt is the parent agent's, not the user's, and is not a turn.
+    rendered = render_turns(transcript.turns)
+    assert "Find every use of the old column name." not in rendered
+    assert transcript.turns[-1].role == "assistant"
+    assert transcript.turns[-1].text.removeprefix("LEGACY ") == (
+        "Found three uses, all in queries.py."
+    )
+    assert len(transcript.turns) == 5
     assert transcript.ended_at == at(7)
+
+
+def test_a_root_only_in_legacy_is_read_from_legacy(tmp_path: Path) -> None:
+    db = build_opencode_db(tmp_path / "opencode.db")
+
+    # v2's roots, then the one only the legacy store holds, though it is older than V2_ONLY.
+    assert list(discover_opencode(db)) == [EARLY, ROOT, V2_ONLY, LEGACY_ONLY]
+    transcript = parse_opencode(db, LEGACY_ONLY)
+
+    assert transcript is not None
+    assert transcript.session_id == LEGACY_ONLY
+    assert transcript.cwd == "/Users/dev/projects/tools"
+    assert transcript.started_at == at(30)
+    assert transcript.ended_at == at(31)
+    assert transcript.turns == [
+        Turn(role="user", text="LEGACY Tidy the imports."),
+        Turn(role="assistant", text="LEGACY Tidied them."),
+    ]
 
 
 def test_opened_read_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -119,7 +136,7 @@ def test_opened_read_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 
         monkeypatch.setattr(sqlite3, "connect", recording)
 
-        assert list(discover_opencode(db)) == [EARLY, ROOT, V2_ONLY]
+        assert list(discover_opencode(db)) == [EARLY, ROOT, V2_ONLY, LEGACY_ONLY]
         transcript = parse_opencode(db, ROOT)
 
         # The WAL is read, so the newest prompt is there.

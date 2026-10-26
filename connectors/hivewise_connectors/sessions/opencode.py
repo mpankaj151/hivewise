@@ -3,20 +3,23 @@
 Adapted from session-browser's ``sources/opencode.py`` (MIT; see ``NOTICE``), its database
 reading only. OpenCode writes no file per session: every session is rows in one database,
 and a sub-agent is a child session whose ``parent_id`` names the session that started it.
-A root session (no ``parent_id``) is one transcript, its descendants folded in.
+A root session (no ``parent_id``) is one transcript, its descendants folded in: their
+assistant prose is kept, but a descendant's user messages are prompts the parent agent
+wrote, the sub-agent's sidechain, and are not turns.
 
-The database is mid-migration and can hold two layouts at once. Times are epoch
-milliseconds, and ``data`` is JSON:
+The database is mid-migration and can hold two layouts at once. Its sessions are the
+union of the two, by id: a session the v2 store holds is read from v2, and one only the
+legacy store holds is read from legacy. Times are epoch milliseconds, and ``data`` is JSON:
 
-- v2, read whenever its tables are there: ``session_v2(id, parent_id, directory,
-  time_created, ...)`` and ``session_message(id, session_id, type, seq, time_created, data)``.
+- v2: ``session_v2(id, parent_id, directory, time_created, ...)`` and
+  ``session_message(id, session_id, type, seq, time_created, data)``.
   A ``user`` message's ``data.text`` is what the user typed. An ``assistant`` message's
   ``data.content`` is a list of parts: its ``text`` parts are the reply's prose, and its
   ``reasoning`` and ``tool`` parts are dropped. The ``system``, ``synthetic``,
   ``compaction`` (OpenCode's summary of older history), ``idle`` and ``model-switched``
   messages are OpenCode's own, and are dropped. A session's messages are ordered by
   ``seq``, then ``id``.
-- legacy, read when v2 is absent: ``session(id, parent_id, directory, time_created, ...)``,
+- legacy: ``session(id, parent_id, directory, time_created, ...)``,
   ``message(id, session_id, time_created, data)`` whose ``data.role`` is ``user`` or
   ``assistant``, and ``part(id, message_id, session_id, time_created, data)`` whose
   ``data.type`` is ``text``, ``reasoning``, ``tool``, ``step-start``, ``step-finish``,
@@ -76,31 +79,33 @@ class _Session(NamedTuple):
 
 
 def discover_opencode(db_path: Path) -> Iterator[str]:
-    """Every root session's id, oldest ``time_created`` first, then by id.
+    """Every root session's id: v2's, then the legacy roots v2 does not hold.
 
-    The roots come from the present layout, v2 preferred. A child session (one with a
-    ``parent_id``) is part of its root's transcript, not a session of its own. An absent or
-    unopenable database, or one with neither layout, yields nothing.
+    Within each layout the roots are oldest ``time_created`` first, then by id. A child
+    session (one with a ``parent_id``) is part of its root's transcript, not a session of
+    its own. An absent or unopenable database, or one with neither layout, yields nothing.
     """
     yield from _read(db_path, _root_ids) or []
 
 
 def parse_opencode(db_path: Path, session_id: str) -> Transcript | None:
-    """The session's user and assistant turns, its descendants' after its own, possibly none.
+    """The session's turns and its descendants' assistant turns after them, possibly none.
 
-    Each session's messages are read in its layout's order: the root's first, then its
-    descendants', breadth-first and oldest first among siblings. ``cwd`` is the session's
-    ``directory``, ``started_at`` its ``time_created``, and ``ended_at`` the latest message
-    time in the tree, falling back to ``started_at``. ``path`` is the database's.
+    The session and its descendants are read from v2 when the v2 store holds the session,
+    else from legacy. Each session's messages are read in its layout's order: the root's
+    first, then its descendants', breadth-first and oldest first among siblings. ``cwd`` is
+    the session's ``directory``, ``started_at`` its ``time_created``, and ``ended_at`` the
+    latest message time in the tree, falling back to ``started_at``. ``path`` is the
+    database's.
 
     None when the database cannot be opened or read, when it has neither layout, when the
     session is not in it, or when nothing dates the session.
     """
-    return _read(db_path, lambda conn, layout: _transcript(conn, layout, db_path, session_id))
+    return _read(db_path, lambda conn, layouts: _transcript(conn, layouts, db_path, session_id))
 
 
-def _read[T](db_path: Path, read: Callable[[sqlite3.Connection, _Layout], T]) -> T | None:
-    """``read`` over a read-only connection to the database and its layout.
+def _read[T](db_path: Path, read: Callable[[sqlite3.Connection, list[_Layout]], T]) -> T | None:
+    """``read`` over a read-only connection to the database and its layouts.
 
     None when the database cannot be opened, has neither layout, or raises any
     ``sqlite3.Error`` while it is read. The connection is always closed.
@@ -112,20 +117,21 @@ def _read[T](db_path: Path, read: Callable[[sqlite3.Connection, _Layout], T]) ->
     except (sqlite3.Error, OSError, ValueError):
         return None
     try:
-        layout = _layout(conn)
-        return None if layout is None else read(conn, layout)
+        layouts = _layouts(conn)
+        return read(conn, layouts) if layouts else None
     except sqlite3.Error:
         return None
     finally:
         conn.close()
 
 
-def _layout(conn: sqlite3.Connection) -> _Layout | None:
-    """The first layout in preference order whose tables and columns are all present."""
-    for layout, tables in _LAYOUTS.items():
-        if all(columns <= _columns(conn, table) for table, columns in tables.items()):
-            return layout
-    return None
+def _layouts(conn: sqlite3.Connection) -> list[_Layout]:
+    """The layouts whose tables and columns are all present, in order of preference."""
+    return [
+        layout
+        for layout, tables in _LAYOUTS.items()
+        if all(columns <= _columns(conn, table) for table, columns in tables.items())
+    ]
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -133,21 +139,40 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[0] for row in conn.execute("SELECT name FROM pragma_table_info(?)", (table,))}
 
 
-def _root_ids(conn: sqlite3.Connection, layout: _Layout) -> list[str]:
-    rows = conn.execute(
-        f"SELECT id FROM {_SESSIONS[layout]} WHERE parent_id IS NULL OR parent_id = ''"
-        " ORDER BY time_created, id"
-    )
-    return [row[0] for row in rows if isinstance(row[0], str)]
+def _root_ids(conn: sqlite3.Connection, layouts: list[_Layout]) -> list[str]:
+    """Each layout's roots that no layout before it holds, the layouts in preference order."""
+    held: set[str] = set()
+    roots: list[str] = []
+    for layout in layouts:
+        sessions = _sessions(conn, layout)
+        roots += [
+            session.id
+            for session in sorted(sessions.values(), key=_age)
+            if session.parent_id is None and session.id not in held
+        ]
+        held |= sessions.keys()
+    return roots
 
 
 def _transcript(
-    conn: sqlite3.Connection, layout: _Layout, db_path: Path, session_id: str
+    conn: sqlite3.Connection, layouts: list[_Layout], db_path: Path, session_id: str
 ) -> Transcript | None:
-    sessions = _sessions(conn, layout)
-    root = sessions.get(session_id)
-    if root is None:
-        return None
+    """The session read from the first layout, in order of preference, that holds it."""
+    for layout in layouts:
+        sessions = _sessions(conn, layout)
+        if session_id in sessions:
+            return _project(conn, layout, sessions, db_path, session_id)
+    return None
+
+
+def _project(
+    conn: sqlite3.Connection,
+    layout: _Layout,
+    sessions: dict[str, _Session],
+    db_path: Path,
+    session_id: str,
+) -> Transcript | None:
+    root = sessions[session_id]
     turns: list[Turn] = []
     last: datetime | None = None
     for sid in _tree(sessions, session_id):
@@ -155,7 +180,8 @@ def _transcript(
             stamp = _utc(created)
             if stamp is not None and (last is None or stamp > last):
                 last = stamp
-            if turn is not None:
+            # A descendant's user message is the parent agent's prompt to its sub-agent.
+            if turn is not None and (sid == session_id or turn.role == "assistant"):
                 turns.append(turn)
     started = _utc(root.created)
     ended = last if last is not None else started
@@ -197,11 +223,16 @@ def _tree(sessions: dict[str, _Session], root: str) -> list[str]:
     while queue:
         sid = queue.popleft()
         order.append(sid)
-        for child in sorted(children[sid], key=lambda s: (s.created or 0, s.id)):
+        for child in sorted(children[sid], key=_age):
             if child.id not in seen:
                 seen.add(child.id)
                 queue.append(child.id)
     return order
+
+
+def _age(session: _Session) -> tuple[int, str]:
+    """Oldest ``time_created`` first, then by id; a session with no time sorts first."""
+    return (session.created or 0, session.id)
 
 
 def _messages(

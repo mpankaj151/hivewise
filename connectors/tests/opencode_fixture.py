@@ -19,6 +19,8 @@ CHILD = "ses_fixture_child"  # a sub-agent ROOT started
 # Sorts after ROOT by id but was created a day before it.
 EARLY = "ses_zz_fixture_early"
 V2_ONLY = "ses_fixture_v2_only"  # a root the v2 store has and the legacy one lacks
+# A root only the legacy store has, created between ROOT and V2_ONLY.
+LEGACY_ONLY = "ses_fixture_legacy_only"
 CWD = "/Users/dev/projects/ledger"
 STARTED = datetime(2026, 10, 2, 10, 0, tzinfo=UTC)  # ROOT's time_created
 
@@ -132,6 +134,8 @@ _LEGACY_MESSAGES: list[tuple[str, str, float, dict[str, object]]] = [
     ("msg_8", CHILD, 2.5, {"role": "user"}),
     ("msg_7", CHILD, 7, {"role": "assistant"}),
     ("msg_0", EARLY, -1440, {"role": "user"}),
+    ("msg_l1", LEGACY_ONLY, 30, {"role": "user"}),
+    ("msg_l2", LEGACY_ONLY, 31, {"role": "assistant"}),
 ]
 
 # (id, message_id, minutes, data). msg_1's two text parts have ids against their clock.
@@ -177,6 +181,8 @@ _LEGACY_PARTS: list[tuple[str, str, float, dict[str, object]]] = [
         {"type": "text", "text": "LEGACY Found three uses, all in queries.py."},
     ),
     ("prt_01x", "msg_0", -1440, {"type": "text", "text": "LEGACY Draft the release notes."}),
+    ("prt_l1", "msg_l1", 30, {"type": "text", "text": "LEGACY Tidy the imports."}),
+    ("prt_l2", "msg_l2", 31, {"type": "text", "text": "LEGACY Tidied them."}),
 ]
 
 _SESSION_COLUMNS = (
@@ -242,7 +248,10 @@ def _legacy(conn: sqlite3.Connection) -> None:
         "CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT,"
         " time_created INTEGER, time_updated INTEGER, data TEXT)"
     )
-    conn.executemany("INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", _session_rows([]))
+    conn.executemany(
+        "INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        _session_rows([(LEGACY_ONLY, None, "/Users/dev/projects/tools", 30)]),
+    )
     conn.executemany(
         "INSERT INTO message VALUES (?, ?, ?, ?, ?)",
         [
