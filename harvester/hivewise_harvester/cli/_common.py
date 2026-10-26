@@ -54,13 +54,15 @@ def _classifier(solo: Solo) -> Iterator[ClassifyRole]:
 
     Its spend is added to harvest-status.json however the run ends, a stop on the budget or
     a crash included, so `kb status` shows it. The status file is read first, so an
-    unreadable one stops the run before anything is written.
+    unreadable one stops the run before anything is written, and read again at the end, so
+    what a harvest saved in between is kept.
     """
-    status = load_status(solo.directory)
+    load_status(solo.directory)
     classifier = build_classifier(solo.config)
     try:
         yield classifier
     finally:
+        status = load_status(solo.directory)
         budget = classifier.budget
         status.spend[budget.role] = status.spend.get(budget.role, 0) + budget.spent
         save_status(solo.directory, status)

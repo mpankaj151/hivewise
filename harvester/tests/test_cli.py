@@ -27,7 +27,7 @@ from hivewise_core.testing.factories import make_item
 from hivewise_harvester import cli, review
 from hivewise_harvester.cli import _common, app
 from hivewise_harvester.cli.review_cmd import _header
-from hivewise_harvester.harvest import build_roles
+from hivewise_harvester.harvest import HarvestStatus, build_roles, load_status, save_status
 from hivewise_harvester.solo import open_solo
 
 runner = CliRunner()
@@ -739,6 +739,22 @@ def test_an_exhausted_classify_budget_stops_add_and_accept_and_keeps_the_spend(
     code, out = run("status", "--json", "--dir", d)
     status = json.loads(out)
     assert status["counts"] == {"active": 3} and status["queue"]["pending_write"] == 0
+
+
+def test_the_classify_spend_is_added_to_the_status_file_as_it_is_at_the_end(
+    tmp_path: Path,
+) -> None:
+    # A harvest that saves the status file while a kb add or accept runs keeps its spend.
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    solo = open_solo(tmp_path)
+    try:
+        with _common._classifier(solo) as classifier:
+            save_status(tmp_path, HarvestStatus(spend={"extract": 11, "classify": 3}))
+            classifier.budget.spent = 4
+    finally:
+        solo.store.close()
+    assert load_status(tmp_path).spend == {"extract": 11, "classify": 7}
 
 
 @pytest.mark.parametrize(
