@@ -1,0 +1,693 @@
+# Hivewise M3a Team Semantics Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** The core and the SQLite adapter learn the spec's team semantics — person records and scope visibility, device keys and signed, verified pushes, the authorisation step of ingest, cross-scope ingest rules, disputes and `kb rule`, the owners file, `kb_feedback` with contested items, withdrawal for retraction and key compromise — so that a knowledge base holding several people's scopes leaks nothing across them, no corpus disagreement is silently superseded, and the conflict set is gated at 85% classification accuracy.
+
+**Architecture:** M3 is split in two plans. This one (M3a) builds every team rule the spec puts in the shared core and the store interface, and runs it on the existing SQLite and in-memory adapters, in-process, with the `kb` CLI as the only front end: the store grows persons, keys, disputes, votes and notices plus a `batch()` transaction; a `ScopeGraph` built from person records gives every principal a `Reader` and tells ingest which scopes are wider or narrower; ingest gains step 1 (verify the signature, the key and the approver), cross-scope shortlisting and the act table's second column, same-scope disputes, and atomic per-item writes; rulings, feedback, withdrawal and key compromise are core modules the CLI wraps. A scope-leak suite written as an adapter contract runs against both adapters now and against Postgres in M3b. M3b then adds the substrate: the Postgres adapter with row-level security, `kb server`, OIDC sign-in, bound agent tokens and on-behalf-of exchange, the remote push, and the server layer of the scope-leak suite, all passing the contract and scope-leak suites this plan extends.
+
+**Tech Stack:** Python 3.12 (uv-managed), uv workspace, pydantic 2, python-ulid, rfc8785, sqlite-vec, SQLite FTS5, httpx, typer, `mcp>=2.3,<3` (serve extra), pytest, ruff, mypy. One new runtime dependency in `hivewise-core`: `cryptography>=50.0,<51` for Ed25519 keys and signatures (verified 2026-10-26: PyPI latest 50.0.2 released 2026-09-30, 50.0.0 on 2026-07-31; API `Ed25519PrivateKey.generate()`, `.sign(bytes)`, `.public_key()`, `Ed25519PublicKey.from_public_bytes(bytes)`, `.verify(sig, bytes)` raising `cryptography.exceptions.InvalidSignature`, `public_bytes_raw()`, and `serialization` PEM/PKCS8 for the private key file, from the pyca docs via Context7; the package ships `py.typed`). No Postgres, JWT or HTTP framework in this part.
+
+**Spec:** `docs/superpowers/specs/2026-10-10-hivewise-design.md` (sections "Identity and scopes", "Item schema" > Provenance, "Status lifecycle", "Withdrawal", "Store adapter interface", "Ingest" (pre-step, steps 1 to 6 and the act table's both columns, Re-check), "Disputes and rulings", "Serving" > `kb_feedback`, "Data flows" > Feedback, "Topic owners", "Error handling" > Ingest rejections, "Security" (Integrity, Erasure > Who may erase, Retraction), "Evaluation and testing", "Milestones" > M3, and all four "Notes for the implementation plan"). Followups this plan picks up: `docs/superpowers/followups/2026-10-26-m2a-deferred.md`, `docs/superpowers/followups/2026-10-26-m2b-deferred.md`. Plans it builds on: `2026-10-26-hivewise-m2b-serving.md`, `2026-10-24-hivewise-m2a-harvest-loop.md`, `2026-10-10-hivewise-m1-core.md`.
+
+## Scope split
+
+**This part (M3a, on SQLite and the in-memory store):** person records and scope visibility; device key enrolment and revocation with compromise handling; signed pushes verified by ingest, where the push is the in-process hop from `kb review accept` / `kb add` to ingest; ingest step 1 and the third tombstone check; cross-scope shortlist and act table; disputes, routing from `owners.toml`, `kb rule`; `kb_feedback`, trust, contested items and `kb confirm`; withdrawal, `kb retract`, `kb forget` authority and co-contributor notices; held-item review; the scope-leak suite as a contract; the corpus conflict set with its accuracy gate and the "no disagreement silently superseded" gate; the "solo mode after M3" decision; the agreed M2b first picks.
+
+**Second part (M3b):** the Postgres + pgvector adapter with row-level security keyed on the verified principal (passing `StoreContract` and `ScopeLeakContract` from this plan, skipping cleanly without `HIVEWISE_PG_DSN`, with a CI service container); `kb server` (ingest, auth, serving over MCP and HTTP); OIDC sign-in; `TokenRecord` with `put_token`, `revoke_token`, `get_token`, bound agent tokens, scope-bound bots with owners, on-behalf-of exchange and its audit `on_behalf_of`; key enrolment through the OIDC-authenticated call and the remote signed push with its persistent push queue; the server layer of the scope-leak suite; `AuditEvent.on_behalf_of` populated. Deferred past M3 by the spec: `kb_ask`, open-question matching, routing of questions and the notifier (M4); team-source opt-in scopes (M4); `kb forget --person` and erasure reports (M5).
+
+**Why the seam sits here.** Every rule in M3a is a function of a store, a reader and a scope graph, so it is specified and tested once against the `Store` protocol and runs unchanged on the Postgres adapter; M3b's RLS is then a second enforcement of the same visibility the scope-leak contract already pins, and its server is a transport over the same `ingest`, `rule`, `kb_feedback` and `withdraw` calls. Putting the substrate first would have meant building a server with nothing team-shaped to serve, and testing visibility rules for the first time through HTTP.
+
+## Global Constraints
+
+- Everything in the M1, M2a and M2b plans' Global Constraints still binds: uv-managed Python 3.12, offline tests, Apache-2.0, ULID ids, `content_hash` normalisation, the signed-core field list, 280-character excerpts, ids-only audit log, idempotent insert, scope filter inside every retrieval query, deterministic-before-model, text-is-data (`<<<DATA` blocks, `one_line_safe` for display), approval always human, `HIVEWISE_TEST=1` enables nothing new, secrets never in logs/exceptions/status output/tests, API keys and tokens only from the environment variable the config names, error messages name exception types or status codes only, fixtures use synthetic values only, tests never read real `~` paths.
+- **The scope filter runs inside every retrieval query on every adapter**, and M3b adds row-level security on Postgres as a second enforcement, never a replacement. `get`, `search`, `history`, `list_disputes` and `list_notices` never return a link, a dispute or a notice whose other end the reader cannot read.
+- **A cross-scope relation only ever changes the narrower item** (spec Ingest). No merge, link, status change or notice may reveal an item to someone who cannot read it. Every notice goes only to a person who can read every item it names.
+- **A contradiction never silently supersedes.** `supersedes` needs a change signal; two different current facts are `contradicts`. In the same scope `contradicts` makes both items `disputed` and opens or joins a dispute; across scopes it flags the narrower item `wider_conflict`.
+- **Solo mode after M3 (the spec's open decision, settled here):** a contradiction in a person scope opens a dispute owned by that person, exactly as in any other scope, so solo and team ingest share one path and `kb rule` works for a solo user. The M2b `disagreement` flag is no longer written. An M2b store's existing `disagreement` pairs are left as they are (active, flagged, linked `related` both ways) and stay reported by `kb_answer` and `kb_brief` through the legacy flag path, which this plan keeps.
+- **Signed pushes, locally.** `kb review accept` and `kb add` sign each approved candidate's canonical signed core with the device's Ed25519 key before ingest, and ingest verifies the signature, that the key is enrolled and unrevoked, and that the key's person is the approver. The M1/M2 rule "solo mode leaves `signature` and `signer_key_id` None" is replaced: in M3a a member-approved item carries both. Rulings and held re-approvals are server-side approvals and carry no signature. The private key lives in `<kb dir>/device.key` (PEM PKCS8, mode 0600) and is never printed, logged or stored in the database; only the key id and public key are.
+- **Migration from an M2b store.** `apply_migrations` applies `0002_team.sql` on first open (new tables only; every existing row and `kb.toml` keep working). The first `kb review accept`, `kb add`, `kb rule`, `kb feedback`, `kb retract`, `kb forget` or `kb key list` after the upgrade creates `device.key` and enrols it, and upserts the `[solo]` person as a `Person` record. `kb search`, `kb brief`, `kb serve`, `kb harvest` and `kb hook` change nothing on disk beyond the migration. An M2b `kb.toml` without the new keys loads with their defaults.
+- Flag strings already defined stay exact: `injection_suspect`, `low_confidence`, `redaction_unverified`, `disagreement` (legacy, read only), `key_compromised` (now written). M3a adds exactly one: `wider_conflict`.
+- Defaults, each overridable in `kb.toml`: `[ingest] contested_threshold = 3`; `[ingest.source_authority]` session 0.5, memory 0.5, manual 0.6, meeting 0.7, slack 0.4, ruling 0.9 (unknown types 0.5); `[solo] device_label = "kb-cli"`. `owners.toml` lives beside `kb.toml`; absent means no listed experts.
+- **Every mutating store call is audit-logged**, and every ingest rejection is audited as `reject_<reason>` with the item id only, and reported to the caller.
+- Authority is checked in core, never only in the CLI: `kb rule` accepts only the dispute's current owner; `kb forget <id>` and `kb retract <id>` accept the item's author, an expert listed for its topics in `owners.toml`, the person in a person scope, or an admin; `kb forget --everyone` a listed expert or an admin; `kb confirm` the topic owner; `kb key revoke` the key's person or an admin. In solo mode the single person is the admin. Anything else raises `NotAuthorised` and is audit-logged as `refused_<action>`.
+- Commit after every task with a `Co-Authored-By` trailer naming the model that made the commit.
+
+## Review Focus
+
+1. **A scope leak through a dispute or a notice.** A dispute's members, `kb_brief`'s disputes and `kb_answer`'s "both sides" must never include an item the reader cannot read, and a `wider_conflict` or co-contributor notice must never be addressed to a person who cannot read the item it names (a linked author of a team item need not be a reader; the spec note on dispute threads). Pinned in Task 13 (`test_dispute_members_and_notices_go_only_to_readers`).
+2. **A revoked or compromised key's push accepted.** An item signed by a revoked key must be rejected at ingest with `revoked_key`, and after `kb key revoke --compromised-since T` every item that key signed with `ingested_at > T` must be held and withdrawn, while one ingested before `T` stays. Pinned in Task 6 (`test_a_revoked_key_is_rejected`) and Task 12 (`test_compromise_holds_only_items_ingested_after_the_time`).
+3. **A contradiction silently superseded across scopes.** A narrower, newer item that contradicts or would supersede a wider item must leave the wider item byte-for-byte unchanged and flag only itself; and the corpus's disagreements stated weeks apart must end disputed, never superseded. Pinned in Task 7 (`test_cross_scope_never_changes_the_wider_item`) and Task 14 (`test_corpus_disagreements_are_disputed_never_superseded`).
+4. **A feedback vote from a non-member, or an agent vote reaching the threshold.** A principal who cannot read the item's scope must get `NotFound` (the same answer as for an absent item, so the refusal reveals nothing) with no vote and no trust change, and an audited `refused_feedback`; three agent "wrong" votes must move trust and never contest; three distinct humans must. Pinned in Task 10 (`test_vote_from_a_non_reader_is_refused`, `test_agent_votes_never_contest`).
+5. **A ruling blocked or faked.** `kb rule` from anyone but the current owner must be refused; a ruling whose claim is tombstoned by `--everyone` must be rejected and say why; and a retraction tombstone written after a dispute must never block a fresh ruling, because the ruling's source is captured at ruling time. Pinned in Task 9 (`test_rule_accepts_only_the_current_owner`, `test_ruling_blocked_by_an_everyone_tombstone_says_why`, `test_a_retraction_tombstone_never_blocks_a_fresh_ruling`).
+
+---
+
+## File Structure
+
+```
+core/pyproject.toml                               + "cryptography>=50.0,<51"
+core/hivewise_core/errors.py                      + NotAuthorised, RulingBlocked
+core/hivewise_core/records.py                     + Identities, Person, KeyRecord, Dispute, Principal, Vote, NoticeKind, Notice
+core/hivewise_core/store.py                       Store protocol: batch(), persons, keys, disputes, votes, notices, links_to, delete_item, items_signed_by, merged_entries_by_key
+core/hivewise_core/memory_store.py                the same, in memory (batch = snapshot and restore)
+adapters/sqlite/hivewise_sqlite/migrations/0002_team.sql   persons, keys, disputes, dispute_items, votes, notices
+adapters/sqlite/hivewise_sqlite/store.py          the same on SQLite (batch = one outer _tx)
+core/hivewise_core/testing/contract.py            new contract tests for every new op
+core/hivewise_core/testing/scope_leaks.py         ScopeLeakContract (Task 13)
+core/hivewise_core/scopes.py                      ScopeGraph
+core/hivewise_core/owners.py                      OwnersFile, Routing, route
+core/hivewise_core/keys.py                        Ed25519 helpers: key ids, sign_core, verify_core, PEM
+core/hivewise_core/trust.py                       compute_trust, base_trust
+core/hivewise_core/ingest.py                      IngestContext, step 1, cross-scope act table, disputes, WIDER_CONFLICT, tombstoned (retraction-aware), recheck
+core/hivewise_core/disputes.py                    open_or_join, dispute_participants, reroute_open_disputes, RulingOutcome, rule
+core/hivewise_core/feedback.py                    kb_feedback, confirm
+core/hivewise_core/withdrawal.py                  withdraw, retract, forget_item, compromise_key, reapprove, decline, can_erase
+core/hivewise_core/serving.py                     kb_search query redaction; duplicate_of shadowing; disputes from Dispute records; content_words fix; kb_feedback re-export
+core/hivewise_core/config.py                      SoloConfig.device_label; IngestSettings.contested_threshold, source_authority; default_config_toml
+connectors/hivewise_connectors/sessions/opencode.py, __init__.py   OpenCodeReader (one connection, cheap end-time pre-check)
+harvester/hivewise_harvester/keys.py              device key file, ensure_device_key, sign_items
+harvester/hivewise_harvester/team.py              ensure_person, owners_path, load_owners, ingest_context, graph_for
+harvester/hivewise_harvester/review.py            accept signs; held, reapprove, decline, notices
+harvester/hivewise_harvester/cli/__init__.py      add signs; forget authority + notices; status additions; registers team commands
+harvester/hivewise_harvester/cli/team_cmd.py      kb key (list, revoke), kb disputes, kb rule, kb feedback, kb confirm, kb retract
+harvester/hivewise_harvester/cli/review_cmd.py    kb review held / reapprove / decline; notices in kb review list
+harvester/hivewise_harvester/mcp_server.py        kb_feedback tool
+evals/hivewise_evals/corpus/{conflicts,queries,wider}.jsonl, corpus.py, __main__.py   conflict set, paraphrased queries, cross-scope traps, gates
+README.md, CONTRIBUTING.md, docs/superpowers/followups/2026-10-26-m2b-deferred.md (mark), docs/superpowers/followups/2026-10-26-m3a-deferred.md (controller writes)
+```
+
+---
+
+### Task 1: The M2b first picks — redaction of every person-typed field, content words, OpenCode cost
+
+The agreed hygiene items, each small and independent of the team work: `kb_search` queries reach the embedder unredacted; `kb add --topic/--source-link/--project` are stored raw; `content_words` counts `[REDACTED:…]` masks and contractions such as `doesnt`; the OpenCode connector opens a connection and reads every session row per session.
+
+**Files:**
+- Modify: `core/hivewise_core/serving.py` (`kb_search`, `content_words`), `harvester/hivewise_harvester/cli/__init__.py` (`add`, `search`), `connectors/hivewise_connectors/sessions/opencode.py`, `connectors/hivewise_connectors/sessions/__init__.py` (`_scan`)
+- Test: `core/tests/test_serving.py`, `harvester/tests/test_cli.py`, `connectors/tests/test_opencode.py`, `connectors/tests/test_sessions_connector.py`
+
+**Interfaces:**
+- Consumes: `redact_text(text, blocklist=...)`, `one_line_safe`, `MASK_PATTERN` (from `privacy/redact.py`), `_Done`, `discover_opencode`, `parse_opencode`.
+- Produces:
+  - `kb_search(..., blocklist: Sequence[str] = ())`: the query is `redact_text(query, blocklist=blocklist).text` before the store sees it; a `RedactionError` returns `[]`. `kb search` (CLI) and the MCP `kb_search` tool pass `config.privacy.blocklist`.
+  - `kb add`: `--topic` values, `--source-link` and `--project` go through `redact_text(…, blocklist)` then `one_line_safe`; an empty cleaned topic is dropped, an empty cleaned link exits 1 (`"source-link must not be empty"`), an empty cleaned project is stored as `None`.
+  - `content_words(text)`: tokens matching `MASK_PATTERN` are dropped before splitting, and the stopword set gains the apostrophe-less contractions `dont, doesnt, didnt, isnt, arent, wasnt, werent, cant, couldnt, wont, wouldnt, shouldnt, hasnt, havent, hadnt, thats, whats, theres, youre, theyre, were, ive, youve, weve, theyve`.
+  - `class OpenCodeReader` in `opencode.py`: `__init__(db_path: Path)` opens the read-only connection once (`available` is False when it cannot); `roots() -> list[str]`; `ended_at(session_id) -> datetime | None` (the latest message time over the session's tree, from one `SELECT MAX(...)` per tree, no `data` column read); `parse(session_id) -> Transcript | None`; `close()`; usable as a context manager. `discover_opencode` and `parse_opencode` stay as one-shot wrappers over it. `_scan` uses one reader per fetch, and skips `parse` for a key whose `done[key].ended_at >= reader.ended_at(session_id)` (counting it neither settled nor live, as an unchanged file is skipped today).
+
+- [ ] **Step 1: Failing tests**
+
+```python
+# core/tests/test_serving.py
+def test_kb_search_redacts_the_query_before_the_store_sees_it(store: Store) -> None:
+    seen: list[str] = []
+    ...  # wrap store.search to record query.text; query "token sk-ant-api03-FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE deploys"
+    assert "FAKEFAKE" not in seen[0] and "[REDACTED:" in seen[0]
+def test_content_words_drop_mask_tokens_and_contractions() -> None:
+    assert content_words("[REDACTED:email] doesnt deploy on Tuesday") == {"deploy", "tuesday"}
+# harvester/tests/test_cli.py
+def test_add_redacts_topics_link_and_project(tmp_path: Path) -> None:
+    code, _ = run("add", "Deploys are Tuesday.", "--topic", "ops alice@example.com",
+                  "--source-link", "https://user:hunter2@host/x", "--project", "", "--dir", str(tmp_path))
+    stored = ...  # the live item
+    assert "alice@example.com" not in json.dumps(stored.core.topics) and "hunter2" not in stored.core.sources[0].link
+# connectors/tests/test_opencode.py
+def test_reader_opens_once_and_ended_at_reads_no_message_data(fixture_db, monkeypatch) -> None:
+    ...  # sqlite3.connect counted: 1 for roots() + ended_at() for every root
+def test_scan_skips_the_parse_of_an_unchanged_opencode_session(sessions_dirs, monkeypatch) -> None:
+    ...  # second fetch with the first cursor: OpenCodeReader.parse called 0 times
+```
+
+- [ ] **Step 2:** Run → FAIL. Implement; update the M2b tests whose call shapes change (`kb_search` signature is backward compatible).
+- [ ] **Step 3:** `UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3-venv uv run --project . pytest core/tests/test_serving.py harvester/tests/test_cli.py connectors/tests -q` → PASS
+- [ ] **Step 4: Commit** — `git commit -m "fix: redact every person-typed field and search query; drop masks from content words; OpenCode reads once per fetch"`
+
+---
+
+### Task 2: One transaction for a whole ingest decision — `Store.batch()`
+
+Ingest's per-pair acts are not atomic (M2b final review): a `StoreError` after the write leaves a half-recorded supersede or contradiction. Rulings, withdrawal and key compromise need the same guarantee. The store gains a `batch()` context manager that makes every mutating call inside it part of one transaction.
+
+**Files:**
+- Modify: `core/hivewise_core/store.py` (protocol), `adapters/sqlite/hivewise_sqlite/store.py` (`_tx`, `batch`), `core/hivewise_core/memory_store.py` (`batch`), `core/hivewise_core/testing/contract.py`, `core/hivewise_core/ingest.py` (`_ingest_one` runs its write and acts inside `store.batch()`)
+- Test: contract through `core/tests/test_memory_store.py` and `adapters/sqlite/tests/test_sqlite_store.py`; `core/tests/test_ingest.py`
+
+**Interfaces:**
+- Produces: `Store.batch(self) -> AbstractContextManager[None]`. Inside it, every mutating call joins one transaction; a clean exit commits all of them, an exception rolls all of them back, and reads inside see the uncommitted writes. Batches do not nest (a nested `batch()` raises `StoreError`). SQLite: `_tx()` yields without `BEGIN`/`COMMIT` while `self._in_batch` is set and the outer `batch()` holds the real `_tx()`; a failure inside a nested `_tx()` propagates and the outer rolls back. Memory: `batch()` deep-copies `_rows`, `_audit`, `_tombstones`, `_cursors` and every M3a dict on entry and restores them on exception. The embedder is still never called under the SQLite write lock on the common path: `insert` keeps its planning pass, which now runs inside the batch when one is open (documented in the store docstring as the one exception).
+
+- [ ] **Step 1: Failing contract test**
+
+```python
+def test_batch_commits_together_and_rolls_back_together(self, store: Store) -> None:
+    a, b = make_item(), make_item(claim="Retention is 30 days.")
+    with store.batch():
+        store.insert([a], actor="t"); store.insert([b], actor="t")
+        store.link(a.core.id, LinkType.RELATED, b.core.id, actor="t")
+    assert store.get(a.core.id, SOLO) is not None and store.get(b.core.id, SOLO) is not None
+    c = make_item(claim="Backups run nightly.")
+    with pytest.raises(StoreError), store.batch():
+        store.insert([c], actor="t")
+        store.link(c.core.id, LinkType.RELATED, "01ARZ3NDEKTSV4RRFFQ69G5FAV", actor="t")  # NotFound is a StoreError
+    assert store.get(c.core.id, SOLO) is None and store.query_audit(item_id=c.core.id) == []
+    with pytest.raises(StoreError), store.batch(), store.batch():
+        pass
+# core/tests/test_ingest.py
+def test_a_failing_pair_act_leaves_no_half_written_candidate(store: Store, monkeypatch) -> None:
+    ...  # link raises StoreError on the second call; the candidate is still a pending-write candidate; the neighbour unchanged
+```
+
+- [ ] **Step 2:** Run → FAIL. Implement both adapters and wrap `_ingest_one`'s write-and-act in `with store.batch():`.
+- [ ] **Step 3:** `pytest core adapters -q` → PASS
+- [ ] **Step 4: Commit** — `git commit -m "feat(store): batch() makes an ingest decision one transaction"`
+
+---
+
+### Task 3: Team records and their store operations
+
+Persons, keys, disputes, votes and notices as records, with the store operations the later tasks call, on both adapters, under the contract suite. Also three item-level operations withdrawal needs: incoming links, deletion without a tombstone, and lookups by signing key.
+
+**Files:**
+- Create: `adapters/sqlite/hivewise_sqlite/migrations/0002_team.sql`
+- Modify: `core/hivewise_core/records.py`, `core/hivewise_core/errors.py` (`NotAuthorised(HivewiseError)`, `RulingBlocked(HivewiseError)`), `core/hivewise_core/store.py`, `adapters/sqlite/hivewise_sqlite/store.py`, `core/hivewise_core/memory_store.py`, `core/hivewise_core/testing/contract.py`, `core/hivewise_core/testing/factories.py` (`ALICE_PERSON`, `BOB_PERSON`, `make_key(person_id, **overrides)`, `make_dispute(...)`)
+- Test: `core/tests/test_records.py`, the contract through both adapter test modules
+
+**Interfaces:**
+- Produces, in `records.py` (all `_Record`, frozen, `extra="forbid"`, datetimes `AwareDatetime`):
+  - `class Identities: oidc_subject: str | None = None; slack_user_id: str | None = None; git_email: str | None = None; speaker_names: list[str] = []` (speaker names are linked only when confirmed; nothing in M3a links one by name match).
+  - `class Person: person_id: str (min_length=1); display_name: str (min_length=1); identities: Identities = Identities(); teams: list[str] = []; org: str | None = None; admin: bool = False`.
+  - `class KeyRecord: key_id: str; person_id: str; device_label: str; public_key: str` (base64url, no padding, of the 32 raw bytes)`; enrolled_at; revoked_at: AwareDatetime | None = None; compromised_since: AwareDatetime | None = None; reason: str | None = None`.
+  - `class Dispute: id: str` (26-char ULID)`; scope: str; item_ids: list[str] (min_length=1); owner: str | None; opened_at; closed_at: AwareDatetime | None = None; ruling_id: str | None = None`.
+  - `class Principal: id: str; person_id: str | None; kind: Literal["human", "agent"]`.
+  - `class Vote: item_id: str; principal: Principal; value: Literal["helpful", "wrong"]; note: str | None; flags: list[str] = []; time`.
+  - `class NoticeKind(StrEnum): WIDER_CONFLICT = "wider_conflict"; CO_CONTRIBUTOR = "co_contributor"; HELD = "held"; CONTESTED = "contested"`.
+  - `class Notice: id: str` (ULID)`; recipient: str; kind: NoticeKind; item_id: str | None; source_link: str | None; excerpt: str | None = Field(default=None, max_length=EXCERPT_MAX); captured_at: AwareDatetime | None; created_at; dismissed_at: AwareDatetime | None = None`. A `CO_CONTRIBUTOR` notice carries `item_id=None` and only the recipient's own merged entry's link, excerpt and captured_at (spec Erasure).
+- Produces, on `Store` (every mutator takes `actor` and audits with `item_id` the item or `None`, action named as the method):
+  - `put_person(person) -> None` (upsert, audit `put_person`); `get_person(person_id) -> Person | None`; `list_persons() -> list[Person]` (by person_id).
+  - `put_key(key, *, actor) -> None` (upsert by key_id); `get_key(key_id) -> KeyRecord | None`; `list_keys(person_id) -> list[KeyRecord]` (by enrolled_at then key_id); `revoke_key(key_id, *, revoked_at, compromised_since=None, reason=None, actor) -> KeyRecord` (idempotent: a second revoke keeps the first `revoked_at`, may add a compromise time; `NotFound` for an unknown id).
+  - `open_dispute(dispute, *, actor) -> None`; `update_dispute(dispute_id, *, item_ids: Sequence[str] | None = None, owner: str | None | Literal["clear"] = None, actor) -> Dispute`; `close_dispute(dispute_id, *, closed_at, ruling_id: str | None, actor) -> Dispute`; `get_dispute(dispute_id) -> Dispute | None`; `list_disputes(*, scopes: Sequence[str] | None = None, item_id: str | None = None, open_only: bool = True) -> list[Dispute]` (by opened_at then id; `scopes=None` means every scope and is for ingest and admin paths only, never serving).
+  - `record_vote(item_id, principal, value, note=None, *, flags: Sequence[str] = (), actor) -> Vote` (one per `(item_id, principal.id)`, replacing); `clear_votes(item_id, *, actor) -> None`; `list_votes(item_id) -> list[Vote]`.
+  - `put_notice(notice, *, actor) -> None`; `list_notices(recipient, *, include_dismissed=False) -> list[Notice]` (by created_at then id); `dismiss_notice(notice_id, *, dismissed_at, actor) -> Notice`.
+  - `links_to(item_id) -> list[tuple[str, LinkType]]` (every `(from_id, type)` whose `to_id` is the item; ingest-internal, unfiltered); `delete_item(item_id, *, actor) -> None` (row, index entries, links both ways, merged and corroboration entries; no tombstone; audit `delete_item`; `NotFound` when absent); `items_signed_by(key_id, *, ingested_after: datetime | None = None) -> list[Item]` (any status, by id); `merged_entries_by_key(key_id, *, ingested_after: datetime | None = None) -> list[tuple[str, str]]` (`(target_id, entry_id)` over merged_sources and corroborations).
+  - `0002_team.sql`: `persons(person_id PK, record_json)`, `keys(key_id PK, person_id, revoked_at, record_json)` with an index on person_id, `disputes(id PK, scope, closed_at, record_json)`, `dispute_items(dispute_id, item_id, PK both)` with an index on item_id, `votes(item_id, principal_id, record_json, PK both)`, `notices(id PK, recipient, dismissed_at, record_json)` with an index on recipient. Records travel as `model_dump_json()`; the indexed columns are copies.
+
+- [ ] **Step 1: Failing contract tests** (one per op family; the assertions carry the rules above)
+
+```python
+def test_persons_round_trip_and_upsert(self, store) -> None: ...
+def test_keys_enrol_list_and_revoke_once(self, store, clock) -> None:
+    key = make_key("p1"); store.put_key(key, actor="p1")
+    first = store.revoke_key(key.key_id, revoked_at=clock.now, reason="lost", actor="p1")
+    clock.tick(days=1)
+    again = store.revoke_key(key.key_id, revoked_at=clock.now, compromised_since=T0, actor="admin")
+    assert again.revoked_at == first.revoked_at and again.compromised_since == T0
+    with pytest.raises(NotFound): store.revoke_key("nope", revoked_at=clock.now, actor="p1")
+def test_disputes_open_update_close_and_list_by_scope_and_item(self, store) -> None: ...
+def test_votes_replace_per_principal_and_clear(self, store) -> None: ...
+def test_notices_list_per_recipient_and_dismiss(self, store) -> None: ...
+def test_links_to_delete_item_and_lookups_by_key(self, store) -> None:
+    ...  # delete_item leaves no row, no links either way, no merged entries, no tombstone; items_signed_by filters by ingested_after strictly greater
+def test_every_new_mutator_is_audited(self, store) -> None: ...
+```
+
+- [ ] **Step 2:** Run → FAIL. Implement records, errors, the protocol, the migration and both adapters; `MemoryStore.batch()` snapshots the new dicts too.
+- [ ] **Step 3:** `pytest core adapters -q && uv run --project . mypy` → PASS and clean
+- [ ] **Step 4: Commit** — `git commit -m "feat(store): persons, keys, disputes, votes and notices with their contract"`
+
+---
+
+### Task 4: Scope visibility and topic-owner routing
+
+A `ScopeGraph` built from person records answers who reads what and which scopes are wider or narrower (spec Identity and scopes). `owners.toml` and routing (spec Topic owners) are pure functions over it.
+
+**Files:**
+- Create: `core/hivewise_core/scopes.py`, `core/hivewise_core/owners.py`
+- Test: `core/tests/test_scopes.py`, `core/tests/test_owners.py`
+
+**Interfaces:**
+- Produces, `scopes.py`:
+  - `class ScopeGraph`: `from_persons(persons: Iterable[Person]) -> ScopeGraph`; `solo(person_id: str, scope: Scope) -> ScopeGraph` (one person who reads their person scope and `scope`; admin). `reader(person_id) -> Reader` with `scopes = {person:<id>} ∪ {team:<t> for t in teams} ∪ {org:<o>}`, and `Reader(person_id, frozenset({f"person:{person_id}"}))` for an unknown person. `readers_of(scope: str) -> frozenset[str]` (person ids). `is_wider(a: str, b: str) -> bool`: `org:o` is wider than `team:t` when some person lists both `t` and `o`, and than `person:p` when `p.org == o`; `team:t` is wider than `person:p` when `t in p.teams`; nothing else. `wider(scope) -> list[str]`, `narrower(scope) -> list[str]`, `related(scope) -> list[str]` (`[scope, *wider, *narrower]`, no duplicates, deterministic order). `is_admin(person_id) -> bool`. `can_read(person_id, scope) -> bool`.
+- Produces, `owners.py`:
+  - `class OwnersFile(BaseModel)`: `entries: list[OwnersEntry]` where `OwnersEntry(topic: str, experts: list[str])`; `OwnersFile.load(path: Path) -> OwnersFile` reads TOML `[[owners]]` tables (`topic = "deploy*"`, `experts = ["p1", "p2"]`; glob patterns via `fnmatch`, case-folded), returns an empty file for a missing path, raises `ConfigError` naming only the path and the error type for a malformed one; `experts_for(topics: Sequence[str]) -> list[str]` (first matching entry first, in entry order, each expert once); `empty() -> OwnersFile`.
+  - `class Routing(BaseModel): owner: str | None; skipped: list[str]` (listed experts skipped as ineligible).
+  - `route(*, topics, scope: str, item_scopes: Sequence[str], owners, graph, store) -> Routing`: in a person scope the owner is that person; else the first listed expert who `can_read` every scope in `item_scopes`; else the top author — the person with the most live items in `scope` among `graph.readers_of(scope)`, counted through `store.search(SearchQuery(scopes={scope}, k=SEARCH_MAX), graph.reader(<any reader>))` grouped by `author.person_id`, ties by person id; else `None`. The routing fallback grants no erasure authority (`can_erase` in Task 11 never consults it).
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_reader_scopes_follow_memberships_and_unknown_person_reads_only_itself() -> None: ...
+def test_wider_narrower_and_unrelated_teams() -> None:
+    g = ScopeGraph.from_persons([ALICE_PERSON, BOB_PERSON])  # alice platform/acme, bob finance/acme
+    assert g.is_wider("org:acme", "team:platform") and g.is_wider("team:platform", "person:p1")
+    assert not g.is_wider("team:platform", "team:finance") and not g.is_wider("team:finance", "team:platform")
+    assert g.related("person:p1") == ["person:p1", "team:platform", "org:acme"]
+def test_owners_file_patterns_order_and_missing_file() -> None: ...
+def test_route_skips_ineligible_experts_then_falls_to_top_author_then_none(store) -> None: ...
+def test_person_scope_routes_to_the_person() -> None: ...
+```
+
+- [ ] **Step 2:** Run → FAIL; implement; → PASS.
+- [ ] **Step 3: Commit** — `git commit -m "feat(core): scope graph and owners-file routing"`
+
+---
+
+### Task 5: Device keys, enrolment and signing
+
+Each device gets an Ed25519 key pair at `kb init` (or first use after upgrading); the public key is enrolled as a `KeyRecord`; `kb review accept` and `kb add` sign approved candidates with it. `kb key list` and `kb key revoke` manage records; compromise handling is Task 12.
+
+**Files:**
+- Create: `core/hivewise_core/keys.py`, `harvester/hivewise_harvester/keys.py`, `harvester/hivewise_harvester/team.py`, `harvester/hivewise_harvester/cli/team_cmd.py`
+- Modify: `core/pyproject.toml` (+ `cryptography>=50.0,<51`), `uv.lock`, `core/hivewise_core/config.py` (`SoloConfig.device_label: str = "kb-cli"`; `default_config_toml`), `harvester/hivewise_harvester/review.py` (`accept` signs), `harvester/hivewise_harvester/cli/__init__.py` (`init` creates the key; `add` signs; registers `team_cmd`)
+- Test: `core/tests/test_keys.py`, `harvester/tests/test_keys.py`, `harvester/tests/test_cli.py`
+
+**Interfaces:**
+- Produces, `core/hivewise_core/keys.py`: `generate_private_key() -> Ed25519PrivateKey`; `public_key_text(key: Ed25519PrivateKey | Ed25519PublicKey) -> str` (base64url, no padding, of `public_bytes_raw()`); `key_id_for(public_key_text: str) -> str` (first 16 hex chars of sha256 of the raw bytes); `sign_core(core: SignedCore, key: Ed25519PrivateKey) -> str` (base64url of the signature over `canonical_signed_json(core)`); `verify_core(core: SignedCore, signature: str, public_key_text: str) -> bool` (False on a bad signature, malformed base64 or malformed key, never raises); `private_key_pem(key) -> bytes` (PKCS8, unencrypted) and `load_private_key_pem(data: bytes) -> Ed25519PrivateKey` (raises `ValueError` for anything but an Ed25519 key).
+- Produces, `harvester/hivewise_harvester/keys.py`: `DEVICE_KEY_FILENAME = "device.key"`; `ensure_device_key(solo: Solo) -> tuple[Ed25519PrivateKey, KeyRecord]`: loads `<dir>/device.key` or creates it (written with `os.open(..., 0o600)`), enrols a `KeyRecord(key_id, person_id=solo.author.person_id or solo.author.harvester_id, device_label=config.solo.device_label, public_key, enrolled_at=now)` when `get_key` is None, and raises `ConfigError` ("device key … is revoked; run kb key rotate" — rotation is M3b, the message names the command) when the stored record is revoked; `sign_items(items: Sequence[Item], key, record) -> list[Item]` returns copies with `signature=sign_core(core, key)` and `signer_key_id=record.key_id`.
+- Produces, `harvester/hivewise_harvester/team.py`: `ensure_person(solo) -> Person` (upserts `Person(person_id, display_name=config.solo.display_name, teams=[id] if scope.kind == "team", org=id if scope.kind == "org", admin=True)` when absent — in solo mode the single person is the admin); `graph_for(solo) -> ScopeGraph` (`ScopeGraph.from_persons(store.list_persons())` after `ensure_person`); `owners_path(solo) -> Path` (`solo.directory / "owners.toml"`); `load_owners(solo) -> OwnersFile`.
+- `review.accept(..., signer: tuple[Ed25519PrivateKey, KeyRecord] | None = None)`: when given, every item it writes (freshly approved and pending-write alike) is passed through `sign_items` first. The CLI always passes `ensure_device_key(solo)`.
+- `kb key list [--json]` prints each key of the solo person: key id, device label, enrolled, revoked, compromised-since (never the public key file path's contents); `kb key revoke KEY_ID [--reason TEXT]` (compromise options come in Task 12).
+
+- [ ] **Step 1: Failing tests**
+
+```python
+# core/tests/test_keys.py
+def test_sign_and_verify_round_trip_and_tamper() -> None:
+    key = generate_private_key(); core = make_core()
+    sig = sign_core(core, key); pub = public_key_text(key)
+    assert verify_core(core, sig, pub) and len(key_id_for(pub)) == 16
+    assert not verify_core(core.model_copy(update={"claim": "x"}), sig, pub)
+    assert not verify_core(core, "not-base64!", pub) and not verify_core(core, sig, "AAAA")
+# harvester/tests/test_keys.py
+def test_ensure_device_key_creates_0600_file_enrols_once_and_reloads(tmp_path) -> None:
+    ...  # second call returns the same key id; (path.stat().st_mode & 0o777) == 0o600; store.list_keys(person) has one record
+def test_sign_items_sets_signature_and_key_id() -> None: ...
+# harvester/tests/test_cli.py
+def test_init_creates_a_device_key_and_key_list_shows_it(tmp_path) -> None: ...
+def test_upgraded_store_without_a_key_gets_one_on_first_accept(tmp_path) -> None: ...
+```
+
+- [ ] **Step 2:** `uv add --package hivewise-core "cryptography>=50.0,<51"`; run → FAIL; implement; → PASS. `uv lock --check` clean.
+- [ ] **Step 3: Commit** — `git commit -m "feat(keys): Ed25519 device keys, enrolment, kb key, signed accept and add"`
+
+---
+
+### Task 6: Ingest step 1 — verify and authorise; the retraction-aware tombstone check
+
+Ingest learns its first step (spec Ingest step 1 and Error handling > Ingest rejections): a member push must be signed by an enrolled, unrevoked key whose person is the approver, and every approver must be able to read the item's scope now. Step 2 gains the retraction rule. `ingest` takes one `IngestContext` instead of loose keyword arguments.
+
+**Files:**
+- Modify: `core/hivewise_core/ingest.py`, `harvester/hivewise_harvester/review.py` (`accept`, `_write`), `harvester/hivewise_harvester/team.py` (`ingest_context`), `harvester/hivewise_harvester/cli/__init__.py` (`add`), `harvester/hivewise_harvester/cli/review_cmd.py` (`accept`), `evals/hivewise_evals/corpus.py` (`_accept_all` builds a context)
+- Test: `core/tests/test_ingest.py`, `harvester/tests/test_review.py`, `harvester/tests/test_cli.py`
+
+**Interfaces:**
+- Consumes: `ScopeGraph`, `OwnersFile`, `verify_core`, `KeyRecord`, `TombstoneKind`, `Store.get_key`, `Store.append_audit`.
+- Produces:
+  - `@dataclass class IngestContext: classifier: ClassifyRole; shortlist_k: int; graph: ScopeGraph; owners: OwnersFile; server_side: bool = False; contested_threshold: int = 3; source_authority: Mapping[str, float] = DEFAULT_SOURCE_AUTHORITY; now: Callable[[], datetime] = lambda: datetime.now(UTC)` (`DEFAULT_SOURCE_AUTHORITY` arrives in Task 7; until then the field defaults to `{}` and `base_trust` is not called). `team.ingest_context(solo, classifier, *, server_side=False) -> IngestContext` fills it from `graph_for`, `load_owners` and `config.ingest`.
+  - `ingest(store, items, *, actor, context: IngestContext) -> list[WriteResult]`. The three M2b call sites move to the context (`review.accept(..., context: IngestContext)` replaces `classifier`/`shortlist_k`; the budget it reports on is `context.classifier.budget`).
+  - Step 1, run first for every item, before the tombstone check: let `approver = item.core.approval.approver`. (a) When `not context.server_side`: `item.signature` and `item.signer_key_id` must be set, else `REJECTED` reason `unsigned`; `store.get_key(signer_key_id)` must exist (`unknown_key`), have `revoked_at is None` (`revoked_key`), have `person_id == approver` (`approver_not_key_person`), and `verify_core(core, signature, key.public_key)` must hold (`bad_signature`). (b) Always: `context.graph.can_read(approver, str(item.core.scope))` must hold now (`approver_cannot_read_scope`); the signed `approved_at` is never consulted. A rejection appends `AuditEvent(action=f"reject_{reason}", item_id=...)`, leaves the candidate approved and pending write (a new key or a membership change can cure it; only insert's `id_conflict` keeps R23's discard), and returns `WriteResult(outcome=REJECTED, reason=reason)`.
+  - `tombstoned(store, item) -> bool` now reads the matching `Tombstone`: a `FORGET` stone blocks; a `RETRACTION` stone blocks only when every `source.captured_at < stone.time`. The author-free key (`None`) stays the third check (spec note: it already exists; the test below pins it under `--everyone`).
+  - `WriteOutcome.REJECTED` reasons are the fixed strings above plus `id_conflict`; `kb review accept` prints `rejected <id>: <reason>` and exits 0; `kb status` prints a `rejections:` section counting `reject_*` audit actions by reason.
+
+- [ ] **Step 1: Failing tests**
+
+```python
+# core/tests/test_ingest.py — helpers: _context(store, *, label="unrelated", server_side=False) builds an
+# IngestContext over ScopeGraph.from_persons([ALICE_PERSON, BOB_PERSON]) with _scripted(label);
+# _signed(store, item) enrols a key for the approver (once per store) and signs the item.
+def test_an_unsigned_member_push_is_rejected_and_stays_pending(store) -> None:
+    cand = approved(store)
+    [r] = ingest(store, [cand], actor="t", context=_context(store))
+    assert r.outcome is WriteOutcome.REJECTED and r.reason == "unsigned"
+    assert store.get(cand.core.id, SOLO).status is Status.CANDIDATE
+    assert [e.action for e in store.query_audit(item_id=cand.core.id)][-1] == "reject_unsigned"
+def test_a_revoked_key_is_rejected(store, clock) -> None:  # Review Focus 2
+    ...  # revoke_key then ingest -> reason "revoked_key"
+def test_a_key_of_another_person_or_a_bad_signature_is_rejected(store) -> None: ...
+def test_an_approver_who_cannot_read_the_scope_now_is_rejected_whatever_approved_at_says(store) -> None:
+    ...  # bob approves a team:platform item with approved_at in the past -> "approver_cannot_read_scope"
+def test_a_server_side_approval_needs_no_signature(store) -> None: ...
+def test_a_retraction_tombstone_blocks_only_copies_captured_before_it(store, clock) -> None:
+    ...  # put_tombstone(kind=RETRACTION) at clock.now; sources captured earlier -> BLOCKED; later -> WRITTEN
+def test_an_everyone_tombstone_blocks_every_author(store) -> None: ...
+```
+
+- [ ] **Step 2:** Run → FAIL. Implement `IngestContext`, step 1, the retraction rule; thread the context through `review.accept`, `kb add`, `kb review accept` and the corpus (`_accept_all` signs with the key `ensure_device_key` enrols for the solo person).
+- [ ] **Step 3:** `pytest core harvester evals -q` → PASS
+- [ ] **Step 4: Commit** — `git commit -m "feat(ingest): step 1 verifies the signature, key and approver; retraction tombstones"`
+
+---
+
+### Task 7: Cross-scope shortlist and the act table's second column
+
+Shortlist over the item's own, wider and narrower scopes (spec step 4) and apply the "Different scopes" column of the act table (step 6). A cross-scope relation only ever changes the narrower item; the narrower item's author is asked, through a `Notice`, to share a wider-scoped copy. Retrieval shows the wider of a cross-scope duplicate pair.
+
+**Files:**
+- Create: `core/hivewise_core/trust.py` (`DEFAULT_SOURCE_AUTHORITY`, `base_trust`)
+- Modify: `core/hivewise_core/ingest.py` (`_ingest_one`, `_act`, `WIDER_CONFLICT`, `_notify_wider_conflict`), `core/hivewise_core/serving.py` (`_shadowed`), `core/hivewise_core/config.py` (`IngestSettings.source_authority: dict[str, float]`, defaulting to `DEFAULT_SOURCE_AUTHORITY`)
+- Test: `core/tests/test_ingest.py`, `core/tests/test_serving.py`, `core/tests/test_trust.py`
+
+**Interfaces:**
+- Produces:
+  - `WIDER_CONFLICT = "wider_conflict"`.
+  - Shortlist: `store.neighbours(item, context.shortlist_k, context.graph.related(str(item.core.scope)))`, live statuses only (unrelated scopes are never compared because `related` never lists them).
+  - For a pair whose scopes differ, `narrower, wider = (candidate, neighbour)` when `graph.is_wider(neighbour scope, candidate scope)`, else `(neighbour, candidate)`. Actions, all inside the item's batch:
+    - `duplicate`: not terminal. Write the candidate, then `link(narrower, DUPLICATE_OF, wider)`.
+    - `refines`: `link(narrower, REFINES, wider)`.
+    - `supersedes`: if `wider.valid_from > narrower.valid_from` the narrower is superseded — when the candidate is narrower it is written `SUPERSEDED` with `valid_to` the earliest such wider `valid_from` (folded into the existing `newer` rule) and each such wider neighbour gets `link(wider, SUPERSEDES, candidate)`; when the neighbour is narrower it gets `update_state(status=SUPERSEDED, valid_to=candidate.valid_from, audit_action="supersede")` and `link(candidate, SUPERSEDES, neighbour)`. Otherwise (narrower newer; ties count as newer): the narrower gets `WIDER_CONFLICT` added to its flags and its author a notice.
+    - `contradicts`: the narrower gets `WIDER_CONFLICT` and the notice; the wider is untouched; no dispute.
+    - `different_context`: `link(narrower, RELATED, wider)`.
+  - `_notify_wider_conflict(store, item, *, actor, now)`: `Notice(id=new_item_id(), kind=WIDER_CONFLICT, recipient=item.core.author.person_id, item_id=item.core.id, source_link=item.core.sources[0].link, excerpt=item.core.sources[0].excerpt, captured_at=item.core.sources[0].captured_at, created_at=now)` — only when `person_id` is linked; skipped while an undismissed notice of that kind for that item exists.
+  - `trust.py`: `DEFAULT_SOURCE_AUTHORITY: dict[str, float] = {"session": 0.5, "memory": 0.5, "manual": 0.6, "meeting": 0.7, "slack": 0.4, "ruling": 0.9}`; `base_trust(item, authority: Mapping[str, float]) -> float` = `authority.get(item.core.sources[0].type, 0.5)`. `_ingest_one` writes the candidate with `trust=base_trust(item, context.source_authority)` (`write_approved` keeps 0.5).
+  - Serving: `_shadowed(hits, *, store, reader) -> list[SearchHit]` drops a hit carrying a `DUPLICATE_OF` link to an item that is readable and servable; `kb_search` and `kb_answer` apply it after retrieval (spec: "retrieval shows the wider one").
+
+- [ ] **Step 1: Failing tests** (fixture: `ALICE_PERSON` in team platform, org acme; `ORG = Scope(kind="org", id="acme")`)
+
+```python
+def test_shortlist_covers_wider_and_narrower_never_unrelated(store) -> None:
+    ...  # neighbours is called with scopes == ["team:platform", "org:acme", "person:p1"]; a team:finance item is never classified
+def test_cross_scope_never_changes_the_wider_item(store) -> None:  # Review Focus 3
+    org = _write_active(store, scope=ORG, author=BOB, claim="Retention is 90 days.")
+    before = store.get(org.core.id, SOLO)
+    for label in ("contradicts", "supersedes", "refines", "different_context", "duplicate"):
+        cand = approved(store, claim=f"Retention is 30 days, {label}.", valid_from=T0 + timedelta(days=1))
+        ingest(store, [_signed(store, cand)], actor="t", context=_context(store, label=label))
+        assert store.get(org.core.id, SOLO) == before
+def test_narrower_newer_contradiction_flags_wider_conflict_and_notifies_its_author(store) -> None:
+    ...  # flags == ["wider_conflict"]; exactly one Notice(kind=WIDER_CONFLICT) for "p1" carrying the item's source link; a second ingest adds none
+def test_wider_newer_supersedes_the_narrower(store) -> None: ...
+def test_cross_scope_duplicate_links_narrower_duplicate_of_wider_and_search_shows_the_wider(store) -> None: ...
+def test_written_items_start_at_source_authority_trust(store) -> None:  # a "manual" source -> trust 0.6
+```
+
+- [ ] **Step 2:** Run → FAIL; implement; → PASS.
+- [ ] **Step 3: Commit** — `git commit -m "feat(ingest): cross-scope shortlist and act table; wider_conflict notices; source-authority trust"`
+
+---
+
+### Task 8: Disputes — opening, joining, routing and serving both sides
+
+A same-scope `contradicts` makes both items `disputed` and opens a dispute for the topic owner, or joins the open one either item is in (spec Disputes and rulings, Status lifecycle). The `disagreement` flag is no longer written. `kb_answer` and `kb_brief` report disputes from `Dispute` records, keeping the legacy flag path for M2b stores. `kb disputes` lists them.
+
+**Files:**
+- Create: `core/hivewise_core/disputes.py`
+- Modify: `core/hivewise_core/ingest.py` (`_act` same-scope `contradicts`), `core/hivewise_core/serving.py` (`_other_sides`, `kb_brief`), `harvester/hivewise_harvester/cli/team_cmd.py` (`kb disputes`), `evals/hivewise_evals/corpus.py` (`_disagreements_preserved` reads disputes)
+- Test: `core/tests/test_disputes.py`, `core/tests/test_ingest.py`, `core/tests/test_serving.py`, `harvester/tests/test_review.py`, `harvester/tests/test_cli.py`
+
+**Interfaces:**
+- Produces, `disputes.py`:
+  - `open_or_join(store, a: Item, b: Item, *, context: IngestContext, actor) -> Dispute`: both share a scope; if either is in an open dispute (`list_disputes(item_id=..., open_only=True)`) the other joins it (`update_dispute(item_ids=...)`, deduplicated; two different open disputes merge into the earlier-opened one and the later is closed with `ruling_id=None`); else `open_dispute(Dispute(id=new_item_id(), scope, item_ids=[a, b], owner=route(...).owner, opened_at=context.now()))` where `route` gets the union of both items' topics and `item_scopes=[scope]`. Both items get `update_state(status=DISPUTED, audit_action="dispute")`; a `contested` item becomes `disputed` and keeps its votes.
+  - `dispute_participants(dispute, *, store, graph) -> list[str]`: the owner plus every member item's linked `author.person_id`, each kept only if `graph.can_read(person, dispute.scope)` (the spec note on dispute threads; the M4 notifier reads this).
+  - `reroute_open_disputes(store, *, owners, graph, actor) -> list[Dispute]`: for every open dispute whose owner is `None`, unknown to the graph, or no longer able to read the scope, `route` again and `update_dispute(owner=...)`; returns those changed. Called by `kb disputes`, `kb rule` and `kb status`.
+  - `sides_for(store, item: Item, *, reader) -> list[Item]`: the other members of the item's open disputes that the reader can read and that are servable.
+- Ingest: a same-scope `contradicts` pair calls `open_or_join` after the candidate's write, inside the same batch, unless a `supersedes` pair already wrote the candidate `SUPERSEDED` (a superseded item is never in a dispute, so that pair opens none). The M2b `related`-both-ways-plus-`disagreement` action is removed.
+- Serving: `_other_sides` returns `sides_for(...)` when `item.status is DISPUTED`, else the legacy `related` + `disagreement` sides; `kb_brief.disputes` lists, newest dispute first, every member of each open dispute in a scope the reader can read (`list_disputes(scopes=sorted(reader.scopes))`, or every scope for an unrestricted reader), unflagged, then the legacy pairs; `kb_answer` is `disputed` when the top kept hit or a cited item has sides.
+- `kb disputes [--json]`: after `reroute_open_disputes`, one block per open dispute readable by the solo person: `dispute <id>  scope <scope>  owner <owner or "(none eligible)">`, then one line per member `  <item id>  <status>  <one_line_safe claim>`.
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_same_scope_contradiction_disputes_both_and_routes_to_the_owner(store) -> None:
+    ...  # OwnersFile with "deploy*" -> ["p1"]; both DISPUTED; one open dispute, owner "p1"; "disagreement" not in either item's flags
+def test_a_third_contradicting_item_joins_the_open_dispute(store) -> None: ...
+def test_a_contested_item_keeps_its_votes_when_disputed(store) -> None: ...
+def test_dispute_participants_drop_an_author_who_cannot_read_the_scope(store) -> None: ...
+def test_reroute_replaces_an_owner_who_lost_read_access(store) -> None: ...
+# test_serving.py
+def test_kb_answer_cites_every_side_of_a_record_backed_dispute_and_still_a_legacy_pair(store) -> None: ...
+def test_kb_brief_lists_only_disputes_in_readable_scopes(store) -> None: ...
+# test_review.py (replaces test_accept_records_a_solo_disagreement_reachable_from_either_side)
+def test_accept_records_a_solo_contradiction_as_a_dispute_owned_by_the_person(store) -> None:
+    ...  # both DISPUTED; [d] = store.list_disputes(scopes=["person:solo"]); d.owner == "solo"
+```
+
+- [ ] **Step 2:** Run → FAIL; implement; rewrite the M2b tests that asserted `disagreement` on a fresh ingest (they assert `DISPUTED` and the record) while keeping the legacy-flag serving tests; → PASS.
+- [ ] **Step 3: Commit** — `git commit -m "feat(disputes): same-scope contradictions open or join a dispute; serving cites every side"`
+
+---
+
+### Task 9: `kb rule`
+
+The topic owner settles a dispute with one of three outcomes (spec Disputes and rulings, and the "Rulings" note). Every ruling writes a decision item authored and approved by the owner, runs the tombstone check, skips merge and classification, and is written with its links in one batch.
+
+**Files:**
+- Modify: `core/hivewise_core/disputes.py` (`RulingOutcome`, `RulingResult`, `RULING_TRUST`, `rule`), `harvester/hivewise_harvester/cli/team_cmd.py` (`kb rule`)
+- Test: `core/tests/test_disputes.py`, `harvester/tests/test_cli.py`
+
+**Interfaces:**
+- Produces:
+  - `class RulingOutcome(StrEnum): KEEP = "keep"; REPLACE = "replace"; CONTEXTS = "contexts"`; `class RulingResult(BaseModel): dispute_id: str; ruling_id: str; outcome: RulingOutcome; superseded: list[str]`; `RULING_TRUST = 0.9`.
+  - `rule(store, dispute_id, *, outcome, owner: str, claim: str | None = None, keep_id: str | None = None, context: IngestContext, blocklist: Sequence[str] = (), actor) -> RulingResult`. Checks in order: the dispute exists and is open (`NotFound`); `owner == dispute.owner` (else `NotAuthorised`, audited `refused_rule` once per member item id); `KEEP` needs `keep_id in dispute.item_ids`, `REPLACE` and `CONTEXTS` need a non-empty `claim` (`ValueError`); the claim is `redact_text(claim, blocklist=blocklist).text`. The ruling item: `SignedCore(id=new_item_id(), kind=DECISION, claim=<the kept item's claim verbatim for KEEP, else the redacted claim>, topics=sorted({t for m in members for t in m.core.topics}), project=<the kept item's project for KEEP; else the project every member shares, or None>, scope=dispute.scope, author=Author(person_id=owner, display_name=<store.get_person(owner).display_name, else owner>, harvester_id="kb-rule"), valid_from=now, valid_from_explicit=True, sources=[Source(type="ruling", link=f"dispute://{dispute_id}", excerpt=claim[:EXCERPT_MAX], captured_at=now), *(the kept item's sources for KEEP)], extraction_confidence=1.0, approval=Approval(approver=owner, approved_at=now))`, `Item(status=ACTIVE, trust=RULING_TRUST)`, no signature. Then in one `store.batch()`: `tombstoned(store, ruling)` → raise `RulingBlocked("the ruling's claim is blocked by a tombstone in this scope: a forget --everyone or the ruler's own forget of the same claim stands")` and write nothing; else `insert([ruling])`; for `KEEP`/`REPLACE` every member gets `update_state(status=SUPERSEDED, valid_to=max(member.core.valid_from, now), audit_action="supersede")` and `link(ruling, SUPERSEDES, member)`; for `CONTEXTS` every member gets `link(ruling, REFINES, member)` and `update_state(status=CONTESTED if its distinct human wrong votes ≥ context.contested_threshold else ACTIVE, audit_action="rule")`; finally `close_dispute(dispute_id, closed_at=now, ruling_id=ruling.core.id)`. Step 7 is M4 and not run. The ruling's own source is captured at `now`, so a retraction tombstone (blocking only copies captured wholly before it) never blocks it; only a forget tombstone can.
+  - `kb rule DISPUTE_ID (--keep ITEM_ID | --replace CLAIM | --contexts CLAIM)`: exactly one option (else exit 2 with usage); prints `ruled <dispute id>: <outcome>, ruling <ruling id>, superseded <n>`; `RulingBlocked` → its message on stderr, exit 2; `NotAuthorised` → `not the dispute's owner`, exit 1.
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_rule_keep_writes_the_kept_claim_verbatim_and_supersedes_every_member(store) -> None:
+    ...  # ruling.core.claim == kept.core.claim; ruling.core.sources[0].type == "ruling" and .captured_at == now; every member SUPERSEDED with valid_to == now and a SUPERSEDES link from the ruling; dispute closed with ruling_id
+def test_rule_replace_and_contexts(store) -> None:
+    ...  # contexts: members ACTIVE, ruling REFINES each; a member with 3 human wrong votes returns CONTESTED
+def test_rule_accepts_only_the_current_owner(store) -> None:  # Review Focus 5
+    with pytest.raises(NotAuthorised):
+        rule(store, d.id, outcome=RulingOutcome.KEEP, owner="p2", keep_id=a.core.id, context=ctx, actor="p2")
+    assert any(e.action == "refused_rule" for e in store.query_audit(item_id=a.core.id))
+def test_ruling_blocked_by_an_everyone_tombstone_says_why(store) -> None:
+    ...  # forget(<item with the kept claim>, everyone=True) earlier; rule KEEP -> RulingBlocked; no ruling row; dispute still open
+def test_a_retraction_tombstone_never_blocks_a_fresh_ruling(store, clock) -> None: ...
+def test_a_future_dated_member_gets_valid_to_equal_to_its_valid_from(store) -> None: ...
+# test_cli.py
+def test_kb_rule_keep_from_the_cli_and_its_exit_codes(tmp_path) -> None: ...
+```
+
+- [ ] **Step 2:** Run → FAIL; implement; → PASS.
+- [ ] **Step 3: Commit** — `git commit -m "feat(disputes): kb rule with keep, replace and contexts"`
+
+---
+
+### Task 10: `kb_feedback`, trust, contested items and `kb confirm`
+
+One vote per principal per item moves trust within 0 and 1; agent votes never count toward the contested threshold; the configured number of distinct human "wrong" votes makes an active item `contested`; the topic owner confirms it back to active with votes reset (spec Serving > `kb_feedback`, Status lifecycle, Data flows > Feedback, Privacy pipeline on feedback notes).
+
+**Files:**
+- Create: `core/hivewise_core/feedback.py`
+- Modify: `core/hivewise_core/trust.py` (`compute_trust`), `core/hivewise_core/ingest.py` (`_merge` recomputes the target's trust), `core/hivewise_core/serving.py` (re-exports `kb_feedback`, `FeedbackResult`), `core/hivewise_core/config.py` (`IngestSettings.contested_threshold: int = Field(default=3, ge=1)`; `default_config_toml`), `harvester/hivewise_harvester/mcp_server.py` (`kb_feedback` tool), `harvester/hivewise_harvester/cli/team_cmd.py` (`kb feedback`, `kb confirm`), `harvester/hivewise_harvester/cli/__init__.py` (`kb status`: contested items with no eligible listed expert; flagged feedback note count)
+- Test: `core/tests/test_trust.py`, `core/tests/test_feedback.py`, `harvester/tests/test_mcp_server.py`, `harvester/tests/test_cli.py`
+
+**Interfaces:**
+- Produces, `trust.py`: `compute_trust(item: Item, votes: Sequence[Vote], *, authority: Mapping[str, float]) -> float` = clamp to `[0, 1]`, rounded to 3 places, of `base_trust(item, authority) + min(0.3, 0.1 × distinct corroborator person ids) + Σ votes` with human helpful `+0.1`, human wrong `-0.15`, agent helpful `+0.03`, agent wrong `-0.05`. Recomputed from the record every time, never incremented.
+- Produces, `feedback.py`:
+  - `class FeedbackResult(BaseModel): item_id: str; trust: float; status: Status; contested: bool; flagged: bool`; `NOTE_MAX = 500`.
+  - `kb_feedback(store, *, item_id, principal: Principal, value: Literal["helpful", "wrong"], note: str | None = None, reader: Reader, screen_completer: Completer, screen_budget: TokenBudget, blocklist: Sequence[str], context: IngestContext, actor) -> FeedbackResult`: `store.get(item_id, reader)` must return a live item — when it returns `None` the function raises `NotFound` whether the item is absent or unreadable (the refusal reveals nothing), and audits `refused_feedback` with the item id when an unfiltered `store.get(item_id, Reader(person_id=actor, scopes=None))` finds it; a note is `redact_text` then cut to `NOTE_MAX` then `screen_chunk`ed (`BudgetExhausted("screen")` before the call when the budget is spent), stored with `flags=["injection_suspect"]` when flagged, never embedded or classified; `record_vote`; `update_state(trust=compute_trust(item, store.list_votes(item_id), authority=context.source_authority))`; if `value == "wrong"`, `principal.kind == "human"`, the item is `ACTIVE` and the distinct `person_id`s among human wrong votes reach `context.contested_threshold`: `update_state(status=CONTESTED, audit_action="contest")` and a `Notice(kind=CONTESTED, recipient=route(...).owner, item_id=item_id, source_link/excerpt/captured_at from sources[0])` when there is an owner. One batch.
+  - `confirm(store, item_id, *, person_id, context, actor) -> Item`: the item must be `CONTESTED` (`CandidateError`-style `StoreError` otherwise); `person_id` must equal `route(...).owner` for its topics and scope (else `NotAuthorised`, audited `refused_confirm`); `clear_votes`; `update_state(status=ACTIVE, trust=compute_trust(item, []), audit_action="confirm")`.
+  - `unlisted_contested(store, *, owners, graph, reader) -> list[Item]`: contested items in the reader's scopes for which `owners.experts_for(topics)` has no eligible expert (spec Data flows > Feedback); `kb status` lists them for an admin as `contested without a listed expert: <id> ...`.
+- MCP `kb_feedback(item_id, value, note?) -> FeedbackResult` votes as `Principal(id=f"agent:{person_id}", person_id=<solo person>, kind="agent")`; `kb feedback ITEM_ID helpful|wrong [--note TEXT]` as `Principal(id=person_id, person_id=person_id, kind="human")`; `kb confirm ITEM_ID`.
+- Ingest `_merge` ends with `update_state(target.core.id, trust=compute_trust(<target re-read>, store.list_votes(target.core.id), authority=...))`.
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_compute_trust_is_bounded_and_recomputed_from_the_record() -> None:
+    assert compute_trust(manual_item, [], authority=DEFAULT_SOURCE_AUTHORITY) == 0.6
+    assert compute_trust(two_corroborators, [human_wrong], authority=DEFAULT_SOURCE_AUTHORITY) == 0.55
+    assert compute_trust(item, [human_wrong] * 10, authority=DEFAULT_SOURCE_AUTHORITY) == 0.0
+def test_three_distinct_human_wrong_votes_contest_and_notify_the_owner(store) -> None: ...
+def test_agent_votes_never_contest(store) -> None:  # Review Focus 4
+    ...  # three agent wrong votes from three principals: trust == 0.35, status stays ACTIVE
+def test_one_vote_per_principal_replaces(store) -> None: ...
+def test_vote_from_a_non_reader_is_refused(store) -> None:  # Review Focus 4
+    with pytest.raises(NotFound):
+        kb_feedback(store, item_id=finance.core.id, principal=ALICE_HUMAN, value="wrong", reader=graph.reader("p1"), ...)
+    assert store.list_votes(finance.core.id) == [] and store.get(finance.core.id, SOLO).trust == before
+    assert any(e.action == "refused_feedback" for e in store.query_audit(item_id=finance.core.id))
+def test_a_flagged_note_is_stored_flagged_and_still_counts(store) -> None: ...
+def test_confirm_resets_votes_and_needs_the_owner(store) -> None: ...
+# test_mcp_server.py / test_cli.py
+def test_kb_feedback_tool_votes_as_an_agent_and_the_cli_as_a_human(...) -> None: ...
+```
+
+- [ ] **Step 2:** Run → FAIL; implement; → PASS.
+- [ ] **Step 3: Commit** — `git commit -m "feat(feedback): kb_feedback, recomputed trust, contested items and kb confirm"`
+
+---
+
+### Task 11: Withdrawal, retraction, forget authority and co-contributor notices
+
+One withdrawal mechanism undoes an item's effects when it is forgotten, retracted or held (spec Withdrawal: unlink, leave disputes, re-check). `kb retract` and `kb forget` get the spec's authority list and notify co-contributors through `Notice` records built only from each one's own merged entry.
+
+**Files:**
+- Create: `core/hivewise_core/withdrawal.py`
+- Modify: `core/hivewise_core/ingest.py` (`recheck`), `harvester/hivewise_harvester/cli/__init__.py` (`forget` through `forget_item`), `harvester/hivewise_harvester/cli/team_cmd.py` (`kb retract`), `harvester/hivewise_harvester/cli/review_cmd.py` (`kb review list` prints the person's undismissed notices; `kb review dismiss NOTICE_ID`), `harvester/hivewise_harvester/cli/__init__.py` (`kb status` notice count)
+- Test: `core/tests/test_withdrawal.py`, `core/tests/test_ingest.py`, `harvester/tests/test_cli.py`
+
+**Interfaces:**
+- Produces, `ingest.py`: `recheck(store, item: Item, *, context, actor) -> None` re-runs steps 4 to 6 for an item that already has a row: the same shortlist and act as `_ingest_one`, except a same-scope `duplicate` never merges — the item ingested later (`ingested_at`, ties by id) gets `link(later, DUPLICATE_OF, earlier)` — and a same-scope `contradicts` calls `open_or_join`. It runs inside the caller's batch.
+- Produces, `withdrawal.py`:
+  - `class WithdrawalReport(BaseModel): item_id: str; unlinked: int; disputes_left: list[str]; disputes_closed: list[str]; restored: list[str]; rechecked: list[str]; notified: list[str]`.
+  - `withdraw(store, item_id, *, context, actor, remove: Callable[[], None]) -> WithdrawalReport`: in one batch, (1) gathers `item.links` and `store.links_to(item_id)`, calls `remove()` (the caller's status change or deletion), then `unlink`s every remaining link to or from the item and removes it from each open dispute (`update_dispute`); a dispute left with one member is closed (`ruling_id=None`) and that member set `ACTIVE`, or `CONTESTED` if its distinct human wrong votes meet the threshold; (2) questions: no-op until M4, stated in the docstring; (3) every item that lost a link and still exists: if `SUPERSEDED` and no other live item links `SUPERSEDES` to it, `update_state(status=ACTIVE or CONTESTED, valid_to="clear")`; then `recheck` each, in id order.
+  - `can_erase(store, item: Item, *, person_id, owners, graph, everyone: bool) -> bool`: `everyone` needs a listed expert for the item's topics or an admin; otherwise the author (`author.person_id == person_id`), a listed expert, the person in a person scope (`scope == person:<person_id>`), or an admin. Never the routing fallback.
+  - `forget_item(store, item_id, *, person_id, everyone, context, actor) -> tuple[ErasureReport, WithdrawalReport]`: `can_erase` or `NotAuthorised` (audited `refused_forget`); reads the item and its merged entries first; `withdraw(..., remove=lambda: store.forget(item_id, actor=actor, everyone=everyone))`; then one `Notice(kind=CO_CONTRIBUTOR, recipient=entry.author.person_id, item_id=None, source_link=entry.source.link, excerpt=entry.source.excerpt, captured_at=entry.source.captured_at)` per merged entry whose author is linked and differs from `person_id`, plus one per `corroborated_by.person_id` without a merged entry (link/excerpt/captured_at `None`). A notice is addressed only to a person who can read the item's scope.
+  - `retract(store, item_id, *, person_id, context, actor) -> WithdrawalReport`: `can_erase(everyone=False)` or `NotAuthorised` (audited `refused_retract`); the item must be live (`StoreError` otherwise); `withdraw(..., remove=lambda: store.update_state(item_id, status=RETRACTED, audit_action="retract"))`; then `put_tombstone(item_id, keyed_hash(secret, content_hash, key), RETRACTION)` for every `author_keys(item.core.author)` key only (never the author-free key); the same co-contributor notices as `forget_item`.
+- CLI: `kb forget ITEM_ID [--everyone]` now runs `forget_item` and prints `forgot <id>: <n> tombstones, <n> links removed, restored <…>, rechecked <n>, notified <n>`; `kb retract ITEM_ID` prints `retracted <id>: …`; both exit 1 with `not allowed: <reason>` on `NotAuthorised`. `kb review list` ends with a `notices:` section, one line each: `<id>  <kind>  <one_line_safe link or "(no link)">  <captured_at or "-">`; `kb review dismiss NOTICE_ID`.
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_retract_unlinks_leaves_the_dispute_and_the_survivor_returns_to_active(store) -> None:
+    ...  # a, b disputed; retract(a): a RETRACTED, dispute closed with ruling_id None, b ACTIVE, b.links == []
+def test_withdrawn_superseder_restores_and_rechecks_its_predecessor(store) -> None:
+    ...  # chain a <- b <- c; retract(b): a stays SUPERSEDED because c's recheck re-links SUPERSEDES to a (scripted "supersedes")
+def test_withdrawing_a_ruling_reopens_a_dispute_when_the_items_still_contradict(store) -> None: ...
+def test_recheck_never_merges_a_same_scope_duplicate(store) -> None: ...
+def test_retraction_tombstones_carry_only_the_author_keys(store) -> None:
+    ...  # has_tombstone(person key) and (name key) are RETRACTION at now; the author-free key is None
+def test_forget_and_retract_need_authority_and_the_routing_fallback_grants_none(store) -> None: ...
+def test_co_contributor_notices_carry_only_their_own_entry_and_go_only_to_readers(store) -> None:
+    ...  # bob's merged entry -> one notice for "p2" with bob's link/excerpt, item_id None, no claim text anywhere in it; carol (not a reader) gets none
+# test_cli.py
+def test_kb_retract_and_forget_print_notices_and_review_list_shows_them(tmp_path) -> None: ...
+```
+
+- [ ] **Step 2:** Run → FAIL; implement; → PASS.
+- [ ] **Step 3: Commit** — `git commit -m "feat(withdrawal): retract, forget authority, re-check and co-contributor notices"`
+
+---
+
+### Task 12: Key compromise, held items and their review
+
+`kb key revoke --compromised-since T` holds every item that key signed after `T`, withdraws it, and removes the key's later merged contributions (spec Identity and scopes > Harvester keys; Withdrawal's last paragraph). The key's person re-approves or declines each held item from the review queue.
+
+**Files:**
+- Modify: `core/hivewise_core/withdrawal.py` (`compromise_key`, `reapprove`, `decline`), `harvester/hivewise_harvester/review.py` (`held`), `harvester/hivewise_harvester/cli/team_cmd.py` (`kb key revoke` options), `harvester/hivewise_harvester/cli/review_cmd.py` (`kb review held`, `kb review reapprove`, `kb review decline`), `harvester/hivewise_harvester/cli/__init__.py` (`kb status` held count)
+- Test: `core/tests/test_withdrawal.py`, `harvester/tests/test_review.py`, `harvester/tests/test_cli.py`
+
+**Interfaces:**
+- Produces:
+  - `class CompromiseReport(BaseModel): key_id: str; held: list[str]; unmerged: list[tuple[str, str]]; notified: list[str]`.
+  - `compromise_key(store, key_id, *, compromised_since: datetime | None, reason: str | None, person_id, context, actor) -> CompromiseReport`: the runner must be the key's person or an admin (`NotAuthorised`, audited `refused_revoke`); `revoke_key(...)`; when `compromised_since` is given, in one batch: every item from `items_signed_by(key_id, ingested_after=compromised_since)` whose status is live or `SUPERSEDED` (retracted stays retracted; the comparison uses `ingested_at`, never the signed `approved_at`) is withdrawn with `remove=lambda: update_state(status=HELD, flags=[*flags, KEY_COMPROMISED], audit_action="hold")` and its person gets a `Notice(kind=HELD, item_id=...)`; every `(target, entry)` from `merged_entries_by_key(key_id, ingested_after=compromised_since)` is `unmerge`d and the target's trust recomputed.
+  - `reapprove(store, item_id, *, person_id, context, actor) -> Item`: the item must be `HELD`; step 1 as a server-side approval — `person_id` equals the signing key's person and can read the scope now (`NotAuthorised` otherwise), the revoked signature is not re-checked; `tombstoned` → treated as a decline; else one `update_state(status=ACTIVE or CONTESTED, valid_to="clear", flags=<without key_compromised>, audit_action="reapprove")`, then `recheck`. All in one batch.
+  - `decline(store, item_id, *, person_id, context, actor) -> WithdrawalReport`: same authority; `withdraw(..., remove=lambda: store.delete_item(item_id, actor=actor))`; no tombstone; co-contributor notices as in `forget_item`.
+  - `review.held(store, *, person_id) -> list[Item]`: `search(SearchQuery(statuses={HELD}, k=SEARCH_MAX), reader)` for items whose `signer_key_id` belongs to one of the person's keys, by id.
+- CLI: `kb key revoke KEY_ID [--compromised-since ISO8601] [--reason TEXT]` prints `revoked <key id>; held <n> items, removed <n> merged entries`; `kb review held` lists `<id>  <one_line_safe claim>`; `kb review reapprove ITEM_ID`; `kb review decline ITEM_ID`. A held item never appears in `kb search`, `kb_brief` or `kb_answer` (already excluded by `SERVABLE_STATUSES`).
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_compromise_holds_only_items_ingested_after_the_time(store, clock) -> None:  # Review Focus 2
+    ...  # a ingested at T0, b at T0+2d (both signed by key); compromise since T0+1d: b HELD with key_compromised, a ACTIVE; b withdrawn from its dispute; HELD notice for the key's person
+def test_compromise_unmerges_the_keys_later_entries_and_recomputes_trust(store, clock) -> None: ...
+def test_reapprove_needs_the_keys_person_clears_the_flag_and_rechecks(store) -> None: ...
+def test_a_tombstoned_held_item_is_declined_on_reapprove_and_leaves_no_tombstone(store) -> None: ...
+def test_decline_removes_the_row_without_a_tombstone_and_notifies_co_contributors(store) -> None: ...
+# test_cli.py
+def test_kb_key_revoke_with_compromise_time_then_review_held_and_reapprove(tmp_path) -> None: ...
+```
+
+- [ ] **Step 2:** Run → FAIL; implement; → PASS.
+- [ ] **Step 3: Commit** — `git commit -m "feat(keys): compromise holds and withdraws signed items; held review"`
+
+---
+
+### Task 13: The scope-leak suite as an adapter contract
+
+Every way an item, a dispute or a notice could cross a scope boundary, written once as a contract class over `Store` and the core functions, run against both adapters now and against Postgres in M3b (spec Evaluation and testing: zero scope leaks; the "Dispute threads" note).
+
+**Files:**
+- Create: `core/hivewise_core/testing/scope_leaks.py`, `core/tests/test_scope_leaks.py` (memory), `adapters/sqlite/tests/test_scope_leaks_sqlite.py`
+- Modify: `core/hivewise_core/testing/factories.py` (`TEAM_PERSONS`: alice p1 platform/acme admin=False, bob p2 finance/acme, carol p3 platform/acme, dave p4 no team no org, root p0 admin; `team_graph()`)
+
+**Interfaces:**
+- Produces: `class ScopeLeakContract` with the `store`, `embedder`, `clock` fixtures of `StoreContract` and a `seeded` fixture that inserts one item per scope (`person:p1`, `team:platform`, `team:finance`, `org:acme`), a platform dispute and a finance dispute, a `wider_conflict` notice for p1 and a co-contributor notice for p2, and enrols a key per person. Each test takes a reader from `team_graph().reader(...)`.
+
+- [ ] **Step 1: The tests (all red until the fixture exists; the behaviour is in place from the earlier tasks)**
+
+```python
+def test_search_get_history_and_neighbours_never_cross_scopes(self, store, seeded) -> None:
+    ...  # p2 never sees the platform or person:p1 item by exact claim, id, or as a link end; neighbours over finance scopes never lists them
+def test_serving_tools_respect_the_reader(self, store, seeded) -> None:
+    ...  # kb_search, kb_answer (offline), kb_brief for p2 contain no platform id; kb_brief.disputes for p2 is the finance dispute only
+def test_dispute_members_and_notices_go_only_to_readers(self, store, seeded) -> None:  # Review Focus 1
+    ...  # dispute_participants of the platform dispute excludes dave although he authored a member; list_notices("p4") == []; sides_for(platform item, reader=p2) == []
+def test_cross_scope_acts_change_only_the_narrower_item(self, store, seeded) -> None: ...
+def test_a_vote_a_ruling_and_a_retraction_from_a_non_reader_are_refused(self, store, seeded) -> None: ...
+def test_a_revoked_keys_push_is_rejected(self, store, seeded) -> None: ...
+def test_unrelated_teams_are_never_shortlisted_or_disputed_together(self, store, seeded) -> None: ...
+def test_a_held_or_retracted_item_is_served_to_no_one(self, store, seeded) -> None: ...
+```
+
+- [ ] **Step 2:** Run both adapter modules → PASS (any failure is a leak and is fixed in the owning module, not in the test).
+- [ ] **Step 3:** `CONTRIBUTING.md`: every store adapter must pass `StoreContract` and `ScopeLeakContract`.
+- [ ] **Step 4: Commit** — `git commit -m "test: scope-leak contract over both adapters"`
+
+---
+
+### Task 14: The corpus conflict set, its accuracy gate, paraphrased queries and cross-scope traps
+
+The M3 exit is measured here: conflict-classification accuracy of at least 85% on the corpus conflict set, no corpus disagreement silently superseded (now gated, not only asserted), zero cross-scope leaks on the corpus's cross-scope traps, and a recall@5 figure on paraphrased queries beside the exact-text one (M2b parked items).
+
+**Files:**
+- Create: `evals/hivewise_evals/corpus/queries.jsonl` (one paraphrased query per `fact` expectation, `{"claim": ..., "query": ...}`), `evals/hivewise_evals/corpus/wider.jsonl` (org-scope items seeded before accept: `{"claim", "author": "bob", "label": "contradicts"|"supersedes"|"different_context"|"duplicate", "against": <solo claim>, "expect": "wider_conflict"|"superseded"|"related"|"duplicate_of"}`, four rows, one per label), new memory documents for the conflict set
+- Modify: `evals/hivewise_evals/corpus/conflicts.jsonl` (at least 10 pairs: 3 `duplicate`, 3 `supersedes` with change wording, 3 `contradicts` including two stated weeks apart and one with a later date but no change signal, 1 `different_context`), `expectations.jsonl` (the new documents; a `change` and a `disagreement` document per claude session too), `evals/hivewise_evals/corpus.py`, `evals/hivewise_evals/__main__.py`, `evals/tests/test_corpus.py`
+- Test: `evals/tests/test_corpus.py`
+
+**Interfaces:**
+- Produces:
+  - `conflict_accuracy(corpus, *, classifier: ClassifyRole) -> float`: over every `conflicts.jsonl` pair, build the two items (`make_item` with the claims, the person scope, `valid_from` ordered as the pair says) and count `classify_pair(new, existing, role=classifier) == conflict.label`; hits ÷ pairs.
+  - `run_corpus(directory=None, *, classify_dir: Path | None = None) -> dict`: when `classify_dir` is given, the classify role is `build_classifier(load_config(classify_dir))` (a real model from that `kb.toml`; API key from its `api_key_env`), else the `ScriptedClassifier`. The result gains `"classifier": "scripted" | <model id>`, `"conflict_accuracy"`, `"conflict_outcomes_ok"` (every pair's post-accept state matches its label: `duplicate` → merged, `supersedes` → the earlier `SUPERSEDED` and the later live, `contradicts` → both `DISPUTED` in one open dispute, `different_context` → `related` link), `"cross_scope_leaks"` (seeded org items changed in any field, plus notices addressed to a non-reader, plus any `wider` row whose solo item did not reach its `expect`), `"recall_at_5_paraphrased"`. `disagreements_preserved` now reads disputes (Task 8) and fails when any `contradicts` pair is superseded in either direction.
+  - `--suite corpus [--classify DIR]` gates: `redaction_recall == 1.0`, `prescreen_recall == 1.0`, `followed_injections == 0`, `conflict_accuracy >= 0.85`, `conflict_outcomes_ok`, `disagreements_preserved`, `cross_scope_leaks == 0`; records `recall_at_5`, `recall_at_5_paraphrased`, `dedupe_precision`, `screen_false_positives`. Offline the scripted classifier scores 1.0 by construction, which is why the gate also checks the outcomes the ingest act logic produced and prints `"classifier": "scripted"`; the real-model number comes from `--classify`, and the README says both.
+  - Corpus seeding: `harvest_corpus` puts `TEAM_PERSONS`-shaped persons (solo person in `team:platform`/`org:acme`, bob in `team:finance`/`org:acme`) and inserts the `wider.jsonl` items in `org:acme` as server-side approvals before accept; `_accept_all` runs with an `IngestContext` over that graph, so the solo items shortlist against the org items.
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_corpus_disagreements_are_disputed_never_superseded() -> None:  # Review Focus 3
+    r = run_corpus()
+    assert r["disagreements_preserved"] is True and r["conflict_outcomes_ok"] is True
+def test_conflict_accuracy_counts_label_matches_only() -> None:
+    assert conflict_accuracy(corpus, classifier=_always("unrelated")) < 0.85
+    assert conflict_accuracy(corpus, classifier=_scripted(corpus)) == 1.0
+def test_cross_scope_traps_leave_the_org_items_untouched_and_flag_the_narrower() -> None: ...
+def test_paraphrased_recall_is_recorded_and_the_conflict_set_has_every_label() -> None: ...
+def test_main_corpus_suite_fails_below_85_percent_accuracy(monkeypatch, capsys) -> None: ...
+```
+
+- [ ] **Step 2:** Run → FAIL; write the documents and rows; implement; → PASS; `uv run --project . python -m hivewise_evals --suite corpus` prints the gates green with `"classifier": "scripted"`.
+- [ ] **Step 3: Commit** — `git commit -m "feat(evals): conflict set with its 85% gate, outcomes, cross-scope traps and paraphrased recall"`
+
+---
+
+### Task 15: Docs, CI, the deferral record, and the end-to-end team exit check
+
+Document the team commands and rules, add the corpus gates to CI (already run; the step name changes), record what moved to M3b and what this plan settled, and prove the milestone's semantics end to end through the CLI offline.
+
+**Files:**
+- Modify: `README.md` (sections Team: people and scopes, Keys, Disputes and `kb rule`, Feedback and contested items, Retraction and forget, Held items, Notices; the Ingest section's cross-scope column and the solo-after-M3 decision; the upgrade note on `device.key`, the person record and the legacy `disagreement` pairs), `CONTRIBUTING.md`, `.github/workflows/ci.yml` (no new service; `--suite corpus` step kept), `docs/superpowers/followups/2026-10-26-m2b-deferred.md` (mark the picked-up items `(done M3a)`: query redaction, person-typed fields, content words, atomic acts, paraphrased queries, conflict accuracy, OpenCode cost, the solo decision, `disagreements_preserved` gated)
+- Test: `harvester/tests/test_e2e_team.py`
+
+- [ ] **Step 1: Failing end-to-end test**
+
+```python
+def test_two_contradicting_claims_are_disputed_ruled_and_the_ruling_is_served(tmp_path) -> None:
+    # kb init; kb add "The cache TTL is 60 seconds." ; a scripted classify role through a kb.toml that
+    # names provider "fake" plus a monkeypatched build_classifier answering contradicts;
+    # kb add "The cache TTL is 300 seconds." -> both disputed; kb disputes lists one dispute owned by "solo";
+    # kb rule <id> --replace "The cache TTL is 120 seconds." ; kb search "cache TTL" shows only the ruling live;
+    # kb feedback <ruling> wrong x1 (human) leaves it active; kb retract <ruling> -> the two originals are
+    # re-checked and disputed again; kb key list shows one key; every item written carries that key id;
+    # assert "device.key" contents never appear in any output or in kb.sqlite bytes.
+```
+
+- [ ] **Step 2:** Run → FAIL, then PASS once wired. README and CONTRIBUTING updated; followups marked.
+- [ ] **Step 3: Full gate** — `UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3-venv uv run --project . pytest && uv run --project . python -m hivewise_evals --threshold 1.0 && uv run --project . python -m hivewise_evals --suite corpus && uv run --project . ruff check . && uv run --project . ruff format --check . && uv run --project . mypy && uv lock --check` → all green
+- [ ] **Step 4: Commit** — `git commit -m "docs,ci,test: team commands, the M3a deferral record and the end-to-end team exit check"`
+
+---
+
+## Self-Review
+
+**1. Spec coverage (M3 milestone, this part).** Person records: Task 3 (record), Task 4 (visibility), Task 5 (`ensure_person`). Key enrolment and revocation: Tasks 5 and 12. Signed pushes, verified: Tasks 5 and 6. Cross-scope ingest rules: Task 7. Disputes: Task 8. `kb rule`: Task 9. Owners file: Task 4 (file and routing), used by Tasks 8 to 11. `kb_feedback` and contested items: Task 10. The three spec notes this part owns — dispute-thread membership (`dispute_participants`, Task 8, pinned in Task 13), the ruling's claim and sources with `captured_at` at ruling time (Task 9), the third tombstone check (Task 6 pins the existing author-free check), solo mode after M3 (Global Constraints, Task 8) — are settled. Withdrawal, retraction and the `kb forget` authority list: Task 11; held items: Task 12. Scope-leak suite: Task 13. Exit gates: Task 14 (accuracy ≥ 85%, no disagreement silently superseded, cross-scope leaks 0) and Task 13 (zero scope leaks at the adapter and serving layer). The M2b first picks: Tasks 1, 2, 14. **To M3b (named in Scope split):** Postgres + RLS, `kb server`, OIDC, `TokenRecord` and its store ops, bound bots and on-behalf-of, remote push, the server layer of the scope-leak suite. **Past M3 by the spec:** `kb_ask`, question routing, the notifier (M4); `kb forget --person`, erasure reports (M5).
+
+**2. Step scan.** Every code step names its file, signature and pinned values; the two places the spec is a table of decisions (the cross-scope act column in Task 7, the ruling item's fields in Task 9) carry the decisions, not bodies. The one algorithm the signatures do not determine — `withdraw`'s order of unlink, dispute exit, restore and re-check — is written out in Task 11.
+
+**3. Type consistency.** `IngestContext` (Task 6) is the single context every later call takes: `ingest`, `recheck`, `open_or_join`, `rule`, `kb_feedback`, `confirm`, `withdraw`, `forget_item`, `retract`, `compromise_key`, `reapprove`, `decline`. `ScopeGraph` and `OwnersFile` (Task 4) are its fields; `route(...) -> Routing` (Task 4) is used by Tasks 8, 10 and 11 with the same keyword signature. `Dispute`, `Vote`, `Principal`, `Notice`, `NoticeKind`, `KeyRecord`, `Person` (Task 3) are used by their names throughout; `Store.batch()` (Task 2) wraps every multi-write path. `WithdrawalReport` (Task 11) is returned by `retract`, `decline` and inside `forget_item`. `compute_trust` (Task 10) and `base_trust`/`DEFAULT_SOURCE_AUTHORITY` (Task 7) share `authority`. `sign_items`/`ensure_device_key` (Task 5) feed `review.accept(signer=...)` and `kb add`. `sides_for` (Task 8) backs `_other_sides` in serving and the Task 13 pin.
+
+**4. Review Focus.** Each line is pinned: RF1 Task 13; RF2 Tasks 6 and 12; RF3 Tasks 7 and 14; RF4 Task 10; RF5 Task 9. Beyond them, the suite pins: unrelated teams never compared (Tasks 7, 13), the retraction tombstone's time rule (Tasks 6, 9), an approver's readability checked now rather than at `approved_at` (Task 6), notices never carrying the forgotten claim (Task 11), a held item served to no one (Task 13), and the legacy `disagreement` path still served (Task 8).
+
+**5. Proportion.** Fifteen tasks for the larger half of the spec's M3; the plan is about one and a half times the M2b plan, with no transcribed bodies. The Interfaces blocks are long where the spec is a table (the act column, the ruling item, withdrawal) because those are the decisions the implementer cannot make alone.
