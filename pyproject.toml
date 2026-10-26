@@ -23,6 +23,7 @@ dev = [
   "pytest>=8.3",
   "ruff>=0.9",
   "mypy>=1.14",
+  "mcp>=2.3,<3",
   "hivewise-core",
   "hivewise-sqlite",
   "hivewise-connectors",

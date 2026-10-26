@@ -1,7 +1,8 @@
-"""The kb command line: init, add, search, status, forget, harvest and review."""
+"""The kb command line: init, add, search, status, forget, serve, harvest and review."""
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -260,6 +261,27 @@ def forget(
             f"forgot {item_id}: {report.tombstones} tombstones, {report.unlinked} links removed, "
             f"restored {report.restored or 'nothing'}"
         )
+        return 0
+
+    _with_solo(directory, body)
+
+
+_NO_SERVE_EXTRA = (
+    "kb serve needs the serve extra: pip install 'hivewise-harvester[serve]' "
+    "(or uv pip install 'hivewise-harvester[serve]')"
+)
+
+
+@app.command()
+def serve(directory: DirOption = Path(".")) -> None:
+    """Serve kb_search, kb_answer, kb_brief and kb_add to an agent over MCP on stdio."""
+    if importlib.util.find_spec("mcp") is None:
+        typer.echo(_NO_SERVE_EXTRA, err=True)
+        raise typer.Exit(1)
+    from hivewise_harvester.mcp_server import build_server
+
+    def body(solo: Solo) -> int:
+        build_server(solo).run()  # stdio; blocks until the client disconnects
         return 0
 
     _with_solo(directory, body)
