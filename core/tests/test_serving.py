@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from hivewise_core.classify import ClassifyRole
-from hivewise_core.errors import CompletionInvalid, HivewiseError, StoreError
+from hivewise_core.errors import BudgetExhausted, CompletionInvalid, HivewiseError, StoreError
 from hivewise_core.ingest import DISAGREEMENT, ingest
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import (
@@ -450,3 +450,54 @@ def test_kb_add_stores_its_source_link_redacted(store: Store) -> None:
     [source] = stored.core.sources
     assert "[REDACTED:" in source.link and "s3cret" not in source.link
     assert source.link.endswith("@example.com/runbook")  # only the secret is masked
+
+
+def _add_as_alice(
+    store: Store, claim: str, *, screen: Any = None, budget: TokenBudget | None = None
+) -> AddResult:
+    return kb_add(
+        store,
+        claim=claim,
+        source_link="mcp://kb_add",
+        scope=Scope(kind="person", id="p1"),
+        author=ALICE,
+        screen_completer=screen or OfflineCompleter(),
+        screen_budget=budget or TokenBudget("screen", None),
+        blocklist=[],
+    )
+
+
+def test_kb_add_refuses_once_the_screen_budget_is_spent(store: Store) -> None:
+    silent = FakeCompleter([])
+    with pytest.raises(BudgetExhausted, match="screen"):
+        _add_as_alice(
+            store, "Deploys happen on Tuesday.", screen=silent, budget=TokenBudget("screen", 0)
+        )
+    assert silent.prompts == [] and store.list_candidates("p1") == []
+
+    # A call that starts within budget finishes and is recorded; the next one is refused.
+    budget = TokenBudget("screen", 1)
+    queued = _add_as_alice(store, "Deploys happen on Tuesday.", budget=budget)
+    assert queued.outcome == "queued" and budget.spent > 1
+    with pytest.raises(BudgetExhausted, match="screen"):
+        _add_as_alice(store, "Billing exports run nightly.", screen=silent, budget=budget)
+    assert silent.prompts == []
+    assert [c.core.id for c in store.list_candidates("p1")] == [queued.id]
+
+
+def test_kb_add_reports_a_claim_already_queued_or_kept_as_present(store: Store) -> None:
+    first = _add_as_alice(store, "Billing exports run nightly.")
+    assert first.outcome == "queued" and first.id is not None
+    # A retry, even reworded only in case and punctuation, is never screened or queued again.
+    silent = FakeCompleter([])
+    for retry in ("Billing exports run nightly.", "billing exports run nightly"):
+        again = _add_as_alice(store, retry, screen=silent)
+        assert again == AddResult(id=first.id, outcome="present", flagged=False)
+    assert silent.prompts == []
+    assert [c.core.id for c in store.list_candidates("p1")] == [first.id]
+
+    kept = _kept(store, "Deploys happen on Tuesday.", scope=Scope(kind="person", id="p1"))
+    present = _add_as_alice(store, "Deploys happen on Tuesday.", screen=silent)
+    assert present == AddResult(id=kept.core.id, outcome="present", flagged=False)
+    assert silent.prompts == []
+    assert [c.core.id for c in store.list_candidates("p1")] == [first.id]

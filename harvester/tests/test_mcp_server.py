@@ -131,6 +131,13 @@ def test_kb_answer_kb_brief_kb_add_tools(solo: Solo) -> None:
         solo.author,
     )
     assert candidate.core.approval is None  # queued for review, never approved
+    retried = _call(
+        server,
+        "kb_add",
+        {"claim": "Billing exports run nightly.", "source_link": "https://wiki/billing"},
+    )
+    assert retried == {"id": added["id"], "outcome": "present", "flagged": False}
+    assert len(solo.store.list_candidates(solo.reader.person_id)) == 1
 
 
 def test_kb_add_tool_reports_a_refused_claim(solo: Solo) -> None:

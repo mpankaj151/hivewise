@@ -15,7 +15,8 @@ the answer is `disputed`, cites every side and gives no answer. It never opens a
 (D25).
 
 `kb_brief` never lists an item flagged `injection_suspect` or `key_compromised`. `kb_add`
-queues a candidate for review and never approves or ingests it.
+queues a candidate for review and never approves or ingests it; a claim already kept or
+queued is reported `present` and never queued twice.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
-from hivewise_core.errors import CompletionInvalid, HivewiseError
+from hivewise_core.errors import BudgetExhausted, CompletionInvalid, HivewiseError
 from hivewise_core.ingest import DISAGREEMENT, check_person_input, tombstoned
 from hivewise_core.models import DATA_CLOSE, DATA_OPEN, Completer, TokenBudget, data_block
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, KEY_COMPROMISED
@@ -135,10 +136,11 @@ class Brief(BaseModel):
 
 
 class AddResult(BaseModel):
-    """A kb_add result: the queued candidate's id, or blocked by a tombstone with no id."""
+    """A kb_add result: the queued candidate's id; for `present`, the id of the live item or
+    queued candidate that already holds the claim; or blocked by a tombstone with no id."""
 
     id: str | None
-    outcome: Literal["queued", "blocked"]
+    outcome: Literal["queued", "blocked", "present"]
     flagged: bool  # the screen flagged the claim, so it waits as injection_suspect
 
 
@@ -389,6 +391,17 @@ def kb_brief(
     )
 
 
+def _holding(store: Store, content_hash: str, *, scope: Scope, author: Author) -> str | None:
+    """The id of the live item in `scope`, or else of the candidate in `author`'s queue,
+    whose content hash is `content_hash`; None when there is neither."""
+    live = store.find_by_content_hash(content_hash, str(scope))
+    if live:
+        return live[0].core.id
+    # A kb_add candidate waits in its author's queue, so only that queue can hold a retry.
+    queued = [] if author.person_id is None else store.list_candidates(author.person_id)
+    return next((c.core.id for c in queued if c.content_hash == content_hash), None)
+
+
 def kb_add(
     store: Store,
     *,
@@ -404,12 +417,15 @@ def kb_add(
     """Queue `claim` as a candidate in `author`'s review queue; never approve or ingest it.
 
     Spec steps 3 and 4 for text that enters through a tool: only the deterministically
-    redacted claim is checked against the tombstones, screened and stored. A tombstoned
-    claim is blocked before any write and before the screen sees it. The source link is
-    stored deterministically redacted too, masks and all (R42). A flagged claim waits
-    as `injection_suspect`, for explicit review. Raises `ValueError` for an open_question or
-    an empty claim; a `RedactionError` or a screen outage propagates, so nothing unscreened
-    is queued.
+    redacted claim is checked against the kept items and the tombstones, screened and
+    stored. A claim a live item in `scope`, or a candidate in `author`'s queue, already
+    holds (by content hash, as `kb add` checks) is `present`, so a retry queues nothing and
+    costs no screen call. A tombstoned claim is blocked before any write and before the
+    screen sees it. The source link is stored deterministically redacted too, masks and
+    all (R42). A flagged claim waits as `injection_suspect`, for explicit review. Raises
+    `ValueError` for an open_question or an empty claim, and `BudgetExhausted`, making no
+    screen call, once `screen_budget` is spent; a call that starts within it finishes (R40).
+    A `RedactionError` or a screen outage propagates, so nothing unscreened is queued.
     """
     check_person_input(claim=claim, kind=kind)
     redacted = redact_text(claim, blocklist=blocklist).text
@@ -430,8 +446,13 @@ def kb_add(
         extraction_confidence=1.0,
     )
     item = Item(core=core, status=Status.CANDIDATE)
+    existing = _holding(store, item.content_hash, scope=scope, author=author)
+    if existing is not None:
+        return AddResult(id=existing, outcome="present", flagged=False)
     if tombstoned(store, item):
         return AddResult(id=None, outcome="blocked", flagged=False)
+    if screen_budget.exhausted:
+        raise BudgetExhausted("screen")
     flagged = screen_chunk(redacted, completer=screen_completer, budget=screen_budget).flagged
     store.put_candidate(item.model_copy(update={"flags": [INJECTION_SUSPECT] if flagged else []}))
     return AddResult(id=core.id, outcome="queued", flagged=flagged)

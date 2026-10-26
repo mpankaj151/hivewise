@@ -63,9 +63,10 @@ def build_server(solo: Solo) -> MCPServer:
     answerer = build_answerer(config)
     screen = config.models.screen
     screener = build_completer(screen)
-    # One screen budget for the server's life, by the rule `build_roles` uses for a run.
-    # Its spend is not saved to harvest-status.json: serving is interactive, like the
-    # answer role, and `kb status` names the screen model's host as egress.
+    # One screen budget for the server's life, by the rule `build_roles` uses for a run;
+    # kb_add refuses once it is spent. Its spend is not saved to harvest-status.json:
+    # serving is interactive, like the answer role, and `kb status` names the screen
+    # model's host as egress.
     limit = None if screen.provider == "fake" else config.harvest.budget_tokens.screen
     screen_budget = TokenBudget("screen", limit)
     server = MCPServer("hivewise", instructions=INSTRUCTIONS)
