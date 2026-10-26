@@ -11,9 +11,9 @@ happened (`pending_write`): their approval was the human's decision, so they are
 without `include_flagged`. An unapproved candidate is never written.
 
 A candidate that waits longer than the expiry window without approval moves to EXPIRED.
-It waits from when it was made, the time in its ULID id, or from its latest state change
-when that is later, which for a candidate is a requeue, so a requeued candidate is not
-expired again on the next run.
+It waits from when it was made, the time in its ULID id, or from its latest requeue when
+that is later, so a requeued candidate is not expired again on the next run. No other
+state change restarts the wait.
 """
 
 from __future__ import annotations
@@ -108,7 +108,7 @@ def expire_candidates(
         if item.core.approval is not None or candidate_created_at(item) >= cutoff:
             continue
         changes = store.query_audit(item_id=item_id, since=cutoff)
-        if any(event.action == "update_state" for event in changes):
+        if any(event.action == "requeue" for event in changes):
             continue  # requeued within the window
         store.update_state(item_id, status=Status.EXPIRED, actor=actor)
         expired.append(item_id)
@@ -144,7 +144,7 @@ def requeue(store: Store, target: str, *, reader: Reader, actor: str) -> list[st
         raise NotFound(target)
     ids = [item.core.id for item in document.items]
     for item_id in ids:
-        store.update_state(item_id, status=Status.CANDIDATE, actor=actor)
+        store.update_state(item_id, status=Status.CANDIDATE, audit_action="requeue", actor=actor)
     return ids
 
 

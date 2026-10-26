@@ -188,6 +188,30 @@ def test_expire_and_requeue_round_trip(store: SqliteStore, clock: FakeClock) -> 
     assert requeue(store, NOTES, reader=READER, actor="solo") == [stale]
 
 
+def test_a_requeued_candidate_is_not_expired_next_run(store: SqliteStore, clock: FakeClock) -> None:
+    [stale] = queued(store, candidate("Deploys run on Tuesday.", age=timedelta(days=15)))
+    assert expire_candidates(
+        store, reviewer="solo", now=clock.now, window=WINDOW, actor="review"
+    ) == [stale]
+    assert requeue(store, stale, reader=READER, actor="solo") == [stale]
+    clock.tick(days=1)
+    assert (
+        expire_candidates(store, reviewer="solo", now=clock.now, window=WINDOW, actor="review")
+        == []
+    )
+
+
+def test_an_ordinary_state_change_does_not_shield_from_expiry(
+    store: SqliteStore, clock: FakeClock
+) -> None:
+    [stale] = queued(store, candidate("Deploys run on Tuesday.", age=timedelta(days=15)))
+    # A state change inside the window that is not a requeue, such as a harvest re-flagging it.
+    store.update_state(stale, flags=["low_confidence"], actor="harvest")
+    assert expire_candidates(
+        store, reviewer="solo", now=clock.now, window=WINDOW, actor="review"
+    ) == [stale]
+
+
 def test_accept_document_writes_unflagged_and_skips_flagged(store: SqliteStore) -> None:
     clean, suspect, unsure = queued(
         store,

@@ -127,6 +127,7 @@ class Store(Protocol):
         valid_to: datetime | None | Literal["clear"] = None,
         trust: float | None = None,
         flags: Sequence[str] | None = None,
+        audit_action: str = "update_state",
         actor: str,
     ) -> Item: ...
     def link(self, from_id: str, type: LinkType, to_id: str, *, actor: str) -> None: ...
