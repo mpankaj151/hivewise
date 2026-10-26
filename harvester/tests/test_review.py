@@ -14,8 +14,18 @@ from hivewise_core.config import Config, build_classifier
 from hivewise_core.connectors import document_key
 from hivewise_core.errors import CandidateError, NotFound
 from hivewise_core.ingest import WriteOutcome
-from hivewise_core.models import FakeEmbedder, OfflineCompleter, TokenBudget
-from hivewise_core.schema import Author, Item, Kind, Scope, Source, Status, new_item_id
+from hivewise_core.models import FakeCompleter, FakeEmbedder, OfflineCompleter, TokenBudget
+from hivewise_core.schema import (
+    Author,
+    Item,
+    Kind,
+    Link,
+    LinkType,
+    Scope,
+    Source,
+    Status,
+    new_item_id,
+)
 from hivewise_core.store import Reader
 from hivewise_core.testing.factories import BOB, FakeClock, make_item
 from hivewise_harvester.review import (
@@ -409,6 +419,42 @@ def test_an_exhausted_classify_budget_stops_accept_cleanly(store: SqliteStore) -
     # The next accept, with a fresh allowance, writes them.
     assert run(offline()) == ([(i, WriteOutcome.WRITTEN) for i in (second, third, later)], None)
     assert queue(store, reviewer="solo") == []
+
+
+def test_accept_records_a_solo_disagreement_reachable_from_either_side(
+    store: SqliteStore,
+) -> None:
+    # Written first and sharing the candidate's words, so it is the top (and only) neighbour.
+    [older] = store.insert(
+        [make_item(Status.ACTIVE, claim="The cache TTL is 60 seconds.", author=ME, scope=SCOPE)],
+        actor="solo",
+    )
+    [cand] = queued(store, candidate("The cache TTL is 300 seconds."))
+    # One scripted answer: the shortlist must hold exactly the older item.
+    classifier = ClassifyRole(
+        FakeCompleter([{"label": "contradicts"}]), TokenBudget("classify", None)
+    )
+
+    report = accept(
+        store,
+        [document_key(NOTES)],
+        reviewer="solo",
+        approver="solo",
+        actor="solo",
+        include_flagged=False,
+        classifier=classifier,
+        shortlist_k=10,
+    )
+
+    # Written in its own right, never merged into the item it disagrees with.
+    assert [(r.id, r.outcome) for r in report.written] == [(cand, WriteOutcome.WRITTEN)]
+    old, new = store.get(older.id, READER), store.get(cand, READER)
+    assert old is not None and new is not None
+    # Nothing is superseded: both stay live and flagged, each linked to the other.
+    assert (old.status, old.valid_to) == (new.status, new.valid_to) == (Status.ACTIVE, None)
+    assert "disagreement" in old.flags and "disagreement" in new.flags
+    assert Link(type=LinkType.RELATED, to_id=cand) in old.links
+    assert Link(type=LinkType.RELATED, to_id=older.id) in new.links
 
 
 def test_find_document_tries_the_queue_then_the_expired_documents(
