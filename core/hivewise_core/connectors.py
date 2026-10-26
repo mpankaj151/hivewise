@@ -39,6 +39,7 @@ class FetchResult(BaseModel):
     documents: list[Document]
     next_cursor: str | None
     waiting: int = Field(default=0, ge=0)  # seen but not yet eligible
+    ignored: int = Field(default=0, ge=0)  # seen, eligible, but nothing to harvest (R45)
 
 
 class Connector(Protocol):

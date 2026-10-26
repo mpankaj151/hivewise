@@ -299,7 +299,8 @@ def status(
             paused = f", paused {health.paused}" if health.paused else ""
             typer.echo(
                 f"  {name}: {health.documents} documents, {health.candidates} candidates, "
-                f"{health.failures} failures, waiting {health.waiting}{paused}"
+                f"{health.failures} failures, waiting {health.waiting}, "
+                f"ignored {health.ignored}{paused}"
             )
         typer.echo("spend:")
         for role, tokens in harvested.spend.items():
@@ -367,9 +368,10 @@ def harvest_command(
             log=lambda line: typer.echo(line, err=True),
         )
         for name, counts in result.sources.items():
+            ignored = f", {counts.ignored} ignored" if counts.ignored else ""
             typer.echo(
                 f"{name}: {counts.documents} documents, {counts.queued} candidates queued, "
-                f"{counts.skipped_known} already known, {counts.waiting} waiting"
+                f"{counts.skipped_known} already known, {counts.waiting} waiting{ignored}"
             )
             if counts.needs_review:
                 typer.echo(f"  needs review: {counts.needs_review}")
@@ -448,7 +450,8 @@ def review_show(
     as_json: JsonOption = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Show one document's candidates with their flags; an expired document too."""
+    """Show one document's candidates with their flags, excerpts, topics, project and
+    valid_from; an expired document too."""
 
     def body(solo: Solo) -> int:
         doc = review.find_document(
@@ -459,8 +462,17 @@ def review_show(
             return 0
         typer.echo(_header(doc))
         for item in doc.items:
+            core = item.core
             flags = f"  flags: {', '.join(item.flags)}" if item.flags else ""
-            typer.echo(f"  {item.core.id}  [{item.core.kind}]  {item.core.claim}{flags}")
+            typer.echo(f"  {core.id}  [{core.kind}]  {core.claim}{flags}")
+            # The excerpts are what a reviewer checks the claim against (R43).
+            for source in core.sources:
+                typer.echo(f"    excerpt: {source.excerpt or 'none'}")
+            if core.topics:
+                typer.echo(f"    topics: {', '.join(core.topics)}")
+            if core.project:
+                typer.echo(f"    project: {core.project}")
+            typer.echo(f"    valid_from: {core.valid_from.isoformat()}")
         return 0
 
     _with_solo(directory, body)

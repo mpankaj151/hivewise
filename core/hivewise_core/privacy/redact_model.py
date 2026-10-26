@@ -1,10 +1,12 @@
 """Model redaction: a second pass over extracted items for personal details patterns miss.
 
-`redact_text` has already run on every chunk, so this pass is best effort. It fails soft:
-when the `redact` role errors, has no budget left, or gives an answer that is anything but
-the same items with some personal details masked, the original items come back with
-`verified=False`, and the pipeline flags their candidates `redaction_unverified` instead of
-stopping the run.
+`redact_text` has already run on every chunk, so this pass is best effort. It sends the
+items in batches of at most eight, one call each, so an answer stays well inside the
+output limit. It fails soft, batch by batch: when the `redact` role errors, has no budget
+left, or gives an answer that is anything but the same items with some personal details
+masked, that batch's original items come back, the result is `verified=False`, and the
+pipeline flags the document's candidates `redaction_unverified` instead of stopping the
+run. An invalid answer (`CompletionInvalid`) is charged before it is set aside (R41).
 
 The answer is checked, not trusted. Each returned item must keep every field of the
 original except `claim` and `excerpt`, and those two may differ from the original only
@@ -21,13 +23,16 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from hivewise_core.errors import HivewiseError
+from hivewise_core.errors import CompletionInvalid, HivewiseError
 from hivewise_core.models import DATA_CLOSE, DATA_OPEN, Completer, TokenBudget, data_block
 from hivewise_core.privacy.extract import ExtractedItem
 from hivewise_core.privacy.redact import mask
 
 _PERSONAL = mask("personal")
 _TEXT_FIELDS = {"claim", "excerpt"}
+# Items per redact call. Past about fifteen, an answer that repeats every item runs into
+# the default output limit and is cut off (R41).
+_BATCH = 8
 
 
 class ModelRedaction(BaseModel):
@@ -100,31 +105,47 @@ def _checked(original: ExtractedItem, answer: ExtractedItem) -> ExtractedItem | 
 def model_redact(
     items: Sequence[ExtractedItem], *, completer: Completer, budget: TokenBudget
 ) -> ModelRedactionResult:
-    """Mask personal details in every item with one `redact` call, failing soft.
+    """Mask personal details in the items, one `redact` call per batch of eight, failing soft.
 
-    No items means no call, and an exhausted budget means no call either. A completion is
-    charged to the budget before it is checked. Any `HivewiseError`, including
-    `BudgetExhausted`, an answer that fails validation, a different number of items, or an
-    item changed in any way but masking gives the original items with `verified=False`.
+    No items means no call, and a batch that starts with the budget exhausted makes no call
+    either. Each batch is checked on its own: any `HivewiseError`, including
+    `BudgetExhausted` and `CompletionInvalid`, an answer that fails validation, a different
+    number of items, or an item changed in any way but masking keeps that batch's original
+    items. A completion is charged to the budget before it is checked. The result is in the
+    items' order and `verified` only when every batch was.
     """
     originals = list(items)
-    if not originals:
-        return ModelRedactionResult(items=[], verified=True)
-    unverified = ModelRedactionResult(items=originals, verified=False)
+    redacted: list[ExtractedItem] = []
+    verified = True
+    for start in range(0, len(originals), _BATCH):
+        batch = originals[start : start + _BATCH]
+        checked = _redact_batch(batch, completer=completer, budget=budget)
+        verified = verified and checked is not None
+        redacted += batch if checked is None else checked
+    return ModelRedactionResult(items=redacted, verified=verified)
+
+
+def _redact_batch(
+    batch: list[ExtractedItem], *, completer: Completer, budget: TokenBudget
+) -> list[ExtractedItem] | None:
+    """The batch with the model's masks applied, or None when it could not be verified."""
     if budget.exhausted:
-        return unverified
+        return None
     try:
-        completion = completer.complete_json(redaction_prompt(originals), REDACTION_SCHEMA)
-        budget.charge(completion.usage)
+        completion = completer.complete_json(redaction_prompt(batch), REDACTION_SCHEMA)
+    except CompletionInvalid as exc:
+        budget.record(exc.usage)
+        return None
     except HivewiseError:
-        return unverified
+        return None
     try:
+        budget.charge(completion.usage)
         answer = ModelRedaction.model_validate(completion.data)
-    except ValidationError:
-        return unverified
-    if len(answer.items) != len(originals):
-        return unverified
-    checked = [_checked(*pair) for pair in zip(originals, answer.items, strict=True)]
+    except (HivewiseError, ValidationError):  # BudgetExhausted, or an answer that fails
+        return None
+    if len(answer.items) != len(batch):
+        return None
+    checked = [_checked(*pair) for pair in zip(batch, answer.items, strict=True)]
     if any(item is None for item in checked):
-        return unverified
-    return ModelRedactionResult(items=[item for item in checked if item is not None], verified=True)
+        return None
+    return [item for item in checked if item is not None]

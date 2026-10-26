@@ -11,7 +11,7 @@ from typing import Any, Protocol
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
-from hivewise_core.errors import BudgetExhausted, HivewiseError
+from hivewise_core.errors import BudgetExhausted, CompletionInvalid, HivewiseError
 from hivewise_core.schema import normalise_claim
 
 DATA_OPEN = "<<<DATA"
@@ -249,8 +249,49 @@ class OpenAICompatibleEmbedder:
         return vectors
 
 
+# A request the server refused as malformed, too large or unprocessable: sending the same
+# prompt again cannot help, so it is an invalid answer, not an outage (ruling R41).
+_REFUSED_STATUSES = frozenset({400, 413, 422})
+
+
+def _reported_usage(reply: object) -> Usage | None:
+    """The usage a reply reports, or None when it reports none, or only zeros.
+
+    Raises ValueError (pydantic's ValidationError) when the reported usage is malformed.
+    """
+    reported = reply.get("usage") if isinstance(reply, dict) else None
+    if reported is None:
+        return None
+    usage = Usage.model_validate(reported)
+    return usage if usage.prompt_tokens or usage.completion_tokens else None
+
+
+def _answer(reply: dict[str, Any]) -> dict[str, Any] | str:
+    """The first choice's content as a JSON object, or the fixed reason there is none."""
+    choices = reply.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return "no choices"
+    choice = choices[0]
+    if choice.get("finish_reason") == "length":
+        return "cut off at the output limit"
+    message = choice.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    try:
+        data = json.loads(content) if isinstance(content, str) else None
+    except ValueError:
+        data = None
+    return data if isinstance(data, dict) else "content is not a JSON object"
+
+
 class OpenAICompatibleCompleter:
-    """POST /chat/completions in JSON mode against any OpenAI-compatible server."""
+    """POST /chat/completions in JSON mode against any OpenAI-compatible server.
+
+    A transport error and any other non-2xx status (401, 403, 404, 408, 429, 5xx) is an
+    outage: a plain `HivewiseError` naming the exception type or the status. A reply that
+    is not an answer, or a request refused with 400, 413 or 422, raises `CompletionInvalid`
+    carrying what the call cost: the reported usage, else the prompt at four characters a
+    token plus the whole `max_output_tokens`. A reported usage of zero counts as none.
+    """
 
     def __init__(
         self,
@@ -280,20 +321,36 @@ class OpenAICompatibleCompleter:
             # Only the exception type, and no chained cause: httpx messages can quote the
             # Authorization header, and a logged traceback prints the cause.
             raise HivewiseError(f"completion request failed: {type(exc).__name__}") from None
-        if response.status_code // 100 != 2:
-            # The status only: an error body can echo the key or the prompt.
-            raise HivewiseError(f"completion request failed: {response.status_code}")
+        status = response.status_code
+        # The status only, never the body: an error body can echo the key or the prompt.
+        if status in _REFUSED_STATUSES:
+            raise CompletionInvalid(
+                f"refused with status {status}", self._refused_cost(prompt, response)
+            )
+        if status // 100 != 2:
+            raise HivewiseError(f"completion request failed: {status}")
         try:
             reply = response.json()
-            data = json.loads(reply["choices"][0]["message"]["content"])
-            reported = reply.get("usage")
-            usage = None if reported is None else Usage.model_validate(reported)
-        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
-            # ValueError covers JSONDecodeError and pydantic's ValidationError.
-            raise HivewiseError("completion response could not be parsed") from exc
-        if not isinstance(data, dict):
-            raise HivewiseError("completion content is not a JSON object")
-        if usage is None:
-            # A server that omits usage must not make the role's budget free.
-            usage = _estimated_usage(prompt, data)
-        return Completion(data=data, usage=usage)
+            if not isinstance(reply, dict):
+                raise ValueError("the reply is not a JSON object")
+            usage = _reported_usage(reply)
+        except ValueError:
+            # JSONDecodeError and pydantic's ValidationError; no cause chained, since
+            # either can quote the body.
+            raise HivewiseError("completion response could not be parsed") from None
+        answer = _answer(reply)
+        if isinstance(answer, str):
+            raise CompletionInvalid(answer, usage or self._worst_case(prompt))
+        # A server that omits usage, or reports zero, must not make the role's budget free.
+        return Completion(data=answer, usage=usage or _estimated_usage(prompt, answer))
+
+    def _worst_case(self, prompt: str) -> Usage:
+        """What a call cost when the server does not say: the prompt and a full answer."""
+        return Usage(prompt_tokens=len(prompt) // 4, completion_tokens=self.max_output_tokens)
+
+    def _refused_cost(self, prompt: str, response: httpx.Response) -> Usage:
+        try:
+            usage = _reported_usage(response.json())
+        except ValueError:
+            usage = None
+        return usage or self._worst_case(prompt)

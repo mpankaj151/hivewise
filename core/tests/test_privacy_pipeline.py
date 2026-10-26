@@ -184,6 +184,7 @@ def test_pipeline_runs_redact_screen_extract_in_order_and_builds_candidates(
     result = _run(doc, h, logs=logs)
 
     assert h.order() == [
+        "redact_text",  # the document's project, once, before any prompt (R42)
         "redact_text",
         "screen",
         "extract",
@@ -627,6 +628,54 @@ def test_blocklist_words_are_masked_before_any_model() -> None:
     assert result.redactions == {"blocklist": 1}
     assert all("Zephyr" not in prompt for prompt in h.prompts())
     assert "Project [REDACTED:blocklist] ships" in h.prompts("screen")[0]
+
+
+def test_document_metadata_is_redacted_before_any_prompt_and_the_link_is_never_sent() -> None:
+    # Deterministic before model applies to metadata too (R42).
+    link = "file:///home/dev/zephyr/notes.md"
+    doc = _doc(
+        P0,
+        link=link,
+        project="https://ci-bot:tok3n@[git.example.com/zephyr/billing",  # a raw fallback
+        participants=["dana@example.com", "Zephyr bot"],
+    )
+    h = _harness(screen=[CLEAR], extract=[_items("Hivewise deploys run on Tuesday.")])
+    result = _run(doc, h, PipelineConfig(chunk_chars=500, blocklist=["Zephyr"]))
+
+    for prompt in h.prompts():
+        for hidden in ("zephyr", "tok3n", "dana", "/home/dev", "notes.md"):
+            assert hidden not in prompt.lower()
+    [extract] = h.prompts("extract")
+    masked = (
+        "https://ci-bot:[REDACTED:url-credentials]@[git.example.com/[REDACTED:blocklist]/billing"
+    )
+    assert f"Document key: {document_key(link)}" in extract.splitlines()
+    assert f"Project: {masked}" in extract.splitlines()
+    assert "Participants: [REDACTED:email], [REDACTED:blocklist] bot" in extract.splitlines()
+    [candidate] = result.candidates
+    assert candidate.core.project == masked  # the candidate keeps the redacted project
+    assert candidate.core.sources[0].link == link  # the stored link is local data, unchanged
+
+
+def test_a_metadata_value_whose_redaction_fails_is_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = pipeline.redact_text
+
+    def failing(text: str, *, blocklist: Sequence[str] = ()) -> Redaction:
+        if text in ("acme/zephyr", "Dana Zephyr"):
+            raise RedactionError("redaction failed: ValueError")
+        return real(text, blocklist=blocklist)
+
+    monkeypatch.setattr(pipeline, "redact_text", failing)
+    doc = _doc(P0, project="acme/zephyr", participants=["Dana Zephyr", "assistant"])
+    h = _harness(screen=[CLEAR], extract=[_items("Hivewise deploys run on Tuesday.")])
+    result = _run(doc, h, PipelineConfig(chunk_chars=500))
+
+    lines = h.prompts("extract")[0].splitlines()
+    assert "Project: unknown" in lines and "Participants: assistant" in lines
+    assert all("zephyr" not in prompt.lower() for prompt in h.prompts())
+    assert result.candidates[0].core.project is None
 
 
 def test_a_document_with_no_text_left_calls_no_model() -> None:

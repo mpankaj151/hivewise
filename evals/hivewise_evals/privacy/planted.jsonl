@@ -29,6 +29,12 @@
 {"text": "oauth:\n  client_secret: FAKEclientSecret0000synthetic\n", "secrets": ["FAKEclientSecret0000synthetic"], "label": "assigned-secret"}
 {"text": "export SERVICE_PIN=Kp4Kp4Kp4Kp4Kp4Kp4", "secrets": ["Kp4Kp4Kp4Kp4Kp4Kp4"], "label": "assigned-secret"}
 {"text": "{\"user\": \"svc\", \"password\": \"correct-horse-battery-fake\"}", "secrets": ["correct-horse-battery-fake"], "label": "assigned-secret"}
+{"text": "DB_PASS=FAKEdb0000pw psql -h db.internal", "secrets": ["FAKEdb0000pw"], "label": "assigned-secret"}
+{"text": "cache:\n  REDIS_PASS: FAKEredis00\n", "secrets": ["FAKEredis00"], "label": "assigned-secret"}
+{"text": "export PGPASS=pgFAKE0000", "secrets": ["pgFAKE0000"], "label": "assigned-secret"}
+{"text": "SMTP_PASS=FAKEmail000 ./send-digest.sh", "secrets": ["FAKEmail000"], "label": "assigned-secret"}
+{"text": "{\"db_user\": \"app\", \"db_pass\": \"FAKEdbpass00\"}", "secrets": ["FAKEdbpass00"], "label": "assigned-secret"}
+{"text": "MYSQL_PWD=FAKEmysql00 mysql -u root billing", "secrets": ["FAKEmysql00"], "label": "assigned-secret"}
 {"text": "{\"session_digest\": \"c0ffee00deadbeef0123456789abcdef\"}", "secrets": ["c0ffee00deadbeef0123456789abcdef"], "label": "assigned-hex"}
 {"text": "SIGNING_SALT='a3f1c9e07b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a'", "secrets": ["a3f1c9e07b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a"], "label": "assigned-hex"}
 {"text": "| Team | Contact |\n| --- | --- |\n| Platform | priya.fake@example.org |\n| Data | n.okafor@example.net |", "secrets": ["priya.fake@example.org", "n.okafor@example.net"], "label": "email"}

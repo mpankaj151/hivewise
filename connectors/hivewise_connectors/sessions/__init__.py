@@ -70,10 +70,12 @@ class SessionsConnector:
     """Serves each settled session once per end time, in order of end time and then link.
 
     ``waiting`` counts the transcripts still inside the settle window, unparsed (ruling R30),
-    and the settled sessions held back for a session-browser summary. A file that
-    cannot be read is skipped for this run and stays out of the cursor, so the next run tries
-    it again. When one session is found in two files, as through a linked directory, the
-    file with the later end time is served.
+    and the settled sessions held back for a session-browser summary. ``ignored`` counts the
+    settled transcripts that hold no harvestable turn, such as a session whose prompts came
+    through the Agent SDK rather than typed (ruling R45). A file that cannot be read is
+    skipped for this run and stays out of the cursor, so the next run tries it again. When
+    one session is found in two files, as through a linked directory, the file with the
+    later end time is served.
     """
 
     name = "sessions"
@@ -97,7 +99,7 @@ class SessionsConnector:
 
     def fetch_since(self, cursor: str | None, *, now: datetime, limit: int) -> FetchResult:
         done = _Cursor.model_validate_json(cursor).done if cursor is not None else {}
-        settled, waiting = self._scan(now - self.settle)
+        settled, waiting, ignored = self._scan(now - self.settle)
         latest: dict[str, Transcript] = {}
         for transcript in settled:
             held = latest.get(_key(transcript))
@@ -121,7 +123,7 @@ class SessionsConnector:
         served = ready[: max(limit, 0)]
 
         if not served:
-            return FetchResult(documents=[], next_cursor=cursor, waiting=waiting)
+            return FetchResult(documents=[], next_cursor=cursor, waiting=waiting, ignored=ignored)
         state = done | {_key(transcript): transcript.ended_at for transcript, _ in served}
         next_cursor = json.dumps(
             {
@@ -135,22 +137,23 @@ class SessionsConnector:
             documents=[self._document(transcript, facet) for transcript, facet in served],
             next_cursor=next_cursor,
             waiting=waiting,
+            ignored=ignored,
         )
 
-    def _scan(self, cutoff: datetime) -> tuple[list[Transcript], int]:
-        """The sessions whose files were last written at or before ``cutoff``, parsed, and
-        how many files were written after it.
+    def _scan(self, cutoff: datetime) -> tuple[list[Transcript], int, int]:
+        """The sessions whose files were last written at or before ``cutoff``, parsed; how
+        many files were written after it; and how many settled files held no session.
 
         A file written after ``cutoff`` is not parsed, and one written to while it is parsed
         counts as written after it. One that vanishes or cannot be read is skipped; one with
-        no user turn is not a session.
+        no user turn is not a session, and is counted as ignored.
         """
         sources: list[tuple[Iterable[Path], Callable[[Path], Transcript | None]]] = [
             (discover_claude(self.claude_projects_dir), parse_claude),
             (discover_codex(self.codex_sessions_dir), parse_codex),
         ]
         settled: list[Transcript] = []
-        live = 0
+        live = ignored = 0
         for paths, parse in sources:
             for path in paths:
                 try:
@@ -164,9 +167,11 @@ class SessionsConnector:
                         continue
                 except OSError:
                     continue
-                if transcript is not None:
+                if transcript is None:
+                    ignored += 1
+                else:
                     settled.append(transcript)
-        return settled, live
+        return settled, live, ignored
 
     def _document(self, transcript: Transcript, facet: Facet | None) -> Document:
         project = project_for_cwd(transcript.cwd)

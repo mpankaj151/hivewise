@@ -11,6 +11,8 @@ GIT_TIMEOUT_SECONDS = 5
 
 # git's scp-like syntax, [user@]host:path, recognised only when no slash precedes the colon.
 _SCP_LIKE = re.compile(r"^(?:[^@/]+@)?(?P<host>[^:/]+):(?P<path>.*)$")
+# The user info of a URL that urlsplit cannot take apart, as in scheme://user:token@...
+_USER_INFO = re.compile(r"//[^/@]*@")
 
 
 def _tidy(value: str) -> str:
@@ -21,8 +23,10 @@ def _tidy(value: str) -> str:
 def normalise_remote(url: str) -> str:
     """A git remote as ``host/path``: lowercase, no user info, port, ``.git`` or trailing slash.
 
-    ``file://`` URLs become their path without the leading slash. A string that is neither a
-    URL nor scp-like is returned lowercased with the same suffix and slash stripping.
+    ``file://`` URLs become their path without the leading slash. A URL that does not parse,
+    or names no host, is returned tidied the same way with its user info removed, since a
+    project reaches the extract prompt (R42). A string that is neither a URL nor scp-like
+    is returned lowercased with the same suffix and slash stripping.
     """
     url = url.strip()
     if "://" in url:
@@ -30,12 +34,12 @@ def normalise_remote(url: str) -> str:
             parts = urlsplit(url)
             host = parts.hostname  # lowercased, without user info or port
         except ValueError:
-            return _tidy(url)
+            return _tidy(_USER_INFO.sub("//", url))
         if parts.scheme == "file":
             return _tidy(parts.path.lstrip("/"))
         if host:
             return _tidy(f"{host}/{parts.path.lstrip('/')}")
-        return _tidy(url)
+        return _tidy(_USER_INFO.sub("//", url))
     match = _SCP_LIKE.match(url)
     if match:
         return _tidy(f"{match['host']}/{match['path'].lstrip('/')}")

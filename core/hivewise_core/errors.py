@@ -1,5 +1,12 @@
 """Exception hierarchy shared by every Hivewise package."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from hivewise_core.models import Usage
+
 
 class HivewiseError(Exception):
     """Base class for every Hivewise error."""
@@ -35,6 +42,21 @@ class BudgetExhausted(HivewiseError):
     def __init__(self, role: str) -> None:
         super().__init__(f"token budget for the {role} role is exhausted")
         self.role = role
+
+
+class CompletionInvalid(HivewiseError):
+    """The model server answered, but not with a usable answer (ruling R41).
+
+    A reply cut off at the output limit, without choices, or whose content is not a JSON
+    object, and a request the server refused as malformed or too large (HTTP 400, 413,
+    422). It is an invalid answer, not an outage: each role charges `usage`, what the call
+    cost, then treats it as a bad answer. `reason` is a fixed phrase, never server text.
+    """
+
+    def __init__(self, reason: str, usage: Usage) -> None:
+        super().__init__(f"completion invalid: {reason}")
+        self.reason = reason
+        self.usage = usage
 
 
 class RedactionError(HivewiseError):

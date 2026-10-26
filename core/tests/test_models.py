@@ -6,7 +6,7 @@ from typing import Any
 import httpx
 import pytest
 
-from hivewise_core.errors import BudgetExhausted, HivewiseError
+from hivewise_core.errors import BudgetExhausted, CompletionInvalid, HivewiseError
 from hivewise_core.models import (
     DATA_CLOSE,
     DATA_OPEN,
@@ -333,6 +333,90 @@ def test_openai_completer_rejects_non_json_content(respond: Callable[[], httpx.R
     with pytest.raises(HivewiseError) as info:
         _completer(lambda r: respond()).complete_json("p", {})
     assert "PRIVATE-TEXT" not in str(info.value)
+
+
+PROMPT = "p" * 400  # 100 tokens at four characters a token
+# What an invalid answer costs when the server reports nothing: the prompt, and the whole
+# output allowance the model may have spent (the test completer's max_output_tokens).
+ESTIMATED = Usage(prompt_tokens=100, completion_tokens=512)
+
+
+def _choice(content: object, finish_reason: str | None = "stop") -> dict[str, Any]:
+    return {
+        "index": 0,
+        "message": {"role": "assistant", "content": content},
+        "finish_reason": finish_reason,
+    }
+
+
+@pytest.mark.parametrize(
+    ("respond", "usage"),
+    [
+        # The answer ran into max_tokens: whatever came back is cut off.
+        (
+            lambda: httpx.Response(
+                200,
+                json={
+                    "choices": [_choice('{"items": [{"kind": "fa', "length")],
+                    "usage": {"prompt_tokens": 90, "completion_tokens": 512},
+                },
+            ),
+            Usage(prompt_tokens=90, completion_tokens=512),
+        ),
+        (lambda: httpx.Response(200, json={"choices": [_choice("{}", "length")]}), ESTIMATED),
+        (lambda: _chat_response("Sure! PRIVATE-TEXT is the answer."), ESTIMATED),
+        (lambda: _chat_response('["PRIVATE-TEXT"]'), ESTIMATED),
+        (lambda: _chat_response(None), ESTIMATED),
+        (lambda: httpx.Response(200, json={"choices": []}), ESTIMATED),
+        (lambda: httpx.Response(200, json={"choices": "PRIVATE-TEXT"}), ESTIMATED),
+        # The server refused the request itself: too large, malformed or unprocessable.
+        (lambda: httpx.Response(413, text="PRIVATE-TEXT is too large"), ESTIMATED),
+        (lambda: httpx.Response(400, json={"error": {"message": "PRIVATE-TEXT"}}), ESTIMATED),
+        (
+            lambda: httpx.Response(
+                422, json={"usage": {"prompt_tokens": 7, "completion_tokens": 0}}
+            ),
+            Usage(prompt_tokens=7, completion_tokens=0),
+        ),
+    ],
+    ids=[
+        "length-reported",
+        "length-estimated",
+        "prose",
+        "array",
+        "null",
+        "no-choices",
+        "bad-choices",
+        "413",
+        "400",
+        "422-reported",
+    ],
+)
+def test_an_invalid_answer_raises_completion_invalid_carrying_its_cost(
+    respond: Callable[[], httpx.Response], usage: Usage
+) -> None:
+    # An answer, not an outage (R41): the caller charges what it cost and moves on.
+    with pytest.raises(CompletionInvalid) as info:
+        _completer(lambda r: respond()).complete_json(PROMPT, {})
+    assert isinstance(info.value, HivewiseError)
+    assert info.value.usage == usage
+    assert "PRIVATE-TEXT" not in str(info.value) and "PRIVATE-TEXT" not in info.value.reason
+    assert "PRIVATE-TEXT" not in "".join(traceback.format_exception(info.value))
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 408, 429, 500, 502, 503])
+def test_an_unavailable_model_stays_a_plain_hivewise_error(status: int) -> None:
+    with pytest.raises(HivewiseError) as info:
+        _completer(lambda r: httpx.Response(status, text="PRIVATE-TEXT")).complete_json("p", {})
+    assert not isinstance(info.value, CompletionInvalid)
+    assert str(status) in str(info.value) and "PRIVATE-TEXT" not in str(info.value)
+
+
+def test_openai_completer_estimates_usage_when_the_server_reports_zero() -> None:
+    zero = {"prompt_tokens": 0, "completion_tokens": 0}
+    out = _completer(lambda r: _chat_response('{"items": []}', zero)).complete_json("p" * 40, {})
+    # A reported "nothing" is not a free call either.
+    assert out.usage == Usage(prompt_tokens=10, completion_tokens=len('{"items": []}') // 4)
 
 
 def test_token_budget_raises_once_exceeded_and_reports_spend() -> None:

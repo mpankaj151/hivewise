@@ -14,7 +14,7 @@ from hivewise_connectors.agent_memory import AgentMemoryConnector
 from hivewise_connectors.sessions import SessionsConnector
 from hivewise_core.config import CONFIG_FILENAME, Config, default_config_toml
 from hivewise_core.connectors import Document, FetchResult, document_key
-from hivewise_core.errors import ConfigError, HivewiseError
+from hivewise_core.errors import CompletionInvalid, ConfigError, HivewiseError
 from hivewise_core.ingest import WriteOutcome, write_approved
 from hivewise_core.models import (
     Completer,
@@ -49,10 +49,13 @@ ROLES = ("extract", "redact", "screen")
 class StaticConnector:
     """Serves the given documents in order; the cursor counts the documents served so far."""
 
-    def __init__(self, name: str, documents: Sequence[Document], *, waiting: int = 0) -> None:
+    def __init__(
+        self, name: str, documents: Sequence[Document], *, waiting: int = 0, ignored: int = 0
+    ) -> None:
         self.name = name
         self.documents = list(documents)
         self.waiting = waiting
+        self.ignored = ignored
         self.cursors: list[str | None] = []  # the cursor each fetch was given
 
     def fetch_since(self, cursor: str | None, *, now: datetime, limit: int) -> FetchResult:
@@ -63,6 +66,7 @@ class StaticConnector:
             documents=batch,
             next_cursor=str(start + len(batch)) if batch else cursor,
             waiting=self.waiting,
+            ignored=self.ignored,
         )
 
 
@@ -201,6 +205,28 @@ def test_harvest_queues_candidates_and_advances_the_cursor(solo: Solo) -> None:
     assert (this_run.needs_review, this_run.waiting) == (0, 1)
     assert set(result.status.spend) == set(ROLES) and all(result.status.spend.values())
     assert load_status(solo.directory) == result.status
+
+
+def test_ignored_documents_are_the_latest_runs_count_like_waiting(solo: Solo) -> None:
+    first = harvest(
+        solo,
+        connectors=[StaticConnector("sessions", [doc("alpha")], ignored=3)],
+        roles=roles(),
+        now=NOW,
+        log=quiet,
+    )
+    assert first.sources["sessions"].ignored == 3
+    assert first.status.sources["sessions"].ignored == 3
+
+    later = harvest(
+        solo,
+        connectors=[StaticConnector("sessions", [doc("alpha")], ignored=1)],
+        roles=roles(),
+        now=NOW,
+        log=quiet,
+    )
+    assert later.status.sources["sessions"].ignored == 1  # replaced, not added up
+    assert load_status(solo.directory).sources["sessions"].ignored == 1
 
 
 def test_known_claims_are_skipped_live_and_queued(solo: Solo) -> None:
@@ -469,6 +495,36 @@ def test_rerun_after_a_crash_mid_document_queues_the_rest_once(
     assert (rerun.sources["memory"].queued, rerun.sources["memory"].skipped_known) == (1, 1)
     assert queued(solo) == ["Alpha deploys on Tuesday.", "Alpha ships from main."]
     assert stored_cursor(solo, "memory") == "1"
+
+
+@pytest.mark.parametrize("title", ["ScreenVerdict", "Extraction"])
+def test_an_invalid_model_answer_is_charged_and_the_run_goes_on(solo: Solo, title: str) -> None:
+    # A truncated answer is an answer, not an outage (R41): it must not stall the source.
+    cut_off = CompletionInvalid("cut off at the output limit", Usage(prompt_tokens=1000))
+    scripted = Scripted(title, {"bravo": cut_off})
+    model_roles = roles(screen=scripted) if title == "ScreenVerdict" else roles(extract=scripted)
+    docs = [doc("alpha"), doc("bravo"), doc("charlie")]
+
+    result = harvest(
+        solo, connectors=[StaticConnector("memory", docs)], roles=model_roles, now=NOW, log=quiet
+    )
+
+    assert result.stopped_early is None
+    assert stored_cursor(solo, "memory") == "3"
+    if title == "ScreenVerdict":
+        # The screen fails closed: bravo's candidate needs explicit review.
+        assert result.status.spend["screen"] > 1000
+        [bravo] = [c for c in solo.store.list_candidates("solo") if "bravo" in c.core.claim]
+        assert bravo.flags == ["injection_suspect"]
+    else:
+        # Extraction retries once, then sends the chunk to needs-review.
+        assert result.status.spend["extract"] > 2000
+        assert queued(solo) == [claim("alpha"), claim("charlie")]
+        assert result.sources["memory"].needs_review == 1
+        [record] = (solo.directory / NEEDS_REVIEW_DIR).iterdir()
+        assert json.loads(record.read_text())["error"] == (
+            "invalid answer: cut off at the output limit"
+        )
 
 
 @pytest.mark.parametrize("title", ["ScreenVerdict", "Extraction"])

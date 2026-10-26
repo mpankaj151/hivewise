@@ -108,6 +108,44 @@ def test_lookalikes_are_kept(text: str) -> None:
     assert out.counts == {}
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "TESTS_PASSED=128/130 on the nightly run",
+        "PASSED: tests/test_api.py::test_login",
+        "BYPASS_CACHE: enabled-for-ci",
+        "COMPASS_HEADING=north-north-west",
+        "passport_number: on-file-with-hr",
+        "tests pass=3 of 3",
+        "Second pass: refactored the parser",
+    ],
+)
+def test_words_that_only_contain_pass_are_kept(text: str) -> None:
+    # `pass` names a secret only as its own part of a name (DB_PASS, PGPASS), never inside
+    # a word such as PASSED, BYPASS, COMPASS or passport, and never as a bare word.
+    out = redact_text(text)
+    assert out.text == text
+    assert out.counts == {}
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        ("DB_PASS=FAKEdb0000pw", "FAKEdb0000pw"),
+        ("REDIS_PASS: FAKEredis00", "FAKEredis00"),
+        ("export PGPASS=pgFAKE0000", "pgFAKE0000"),
+        ("SMTP_PASS=FAKEmail000", "FAKEmail000"),
+        ('{"db_pass": "FAKEdbpass00"}', "FAKEdbpass00"),
+        ("MYSQL_PWD=FAKEmysql00", "FAKEmysql00"),
+        ("SSHPASS=FAKEssh0000 sshpass -e ssh host", "FAKEssh0000"),
+    ],
+)
+def test_pass_and_pwd_names_mask_their_value(text: str, value: str) -> None:
+    out = redact_text(text)
+    assert value not in out.text
+    assert out.counts == {"assigned-secret": 1}
+
+
 def test_iban_needs_mod_97() -> None:
     assert "iban" not in redact_text("IBAN GB83WEST12345698765432").counts
 

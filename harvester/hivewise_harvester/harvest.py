@@ -44,7 +44,7 @@ SOURCES = ("sessions", "memory")
 
 
 class SourceHealth(BaseModel):
-    """One source's health. Each count adds up across runs, except `waiting`."""
+    """One source's health. Each count adds up across runs, except `waiting` and `ignored`."""
 
     last_run: AwareDatetime | None = None  # when its latest run started
     last_ok: AwareDatetime | None = None  # when a run last ended with no fetch failing or pause
@@ -55,6 +55,7 @@ class SourceHealth(BaseModel):
     dropped_chunks: int = 0
     flagged_chunks: int = 0
     waiting: int = 0  # the latest run's count of documents not yet eligible
+    ignored: int = 0  # the latest run's count of documents with nothing to harvest (R45)
     paused: str | None = None  # why its latest run stopped short, or None
 
 
@@ -72,6 +73,7 @@ class SourceRun(BaseModel):
     skipped_known: int = 0
     needs_review: int = 0
     waiting: int = 0
+    ignored: int = 0
 
 
 class HarvestRun(BaseModel):
@@ -257,6 +259,7 @@ class _Harvest:
                 self._fail(name, health, f"{kind}:{type(exc).__name__}")
                 return None
             tally.waiting = health.waiting = batch.waiting
+            tally.ignored = health.ignored = batch.ignored
             for doc in batch.documents:
                 reason = self._document(doc, health, tally)
                 if reason is not None:

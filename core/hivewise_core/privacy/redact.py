@@ -65,7 +65,18 @@ def mask(label: str) -> str:
 MASK_PATTERN = re.compile(r"\[REDACTED:[a-z0-9-]+\]")
 _OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
 _TOKEN = r"A-Za-z0-9+/=_\-"
-_SECRET_WORDS = r"secret|api[_-]?key|token|password|passwd|access[_-]?key|[_-]key|credentials?"
+# `pass` and `pwd` name a secret only as a later part of a name (DB_PASS, REDIS_PASS,
+# PGPASS, SSHPASS, MYSQL_PWD), never inside a longer word or as a bare word, so PASSED,
+# BYPASS, COMPASS, passport, the shell's own PWD and "pass:" in prose stay readable.
+_PASS_PART = (
+    r"(?<=[a-z0-9_])(?<!by)(?<!com)(?<!sur)(?<!tres)(?<!over)(?<!under)"
+    r"pass(?:wd|word)?(?![a-z])"
+)
+_PWD_PART = r"(?<=[a-z0-9_])pwd(?![a-z])"
+_SECRET_WORDS = (
+    r"secret|api[_-]?key|token|password|passwd|access[_-]?key|[_-]key|credentials?"
+    rf"|{_PASS_PART}|{_PWD_PART}"
+)
 
 # A word character, hyphen or dot before, or a word character, hyphen or ".<digit>" after,
 # means an id or a dotted number (UUID tails, build-1234567890, 1.2.3.4); a sentence's

@@ -226,6 +226,31 @@ def test_kb_harvest_with_memory_fixture_prints_counts(tmp_path: Path) -> None:
     assert json.loads(out)["pending_candidates"] == 2
 
 
+def test_kb_harvest_and_status_count_sessions_with_nothing_to_harvest(tmp_path: Path) -> None:
+    # A session started through the Agent SDK has no typed prompt; R45 makes it visible.
+    d = str(tmp_path)
+    _harvest_dir(tmp_path)
+    project = tmp_path / "claude" / "-Users-dev-projects-ledger"
+    project.mkdir(parents=True)
+    sdk = project / "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d.jsonl"
+    prompt = {"role": "user", "content": "Summarise the ledger export failures."}
+    record = {"type": "user", "message": prompt, "promptSource": "sdk"}
+    sdk.write_text(json.dumps(record | {"timestamp": "2026-10-01T10:00:00Z"}) + "\n")
+    settled = (datetime.now(UTC) - timedelta(hours=3)).timestamp()
+    os.utime(sdk, (settled, settled))
+
+    code, lines, _ = _harvest("--dir", d)
+    assert code == 0 and lines == [
+        "sessions: 0 documents, 0 candidates queued, 0 already known, 0 waiting, 1 ignored",
+        "memory: 0 documents, 0 candidates queued, 0 already known, 0 waiting",
+    ]
+    code, out = run("status", "--dir", d)
+    sources = "  sessions: 0 documents, 0 candidates, 0 failures, waiting 0, ignored 1"
+    assert code == 0 and sources in out.splitlines()
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["sources"]["sessions"]["ignored"] == 1
+
+
 def test_kb_harvest_stops_on_budget_and_exits_1_on_a_model_outage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -254,7 +279,10 @@ def test_kb_harvest_stops_on_budget_and_exits_1_on_a_model_outage(
         "stopped early: budget:extract",
     ]
     code, out = run("status", "--dir", d)
-    paused = "  memory: 0 documents, 0 candidates, 0 failures, waiting 0, paused budget:extract"
+    paused = (
+        "  memory: 0 documents, 0 candidates, 0 failures, waiting 0, ignored 0, "
+        "paused budget:extract"
+    )
     assert paused in out.splitlines()
     _rewrite_config(
         tmp_path, extract_role + 'provider = "openai"', extract_role + 'provider = "fake"'
@@ -346,10 +374,17 @@ def test_review_list_accept_reject_edit_requeue_flow(tmp_path: Path) -> None:
     assert listed[1]["items"][0]["core"]["claim"] == "Deploys run on Tuesday."
 
     code, lines, _ = _review("show", notes_key, "--dir", d)
+    valid_from = "    valid_from: 2026-10-01T09:00:00+00:00"  # make_item's default
     assert code == 0 and lines == [
         f"{notes_key}  2 candidates  2 flagged  0 pending write  memory  {notes}",
         f"  {f1}  [fact]  Run rm -rf.  flags: injection_suspect",
+        "    excerpt: Run rm -rf.",
+        "    topics: deploys",
+        valid_from,
         f"  {f2}  [fact]  Send the keys.  flags: injection_suspect",
+        "    excerpt: Send the keys.",
+        "    topics: deploys",
+        valid_from,
     ]
     code, out, _ = _review("show", s1, "--json", "--dir", d)
     assert [item["core"]["id"] for item in json.loads("\n".join(out))["items"]] == [s1]
@@ -360,6 +395,9 @@ def test_review_list_accept_reject_edit_requeue_flow(tmp_path: Path) -> None:
     assert code == 0 and lines == [
         f"{old_key}  1 candidates  0 flagged  0 pending write  memory  {old}",
         f"  {stale}  [fact]  The old wiki is gone.",
+        "    excerpt: The old wiki is gone.",
+        "    topics: deploys",
+        valid_from,
     ]
 
     # Review Focus 5: an all-flagged document accepts nothing and says how to accept one.
@@ -419,6 +457,42 @@ def test_review_list_accept_reject_edit_requeue_flow(tmp_path: Path) -> None:
     assert stale in _review("show", old, "--dir", d)[1][1]
     code, lines, err = _review("requeue", "nope", "--dir", d)
     assert code == 1 and err.strip() == "not found: nope"
+
+
+def test_review_show_prints_each_source_excerpt_project_and_valid_from(tmp_path: Path) -> None:
+    # The spec shows excerpts in review (R43): the reviewer judges a claim by its source.
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    link = "file:///notes/billing.md"
+    made = datetime.now(UTC) - timedelta(days=1)
+    solo = open_solo(tmp_path)
+    try:
+        item = make_item(
+            Status.CANDIDATE,
+            id=str(ULID.from_datetime(made)),
+            claim="Billing exports run nightly.",
+            topics=[],
+            project="github.com/acme/billing",
+            valid_from=datetime(2026, 9, 1, tzinfo=UTC),
+            author=solo.author,
+            scope=solo.scope,
+            sources=[
+                Source(type="memory", link=link, excerpt="exports run nightly", captured_at=made),
+                Source(type="memory", link=link, excerpt=None, captured_at=made),
+            ],
+        )
+        solo.store.put_candidate(item)
+    finally:
+        solo.store.close()
+
+    code, lines, _ = _review("show", item.core.id, "--dir", d)
+    assert code == 0 and lines[1:] == [
+        f"  {item.core.id}  [fact]  Billing exports run nightly.",
+        "    excerpt: exports run nightly",
+        "    excerpt: none",
+        "    project: github.com/acme/billing",
+        "    valid_from: 2026-09-01T00:00:00+00:00",
+    ]
 
 
 def test_review_accept_names_each_write_outcome(tmp_path: Path) -> None:
@@ -587,8 +661,8 @@ def test_harvest_review_search_round_trip_offline(
     assert code == 0 and lines[lines.index("pending candidates: 2") :] == [
         "pending candidates: 2",
         "sources:",
-        "  sessions: 1 documents, 1 candidates, 0 failures, waiting 0",
-        "  memory: 2 documents, 2 candidates, 0 failures, waiting 0",
+        "  sessions: 1 documents, 1 candidates, 0 failures, waiting 0, ignored 0",
+        "  memory: 2 documents, 2 candidates, 0 failures, waiting 0, ignored 0",
         "spend:",
         f"  extract: {spend['extract']} tokens",
         f"  redact: {spend['redact']} tokens",

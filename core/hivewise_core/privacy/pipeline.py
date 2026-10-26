@@ -92,6 +92,29 @@ def _only_masks(claim: str) -> bool:
     return not MASK_PATTERN.sub("", claim).strip()
 
 
+def _redacted_or_none(value: str, blocklist: Sequence[str]) -> str | None:
+    try:
+        return redact_text(value, blocklist=blocklist).text
+    except RedactionError:
+        return None  # fail closed: a value that cannot be redacted is not sent
+
+
+def _with_redacted_metadata(doc: Document, blocklist: Sequence[str]) -> Document:
+    """`doc` as prompts and candidates see it: its project and each participant passed
+    through `redact_text`, and a value whose redaction fails dropped (R42).
+
+    The link is left alone: it is local data, stored as the candidate's source, and the
+    extract prompt sends only its document key.
+    """
+    project = None if doc.project is None else _redacted_or_none(doc.project, blocklist)
+    participants = [
+        kept
+        for name in doc.participants
+        if (kept := _redacted_or_none(name, blocklist)) is not None
+    ]
+    return doc.model_copy(update={"project": project, "participants": participants})
+
+
 def build_candidate(
     extracted: ExtractedItem,
     *,
@@ -145,13 +168,16 @@ def run_document(
     """Turn one document into flagged candidates; see the module docstring for the order.
 
     Raises `BudgetExhausted` before any work when the screen or extract budget is already
-    spent; once started, the document runs to completion whatever it costs (R40). An item
-    whose claim is nothing but masks once redacted carries no knowledge and is skipped,
-    counted in `skipped_empty`. `now` is not used in M2a.
+    spent; once started, the document runs to completion whatever it costs (R40). The
+    document's project and participants are redacted once, before any prompt is built, and
+    the candidates carry the redacted project (R42). An item whose claim is nothing but
+    masks once redacted carries no knowledge and is skipped, counted in `skipped_empty`.
+    `now` is not used in M2a.
     """
     for role in _STOPPING_ROLES:
         if roles.budgets[role].exhausted:
             raise BudgetExhausted(role)
+    doc = _with_redacted_metadata(doc, config.blocklist)
     key = document_key(doc.link)
     text = clean_text(doc.text)
     truncated = len(text) > config.max_document_chars

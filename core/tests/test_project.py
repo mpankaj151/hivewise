@@ -22,6 +22,19 @@ def test_normalise_remote(url: str, expected: str) -> None:
     assert normalise_remote(url) == expected
 
 
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        # urlsplit raises on the unclosed bracket: the raw fallback still drops user info.
+        ("https://ci-bot:tok3n@[git.example.com/acme/x.git", "https://[git.example.com/acme/x"),
+        # No host at all: the same fallback.
+        ("https://ci-bot:tok3n@/acme/x.git", "https:///acme/x"),
+    ],
+)
+def test_normalise_remote_fallbacks_strip_user_info(url: str, expected: str) -> None:
+    assert normalise_remote(url) == expected  # R42: a project is prompt data
+
+
 @pytest.fixture
 def isolated_git(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the user's own git config out of every git call the test makes."""

@@ -366,6 +366,55 @@ def test_no_session_browser_means_native_immediately(src: Sources, fixtures: Pat
         assert result.waiting == 0
 
 
+SDK_ID = "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d"
+
+
+def write_sdk_session(src: Sources) -> Path:
+    """A session started through the Agent SDK: its prompts carry promptSource "sdk", so no
+    turn is typed and the native parser finds nothing to harvest."""
+    at = "2026-10-01T10:00:00.000Z"
+    records = [
+        {
+            "type": "user",
+            "message": {"role": "user", "content": "Summarise the ledger export failures."},
+            "promptSource": "sdk",
+            "cwd": "/Users/dev/projects/ledger",
+            "sessionId": SDK_ID,
+            "timestamp": at,
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "Two exports failed on Tuesday."}],
+            },
+            "sessionId": SDK_ID,
+            "timestamp": at,
+        },
+    ]
+    path = src.claude.with_name(f"{SDK_ID}.jsonl")
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    return path
+
+
+def test_settled_sessions_with_nothing_to_harvest_are_counted_as_ignored(src: Sources) -> None:
+    # R45: without the count, SDK-started sessions vanish without a trace.
+    sdk = write_sdk_session(src)
+    now = ended(src.paginated) + timedelta(days=1)
+    settle_all(src, now - SETTLE, sdk)
+
+    result = connector(src, browser=None).fetch_since(None, now=now, limit=10)
+    assert links(result) == [CLAUDE, LEGACY, PAGINATED]
+    assert result.ignored == 1 and result.waiting == 0
+    assert f"claude:{SDK_ID}" not in done(result)
+
+    # A live one waits instead: it is counted once it settles.
+    touch(sdk, now)
+    live = connector(src, browser=None).fetch_since(None, now=now, limit=10)
+    assert (live.ignored, live.waiting) == (0, 1)
+
+
 def test_cursor_skips_done_sessions_and_reharvests_a_resumed_one(src: Sources) -> None:
     now = ended(src.paginated) + timedelta(days=1)
     settle_all(src, now - SETTLE)
