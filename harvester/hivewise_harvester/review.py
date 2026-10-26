@@ -31,12 +31,11 @@ from ulid import ULID
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.connectors import document_key
 from hivewise_core.errors import BudgetExhausted, CandidateError, NotFound
-from hivewise_core.ingest import WriteResult, ingest
+from hivewise_core.ingest import WriteResult, check_person_input, ingest
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.schema import Item, Kind, SignedCore, Status
-from hivewise_core.store import Reader, SearchQuery, Store
+from hivewise_core.store import SEARCH_MAX, Reader, SearchQuery, Store
 
-_SEARCH_MAX = 1000  # SearchQuery.k's ceiling
 # edit() reads the candidate it rewrites; review runs in solo mode, where reads are unrestricted.
 _SOLO_READER = Reader(person_id="review", scopes=None)
 
@@ -123,7 +122,7 @@ def expire_candidates(
 
 def expired_documents(store: Store, *, reader: Reader) -> list[QueueDocument]:
     """The expired items `reader` can read, grouped like the queue."""
-    hits = store.search(SearchQuery(statuses={Status.EXPIRED}, k=_SEARCH_MAX), reader)
+    hits = store.search(SearchQuery(statuses={Status.EXPIRED}, k=SEARCH_MAX), reader)
     return _documents(hit.item for hit in hits)
 
 
@@ -236,18 +235,6 @@ def reject(store: Store, item_ids: Sequence[str], *, actor: str) -> list[str]:
             continue
         discarded.append(item_id)
     return discarded
-
-
-def check_person_input(*, claim: str | None, kind: Kind | None) -> None:
-    """Refuse a claim or kind a person may not give, before anything is written.
-
-    An open_question item needs question fields that neither `kb add` nor `kb review edit`
-    collects.
-    """
-    if kind == Kind.OPEN_QUESTION:
-        raise ValueError("open_question is not a kind a person can add")
-    if claim is not None and not claim.strip():
-        raise ValueError("claim must not be empty")
 
 
 def edit(

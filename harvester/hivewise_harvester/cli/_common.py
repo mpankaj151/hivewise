@@ -14,8 +14,8 @@ from hivewise_connectors.sessions.facets import latest_facet_model, session_brow
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import Config, build_classifier
 from hivewise_core.errors import HivewiseError, NotFound
+from hivewise_core.ingest import check_person_input
 from hivewise_core.schema import Kind
-from hivewise_harvester import review
 from hivewise_harvester.harvest import load_status, save_status
 from hivewise_harvester.solo import Solo, open_solo
 
@@ -69,7 +69,7 @@ def _classifier(solo: Solo) -> Iterator[ClassifyRole]:
 def _check_person_input(claim: str | None, kind: Kind | None) -> None:
     """Exit 1 with a one-line message for a claim or kind a person may not give."""
     try:
-        review.check_person_input(claim=claim, kind=kind)
+        check_person_input(claim=claim, kind=kind)
     except ValueError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
@@ -99,6 +99,13 @@ def _text_leaves_machine(config: Config) -> list[str]:
     ):
         if settings.provider != "fake":
             leaves.append(f"redacted text is sent to {_host(settings.base_url)} for {role}")
+    if models.classify.provider != "fake":
+        # The classify prompt carries each item's claim, project and valid_from date.
+        host = _host(models.classify.base_url)
+        leaves.append(f"claims, projects and dates are sent to {host} for classification")
+    if models.answer.provider != "fake":
+        host = _host(models.answer.base_url)
+        leaves.append(f"questions and retrieved claims are sent to {host} for answering")
     browser = Path(config.harvest.sessions.session_browser_dir).expanduser()
     if session_browser_present(browser):
         leaves.append(

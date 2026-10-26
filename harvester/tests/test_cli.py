@@ -854,3 +854,18 @@ def test_status_lists_every_path_text_leaves_the_machine(tmp_path: Path) -> None
     ]
     for hidden in ("ops-user", "hunter2", "9443", "not a url"):
         assert hidden not in line
+
+    # The classify prompt carries each item's claim, project and valid_from date (never an
+    # author); the answer prompt carries the question and the retrieved claims.
+    leaves, line = status_with(
+        '[models.classify]\nprovider = "openai"\n'
+        'base_url = "https://ops-user:hunter2@classify.example.org:7443/v1/classify-path"\n'
+        '[models.answer]\nprovider = "openai"\nbase_url = "http://10.0.0.9:8000/v1"\n'
+    )
+    assert leaves == [
+        "claims, projects and dates are sent to classify.example.org for classification",
+        "questions and retrieved claims are sent to 10.0.0.9 for answering",
+        facets_line + "session-browser (model unknown)",
+    ]
+    for hidden in ("ops-user", "hunter2", "7443", "classify-path", "8000"):
+        assert hidden not in line

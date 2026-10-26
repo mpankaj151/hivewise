@@ -37,7 +37,7 @@ from pydantic import BaseModel
 from hivewise_core.classify import ClassifyLabel, ClassifyRole, classify_pair
 from hivewise_core.errors import CandidateError, NotFound
 from hivewise_core.records import author_keys, keyed_hash
-from hivewise_core.schema import LIVE_STATUSES, Item, LinkType, Status
+from hivewise_core.schema import LIVE_STATUSES, Item, Kind, LinkType, Status
 from hivewise_core.store import InsertOutcome, Reader, Store
 
 DISAGREEMENT = "disagreement"
@@ -76,6 +76,18 @@ def tombstoned(store: Store, item: Item) -> bool:
     return any(
         store.has_tombstone(keyed_hash(secret, item.content_hash, key)) is not None for key in keys
     )
+
+
+def check_person_input(*, claim: str | None, kind: Kind | None) -> None:
+    """Refuse a claim or kind a person may not give, before anything is written.
+
+    An open_question item needs question fields that neither `kb add`, `kb_add` nor
+    `kb review edit` collects.
+    """
+    if kind == Kind.OPEN_QUESTION:
+        raise ValueError("open_question is not a kind a person can add")
+    if claim is not None and not claim.strip():
+        raise ValueError("claim must not be empty")
 
 
 def write_approved(
