@@ -187,7 +187,14 @@ def review_edit(
     _check_person_input(claim, kind)
 
     def body(solo: Solo) -> int:
-        edited = review.edit(solo.store, item_id, claim=claim, kind=kind, topics=topic)
+        edited = review.edit(
+            solo.store,
+            item_id,
+            claim=claim,
+            kind=kind,
+            topics=topic,
+            blocklist=solo.config.privacy.blocklist,
+        )
         typer.echo(f"edited {edited.core.id}")
         return 0
 

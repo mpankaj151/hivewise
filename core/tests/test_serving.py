@@ -9,8 +9,15 @@ from typing import Any
 
 import pytest
 
+from hivewise_core import serving
 from hivewise_core.classify import ClassifyRole
-from hivewise_core.errors import BudgetExhausted, CompletionInvalid, HivewiseError, StoreError
+from hivewise_core.errors import (
+    BudgetExhausted,
+    CompletionInvalid,
+    HivewiseError,
+    RedactionError,
+    StoreError,
+)
 from hivewise_core.ingest import DISAGREEMENT, ingest
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import (
@@ -38,18 +45,20 @@ from hivewise_core.schema import (
     new_item_id,
 )
 from hivewise_core.serving import (
+    ANSWER_K_MAX,
     AddResult,
     Brief,
     Citation,
     CitationSource,
     answer_prompt,
+    content_words,
     kb_add,
     kb_answer,
     kb_brief,
     kb_search,
     model_answer_json_schema,
 )
-from hivewise_core.store import Store
+from hivewise_core.store import SEARCH_MAX, Reader, SearchHit, SearchQuery, Store
 from hivewise_core.testing.factories import ALICE, SOLO, T0, FakeClock, make_item
 from hivewise_sqlite.store import SqliteStore
 
@@ -290,11 +299,10 @@ def test_kb_answer_unknown_carries_a_suggestion(store: Store) -> None:
 
     _kept(store, "Deploys happen on Tuesday.")
     audit = store.query_audit()
+    # An invalid reply keeps its citations instead: see the test after this one.
     for completer in (
         FakeCompleter([{"status": "unknown", "answer": None, "citation_ids": []}]),
         FakeCompleter([{"status": "answered", "answer": " \n", "citation_ids": []}]),
-        FakeCompleter([{"status": "maybe", "answer": "Tuesday"}]),  # not a ModelAnswer
-        _Outage(CompletionInvalid("no choices", Usage())),
     ):
         ans = kb_answer(store, reader=SOLO, question=DEPLOYS, answer_completer=completer)
         assert (ans.status, ans.answer, ans.citations) == ("unknown", None, [])
@@ -303,6 +311,132 @@ def test_kb_answer_unknown_carries_a_suggestion(store: Store) -> None:
     # Never opens a question (D25): kb_answer writes nothing.
     assert store.query_audit() == audit
     assert kb_search(store, reader=SOLO, query=DEPLOYS, kinds=[Kind.OPEN_QUESTION]) == []
+
+
+def test_kb_answer_keeps_the_relevant_citations_when_the_reply_is_invalid(store: Store) -> None:
+    deploys = _kept(store, "Deploys happen on Tuesday.")
+    _kept(store, "The cache TTL is 60 seconds.")  # retrieved, but shares no word with DEPLOYS
+    for completer in (
+        _Outage(CompletionInvalid("no choices", Usage())),
+        FakeCompleter([{"status": "maybe", "answer": "Tuesday"}]),  # not a ModelAnswer
+    ):
+        ans = kb_answer(store, reader=SOLO, question=DEPLOYS, answer_completer=completer)
+        assert (ans.status, ans.answer, ans.confidence) == ("unknown", None, 0.0)
+        assert [c.id for c in ans.citations] == [deploys.core.id]
+        # The model failed, not the knowledge base: no suggestion to go and ask a person.
+        assert ans.suggestion and "ask" not in ans.suggestion
+        assert "answer model" in ans.suggestion and "search results" in ans.suggestion
+
+
+class _NeverCalled:
+    """An answer completer that fails the test if it is called at all."""
+
+    model_id = "never-called"
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        raise AssertionError("the answer model was called")
+
+
+def test_content_words_drop_short_words_stopwords_and_edge_punctuation() -> None:
+    assert content_words("What is the capital of France?") == {"capital", "france"}
+    assert content_words("When do deploys\nhappen, (exactly)?") == {
+        "deploys",
+        "happen",
+        "exactly",
+    }
+    assert content_words("Who is it?") == frozenset()
+
+
+def test_kb_answer_answers_only_from_items_sharing_a_content_word_with_the_question(
+    store: Store,
+) -> None:
+    _kept(store, "The cache TTL is 60 seconds.")
+    _kept(store, "Deploys happen on Tuesday.")
+    for question in ("What is the capital of France?", "Who is the CEO?", "zebra quantum"):
+        ans = kb_answer(store, reader=SOLO, question=question, answer_completer=_NeverCalled())
+        assert (ans.status, ans.answer, ans.confidence, ans.citations) == (
+            "unknown",
+            None,
+            0.0,
+            [],
+        )
+        assert ans.suggestion and "ask" in ans.suggestion
+
+    # A retrieved item below the floor never reaches the prompt.
+    completer = FakeCompleter([{"status": "unknown", "answer": None, "citation_ids": []}])
+    kb_answer(store, reader=SOLO, question=DEPLOYS, answer_completer=completer)
+    [prompt] = completer.prompts
+    assert [c["claim"] for c in json.loads(data_payload(prompt))] == ["Deploys happen on Tuesday."]
+
+
+def test_kb_answer_confidence_scales_with_the_share_of_the_question_the_claim_matches(
+    store: Store,
+) -> None:
+    _kept(store, "Deploys happen on Tuesday.")  # alone, so it ranks first for either question
+    full = kb_answer(store, reader=SOLO, question=DEPLOYS, answer_completer=OfflineCompleter())
+    part = kb_answer(
+        store,
+        reader=SOLO,
+        question="When do deploys happen during the billing freeze?",
+        answer_completer=OfflineCompleter(),
+    )
+    assert full.status == part.status == "answered"
+    # The claim holds 2 of the 4 content words: deploys, happen, billing and freeze.
+    assert 0.0 < part.confidence < full.confidence <= 1.0
+    assert part.confidence == pytest.approx(full.confidence / 2, abs=0.001)
+
+
+def test_kb_answer_retrieves_at_most_fifty_items(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _kept(store, "Deploys happen on Tuesday.")
+    asked: list[int] = []
+    search = store.search
+
+    def counted(query: SearchQuery, reader: Reader) -> list[SearchHit]:
+        asked.append(query.k)
+        return search(query, reader)
+
+    monkeypatch.setattr(store, "search", counted)
+    ans = kb_answer(
+        store, reader=SOLO, question=DEPLOYS, answer_completer=OfflineCompleter(), k=SEARCH_MAX
+    )
+    assert ans.status == "answered" and asked == [ANSWER_K_MAX] and ANSWER_K_MAX == 50
+
+
+def test_kb_answer_redacts_the_question_before_search_and_the_model(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = "AKIA" + "FAKEQUESTION0001"
+    _kept(store, "Deploy uploads sign in with a key.")
+    asked: list[str | None] = []
+    search = store.search
+
+    def recorded(query: SearchQuery, reader: Reader) -> list[SearchHit]:
+        asked.append(query.text)
+        return search(query, reader)
+
+    monkeypatch.setattr(store, "search", recorded)
+    completer = FakeCompleter([{"status": "unknown", "answer": None, "citation_ids": []}])
+    question = f"Why does {key} fail on deploy uploads for Zebulon?"
+    kb_answer(
+        store, reader=SOLO, question=question, answer_completer=completer, blocklist=["Zebulon"]
+    )
+    [text] = asked
+    [prompt] = completer.prompts
+    for seen in (text, prompt):
+        assert seen is not None and "[REDACTED:aws-key]" in seen
+        assert key not in seen and "AKIA" not in seen and "Zebulon" not in seen
+
+    # Redaction that fails refuses the question: no search and no model call.
+    def broken(text: str, *, blocklist: Sequence[str] = ()) -> Any:
+        raise RedactionError("redaction failed: ValueError")
+
+    monkeypatch.setattr(serving, "redact_text", broken)
+    asked.clear()
+    ans = kb_answer(store, reader=SOLO, question=question, answer_completer=_NeverCalled())
+    assert (ans.status, ans.answer, ans.citations, asked) == ("unknown", None, [], [])
+    assert ans.suggestion and "ask" in ans.suggestion
 
 
 def _contradicting(store: Store, older_claim: str, newer_claim: str) -> tuple[Item, str]:

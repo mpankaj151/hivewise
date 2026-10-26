@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import socket
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,15 @@ from mcp.server import MCPServer
 from mcp.types import CallToolResult, TextContent
 from typer.testing import CliRunner
 
-from hivewise_harvester.cli import app
+from hivewise_core.classify import ClassifyRole
+from hivewise_core.config import Config, EmbedConfig
+from hivewise_core.models import Completion, FakeEmbedder, OfflineCompleter, TokenBudget
+from hivewise_core.schema import Status
+from hivewise_core.store import SearchQuery
+from hivewise_core.testing.factories import make_item
+from hivewise_harvester import mcp_server
+from hivewise_harvester import solo as solo_module
+from hivewise_harvester.cli import _common, app
 from hivewise_harvester.mcp_server import build_server
 from hivewise_harvester.solo import open_solo
 
@@ -153,3 +162,96 @@ def test_harvest_accept_then_answer_over_mcp(
         assert planted.encode() not in written, planted
         assert planted not in payload, planted
         assert all(planted not in text for text in outputs), planted
+
+
+class _Recording:
+    """A completer for any role that records each prompt and answers as the offline one."""
+
+    model_id = "recording"
+
+    def __init__(self) -> None:
+        self.prompts: list[str] = []
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        self.prompts.append(prompt)
+        return OfflineCompleter().complete_json(prompt, schema)
+
+
+class _RecordingEmbedder(FakeEmbedder):
+    """The offline embedder, recording every text it is given."""
+
+    def __init__(self, dimension: int, seen: list[str]) -> None:
+        super().__init__(dimension=dimension)
+        self.seen = seen
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        self.seen.extend(texts)
+        return super().embed(texts)
+
+
+def test_person_input_is_redacted_before_any_model_or_the_embedder_sees_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The new model roles read what a person types: a kb add claim, an edited claim and a
+    # kb_answer question pass deterministic redaction first, as harvested text does.
+    monkeypatch.setattr(socket.socket, "connect", _no_network)
+    key = "AKIA" + "FAKEPERSONINPUT1"
+    kb = tmp_path / "kb"
+    embedded: list[str] = []
+    classify, answer = _Recording(), _Recording()
+
+    def recording_embedder(config: EmbedConfig) -> FakeEmbedder:
+        return _RecordingEmbedder(config.dimension, embedded)
+
+    def recording_classifier(config: Config) -> ClassifyRole:
+        return ClassifyRole(classify, TokenBudget("classify", None))
+
+    monkeypatch.setattr(solo_module, "build_embedder", recording_embedder)
+    monkeypatch.setattr(_common, "build_classifier", recording_classifier)
+    monkeypatch.setattr(mcp_server, "build_answerer", lambda config: answer)
+    outputs: list[str] = []
+
+    def kb_cli(*args: str) -> str:
+        code, out, err = _kb(*args, "--dir", str(kb))
+        outputs.extend([out, err])
+        assert code == 0, err
+        return out
+
+    kb_cli("init")
+    # A plain claim first, so the next one has a neighbour to be classified against.
+    kb_cli("add", "The deploy job uploads to S3 nightly.")
+    added = kb_cli("add", f"The deploy job signs in with aws_access_key_id = {key} nightly.")
+    assert added.startswith("added ")
+
+    solo = open_solo(kb)
+    try:
+        candidate = make_item(
+            Status.CANDIDATE,
+            claim="Uploads use a shared key.",
+            scope=solo.scope,
+            author=solo.author,
+        )
+        solo.store.put_candidate(candidate)
+    finally:
+        solo.store.close()
+    kb_cli("review", "edit", candidate.core.id, "--claim", f"Uploads to S3 use {key} daily.")
+    assert kb_cli("review", "accept", candidate.core.id) == f"written {candidate.core.id}\n"
+
+    solo = open_solo(kb)
+    try:
+        result = _answer(build_server(solo), f"Why does {key} fail on deploy uploads?")
+        claims = [
+            hit.item.core.claim
+            for hit in solo.store.search(SearchQuery(statuses=set(Status), k=100), solo.reader)
+        ]
+    finally:
+        solo.store.close()
+    assert not result.is_error, result.content
+    outputs.append(json.dumps(result.structured_content))
+
+    # Each path ran: two classify calls, one answer call, and the embedder saw every claim.
+    assert len(classify.prompts) >= 2 and len(answer.prompts) == 1 and embedded
+    assert sum("[REDACTED:aws-key]" in claim for claim in claims) == 2
+    seen = [*classify.prompts, *answer.prompts, *embedded, *claims, *outputs]
+    assert [text for text in seen if key in text or "AKIA" in text] == []
+    assert key.encode() not in _dump_everything(kb)

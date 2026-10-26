@@ -33,6 +33,7 @@ from hivewise_core.connectors import document_key
 from hivewise_core.errors import BudgetExhausted, CandidateError, NotFound
 from hivewise_core.ingest import WriteResult, check_person_input, ingest
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
+from hivewise_core.privacy.redact import redact_text
 from hivewise_core.schema import Item, Kind, SignedCore, Status
 from hivewise_core.store import SEARCH_MAX, Reader, SearchQuery, Store
 
@@ -244,14 +245,19 @@ def edit(
     claim: str | None,
     kind: Kind | None,
     topics: Sequence[str] | None,
+    blocklist: Sequence[str] = (),
 ) -> Item:
     """Rewrite an unapproved candidate's claim, kind or topics; None leaves a field as it is.
 
-    The edited core is validated afresh. Raises `ValueError` for a refused claim or kind,
-    `NotFound` for an unknown id and `CandidateError` for an item that is not an unapproved
-    candidate.
+    A new claim is stored as deterministic redaction with `blocklist` leaves it, since the
+    classify model and the embedder read it. The edited core is validated afresh. Raises
+    `ValueError` for a refused claim or kind, `RedactionError` when redaction fails, before
+    anything is read or written, `NotFound` for an unknown id and `CandidateError` for an
+    item that is not an unapproved candidate.
     """
     check_person_input(claim=claim, kind=kind)
+    if claim is not None:
+        claim = redact_text(claim, blocklist=blocklist).text
     item = store.get(item_id, _SOLO_READER)
     if item is None:
         raise NotFound(item_id)

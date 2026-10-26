@@ -4,15 +4,17 @@ Four pure, synchronous functions returning structured data, never free text: eve
 reaches the caller as a `Citation` whose text fields went through `one_line_safe`. The MCP
 server and the session-start hook are thin wrappers over them.
 
-`kb_answer` retrieves, then gives the `answer` role the retrieved claims as the prompt's
-one data block, with no tools, and validates the reply against `ModelAnswer`. Its
-citations are only retrieved items the reply names, so a model can add neither an item
-nor an instruction to the result. An outage never raises out: a model outage gives
-`unavailable` with the search results, a store outage `unavailable` with none, and an
-invalid reply gives `unknown`. A dispute is the store's to report: when the top hit, or an
-item the answer cites, carries `disagreement` and another side of it is still servable,
-the answer is `disputed`, cites every side and gives no answer. It never opens a question
-(D25).
+`kb_answer` redacts the question deterministically, retrieves, and keeps only the hits that
+share a content word with the question (`content_words`): below that relevance floor a hit
+grounds nothing, and with none left the answer is `unknown` and no model is called. It then
+gives the `answer` role the kept claims as the prompt's one data block, with no tools, and
+validates the reply against `ModelAnswer`. Its citations are only retrieved items the reply
+names, so a model can add neither an item nor an instruction to the result. An outage never
+raises out: a model outage gives `unavailable` with the kept search results, a store outage
+`unavailable` with none, and an invalid reply `unknown` with the kept search results. A
+dispute is the store's to report: when the top kept hit, or an item the answer cites,
+carries `disagreement` and another side of it is still servable, the answer is `disputed`,
+cites every side and gives no answer. It never opens a question (D25).
 
 `kb_brief` never lists an item flagged `injection_suspect` or `key_compromised`. `kb_add`
 queues a candidate for review and never approves or ingests it; a claim already kept or
@@ -23,13 +25,14 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
-from hivewise_core.errors import BudgetExhausted, CompletionInvalid, HivewiseError
+from hivewise_core.errors import BudgetExhausted, CompletionInvalid, HivewiseError, RedactionError
 from hivewise_core.ingest import DISAGREEMENT, check_person_input, tombstoned
 from hivewise_core.models import DATA_CLOSE, DATA_OPEN, Completer, TokenBudget, data_block
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, KEY_COMPROMISED
@@ -49,9 +52,11 @@ from hivewise_core.schema import (
     Source,
     Status,
     new_item_id,
+    normalise_claim,
 )
 from hivewise_core.store import SEARCH_MAX, Reader, SearchHit, SearchQuery, Store
 
+ANSWER_K_MAX = 50  # the most items kb_answer retrieves, and so puts in the answer prompt
 BRIEF_SINCE = timedelta(days=14)
 _BRIEF_DECISIONS = 10  # the newest decisions a brief searches for, before flagged ones drop
 _UNBRIEFED = frozenset({INJECTION_SUSPECT, KEY_COMPROMISED})
@@ -63,6 +68,10 @@ ASK = (
 _MODEL_DOWN = (
     "Synthesised answers are unavailable: the answer model could not be reached. The "
     "citations are the search results for the question."
+)
+_MODEL_INVALID = (
+    "No answer was synthesised: the answer model's reply could not be used. The citations "
+    "are the search results for the question."
 )
 _STORE_DOWN = "The knowledge base could not be searched; try again later."
 _DISPUTED = (
@@ -118,7 +127,8 @@ def model_answer_json_schema() -> dict[str, Any]:
 
 class Answer(BaseModel):
     """A kb_answer result. confidence is computed for this query only and never stored, and
-    is 0.0 whenever there is no answer."""
+    is 0.0 whenever there is no answer. It is the best cited hit's score as a share of the
+    best possible, times the share of the question's content words its claim holds."""
 
     status: Literal["answered", "unknown", "disputed", "unavailable"]
     answer: str | None
@@ -231,11 +241,50 @@ def answer_prompt(question: str, citations: Sequence[Citation]) -> str:
     )
 
 
-def _confidence(hits: Iterable[SearchHit]) -> float:
-    """Confidence in an answer resting on `hits`: the best one's score as a share of the
-    highest score a hit can have. A hit's score carries its trust and recency boost, so a
-    weak match or a little-trusted item gives a low confidence."""
-    return round(min(1.0, max((hit.score / _BEST_SCORE for hit in hits), default=0.0)), 3)
+# Words too common to tie a question to a claim: articles, auxiliaries, wh-words, and common
+# prepositions, conjunctions and pronouns. Content words are three characters or longer,
+# so a shorter word needs no entry.
+_STOPWORDS = frozenset(
+    {
+        # articles and determiners
+        *("the", "this", "that", "these", "those"),
+        # auxiliaries
+        *("are", "was", "were", "been", "being", "have", "has", "had", "does", "did"),
+        *("can", "could", "will", "would", "shall", "should", "may", "might", "must"),
+        # wh-words
+        *("what", "when", "where", "which", "who", "whom", "whose", "why", "how"),
+        # prepositions and conjunctions
+        *("about", "after", "against", "and", "before", "between", "but", "during", "for"),
+        *("from", "into", "nor", "not", "off", "out", "over", "than", "then", "through"),
+        *("under", "until", "upon", "via", "with", "within", "without"),
+        # pronouns
+        *("you", "your", "she", "her", "him", "his", "its", "our", "they", "them", "their"),
+        *("there", "here"),
+    }
+)
+_EDGE_PUNCTUATION = re.compile(r"^\W+|\W+$")
+
+
+def content_words(text: str) -> frozenset[str]:
+    """The words of `text` that can tie a question to a claim: the tokens of
+    `normalise_claim(text)`, each with leading and trailing punctuation stripped, that are
+    three characters or longer and not stopwords."""
+    tokens = (_EDGE_PUNCTUATION.sub("", token) for token in normalise_claim(text).split())
+    return frozenset(word for word in tokens if len(word) >= 3 and word not in _STOPWORDS)
+
+
+def _overlap(question: frozenset[str], claim: str) -> float:
+    """The share of the question's content words that `claim` holds; 0.0 when it has none."""
+    return len(question & content_words(claim)) / len(question) if question else 0.0
+
+
+def _confidence(hit: SearchHit, overlap: float) -> float:
+    """Confidence in an answer whose best cited hit is `hit`: its score as a share of the
+    highest score a hit can have, times `overlap`, the share of the question's content words
+    its claim holds. A hit's score carries its trust and recency boost, so a weak match, a
+    little-trusted item or a claim that matches only part of the question gives a low
+    confidence."""
+    return round(min(1.0, max(0.0, hit.score / _BEST_SCORE * overlap)), 3)
 
 
 def _servable(item: Item, *, scope: str | None, as_of: datetime | None) -> bool:
@@ -300,53 +349,70 @@ def kb_answer(
     scope: str | None = None,
     as_of: datetime | None = None,
     k: int = 5,
+    blocklist: Sequence[str] = (),
 ) -> Answer:
-    """Answer `question` from the top `k` items `reader` may read; see the module docstring.
+    """Answer `question` from the top `k` items `reader` may read, `k` at most
+    ANSWER_K_MAX; see the module docstring.
 
-    `unknown`, with the ASK suggestion, when nothing is retrieved, the model answers
-    unknown or invalidly, or names no retrieved item.
+    `unknown`, with the ASK suggestion, when redaction fails on the question, when no
+    retrieved item shares a content word with it, or when the model answers unknown or
+    names no retrieved item; `unknown` with the relevant citations when its reply is
+    invalid.
     """
     try:
+        # Deterministic redaction first: the store embeds the query, and the model reads it.
+        question = redact_text(question, blocklist=blocklist).text
+    except RedactionError:
+        return _no_answer("unknown", ASK)
+    words = content_words(question)
+    try:
         hits = store.search(
-            SearchQuery(text=question, scopes=_scopes(scope), as_of=as_of, k=k), reader
+            SearchQuery(text=question, scopes=_scopes(scope), as_of=as_of, k=min(k, ANSWER_K_MAX)),
+            reader,
         )
+        # The relevance floor: a hit sharing no content word with the question grounds no
+        # answer, so it never reaches the prompt.
+        relevant = [
+            (hit, overlap) for hit in hits if (overlap := _overlap(words, hit.item.core.claim)) > 0
+        ]
         sides = {
             hit.item.core.id: _other_sides(store, hit.item, reader=reader, scope=scope, as_of=as_of)
-            for hit in hits
+            for hit, _ in relevant
             if DISAGREEMENT in hit.item.flags
         }
     except HivewiseError:
         return _no_answer("unavailable", _STORE_DOWN)
-    if not hits:
+    if not relevant:
         return _no_answer("unknown", ASK)
-    disputed = _disputed([hits[0].item], sides)
+    disputed = _disputed([relevant[0][0].item], sides)
     if disputed is not None:
         return disputed
-    retrieved = [(hit, _citation(hit.item)) for hit in hits]
-    citations = [citation for _, citation in retrieved]
+    retrieved = [(hit, overlap, _citation(hit.item)) for hit, overlap in relevant]
+    citations = [citation for _, _, citation in retrieved]
     try:
         completion = answer_completer.complete_json(
             answer_prompt(question, citations), model_answer_json_schema()
         )
         reply = ModelAnswer.model_validate(completion.data)
     except (CompletionInvalid, ValidationError):
-        return _no_answer("unknown", ASK)
+        return _no_answer("unknown", _MODEL_INVALID, citations)
     except HivewiseError:
         return _no_answer("unavailable", _MODEL_DOWN, citations)
     text = one_line_safe(reply.answer or "")
     named = set(reply.citation_ids)
-    grounding = [(hit, citation) for hit, citation in retrieved if citation.id in named]
+    grounding = [each for each in retrieved if each[2].id in named]
     if reply.status == "unknown" or not text or not grounding:
         return _no_answer("unknown", ASK)
-    disputed = _disputed([hit.item for hit, _ in grounding], sides)
+    disputed = _disputed([hit.item for hit, _, _ in grounding], sides)
     if disputed is not None:
         return disputed
+    best, overlap, _ = max(grounding, key=lambda each: each[0].score)
     return Answer(
         status="answered",
         answer=text,
-        confidence=_confidence(hit for hit, _ in grounding),
+        confidence=_confidence(best, overlap),
         suggestion=None,
-        citations=[citation for _, citation in grounding],
+        citations=[citation for _, _, citation in grounding],
     )
 
 

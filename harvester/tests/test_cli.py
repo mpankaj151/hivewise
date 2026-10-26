@@ -3,6 +3,7 @@ import os
 import shutil
 import socket
 import sqlite3
+from collections.abc import Sequence
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import entry_points
@@ -15,11 +16,12 @@ from ulid import ULID
 
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import Config
-from hivewise_core.errors import HivewiseError
+from hivewise_core.errors import HivewiseError, RedactionError
 from hivewise_core.ingest import WriteOutcome, WriteResult
 from hivewise_core.models import Completion, OfflineCompleter, TokenBudget
 from hivewise_core.privacy.pipeline import Roles
 from hivewise_core.schema import Kind, Source, Status
+from hivewise_core.store import SearchQuery
 from hivewise_core.testing.factories import make_item
 from hivewise_harvester import cli, review
 from hivewise_harvester.cli import _common, app
@@ -754,6 +756,50 @@ def test_add_refuses_open_question_and_empty_claim(tmp_path: Path) -> None:
         result = runner.invoke(app, ["add", *args, "--dir", d])
         assert result.exit_code == 1, result.output
         assert (result.stdout, result.stderr.splitlines()) == ("", [message])
+    assert _snapshot(tmp_path) == before
+
+
+def _broken_redaction(text: str, *, blocklist: Sequence[str] = ()) -> Any:
+    raise RedactionError("redaction failed: ValueError")
+
+
+def test_add_and_review_edit_store_the_redacted_claim_and_refuse_when_redaction_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, "blocklist = []", 'blocklist = ["Zebulon"]')
+    key = "AKIA" + "FAKECLIADD000001"
+    code, out = run("add", f"Zebulon signs uploads with {key}.", "--dir", d)
+    assert code == 0 and out.startswith("added "), out
+    candidate = _put(tmp_path, "Uploads are signed.", link="file:///notes/uploads.md")
+    edited = f"Zebulon uploads with {key}."
+    code, lines, _ = _review("edit", candidate, "--claim", edited, "--dir", d)
+    assert (code, lines) == (0, [f"edited {candidate}"])
+    solo = open_solo(tmp_path)
+    try:
+        everything = solo.store.search(SearchQuery(statuses=set(Status), k=10), solo.reader)
+        claims = sorted(hit.item.core.claim for hit in everything)
+        excerpts = [s.excerpt for hit in everything for s in hit.item.core.sources]
+    finally:
+        solo.store.close()
+    assert claims == [
+        "[REDACTED:blocklist] signs uploads with [REDACTED:aws-key].",
+        "[REDACTED:blocklist] uploads with [REDACTED:aws-key].",
+    ]
+    assert [text for text in excerpts if text and key in text] == []
+
+    # A redaction that fails refuses the claim in one line naming the error type only.
+    before = _snapshot(tmp_path)
+    monkeypatch.setattr(cli, "redact_text", _broken_redaction)
+    monkeypatch.setattr(review, "redact_text", _broken_redaction)
+    for args in (
+        ["add", "Billing exports run nightly.", "--dir", d],
+        ["review", "edit", candidate, "--claim", "Billing exports run nightly.", "--dir", d],
+    ):
+        result = runner.invoke(app, args)
+        assert result.exit_code == 1, result.output
+        assert (result.stdout, result.stderr) == ("", "redaction failed: ValueError\n")
     assert _snapshot(tmp_path) == before
 
 

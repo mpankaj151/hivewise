@@ -16,6 +16,7 @@ import typer
 from hivewise_core.config import CONFIG_FILENAME, default_config_toml
 from hivewise_core.errors import BudgetExhausted
 from hivewise_core.ingest import WriteOutcome, ingest, tombstoned
+from hivewise_core.privacy.redact import redact_text
 from hivewise_core.project import project_for_cwd
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import EXCERPT_MAX, Item, Kind, SignedCore, Source, Status, new_item_id
@@ -84,10 +85,14 @@ def add(
     directory: DirOption = Path("."),
 ) -> None:
     """Add one claim by hand. It is approved by you and written immediately, unless the
-    classify budget is spent; then `kb review accept ID` writes it."""
+    classify budget is spent; then `kb review accept ID` writes it. The claim is stored as
+    the deterministic redaction rules and [privacy] blocklist leave it."""
     _check_person_input(claim, kind)
 
     def body(solo: Solo) -> int:
+        # The classify model and the embedder read the claim: only its redacted text goes on.
+        # A RedactionError stops the add before anything is written.
+        redacted = redact_text(claim, blocklist=solo.config.privacy.blocklist).text
         now = datetime.now(UTC)
         explicit = valid_from is not None
         starts = (
@@ -98,7 +103,7 @@ def add(
         core = SignedCore(
             id=new_item_id(),
             kind=kind,
-            claim=claim,
+            claim=redacted,
             topics=topic or [],
             project=project,
             scope=solo.scope,
@@ -107,7 +112,10 @@ def add(
             valid_from_explicit=explicit,
             sources=[
                 Source(
-                    type="manual", link=source_link, excerpt=claim[:EXCERPT_MAX], captured_at=now
+                    type="manual",
+                    link=source_link,
+                    excerpt=redacted[:EXCERPT_MAX],
+                    captured_at=now,
                 )
             ],
             extraction_confidence=1.0,

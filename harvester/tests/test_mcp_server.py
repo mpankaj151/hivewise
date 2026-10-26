@@ -140,6 +140,23 @@ def test_kb_answer_kb_brief_kb_add_tools(solo: Solo) -> None:
     assert len(solo.store.list_candidates(solo.reader.person_id)) == 1
 
 
+def test_kb_answer_tool_answers_from_at_most_fifty_items(solo: Solo) -> None:
+    _seed(solo, "Deploys happen on Tuesday.")
+    server = build_server(solo)
+
+    async def schema() -> dict[str, Any]:
+        async with Client(server) as client:
+            tools = (await client.list_tools()).tools
+            [tool] = [tool for tool in tools if tool.name == "kb_answer"]
+            return tool.input_schema
+
+    k = anyio.run(schema)["properties"]["k"]
+    assert (k["minimum"], k["maximum"], k["default"]) == (1, 50, 5)
+    assert _result(server, "kb_answer", {"question": "When do deploys happen?", "k": 51}).is_error
+    answer = _call(server, "kb_answer", {"question": "When do deploys happen?", "k": 50})
+    assert answer["status"] == "answered"
+
+
 def test_kb_add_tool_reports_a_refused_claim(solo: Solo) -> None:
     server = build_server(solo)
     refused = _result(

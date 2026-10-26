@@ -25,7 +25,7 @@ from hivewise_core.config import build_answerer, build_completer
 from hivewise_core.errors import HivewiseError
 from hivewise_core.models import TokenBudget
 from hivewise_core.schema import Kind
-from hivewise_core.serving import AddResult, Answer, Brief, Citation
+from hivewise_core.serving import ANSWER_K_MAX, AddResult, Answer, Brief, Citation
 from hivewise_core.store import SEARCH_MAX
 from hivewise_harvester.solo import Solo
 
@@ -113,7 +113,7 @@ def build_server(solo: Solo) -> MCPServer:
         scope: ScopeArg = None,
         as_of: AsOfArg = None,
         k: Annotated[
-            int, Field(ge=1, le=SEARCH_MAX, description="How many items to answer from")
+            int, Field(ge=1, le=ANSWER_K_MAX, description="How many items to answer from")
         ] = 5,
     ) -> Answer:
         """Answer a question from the knowledge base, citing the items it rests on."""
@@ -126,6 +126,7 @@ def build_server(solo: Solo) -> MCPServer:
             scope=scope,
             as_of=_utc(as_of),
             k=k,
+            blocklist=config.privacy.blocklist,
         )
 
     @server.tool()
