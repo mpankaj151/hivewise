@@ -505,6 +505,63 @@ def test_review_show_prints_each_source_excerpt_project_and_valid_from(tmp_path:
     ]
 
 
+def test_review_show_sanitises_a_multiline_claim(tmp_path: Path) -> None:
+    # Claim, excerpt, topic and project text is model- or source-written: each prints on one line.
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    made = datetime.now(UTC) - timedelta(days=1)
+    link = "file:///notes/billing.md"
+    solo = open_solo(tmp_path)
+    try:
+        item = make_item(
+            Status.CANDIDATE,
+            id=str(ULID.from_datetime(made)),
+            claim="Billing exports\nrun nightly.",
+            topics=["billing\nexports", "nightly"],
+            project="github.com/acme/billing\n",
+            valid_from=datetime(2026, 9, 1, tzinfo=UTC),
+            author=solo.author,
+            scope=solo.scope,
+            sources=[
+                Source(
+                    type="memory", link=link, excerpt="exports\r\nrun\tnightly", captured_at=made
+                ),
+                Source(type="memory", link=link, excerpt="\n\t", captured_at=made),
+            ],
+        )
+        solo.store.put_candidate(item)
+    finally:
+        solo.store.close()
+
+    code, lines, _ = _review("show", item.core.id, "--dir", d)
+    assert code == 0 and lines[1:] == [
+        f"  {item.core.id}  [fact]  Billing exports run nightly.",
+        "    excerpt: exports run nightly",
+        "    excerpt: none",
+        "    topics: billing exports, nightly",
+        "    project: github.com/acme/billing",
+        "    valid_from: 2026-09-01T00:00:00+00:00",
+    ]
+    code, lines, _ = _review("show", item.core.id, "--json", "--dir", d)
+    assert code == 0 and json.loads("\n".join(lines))["items"][0]["core"]["claim"] == (
+        "Billing exports\nrun nightly."
+    )
+
+
+def test_search_plain_text_sanitises_a_multiline_claim(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _, out = run("add", "Deploys happen\non Tuesday.", "--dir", d)
+    item_id = out.split()[1]
+
+    code, out = run("search", "tuesday deploys", "--dir", d)
+    [line] = out.splitlines()
+    assert code == 0 and line.endswith(f"{item_id}  Deploys happen on Tuesday."), out
+    # --json stays lossless: JSON escaping already keeps the newline on one line.
+    code, out = run("search", "tuesday deploys", "--json", "--dir", d)
+    assert code == 0 and json.loads(out)[0]["claim"] == "Deploys happen\non Tuesday."
+
+
 def test_review_accept_names_each_write_outcome(tmp_path: Path) -> None:
     d = str(tmp_path)
     run("init", "--dir", d)

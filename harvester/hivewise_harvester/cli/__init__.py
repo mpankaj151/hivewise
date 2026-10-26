@@ -11,6 +11,7 @@ import typer
 
 from hivewise_core.config import CONFIG_FILENAME, default_config_toml
 from hivewise_core.ingest import WriteOutcome, tombstoned, write_approved
+from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import EXCERPT_MAX, Item, Kind, SignedCore, Source, Status, new_item_id
 from hivewise_core.store import SearchQuery
 from hivewise_harvester import review
@@ -150,7 +151,7 @@ def search(
         for hit in hits:
             typer.echo(
                 f"{hit.score:6.3f}  {hit.item.status.value:<10} "
-                f"{hit.item.core.id}  {hit.item.core.claim}"
+                f"{hit.item.core.id}  {one_line_safe(hit.item.core.claim)}"
             )
         return 0
 

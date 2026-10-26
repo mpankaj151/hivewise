@@ -10,6 +10,7 @@ from typing import Annotated
 import typer
 
 from hivewise_core.ingest import WriteOutcome, WriteResult
+from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Kind
 from hivewise_harvester import review
 from hivewise_harvester.cli._common import DirOption, JsonOption, _check_person_input, _with_solo
@@ -93,14 +94,14 @@ def review_show(
         for item in doc.items:
             core = item.core
             flags = f"  flags: {', '.join(item.flags)}" if item.flags else ""
-            typer.echo(f"  {core.id}  [{core.kind}]  {core.claim}{flags}")
+            typer.echo(f"  {core.id}  [{core.kind}]  {one_line_safe(core.claim)}{flags}")
             # The excerpts are what a reviewer checks the claim against (R43).
             for source in core.sources:
-                typer.echo(f"    excerpt: {source.excerpt or 'none'}")
+                typer.echo(f"    excerpt: {one_line_safe(source.excerpt or '') or 'none'}")
             if core.topics:
-                typer.echo(f"    topics: {', '.join(core.topics)}")
+                typer.echo(f"    topics: {', '.join(one_line_safe(t) for t in core.topics)}")
             if core.project:
-                typer.echo(f"    project: {core.project}")
+                typer.echo(f"    project: {one_line_safe(core.project)}")
             typer.echo(f"    valid_from: {core.valid_from.isoformat()}")
         return 0
 
