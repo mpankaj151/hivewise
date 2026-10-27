@@ -75,12 +75,12 @@ harvester/hivewise_harvester/team.py              ensure_person, owners_path, lo
 harvester/hivewise_harvester/solo.py              open_solo refuses a reserved harvester_id (Task 6); adopts legacy disagreement pairs (Task 8)
 harvester/hivewise_harvester/harvest.py           imports tombstoned from ingest_context (Task 6)
 harvester/hivewise_harvester/hook.py              session_start passes source_authority to kb_brief (Task 8)
-harvester/hivewise_harvester/review.py            accept signs; held, reapprove, decline, notices
+harvester/hivewise_harvester/review.py            edit redacts its topics (Task 1); accept signs; held, reapprove, decline, notices
 harvester/hivewise_harvester/cli/__init__.py      add signs; forget authority + notices; status additions; registers team commands
 harvester/hivewise_harvester/cli/team_cmd.py      kb key (list, revoke), kb disputes, kb rule, kb feedback, kb confirm, kb retract
 harvester/hivewise_harvester/cli/review_cmd.py    kb review held / reapprove / decline / dismiss; the flagged-notes (Task 10) and notices (Task 11) sections of kb review list
 harvester/hivewise_harvester/cli/_common.py       _with_solo maps NotAuthorised (Task 9); _withdrawal_classifier (Task 11)
-harvester/hivewise_harvester/mcp_server.py        kb_feedback tool
+harvester/hivewise_harvester/mcp_server.py        kb_search passes the blocklist (Task 1); kb_feedback tool
 evals/hivewise_evals/corpus/{conflicts,queries,wider}.jsonl, corpus.py, __main__.py   conflict set, paraphrased queries, cross-scope traps, gates
 conftest.py                                       register_assert_rewrite for hivewise_core.testing.scope_leaks (Task 13)
 .github/workflows/ci.yml                          the --suite corpus step kept, no new service (Task 15)
@@ -91,17 +91,18 @@ README.md, CONTRIBUTING.md, docs/superpowers/followups/2026-10-26-m2a-deferred.m
 
 ### Task 1: The M2b first picks — redaction of every person-typed field, content words, OpenCode cost
 
-The agreed hygiene items, each small and independent of the team work: `kb_search` queries reach the embedder unredacted; `kb add --topic/--source-link/--project` are stored raw; `content_words` counts `[REDACTED:…]` masks and contractions such as `doesnt`; the OpenCode connector opens a connection and reads every session row per session.
+The agreed hygiene items, each small and independent of the team work: `kb_search` queries reach the embedder unredacted; `kb add --topic/--source-link/--project` and `kb review edit --topic` are stored raw; `content_words` counts `[REDACTED:…]` masks and contractions such as `doesnt`; the OpenCode connector opens a connection and reads every session row per session.
 
 **Files:**
-- Modify: `core/hivewise_core/serving.py` (`kb_search`, `content_words`), `harvester/hivewise_harvester/cli/__init__.py` (`add`, `search`), `connectors/hivewise_connectors/sessions/opencode.py`, `connectors/hivewise_connectors/sessions/__init__.py` (`_scan`)
-- Test: `core/tests/test_serving.py`, `harvester/tests/test_cli.py`, `connectors/tests/test_opencode.py`, `connectors/tests/test_sessions_connector.py`
+- Modify: `core/hivewise_core/serving.py` (`kb_search`, `content_words`), `harvester/hivewise_harvester/cli/__init__.py` (`add`, `search`), `harvester/hivewise_harvester/review.py` (`edit`), `harvester/hivewise_harvester/mcp_server.py` (`kb_search` passes `blocklist=config.privacy.blocklist`), `connectors/hivewise_connectors/sessions/opencode.py`, `connectors/hivewise_connectors/sessions/__init__.py` (`_scan`)
+- Test: `core/tests/test_serving.py`, `harvester/tests/test_cli.py`, `harvester/tests/test_mcp_server.py`, `connectors/tests/test_opencode.py`, `connectors/tests/test_sessions_connector.py`
 
 **Interfaces:**
 - Consumes: `redact_text(text, blocklist=...)`, `one_line_safe`, `MASK_PATTERN` (from `privacy/redact.py`), `_Done`, `discover_opencode`, `parse_opencode`.
 - Produces:
   - `kb_search(..., blocklist: Sequence[str] = ())`: the query is `redact_text(query, blocklist=blocklist).text` before the store sees it; a `RedactionError` returns `[]`. The MCP `kb_search` tool passes `config.privacy.blocklist`. `kb search` (CLI) calls `store.search` directly, so it redacts the text itself: `redact_text(text, blocklist=solo.config.privacy.blocklist).text` before building its `SearchQuery`, and a `RedactionError` prints `no results` and exits 1.
   - `kb add`: `--topic` values, `--source-link` and `--project` go through `redact_text(…, blocklist)` then `one_line_safe`; an empty cleaned topic is dropped, an empty cleaned link exits 1 (`"source-link must not be empty"`), an empty cleaned project is stored as `None`.
+  - `review.edit`: each `topics` value goes through `redact_text(…, blocklist=blocklist).text` then `one_line_safe`, and a topic that cleans to empty is dropped, before the edited core is validated; a `RedactionError` refuses the edit before anything is read, as for `--claim` (the M2b ruling: one I3 entry rule for every person-typed field; `kb review edit` already passes `blocklist=solo.config.privacy.blocklist`).
   - `content_words(text)`: `MASK_PATTERN` matches are removed from the raw text before `normalise_claim` (which casefolds, so the uppercase pattern would otherwise match nothing), and the stopword set gains the apostrophe-less contractions `dont, doesnt, didnt, isnt, arent, wasnt, werent, cant, couldnt, wont, wouldnt, shouldnt, hasnt, havent, hadnt, thats, whats, theres, youre, theyre, were, ive, youve, weve, theyve`.
   - `class OpenCodeReader` in `opencode.py`: `__init__(db_path: Path)` opens the read-only connection once (`available` is False when it cannot); `roots() -> list[str]`; `ended_at(session_id) -> datetime | None` (`MAX(time_created)` over the tree's message rows — `session_message` on v2, `message` on legacy, the column `_messages` reads — from one `SELECT MAX(...)` per tree with no `data` column read, else the root's `time_created`, else None, each through `_utc`; so it equals `parse`'s `ended_at`, which falls back to the root's `time_created` for a message-less session, and the pre-check settles exactly the sessions `parse` would); `parse(session_id) -> Transcript | None`; `close()`; usable as a context manager. `discover_opencode` and `parse_opencode` stay as one-shot wrappers over it. `_scan` uses one reader per fetch; per session, with `ended = reader.ended_at(session_id)`: `None` decides nothing and the session is parsed (`parse` settles it as today); `ended > cutoff` counts the session `live` without a parse; else with `key = f"opencode:{session_id}"` (equal to `_key(transcript)` for the parsed session, so the cursor `fetch_since` writes is the one `_scan` reads), `prior = done.get(key)` and `prior.ended_at >= ended` the file rule applies exactly — not ignored: skipped silently (neither settled nor live); ignored and not `self._summarised(key, prior)`: added to `nothing`; ignored and summarised: parsed; and with no prior, or an older `prior.ended_at`, the session is parsed.
 
@@ -123,6 +124,14 @@ def test_add_redacts_topics_link_and_project(tmp_path: Path) -> None:
     assert "alice@example.com" not in json.dumps(stored.core.topics) and "hunter2" not in stored.core.sources[0].link
 def test_kb_search_cli_redacts_the_query(tmp_path: Path, monkeypatch) -> None:
     ...  # SqliteStore.search wrapped to record query.text; "FAKEFAKE" not in it and "[REDACTED:" in it
+def test_review_edit_redacts_its_topics_with_the_blocklist(tmp_path: Path) -> None:
+    ...  # kb init; _rewrite_config(tmp_path, "blocklist = []", 'blocklist = ["Zebulon"]'); candidate = _put(tmp_path, "Uploads are signed.", link="file:///notes/uploads.md");
+    #    _review("edit", candidate, "--topic", "ops Zebulon", "--dir", d) -> (0, [f"edited {candidate}"]); the candidate read through open_solo(tmp_path).store
+    #    (search with statuses=set(Status)) has topics == ["ops [REDACTED:blocklist]"], and "Zebulon" is in none of them
+# harvester/tests/test_mcp_server.py
+def test_kb_search_tool_redacts_the_query_with_the_blocklist(tmp_path: Path, monkeypatch) -> None:
+    ...  # kb.toml = default_config_toml() with 'blocklist = ["zebra"]'; solo = open_solo(tmp_path); solo.store.search wrapped to record query.text;
+    #    _call(build_server(solo), "kb_search", {"query": "zebra deploys"}): the recorded text holds "[REDACTED:blocklist]" and no "zebra"
 # connectors/tests/test_opencode.py
 def test_reader_opens_once_and_ended_at_reads_no_message_data(tmp_path, monkeypatch) -> None:
     ...  # db = build_opencode_db(tmp_path / "opencode.db"); sqlite3.connect counted: 1 for roots() + ended_at() for every root
@@ -133,7 +142,7 @@ def test_scan_skips_the_parse_of_an_unchanged_opencode_session(src, monkeypatch)
 ```
 
 - [ ] **Step 2:** Run → FAIL. Implement; update the M2b tests whose call shapes change (`kb_search` signature is backward compatible).
-- [ ] **Step 3:** `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3-venv && uv run --project . pytest core/tests/test_serving.py harvester/tests/test_cli.py connectors/tests -q` → PASS
+- [ ] **Step 3:** `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3-venv && uv run --project . pytest core/tests/test_serving.py harvester/tests/test_cli.py harvester/tests/test_mcp_server.py connectors/tests -q` → PASS
 - [ ] **Step 4: Commit** — `git commit -m "fix: redact every person-typed field and search query; drop masks from content words; OpenCode reads once per fetch"`
 
 ---
@@ -317,7 +326,7 @@ Each device gets an Ed25519 key pair at `kb init` (or first use after upgrading)
 
 **Files:**
 - Create: `core/hivewise_core/keys.py`, `harvester/hivewise_harvester/keys.py`, `harvester/hivewise_harvester/team.py`, `harvester/hivewise_harvester/cli/team_cmd.py`
-- Modify: `core/pyproject.toml` (+ `cryptography>=50.0,<51`), `uv.lock`, `core/hivewise_core/config.py` (`SoloConfig.device_label: str = "kb-cli"`; `default_config_toml`), `harvester/hivewise_harvester/review.py` (`accept` signs), `harvester/hivewise_harvester/cli/__init__.py` (`init` creates the key; `add` signs; registers `team_cmd`)
+- Modify: `core/pyproject.toml` (+ `cryptography>=50.0,<51`), `uv.lock`, `core/hivewise_core/config.py` (`SoloConfig.device_label: str = "kb-cli"`; `default_config_toml`), `harvester/hivewise_harvester/review.py` (`accept` signs), `harvester/hivewise_harvester/cli/__init__.py` (`init` creates the key; `add` signs; registers `team_cmd`), `harvester/hivewise_harvester/cli/review_cmd.py` (`accept` passes `signer=ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))`)
 - Test: `core/tests/test_keys.py`, `harvester/tests/test_device_keys.py`, `harvester/tests/test_cli.py`
 
 **Interfaces:**
@@ -407,6 +416,13 @@ def test_an_unsigned_member_push_is_rejected_and_discarded(store, clock) -> None
 def test_a_revoked_key_is_rejected(store, clock) -> None:  # Review Focus 2
     ...  # revoke_key then ingest -> reason "revoked_key"
 def test_a_key_of_another_person_or_a_bad_signature_is_rejected(store) -> None: ...
+def test_a_push_signed_by_an_unenrolled_key_is_rejected(store, clock) -> None:
+    ...  # cand = _signed(store, approved(store)).model_copy(update={"signer_key_id": "0" * 16}) (no KeyRecord has that id) -> REJECTED "unknown_key";
+    #    store.get(cand.core.id, SOLO) is None and [e.action for e in store.query_audit(item_id=cand.core.id)][-2:] == ["reject_unknown_key", "discard_candidate"]
+def test_a_resent_id_with_different_signed_fields_is_an_id_conflict(store, clock) -> None:
+    ...  # cand = _signed(store, approved(store)) ingested -> WRITTEN; live = _got(store, cand.core.id); before = the item's query_audit actions;
+    #    copy = cand.model_copy(update={"core": cand.core.model_copy(update={"topics": ["changed"]})}); ingest(store, [copy], ...) -> REJECTED "id_conflict";
+    #    _got(store, cand.core.id) == live and the item's query_audit actions == before + ["reject_id_conflict"] (no discard_candidate)
 def test_an_approver_who_cannot_read_the_scope_now_is_rejected_whatever_approved_at_says(store) -> None:
     ...  # bob approves a team:platform item with approved_at in the past -> "approver_cannot_read_scope"
 def test_a_server_side_approval_needs_no_signature(store) -> None: ...
@@ -455,8 +471,8 @@ Shortlist over the item's own, wider and narrower scopes (spec step 4) and apply
 
 **Files:**
 - Create: `core/hivewise_core/trust.py` (`DEFAULT_SOURCE_AUTHORITY`, `base_trust`)
-- Modify: `core/hivewise_core/schema.py` (`LinkType.SUPERSEDED_BY = "superseded_by"`, `LinkType.REFINED_BY = "refined_by"`), `core/hivewise_core/ingest.py` (`_ingest_one`, `_act`, `WIDER_CONFLICT`, `_notify_wider_conflict`), `core/hivewise_core/store.py` (`still_superseded`), `core/hivewise_core/memory_store.py` and `adapters/sqlite/hivewise_sqlite/store.py` (`history`; `forget`'s restore rule), `core/hivewise_core/serving.py` (`_shadowed`), `harvester/hivewise_harvester/cli/__init__.py` (`kb search` filters through `_shadowed`), `core/hivewise_core/config.py` (`IngestSettings.source_authority: dict[str, float]`, defaulting to `DEFAULT_SOURCE_AUTHORITY`, with a `field_validator("source_authority")` that raises `ValueError` for any value outside `[0, 1]` (so `load_config` raises `ConfigError` naming the path, and no out-of-range trust reaches a row) and returns `{**DEFAULT_SOURCE_AUTHORITY, **value}`, so a partial `[ingest.source_authority]` table overrides only the types it names; `default_config_toml` writes an uncommented `[ingest.source_authority]` table holding the six defaults right after the `[ingest]` keys, as every other setting is written, so `test_default_config_toml_parses_to_defaults` stays green unchanged)
-- Test: `core/tests/test_ingest.py`, `core/tests/test_serving.py`, `core/tests/test_trust.py`, `core/tests/test_config.py` (`test_default_config_toml_parses_to_defaults`, unchanged, covers the written table; `test_default_config_has_every_role_and_harvest_section`'s `cfg.ingest.model_dump() == {"shortlist_k": 10}` becomes `== {"shortlist_k": 10, "source_authority": DEFAULT_SOURCE_AUTHORITY}`; `test_a_partial_source_authority_table_keeps_the_other_defaults`: a `kb.toml` whose `[ingest.source_authority]` holds only `slack = 0.3` loads with `cfg.ingest.source_authority == {**DEFAULT_SOURCE_AUTHORITY, "slack": 0.3}`; `test_a_source_authority_value_outside_zero_to_one_is_a_config_error`: a table holding `meeting = 7` makes `load_config` raise `ConfigError`), the contract (`history`, `forget`'s restore)
+- Modify: `core/hivewise_core/schema.py` (`LinkType.SUPERSEDED_BY = "superseded_by"`, `LinkType.REFINED_BY = "refined_by"`), `core/hivewise_core/ingest.py` (`_ingest_one`, `_act`, `WIDER_CONFLICT`, `_notify_wider_conflict`), `core/hivewise_core/store.py` (`still_superseded`), `core/hivewise_core/memory_store.py` and `adapters/sqlite/hivewise_sqlite/store.py` (`history`; `forget`'s restore rule), `core/hivewise_core/serving.py` (`_shadowed`), `harvester/hivewise_harvester/cli/__init__.py` (`kb search` filters through `_shadowed`), `core/hivewise_core/ingest_context.py` (`IngestContext.source_authority`'s default factory becomes `lambda: dict(DEFAULT_SOURCE_AUTHORITY)`), `harvester/hivewise_harvester/team.py` (`ingest_context` passes `source_authority=solo.config.ingest.source_authority`), `core/hivewise_core/config.py` (`IngestSettings.source_authority: dict[str, float]`, defaulting to `DEFAULT_SOURCE_AUTHORITY`, with a `field_validator("source_authority")` that raises `ValueError` for any value outside `[0, 1]` (so `load_config` raises `ConfigError` naming the path, and no out-of-range trust reaches a row) and returns `{**DEFAULT_SOURCE_AUTHORITY, **value}`, so a partial `[ingest.source_authority]` table overrides only the types it names; `default_config_toml` writes an uncommented `[ingest.source_authority]` table holding the six defaults right after the `[ingest]` keys, as every other setting is written, so `test_default_config_toml_parses_to_defaults` stays green unchanged)
+- Test: `core/tests/test_ingest.py`, `core/tests/test_serving.py`, `core/tests/test_trust.py`, `core/tests/test_config.py` (`test_default_config_toml_parses_to_defaults`, unchanged, covers the written table; `test_default_config_has_every_role_and_harvest_section`'s `cfg.ingest.model_dump() == {"shortlist_k": 10}` becomes `== {"shortlist_k": 10, "source_authority": DEFAULT_SOURCE_AUTHORITY}`; `test_a_partial_source_authority_table_keeps_the_other_defaults`: a `kb.toml` whose `[ingest.source_authority]` holds only `slack = 0.3` loads with `cfg.ingest.source_authority == {**DEFAULT_SOURCE_AUTHORITY, "slack": 0.3}`; `test_a_source_authority_value_outside_zero_to_one_is_a_config_error`: a table holding `meeting = 7` makes `load_config` raise `ConfigError`), `harvester/tests/test_cli.py`, the contract (`history`, `forget`'s restore)
 
 **Interfaces:**
 - Produces:
@@ -521,6 +537,10 @@ def test_kb_brief_for_a_project_keeps_a_decision_whose_duplicate_of_target_has_a
     ...  # the same DECISION pair inside the brief window, the team:platform one with project "x" and the org:acme one with project "y":
     #    for graph.reader("p1"), kb_brief(store, reader=..., project="x").decisions cites the narrower id, and kb_brief(store, reader=...).decisions cites the wider id and not the narrower
 def test_written_items_start_at_source_authority_trust(store) -> None:  # a "manual" source -> trust 0.6
+# harvester/tests/test_cli.py
+def test_kb_add_trust_follows_the_configured_source_authority(tmp_path) -> None:
+    ...  # kb init; _rewrite_config(tmp_path, "manual = 0.6", "manual = 0.8") in the [ingest.source_authority] table kb init writes; kb add "Deploys are Tuesday.";
+    #    the live item read through open_solo(tmp_path).store has trust == 0.8
 # contract.py (both adapters)
 def test_forget_restores_a_predecessor_only_when_no_live_item_supersedes_it(self, store) -> None:
     ...  # n SUPERSEDED with link(w1, SUPERSEDES, n) and link(n, SUPERSEDED_BY, w2), w1 and w2 ACTIVE: forget(w1) leaves n SUPERSEDED with valid_to set and restored == [];
@@ -654,7 +674,7 @@ One vote per principal per item moves trust within 0 and 1; agent votes never co
 
 **Files:**
 - Create: `core/hivewise_core/feedback.py`
-- Modify: `core/hivewise_core/trust.py` (`compute_trust`), `core/hivewise_core/disputes.py` (`leave_open_disputes` and `rule`'s `CONTEXTS` branch set `CONTESTED` through `set_contested`; `rule` writes the ruling's trust as `compute_trust(<the ruling item>, [], authority=context.source_authority)`), `core/hivewise_core/ingest.py` (`_merge` recomputes the target's trust), `core/hivewise_core/serving.py` (re-exports them explicitly, `from hivewise_core.feedback import FeedbackResult as FeedbackResult, kb_feedback as kb_feedback`, and adds no `__all__`: mypy runs `strict`, which does not re-export a plain import), `core/hivewise_core/config.py` (`IngestSettings.contested_threshold: int = Field(default=3, ge=1)`; `default_config_toml` writes `contested_threshold = 3` under `[ingest]`, above Task 7's `[ingest.source_authority]` table), `harvester/hivewise_harvester/mcp_server.py` (`kb_feedback` tool), `harvester/hivewise_harvester/cli/team_cmd.py` (`kb feedback`, `kb confirm`), `harvester/hivewise_harvester/cli/__init__.py` (`kb status`: contested items with no eligible listed expert; flagged feedback note count), `harvester/hivewise_harvester/cli/review_cmd.py` (`kb review list` lists the flagged notes)
+- Modify: `core/hivewise_core/trust.py` (`compute_trust`), `core/hivewise_core/disputes.py` (`leave_open_disputes` and `rule`'s `CONTEXTS` branch set `CONTESTED` through `set_contested`; `rule` writes the ruling's trust as `compute_trust(<the ruling item>, [], authority=context.source_authority)`), `core/hivewise_core/ingest.py` (`_merge` recomputes the target's trust), `core/hivewise_core/serving.py` (re-exports them explicitly, `from hivewise_core.feedback import FeedbackResult as FeedbackResult, kb_feedback as kb_feedback`, and adds no `__all__`: mypy runs `strict`, which does not re-export a plain import), `core/hivewise_core/config.py` (`IngestSettings.contested_threshold: int = Field(default=3, ge=1)`; `default_config_toml` writes `contested_threshold = 3` under `[ingest]`, above Task 7's `[ingest.source_authority]` table), `harvester/hivewise_harvester/mcp_server.py` (`kb_feedback` tool), `harvester/hivewise_harvester/team.py` (`ingest_context` passes `contested_threshold=solo.config.ingest.contested_threshold`; `test_kb_status_lists_unlisted_contested_items_and_flagged_notes` pins it through its `contested_threshold = 1`), `harvester/hivewise_harvester/cli/team_cmd.py` (`kb feedback`, `kb confirm`), `harvester/hivewise_harvester/cli/__init__.py` (`kb status`: contested items with no eligible listed expert; flagged feedback note count), `harvester/hivewise_harvester/cli/review_cmd.py` (`kb review list` lists the flagged notes)
 - Test: `core/tests/test_trust.py`, `core/tests/test_feedback.py`, `core/tests/test_ingest.py`, `core/tests/test_config.py` (`test_default_config_has_every_role_and_harvest_section`'s `cfg.ingest.model_dump()` dict gains `"contested_threshold": 3`), `harvester/tests/test_mcp_server.py`, `harvester/tests/test_cli.py`
 
 **Interfaces:**
@@ -980,3 +1000,4 @@ def test_two_contradicting_claims_are_disputed_ruled_and_the_ruling_is_served(tm
 - Round 16: 8 findings; applied 8, declined 0, rejected 0. An M2b store's legacy `disagreement` pairs are adopted as disputes on the first `open_solo` that finds them (through a new `Store.live_items_flagged` and `open_or_join`, one batch per pair), so `kb disputes` lists them and `kb rule` settles them; the harvester's key tests move to `test_device_keys.py`, and every notice is built with a `NoticeKind` member.
 - Round 17: 4 findings; applied 4, declined 0, rejected 0. Largest change: `_shadowed(hits)` drops a hit only when its `DUPLICATE_OF` target's id is among the same call's own hits, so every filter the call applies (kind, project, topics, `since`, scope, `as_of`, reader) is honoured by construction and the store, reader, scope and `as_of` parameters are gone; `can_erase` counts a listed expert only when they can read the item's scope.
 - Round 18: 1 finding; applied 1, declined 0, rejected 0. Task 6 names `test_mcp_server.py`'s kb_add author assertion and its new expected value.
+- Round 19: 5 findings; applied 5, declined 0, rejected 0. Largest change: `review.edit` redacts each `--topic` value with the blocklist before storing it (the M2b every-person-typed-field ruling), pinned by a CLI test with a blocklisted word.
