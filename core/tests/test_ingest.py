@@ -19,9 +19,10 @@ from hivewise_core.ingest import (
     WriteOutcome,
     WriteResult,
     ingest,
+    recheck,
     write_approved,
 )
-from hivewise_core.ingest_context import DISAGREEMENT, IngestContext, tombstoned
+from hivewise_core.ingest_context import DISAGREEMENT, IngestContext, notice_for_item, tombstoned
 from hivewise_core.keys import (
     generate_private_key,
     public_key_text,
@@ -1356,3 +1357,130 @@ def test_a_merge_recomputes_trust_with_the_targets_votes(store: Store) -> None:
     [result] = write_approved(store, [duplicate], actor="t")
     assert result.outcome is WriteOutcome.MERGED
     assert _got(store, live.core.id).trust == 0.45  # 0.5 + 0.1 - 0.15
+
+
+# --- superseding a contested item, and the re-check -------------------------------------------
+
+
+@pytest.mark.parametrize("neighbour_scope", ["same", "narrower"])
+def test_ingest_superseding_a_contested_neighbour_dismisses_its_contested_notice(
+    store: Store, clock: FakeClock, neighbour_scope: str
+) -> None:
+    # Once superseded, the item is no longer its owner's to confirm.
+    contested = make_item(Status.CONTESTED, claim="Retention is 30 days.", valid_from=JUNE1)
+    store.insert([contested], actor="ingest")
+    notice = notice_for_item(contested, kind=NoticeKind.CONTESTED, recipient="p1", now=T0)
+    store.put_notice(notice, actor="t")
+    clock.tick(hours=1)
+    if neighbour_scope == "same":
+        cand = approved(store, claim="Retention is now 60 days.", valid_from=JUNE8)
+    else:  # the candidate is wider: only the narrower neighbour changes
+        cand = approved(
+            store, scope=ORG, author=BOB, claim="Retention is 90 days.", valid_from=JUNE8
+        )
+    context = _context(store, clock, label="supersedes")
+    [r] = ingest(store, [_signed(store, cand)], actor="t", context=context)
+    assert r.outcome is WriteOutcome.WRITTEN
+    got = _got(store, contested.core.id)
+    assert (got.status, got.valid_to) == (Status.SUPERSEDED, JUNE8)
+    assert store.list_notices("p1") == []
+    assert store.get_notice(notice.id) == notice.replace(dismissed_at=clock.now)
+
+
+@pytest.mark.parametrize("order", ["ingested_at", "id"])
+def test_recheck_never_merges_a_same_scope_duplicate(
+    store: Store, clock: FakeClock, order: str
+) -> None:
+    # The item ingested later links duplicate_of to the earlier one, whichever is re-checked;
+    # on an ingested_at tie the larger id counts as the later.
+    small, large = sorted(new_item_id() for _ in range(2))
+    later_id, earlier_id = (small, large) if order == "ingested_at" else (large, small)
+    _write_active(store, id=earlier_id, claim="Deploys happen on Tuesday.")
+    if order == "ingested_at":
+        clock.tick(minutes=5)
+    _write_active(store, id=later_id, claim="We deploy every Tuesday.")
+    context = _context(store, clock, label="duplicate")
+    for item_id in (earlier_id, later_id):
+        recheck(store, _got(store, item_id), context=context, actor="t")
+    earlier, later = _got(store, earlier_id), _got(store, later_id)
+    assert (earlier.status, earlier.links) == (Status.ACTIVE, [])
+    assert (earlier.merged_sources, earlier.corroborated_by) == ([], [])
+    assert (later.status, later.links) == (
+        Status.ACTIVE,
+        [Link(type=LinkType.DUPLICATE_OF, to_id=earlier_id)],
+    )
+    for item_id in (earlier_id, later_id):
+        actions = _actions(store, item_id)
+        assert "merge" not in actions and "discard_candidate" not in actions
+
+
+@pytest.mark.parametrize("newer_scope", ["same", "wider"])
+def test_recheck_supersedes_the_item_by_a_newer_neighbour_and_opens_no_dispute(
+    store: Store, clock: FakeClock, newer_scope: str
+) -> None:
+    item = make_item(Status.CONTESTED, claim="Retention is 30 days.", valid_from=JUNE1)
+    store.insert([item], actor="ingest")
+    notice = notice_for_item(item, kind=NoticeKind.CONTESTED, recipient="p1", now=T0)
+    store.put_notice(notice, actor="t")
+    if newer_scope == "same":
+        newer = _write_active(store, claim="Retention is now 60 days.", valid_from=JUNE15)
+    else:
+        newer = _write_active(
+            store, scope=ORG, author=BOB, claim="Retention is 90 days.", valid_from=JUNE15
+        )
+    other = _write_active(store, claim="Retention is 45 days.", valid_from=JUNE8)
+    labels = {newer.core.claim: "supersedes", other.core.claim: "contradicts"}
+    context = _context(store, clock, classifier=_by_claim(labels))
+    clock.tick(hours=1)
+
+    recheck(store, _got(store, item.core.id), context=context, actor="t")
+
+    got = _got(store, item.core.id)
+    assert (got.status, got.valid_to) == (Status.SUPERSEDED, JUNE15)
+    if newer_scope == "same":
+        assert got.links == []
+        assert _got(store, newer.core.id).links == [
+            Link(type=LinkType.SUPERSEDES, to_id=item.core.id)
+        ]
+    else:  # stored on the narrower item, pointing at the wider one
+        assert got.links == [Link(type=LinkType.SUPERSEDED_BY, to_id=newer.core.id)]
+        assert _got(store, newer.core.id).links == []
+    # Superseded in this re-check, so its contradiction opens no dispute.
+    assert store.list_disputes(open_only=False) == []
+    assert _got(store, other.core.id).status is Status.ACTIVE
+    assert "supersede" in _actions(store, item.core.id)
+    assert store.get_notice(notice.id) == notice.replace(dismissed_at=clock.now)
+
+
+def test_recheck_opens_a_dispute_on_a_same_scope_contradiction(
+    store: Store, clock: FakeClock
+) -> None:
+    item = _write_active(store, claim="The cache TTL is 60 seconds.")
+    other = _write_active(store, claim="The cache TTL is 300 seconds.")
+    recheck(store, item, context=_context(store, clock, label="contradicts"), actor="t")
+    [dispute] = store.list_disputes()
+    assert sorted(dispute.item_ids) == sorted([item.core.id, other.core.id])
+    assert {_got(store, i).status for i in dispute.item_ids} == {Status.DISPUTED}
+
+
+class _OutsideBatch:
+    """A classify completer that answers contradicts, first opening a batch, which raises
+    StoreError inside another one: so each call proves it runs outside any batch."""
+
+    model_id = "outside-batch"
+
+    def __init__(self, store: Store) -> None:
+        self._store = store
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        with self._store.batch():
+            pass
+        return Completion(data={"label": "contradicts"}, usage=CALL)
+
+
+def test_recheck_runs_its_classify_calls_outside_any_batch(store: Store, clock: FakeClock) -> None:
+    item = _write_active(store, claim="The cache TTL is 60 seconds.")
+    _write_active(store, claim="The cache TTL is 300 seconds.")
+    role = ClassifyRole(_OutsideBatch(store), TokenBudget("classify", None))
+    recheck(store, item, context=_context(store, clock, classifier=role), actor="t")
+    assert len(store.list_disputes()) == 1

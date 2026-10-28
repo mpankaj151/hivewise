@@ -22,7 +22,7 @@ from hivewise_core.records import (
     author_keys,
     keyed_hash,
 )
-from hivewise_core.schema import SERVABLE_STATUSES, Item, Status, new_item_id
+from hivewise_core.schema import SERVABLE_STATUSES, Item, Source, Status, new_item_id
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Reader, Store
 from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY
@@ -145,21 +145,40 @@ def servable(item: Item, *, scope: str | None, as_of: datetime | None) -> bool:
     return item.core.valid_from <= as_of and (item.valid_to is None or item.valid_to > as_of)
 
 
+def notice_for_source(
+    source: Source | None,
+    *,
+    kind: NoticeKind,
+    recipient: str,
+    item_id: str | None,
+    now: datetime,
+) -> Notice:
+    """A `kind` notice for `recipient` naming `item_id`, created at `now`: the one place a
+    notice is built.
+
+    It carries the source's link, excerpt and captured_at (each None without a source),
+    never a claim. A co-contributor notice passes the recipient's own merged entry's source
+    and names no item.
+    """
+    return Notice(
+        id=new_item_id(),
+        kind=kind,
+        recipient=recipient,
+        item_id=item_id,
+        source_link=None if source is None else source.link,
+        excerpt=None if source is None else source.excerpt,
+        captured_at=None if source is None else source.captured_at,
+        created_at=now,
+    )
+
+
 def notice_for_item(item: Item, *, kind: NoticeKind, recipient: str, now: datetime) -> Notice:
     """A `kind` notice for `recipient` about the item, created at `now`.
 
     It carries the item's first source's link, excerpt and captured_at, never its claim.
     """
-    source = item.core.sources[0]
-    return Notice(
-        id=new_item_id(),
-        kind=kind,
-        recipient=recipient,
-        item_id=item.core.id,
-        source_link=source.link,
-        excerpt=source.excerpt,
-        captured_at=source.captured_at,
-        created_at=now,
+    return notice_for_source(
+        item.core.sources[0], kind=kind, recipient=recipient, item_id=item.core.id, now=now
     )
 
 

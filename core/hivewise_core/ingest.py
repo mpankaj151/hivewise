@@ -30,7 +30,8 @@ and only a fresh write (WRITTEN) applies each pair. In the same scope:
 
 - supersedes, a neighbour with the same or an earlier valid_from: the candidate supersedes
   it. The neighbour becomes superseded with valid_to the candidate's valid_from, leaves any
-  open dispute it was in, and the candidate links `supersedes` to it.
+  open dispute it was in, its open `contested` notices are dismissed, and the candidate
+  links `supersedes` to it.
 - supersedes, a neighbour with a later valid_from: the neighbour supersedes the candidate.
   The candidate is written superseded with valid_to the earliest such valid_from, and the
   neighbour links `supersedes` to it. A candidate between two neighbours does both.
@@ -52,13 +53,17 @@ it, pointing at the wider one, which every reader of the narrower one can read:
 - supersedes, the wider item strictly newer: the narrower is superseded and links
   `superseded_by` to the wider. A narrower candidate is written superseded, with valid_to
   the earliest such valid_from; a narrower neighbour gets valid_to the candidate's
-  valid_from and leaves any open dispute it was in. A narrower neighbour never supersedes a
-  wider candidate.
+  valid_from, leaves any open dispute it was in and has its open `contested` notices
+  dismissed. A narrower neighbour never supersedes a wider candidate.
 - supersedes with the narrower item newer or tied, and contradicts: the narrower gets the
   `wider_conflict` flag, and its author, when a reader of its scope, a `wider_conflict`
   notice asking for a wider-scoped copy, unless an undismissed one already waits. No dispute
   opens.
 - different_context: the narrower links `related` to the wider.
+
+`recheck` re-runs steps 4 to 6 for an item that already has a row, when withdrawal restores
+or unlinks it: the same shortlist and acts, except that a same-scope duplicate never merges
+but links the later-ingested item `duplicate_of` the earlier one.
 
 Open-question matching (step 7) is deferred to M4 with `kb_ask`: no M2b path creates an
 `open_question` item. A minimum similarity for the shortlist is deferred to M3's tuning on
@@ -67,7 +72,7 @@ the golden corpus, so M2b classifies up to `shortlist_k` pairs.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 
@@ -80,6 +85,7 @@ from hivewise_core.ingest_context import (
     INGEST_READER,
     IngestContext,
     audit,
+    dismiss_item_notices,
     has_open_notice,
     is_kb_add,
     notice_for_item,
@@ -385,27 +391,14 @@ def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext)
     if settled is not None:
         return settled
     pairs: list[tuple[Item, ClassifyLabel]] = []
-    scopes = context.graph.related(str(item.core.scope))
-    for hit in store.neighbours(item, context.shortlist_k, scopes):
-        neighbour = hit.item
-        if neighbour.status not in LIVE_STATUSES:
-            continue
-        label = classify_pair(item, neighbour, role=context.classifier)
+    for neighbour, label in _classified(store, item, context):
         if label is ClassifyLabel.DUPLICATE and _same_scope(item, neighbour):
             with store.batch():
                 return _merge(
                     store, item, neighbour, actor=actor, authority=context.source_authority
                 )
         pairs.append((neighbour, label))
-    # Only a neighbour in the candidate's own scope or a wider one can supersede it: a wider
-    # candidate is never written superseded by a narrower neighbour.
-    newer = [
-        neighbour
-        for neighbour, label in pairs
-        if label is ClassifyLabel.SUPERSEDES
-        and _newer(neighbour, item)
-        and (_same_scope(item, neighbour) or _narrower(item, neighbour, context.graph) is item)
-    ]
+    newer = _superseding(item, pairs, context.graph)
     trust = base_trust(item, context.source_authority)
     with store.batch():
         # _write_one settles again, so a claim forgotten or written elsewhere while the pairs
@@ -444,6 +437,98 @@ def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext)
     return result
 
 
+def recheck(store: Store, item: Item, *, context: IngestContext, actor: str) -> None:
+    """Re-run steps 4 to 6 for an item that already has a row (spec Ingest > Re-check).
+
+    The shortlist and the acts are `ingest`'s, with the item as the candidate, except that
+    a same-scope duplicate never merges: the item ingested later (ties by id) links
+    `duplicate_of` to the earlier one, and every other pair is still classified. A newer
+    neighbour that supersedes the item supersedes it here, as a late-arriving older
+    candidate is written superseded: valid_to the earliest such valid_from, out of any open
+    dispute, its open `contested` notices dismissed, and the link its pair's scopes call
+    for; its `contradicts` pairs then open no dispute. The shortlist and classify calls run
+    first, outside any batch; the acts then run in one batch this opens, so it is never
+    called inside one. `BudgetExhausted` and any other failure propagate before that batch
+    writes anything, or roll it back.
+    """
+    pairs = list(_classified(store, item, context))
+    newer = _superseding(item, pairs, context.graph)
+    with store.batch():
+        if newer:
+            ends = min(neighbour.core.valid_from for neighbour in newer)
+            _supersede(store, item.core.id, valid_to=ends, context=context, actor=actor)
+        for neighbour, label in pairs:
+            if not _same_scope(item, neighbour):
+                _act_across_scopes(store, item, neighbour, label, actor=actor, context=context)
+            elif label is ClassifyLabel.DUPLICATE:
+                later, earlier = sorted((item, neighbour), key=_ingestion_order, reverse=True)
+                store.link(later.core.id, LinkType.DUPLICATE_OF, earlier.core.id, actor=actor)
+            else:
+                _act(
+                    store,
+                    item,
+                    neighbour,
+                    label,
+                    actor=actor,
+                    context=context,
+                    superseded=bool(newer),
+                )
+
+
+def _classified(
+    store: Store, item: Item, context: IngestContext
+) -> Iterator[tuple[Item, ClassifyLabel]]:
+    """Each live neighbour on the item's shortlist, in rank order, with the label the
+    classify role gives the pair, one call per pair as it is asked for.
+
+    The shortlist covers the item's own scope and every wider and narrower one, never an
+    unrelated scope.
+    """
+    scopes = context.graph.related(str(item.core.scope))
+    for hit in store.neighbours(item, context.shortlist_k, scopes):
+        if hit.item.status in LIVE_STATUSES:
+            yield hit.item, classify_pair(item, hit.item, role=context.classifier)
+
+
+def _superseding(
+    item: Item, pairs: Sequence[tuple[Item, ClassifyLabel]], graph: ScopeGraph
+) -> list[Item]:
+    """The neighbours that supersede the item: labelled `supersedes`, and newer.
+
+    Only a neighbour in the item's own scope or a wider one can: a wider item is never
+    superseded by a narrower neighbour.
+    """
+    return [
+        neighbour
+        for neighbour, label in pairs
+        if label is ClassifyLabel.SUPERSEDES
+        and _newer(neighbour, item)
+        and (_same_scope(item, neighbour) or _narrower(item, neighbour, graph) is item)
+    ]
+
+
+def _ingestion_order(item: Item) -> tuple[datetime, str]:
+    """When the item was ingested, ties by id. insert stamps every row's ingested_at."""
+    return item.ingested_at or item.core.valid_from, item.core.id
+
+
+def _supersede(
+    store: Store, item_id: str, *, valid_to: datetime, context: IngestContext, actor: str
+) -> None:
+    """Make a stored item superseded, ending at `valid_to`: it leaves any open dispute it was
+    in, and its open `contested` notices are dismissed, since a superseded item is no longer
+    its owner's to confirm."""
+    store.update_state(
+        item_id,
+        status=Status.SUPERSEDED,
+        valid_to=valid_to,
+        audit_action="supersede",
+        actor=actor,
+    )
+    leave_open_disputes(store, item_id, context=context, actor=actor)
+    dismiss_item_notices(store, item_id, NoticeKind.CONTESTED, now=context.now(), actor=actor)
+
+
 def _newer(neighbour: Item, candidate: Item) -> bool:
     """Whether the neighbour starts later; on a tie the candidate counts as the newer."""
     return neighbour.core.valid_from > candidate.core.valid_from
@@ -478,14 +563,9 @@ def _act(
         case ClassifyLabel.SUPERSEDES if _newer(neighbour, candidate):
             store.link(other_id, LinkType.SUPERSEDES, cand_id, actor=actor)
         case ClassifyLabel.SUPERSEDES:
-            store.update_state(
-                other_id,
-                status=Status.SUPERSEDED,
-                valid_to=candidate.core.valid_from,
-                audit_action="supersede",
-                actor=actor,
+            _supersede(
+                store, other_id, valid_to=candidate.core.valid_from, context=context, actor=actor
             )
-            leave_open_disputes(store, other_id, context=context, actor=actor)
             store.link(cand_id, LinkType.SUPERSEDES, other_id, actor=actor)
         case ClassifyLabel.CONTRADICTS if not superseded:
             open_or_join(store, candidate, neighbour, context=context, actor=actor)
@@ -524,14 +604,9 @@ def _act_across_scopes(
         case ClassifyLabel.SUPERSEDES if wider.core.valid_from > narrower.core.valid_from:
             # A narrower candidate was written superseded already, with its valid_to.
             if narrower is neighbour:
-                store.update_state(
-                    low,
-                    status=Status.SUPERSEDED,
-                    valid_to=candidate.core.valid_from,
-                    audit_action="supersede",
-                    actor=actor,
+                _supersede(
+                    store, low, valid_to=candidate.core.valid_from, context=context, actor=actor
                 )
-                leave_open_disputes(store, low, context=context, actor=actor)
             store.link(low, LinkType.SUPERSEDED_BY, high, actor=actor)
         case ClassifyLabel.SUPERSEDES | ClassifyLabel.CONTRADICTS:
             # The narrower item is newer or tied, or states another fact: it is flagged and

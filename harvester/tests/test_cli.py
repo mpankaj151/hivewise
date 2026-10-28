@@ -24,7 +24,7 @@ from hivewise_core.keys import load_private_key_pem, public_key_text, verify_cor
 from hivewise_core.models import Completion, OfflineCompleter, TokenBudget, Usage
 from hivewise_core.owners import OwnersFile
 from hivewise_core.privacy.pipeline import Roles
-from hivewise_core.records import Dispute, KeyRecord, Person
+from hivewise_core.records import Dispute, KeyRecord, Notice, NoticeKind, Person
 from hivewise_core.schema import Author, Item, Kind, LinkType, Scope, Source, Status, new_item_id
 from hivewise_core.store import Reader, SearchHit, SearchQuery
 from hivewise_core.testing.factories import make_item
@@ -1742,10 +1742,14 @@ def test_kb_disputes_prints_each_members_date_and_source(
     code, out = run("brief", "--json", "--dir", d)
     assert sorted(c["id"] for c in json.loads(out)["disputes"]) == sorted([first, second])
 
-    # A member forgotten directly leaves the record naming it: kb disputes marks it missing,
-    # and the brief, which needs two readable sides, lists nothing.
-    code, out = run("forget", first, "--dir", d)
-    assert code == 0
+    # A member forgotten through the store alone (kb forget also takes it out of the dispute)
+    # leaves the record naming it: kb disputes marks it missing, and the brief, which needs
+    # two readable sides, lists nothing.
+    solo = open_solo(tmp_path)
+    try:
+        solo.store.forget(first, actor="t")
+    finally:
+        solo.store.close()
     code, out = run("disputes", "--dir", d)
     assert out.splitlines()[1:] == [
         f"  {first}  (missing)" if item_id == first else member[item_id]
@@ -2060,26 +2064,34 @@ def test_kb_status_lists_unlisted_contested_items_and_flagged_notes(tmp_path: Pa
     [vote] = _solo_votes(tmp_path, item_id)
     assert (vote.principal.kind, vote.note, vote.flags) == ("human", note, ["injection_suspect"])
 
+    # The contest notified the item's owner, the solo person, so a notice waits too.
     code, out = run("status", "--dir", d)
     lines = out.splitlines()
     at = lines.index("text leaves this machine: no")
     assert code == 0 and lines[at + 1 :] == [
         f"contested without a listed expert: {item_id}",
         "flagged feedback notes: 1",
+        "notices: 1",
     ]
     code, out = run("status", "--json", "--dir", d)
     report = json.loads(out)
     assert (report["contested_unlisted"], report["flagged_notes"]) == ([item_id], 1)
+    assert report["notices"] == 1
     # Only an admin is shown them, being the one who can retract them.
     _set_admin(tmp_path, admin=False)
     code, out = run("status", "--json", "--dir", d)
     assert (json.loads(out)["contested_unlisted"], json.loads(out)["flagged_notes"]) == ([], 1)
     _set_admin(tmp_path, admin=True)
-    # kb review list shows the flagged note, its text on one safe line, after the documents.
+    # kb review list shows the flagged note, its text on one safe line, after the documents,
+    # and the contested notice last.
+    [contested] = _solo_notices(tmp_path, "solo")
+    assert (contested.kind, contested.item_id) == (NoticeKind.CONTESTED, item_id)
     code, out = run("review", "list", "--dir", d)
     assert code == 0 and out.splitlines() == [
         "flagged feedback notes:",
         f"  {item_id}  solo  wrong  {note}",
+        "notices:",
+        _notice_line(contested),
     ]
 
     code, out = run("confirm", item_id, "--dir", d)
@@ -2131,3 +2143,219 @@ def _solo_votes(directory: Path, item_id: str) -> list[Any]:
         return solo.store.list_votes(item_id)
     finally:
         solo.store.close()
+
+
+# --- kb retract, kb forget and notices ------------------------------------------------------
+
+
+def _solo_notices(directory: Path, recipient: str) -> list[Notice]:
+    solo = open_solo(directory)
+    try:
+        return solo.store.list_notices(recipient, include_dismissed=True)
+    finally:
+        solo.store.close()
+
+
+def _notice_line(notice: Notice) -> str:
+    captured = "-" if notice.captured_at is None else notice.captured_at.isoformat()
+    return f"  {notice.id}  {notice.kind.value}  {notice.source_link or '(no link)'}  {captured}"
+
+
+def test_kb_retract_and_forget_print_notices_and_review_list_shows_them(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, 'scope = "person:solo"', 'scope = "team:platform"')
+    a = _added("Deploys are Tuesday.", "--dir", d)
+    b = _added("Releases are Friday.", "--dir", d)
+    links = {a: "https://example.test/p2-a", b: "https://example.test/p2-b"}
+    bob = Author(person_id="p2", display_name="Bob", harvester_id="h2")
+    # Through the store: the CLI's exact-duplicate pre-check never merges a second person's
+    # entry.
+    solo = open_solo(tmp_path)
+    try:
+        bob_person = Person(person_id="p2", display_name="Bob", teams=["platform"])
+        solo.store.put_person(bob_person, actor="t")
+        for item_id, link in links.items():
+            item = solo.store.get(item_id, solo.reader)
+            assert item is not None
+            source = Source(
+                type="session", link=link, excerpt="Bob said so.", captured_at=datetime.now(UTC)
+            )
+            solo.store.merge(
+                item_id,
+                new_item_id(),
+                [source],
+                "p2",
+                author=bob,
+                content_hash=item.content_hash,
+                actor="t",
+            )
+    finally:
+        solo.store.close()
+
+    code, out = run("retract", a, "--dir", d)
+    assert (code, out) == (
+        0,
+        f"retracted {a}: 0 links removed, restored nothing, rechecked 0, notified 1\n",
+    )
+    assert _stored(tmp_path, a).status is Status.RETRACTED
+    code, out = run("forget", b, "--dir", d)
+    assert (code, out) == (
+        0,
+        f"forgot {b}: 2 tombstones, 0 links removed, restored nothing, rechecked 0, notified 1\n",
+    )
+    code, out = run("retract", a, "--dir", d)  # a retracted item is no longer live
+    assert code == 1 and "retracted" in out
+
+    # Bob reads his notices: each names his own entry's link, never the item.
+    _rewrite_config(tmp_path, 'person_id = "solo"', 'person_id = "p2"')
+    notices = _solo_notices(tmp_path, "p2")
+    assert [(n.kind, n.item_id, n.source_link) for n in notices] == [
+        (NoticeKind.CO_CONTRIBUTOR, None, links[a]),
+        (NoticeKind.CO_CONTRIBUTOR, None, links[b]),
+    ]
+    code, out = run("review", "list", "--dir", d)
+    assert (code, out.splitlines()) == (0, ["notices:", *map(_notice_line, notices)])
+    code, out = run("status", "--dir", d)
+    assert code == 0 and out.splitlines()[-1] == "notices: 2"
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["notices"] == 2
+
+    first, second = notices
+    code, out = run("review", "dismiss", first.id, "--dir", d)
+    assert (code, out) == (0, f"dismissed {first.id}\n")
+    code, out = run("review", "list", "--dir", d)
+    assert out.splitlines() == ["notices:", _notice_line(second)]
+    code, out = run("status", "--dir", d)
+    assert out.splitlines()[-1] == "notices: 1"
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["notices"] == 1
+
+    # A notice addressed to someone else is not Bob's to dismiss: he is no admin.
+    solo = open_solo(tmp_path)
+    try:
+        theirs = Notice(
+            id=new_item_id(),
+            kind=NoticeKind.CO_CONTRIBUTOR,
+            recipient="solo",
+            item_id=None,
+            source_link=None,
+            captured_at=None,
+            created_at=datetime.now(UTC),
+        )
+        solo.store.put_notice(theirs, actor="t")
+    finally:
+        solo.store.close()
+    code, out = run("review", "dismiss", theirs.id, "--dir", d)
+    assert (code, out) == (1, "not allowed: not the notice's recipient\n")
+    code, out = run("review", "dismiss", new_item_id(), "--dir", d)
+    assert code == 1 and out.startswith("not found: ")
+
+
+@pytest.mark.parametrize("command", ["forget", "retract"])
+def test_kb_forget_erases_when_the_status_file_is_unreadable(tmp_path: Path, command: str) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    item_id = _added("Deploys are Tuesday.", "--dir", d)
+    status_file = tmp_path / "harvest-status.json"
+    status_file.unlink(missing_ok=True)
+    status_file.mkdir()
+    result = runner.invoke(app, [command, item_id, "--dir", d])
+    assert result.exit_code == 0
+    done = "forgot" if command == "forget" else "retracted"
+    assert result.stdout.startswith(f"{done} {item_id}: ")
+    assert result.stderr == "harvest status not updated (StoreError)\n"
+    solo = open_solo(tmp_path)
+    try:
+        stored = solo.store.get(item_id, solo.reader)
+    finally:
+        solo.store.close()
+    if command == "forget":
+        assert stored is None
+    else:
+        assert stored is not None and stored.status is Status.RETRACTED
+
+
+def test_kb_forget_leaves_no_notice_naming_the_item(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    link = "https://example.test/n1"
+    item_id = _added("Deploys are Tuesday.", "--source-link", link, "--dir", d)
+    now = datetime.now(UTC)
+    solo = open_solo(tmp_path)
+    try:
+        notice = Notice(
+            id=new_item_id(),
+            kind=NoticeKind.WIDER_CONFLICT,
+            recipient="solo",
+            item_id=item_id,
+            source_link=link,
+            excerpt="Deploys are Tuesday.",
+            captured_at=now,
+            created_at=now,
+        )
+        solo.store.put_notice(notice, actor="t")
+    finally:
+        solo.store.close()
+    code, out = run("review", "list", "--dir", d)
+    assert (code, out.splitlines()) == (0, ["notices:", _notice_line(notice)])
+
+    code, out = run("forget", item_id, "--dir", d)
+    assert code == 0, out
+    assert [n for n in _solo_notices(tmp_path, "solo") if n.item_id == item_id] == []
+    code, out = run("review", "list", "--dir", d)
+    assert code == 0 and link not in out
+
+
+def test_kb_retract_and_forget_refuse_a_person_without_authority(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, 'scope = "person:solo"', 'scope = "team:platform"')
+    run("status", "--dir", d)  # upserts the [solo] person, the admin
+    _set_admin(tmp_path, admin=False)
+    bob = Author(person_id="p2", display_name="Bob", harvester_id="h2")
+    solo = open_solo(tmp_path)
+    try:
+        item = make_item(claim="Deploys are Tuesday.", scope=solo.scope, author=bob)
+        solo.store.insert([item], actor="t")
+    finally:
+        solo.store.close()
+    refusal = (
+        "not allowed: not the item's author, an eligible listed expert, the person in its "
+        "person scope or an admin\n"
+    )
+    for command in ("retract", "forget"):
+        code, out = run(command, item.core.id, "--dir", d)
+        assert (code, out) == (1, refusal), command
+    assert _stored(tmp_path, item.core.id).status is Status.ACTIVE
+
+
+def test_kb_forget_reports_deferred_rechecks_and_still_exits_0(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    first = _added("Deploys are Tuesday.", "--dir", d)
+    second = _added("Releases are Friday.", "--dir", d)
+    _added("Releases freeze on Friday.", "--dir", d)  # a live neighbour of second
+    solo = open_solo(tmp_path)
+    try:
+        solo.store.link(first, LinkType.RELATED, second, actor="t")
+    finally:
+        solo.store.close()
+    # A spent classify budget: second's re-check against its live neighbour is deferred.
+    monkeypatch.setattr(
+        _common,
+        "build_classifier",
+        lambda config: ClassifyRole(_Labels("unrelated"), TokenBudget("classify", 0)),
+    )
+    code, out = run("forget", first, "--dir", d)
+    assert (code, out.splitlines()) == (
+        0,
+        [
+            f"forgot {first}: 2 tombstones, 1 links removed, restored nothing, rechecked 0, "
+            "notified 0",
+            "deferred re-checks: 1",
+        ],
+    )
+    assert _stored(tmp_path, second).status is Status.ACTIVE

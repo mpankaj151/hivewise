@@ -42,7 +42,7 @@ from hivewise_core.owners import OwnersEntry, OwnersFile
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.records import Notice, NoticeKind, Person, Principal
-from hivewise_core.schema import Item, Scope, Status, new_item_id
+from hivewise_core.schema import Item, LinkType, Scope, Status, new_item_id
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import (
@@ -57,6 +57,7 @@ from hivewise_core.testing.factories import (
     agent_for,
     make_item,
 )
+from hivewise_core.withdrawal import retract
 from hivewise_sqlite.store import SqliteStore
 
 CAROL_PERSON = Person(person_id="p3", display_name="Carol", teams=["platform"], org="acme")
@@ -263,8 +264,14 @@ def test_three_distinct_human_wrong_votes_contest_and_notify_the_owner(
 
 @pytest.mark.parametrize(
     "path",
-    ["feedback", "feedback_past_an_ineligible_expert", "dispute_closure", "contexts_ruling"],
-)  # Task 11 adds "withdrawal_restore", Task 12 "reapprove"
+    [
+        "feedback",
+        "feedback_past_an_ineligible_expert",
+        "dispute_closure",
+        "contexts_ruling",
+        "withdrawal_restore",
+    ],
+)  # Task 12 adds "reapprove"
 def test_every_path_to_contested_notifies_the_owner_once(
     store: Store, clock: FakeClock, path: str
 ) -> None:
@@ -274,6 +281,20 @@ def test_every_path_to_contested_notifies_the_owner_once(
     a = _kept(store, "Deploys freeze on Fridays.", topics=["deploy"])
     if path.startswith("feedback"):
         _contest(store, context, a)
+    elif path == "withdrawal_restore":
+        # a is superseded by b and carries the votes; retracting b restores it, contested.
+        b = _kept(store, "Deploys freeze on Thursdays now.", topics=["deploy"])
+        store.update_state(
+            a.core.id, status=Status.SUPERSEDED, valid_to=b.core.valid_from, actor="t"
+        )
+        store.link(b.core.id, LinkType.SUPERSEDES, a.core.id, actor="t")
+        for voter in VOTERS:
+            store.record_vote(a.core.id, voter, "wrong", actor="t")
+        assert _contested_notices(store, "p1", a) == []
+        # The context's offline classifier calls a's re-check pair unrelated.
+        report = retract(store, b.core.id, person_id="p1", context=context, actor="p1")
+        assert (report.restored, report.rechecked) == ([a.core.id], [a.core.id])
+        assert _got(store, a.core.id).valid_to is None
     elif path == "dispute_closure":
         b = _kept(store, "Deploys never freeze.", topics=["deploy"])
         open_or_join(store, a, b, context=context, actor="t")

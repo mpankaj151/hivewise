@@ -1,5 +1,5 @@
 """The kb command line: init, add, search, status, forget, brief, serve, harvest, review,
-hook, key, disputes, rule, feedback and confirm."""
+hook, key, disputes, rule, feedback, confirm and retract."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import EXCERPT_MAX, Item, Kind, SignedCore, Source, Status, new_item_id
 from hivewise_core.serving import _shadowed, kb_brief
 from hivewise_core.store import SearchQuery
+from hivewise_core.withdrawal import forget_item
 from hivewise_harvester import review, team
 from hivewise_harvester.cli._common import (
     _BLOCKED,
@@ -36,9 +37,17 @@ from hivewise_harvester.cli._common import (
     _hit_dict,
     _text_leaves_machine,
     _with_solo,
+    _withdrawal_classifier,
 )
 from hivewise_harvester.cli.review_cmd import _expire, review_app, write_line
-from hivewise_harvester.cli.team_cmd import disputes, kb_confirm, kb_feedback, kb_rule, key_app
+from hivewise_harvester.cli.team_cmd import (
+    disputes,
+    kb_confirm,
+    kb_feedback,
+    kb_retract,
+    kb_rule,
+    key_app,
+)
 from hivewise_harvester.harvest import build_connectors, build_roles, load_status
 from hivewise_harvester.harvest import harvest as run_harvest
 from hivewise_harvester.hook import render_brief, session_start
@@ -58,6 +67,7 @@ app.command(name="disputes")(disputes)
 app.command(name="rule")(kb_rule)
 app.command(name="feedback")(kb_feedback)
 app.command(name="confirm")(kb_confirm)
+app.command(name="retract")(kb_retract)
 hook_app = typer.Typer(help="Hooks an agent harness runs.", no_args_is_help=True)
 app.add_typer(hook_app, name="hook")
 
@@ -256,7 +266,8 @@ def status(
 ) -> None:
     """Show item counts, source health, spend, the queue, where text leaves this machine, the
     ingest rejections by reason, the disputes no one is eligible to own, for an admin the
-    contested items no listed expert is eligible for, and the flagged feedback notes."""
+    contested items no listed expert is eligible for, the flagged feedback notes, and how
+    many notices wait for you."""
 
     def body(solo: Solo) -> int:
         # The audit is read before this run writes anything, so the last activity it reports
@@ -307,6 +318,7 @@ def status(
             ],
             "contested_unlisted": [item.core.id for item in unlisted],
             "flagged_notes": len(flagged_notes(solo.store, reader=solo.reader)),
+            "notices": len(solo.store.list_notices(solo.person_id)),
         }
         if as_json:
             typer.echo(json.dumps(report, indent=2))
@@ -347,6 +359,8 @@ def status(
             typer.echo(f"contested without a listed expert: {contested}")
         if report["flagged_notes"]:
             typer.echo(f"flagged feedback notes: {report['flagged_notes']}")
+        if report["notices"]:
+            typer.echo(f"notices: {report['notices']}")
         return 0
 
     _with_solo(directory, body)
@@ -360,16 +374,30 @@ def forget(
     ] = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Erase one item and block its author from re-adding it."""
+    """Erase one item and block its author from re-adding it; with --everyone, block it for
+    every author. You may if you wrote it, are a listed expert for its topics who reads its
+    scope, are the person of its person scope, or are an admin (--everyone: only such an
+    expert or an admin). What it superseded is restored, what it was linked to is
+    re-checked, and co-contributors who read it are notified."""
 
     def body(solo: Solo) -> int:
-        report = solo.store.forget(
-            item_id, actor=solo.author.person_id or "solo", everyone=everyone
-        )
+        with _withdrawal_classifier(solo) as classifier:
+            context = team.ingest_context(solo, classifier)
+            erasure, withdrawal = forget_item(
+                solo.store,
+                item_id,
+                person_id=solo.person_id,
+                everyone=everyone,
+                context=context,
+                actor=solo.person_id,
+            )
         typer.echo(
-            f"forgot {item_id}: {report.tombstones} tombstones, {report.unlinked} links removed, "
-            f"restored {report.restored or 'nothing'}"
+            f"forgot {item_id}: {erasure.tombstones} tombstones, {erasure.unlinked} links removed, "
+            f"restored {withdrawal.restored or 'nothing'}, rechecked {len(withdrawal.rechecked)}, "
+            f"notified {len(withdrawal.notified)}"
         )
+        if withdrawal.deferred:
+            typer.echo(f"deferred re-checks: {len(withdrawal.deferred)}")
         return 0
 
     _with_solo(directory, body)

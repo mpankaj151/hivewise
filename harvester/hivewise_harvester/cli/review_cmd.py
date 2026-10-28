@@ -1,4 +1,4 @@
-"""The kb review sub-app: list, show, accept, reject, edit and requeue."""
+"""The kb review sub-app: list, show, accept, reject, edit, requeue and dismiss."""
 
 from __future__ import annotations
 
@@ -9,10 +9,12 @@ from typing import Annotated
 
 import typer
 
+from hivewise_core.config import build_classifier
 from hivewise_core.feedback import flagged_notes
 from hivewise_core.ingest import WriteOutcome, WriteResult
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Kind
+from hivewise_core.withdrawal import dismiss
 from hivewise_harvester import review, team
 from hivewise_harvester.cli._common import (
     DirOption,
@@ -65,8 +67,8 @@ def write_line(result: WriteResult) -> str:
 @review_app.command(name="list")
 def review_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -> None:
     """Expire stale candidates, then list the queue, one line per document, then the expired
-    documents and the feedback notes the screen flagged, each section only when it has a
-    line."""
+    documents, the feedback notes the screen flagged and the notices waiting for you, each
+    section only when it has a line."""
 
     def body(solo: Solo) -> int:
         _expire(solo)
@@ -90,6 +92,30 @@ def review_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -
                 f"  {item.core.id}  {one_line_safe(vote.principal.id)}  {vote.value}  "
                 f"{one_line_safe(vote.note or '')}"
             )
+        notices = solo.store.list_notices(solo.person_id)
+        if notices:
+            typer.echo("notices:")
+        for notice in notices:
+            # The link is source text: it prints as one safe line.
+            link = "(no link)" if notice.source_link is None else one_line_safe(notice.source_link)
+            captured = "-" if notice.captured_at is None else notice.captured_at.isoformat()
+            typer.echo(f"  {notice.id}  {notice.kind.value}  {link}  {captured}")
+        return 0
+
+    _with_solo(directory, body)
+
+
+@review_app.command(name="dismiss")
+def review_dismiss(notice_id: str, directory: DirOption = Path(".")) -> None:
+    """Dismiss a notice addressed to you; it leaves kb review list and kb status."""
+
+    def body(solo: Solo) -> int:
+        # Dismissing classifies nothing, so the context has no spend to keep.
+        context = team.ingest_context(solo, build_classifier(solo.config))
+        dismiss(
+            solo.store, notice_id, person_id=solo.person_id, context=context, actor=solo.person_id
+        )
+        typer.echo(f"dismissed {notice_id}")
         return 0
 
     _with_solo(directory, body)

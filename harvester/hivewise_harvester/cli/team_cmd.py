@@ -1,4 +1,4 @@
-"""The kb team commands: key list, disputes, rule, feedback and confirm."""
+"""The kb team commands: key list, disputes, rule, feedback, confirm and retract."""
 
 from __future__ import annotations
 
@@ -18,8 +18,14 @@ from hivewise_core.models import TokenBudget
 from hivewise_core.records import Dispute, KeyRecord, Principal
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Item
+from hivewise_core.withdrawal import retract
 from hivewise_harvester import team
-from hivewise_harvester.cli._common import DirOption, JsonOption, _with_solo
+from hivewise_harvester.cli._common import (
+    DirOption,
+    JsonOption,
+    _with_solo,
+    _withdrawal_classifier,
+)
 from hivewise_harvester.keys import ensure_device_key
 from hivewise_harvester.solo import Solo
 
@@ -241,6 +247,31 @@ def kb_confirm(item_id: str, directory: DirOption = Path(".")) -> None:
             solo.store, item_id, person_id=solo.person_id, context=context, actor=solo.person_id
         )
         typer.echo(f"confirmed {confirmed.core.id}")
+        return 0
+
+    _with_solo(directory, body)
+
+
+def kb_retract(item_id: str, directory: DirOption = Path(".")) -> None:
+    """Retract a live item: it is no longer served, and its author's copies captured before
+    now cannot be added again. You may if you wrote it, are a listed expert for its topics
+    who reads its scope, are the person of its person scope, or are an admin. What it
+    superseded is restored, what it was linked to is re-checked, and co-contributors who
+    read it are notified."""
+
+    def body(solo: Solo) -> int:
+        with _withdrawal_classifier(solo) as classifier:
+            context = team.ingest_context(solo, classifier)
+            report = retract(
+                solo.store, item_id, person_id=solo.person_id, context=context, actor=solo.person_id
+            )
+        typer.echo(
+            f"retracted {item_id}: {report.unlinked} links removed, "
+            f"restored {report.restored or 'nothing'}, rechecked {len(report.rechecked)}, "
+            f"notified {len(report.notified)}"
+        )
+        if report.deferred:
+            typer.echo(f"deferred re-checks: {len(report.deferred)}")
         return 0
 
     _with_solo(directory, body)
