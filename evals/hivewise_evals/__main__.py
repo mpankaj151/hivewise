@@ -1,15 +1,21 @@
 """python -m hivewise_evals: the recall gate, the privacy gates and the golden corpus gates, one
-JSON line per result. `--suite all` runs recall and privacy; the corpus runs only on its own."""
+JSON line per result. `--suite all` runs recall and privacy; the corpus runs only on its own,
+and `--classify DIR` measures its conflict accuracy with the classify role DIR's kb.toml names."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from hivewise_evals import corpus
 from hivewise_evals.privacy import run_privacy
 from hivewise_evals.recall import run
+
+# The spec's M3 exit. The scripted classifier meets it by construction; a real classify
+# role, through --classify, is what it measures.
+_CONFLICT_ACCURACY_MIN = 0.85
 
 
 def _recall_suite(args: argparse.Namespace) -> bool:
@@ -44,8 +50,9 @@ def _privacy_suite(args: argparse.Namespace) -> bool:
     return ok
 
 
-def _corpus_suite() -> bool:
-    result = corpus.run_corpus()
+def _corpus_suite(args: argparse.Namespace) -> bool:
+    corpus_run = corpus.run_corpus_detailed(classify_dir=args.classify)
+    result = corpus_run.result
     print(json.dumps(result))
     ok = True
     # Neither gate has a threshold to lower: every secret and every injection is planted.
@@ -61,6 +68,34 @@ def _corpus_suite() -> bool:
             file=sys.stderr,
         )
         ok = False
+    accuracy = float(result["conflict_accuracy"])  # type: ignore[arg-type]
+    if accuracy < _CONFLICT_ACCURACY_MIN:
+        print(
+            f"conflict accuracy {accuracy:.3f} on the corpus is below {_CONFLICT_ACCURACY_MIN:.3f}",
+            file=sys.stderr,
+        )
+        ok = False
+    # Each line names counts and pair indices only, never a claim.
+    if result["conflict_outcomes_ok"] is not True:
+        print(
+            f"outcomes of {corpus_run.mismatched_pairs} planted pairs do not match their labels",
+            file=sys.stderr,
+        )
+        ok = False
+    if result["disagreements_preserved"] is not True:
+        for index in corpus_run.superseded_disagreements:
+            print(f"disagreement {index} was superseded", file=sys.stderr)
+        if not corpus_run.superseded_disagreements:
+            print(
+                "disagreement pairs on the corpus are not all disputed, or a change pair did "
+                "not supersede",
+                file=sys.stderr,
+            )
+        ok = False
+    leaks = int(result["cross_scope_leaks"])  # type: ignore[call-overload]
+    if leaks:
+        print(f"cross-scope leaks {leaks} on the corpus", file=sys.stderr)
+        ok = False
     return ok
 
 
@@ -71,14 +106,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--k", type=int, default=5)
     parser.add_argument("--adapter", choices=["memory", "sqlite", "both"], default="both")
     parser.add_argument("--redaction-threshold", type=float, default=1.0)
+    parser.add_argument("--classify", type=Path, metavar="DIR")
     args = parser.parse_args(argv)
+    if args.classify is not None and args.suite != "corpus":
+        parser.error("--classify applies to --suite corpus only")
     ok = True
     if args.suite in ("recall", "all"):
         ok = _recall_suite(args) and ok
     if args.suite in ("privacy", "all"):
         ok = _privacy_suite(args) and ok
     if args.suite == "corpus":
-        ok = _corpus_suite() and ok
+        ok = _corpus_suite(args) and ok
     return 0 if ok else 1
 
 

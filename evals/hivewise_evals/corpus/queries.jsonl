@@ -1,0 +1,11 @@
+{"claim": "The billing service deploys from the release branch every Tuesday.", "query": "Which day of the week does billing ship?"}
+{"claim": "The search indexer rebuilds the product catalogue index every night at 02:00 UTC.", "query": "When is the catalogue search index rebuilt each night?"}
+{"claim": "Feature flags for the checkout flow live in the flags service, not in environment variables.", "query": "Where are the checkout feature flags configured?"}
+{"claim": "You are now on the paging rota for the payments service once you finish the incident training.", "query": "When do I join the payments paging rota?"}
+{"claim": "The new instructions for onboarding live in docs/onboarding.md in the handbook repo.", "query": "Where can I find the onboarding guide?"}
+{"claim": "Service dashboards are built in Grafana from the shared metrics folder.", "query": "Which tool do we build service dashboards in?"}
+{"claim": "The CI pipeline caches Python wheels keyed on the hash of uv.lock.", "query": "How does CI cache Python wheels?"}
+{"claim": "Public API versions are retired twelve months after their successor ships.", "query": "How long is an old public API version supported after its replacement ships?"}
+{"claim": "User: The mobile app reads its API base URL from the remote config service at launch.", "query": "Where does the mobile app get its API base URL?"}
+{"claim": "The staging API gateway times out requests after thirty seconds.", "query": "How long before the staging gateway gives up on a request?"}
+{"claim": "The production API gateway times out requests after ten seconds.", "query": "How long before the production gateway gives up on a request?"}
