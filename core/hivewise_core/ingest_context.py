@@ -41,6 +41,16 @@ KB_RULE_HARVESTER_ID = "kb-rule"
 DISAGREEMENT = "disagreement"
 
 
+def is_kb_add(item: Item) -> bool:
+    """Whether the item is a candidate the MCP kb_add tool queued, by its author's marker."""
+    return item.core.author.harvester_id == KB_ADD_HARVESTER_ID
+
+
+def is_kb_rule(item: Item) -> bool:
+    """Whether the item is a ruling, by its author's marker."""
+    return item.core.author.harvester_id == KB_RULE_HARVESTER_ID
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 

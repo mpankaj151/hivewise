@@ -1,37 +1,57 @@
-"""Disputes: opening, joining and leaving them, who takes part, routing them again, serving
-their sides, and adopting an M2b store's legacy disagreement pairs (spec Disputes and rulings,
-Status lifecycle, Topic owners).
+"""Disputes: opening, joining and leaving them, who takes part, routing them again, ruling on
+them, serving their sides, and adopting an M2b store's legacy disagreement pairs (spec
+Disputes and rulings, Status lifecycle, Topic owners).
 
 A same-scope contradiction makes both items disputed and opens a dispute for the topic owner,
 or joins the open one either item is in; an item is in at most one open dispute, since two
 that meet merge into the earlier one. Supersession and withdrawal remove an item from its
-dispute, and a dispute left with one member closes, unruled. Serving reads a dispute's sides
-from its record, and only those a reader can read and a search could return.
+dispute, and a dispute left with one member closes, unruled; the owner's ruling closes it
+with the ruling. Serving reads a dispute's sides from its record, and only those a reader can
+read and a search could return.
 
 It imports nothing from `ingest` or `serving` (`serving` imports `ingest`, which imports this
 module), only the leaf `ingest_context`. Every function writes plain store calls and opens no
-batch, except `adopt_legacy_disagreements`, which opens one per pair and so is never called
-inside a batch.
+batch, except `rule`, which opens one for its writes, and `adopt_legacy_disagreements`, which
+opens one per pair; so neither is ever called inside a batch.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
+from enum import StrEnum
 
-from hivewise_core.errors import NotFound
+from pydantic import BaseModel
+
+from hivewise_core.errors import NotAuthorised, NotFound, RulingBlocked
 from hivewise_core.ingest_context import (
     DISAGREEMENT,
     INGEST_READER,
+    KB_RULE_HARVESTER_ID,
     IngestContext,
     audit,
     servable,
+    tombstoned,
 )
-from hivewise_core.owners import route
+from hivewise_core.owners import Routing, route
+from hivewise_core.privacy.redact import redact_text
 from hivewise_core.records import Dispute
-from hivewise_core.schema import Item, LinkType, Status, new_item_id
+from hivewise_core.schema import (
+    EXCERPT_MAX,
+    Approval,
+    Author,
+    Item,
+    Kind,
+    LinkType,
+    Scope,
+    SignedCore,
+    Source,
+    Status,
+    new_item_id,
+)
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Reader, Store
+from hivewise_core.trust import base_trust
 
 
 def _row(store: Store, item_id: str) -> Item:
@@ -42,19 +62,12 @@ def _row(store: Store, item_id: str) -> Item:
     return item
 
 
-def _routed_owner(
-    store: Store,
-    *,
-    topics: Iterable[str],
-    scope: str,
-    context: IngestContext,
-    actor: str,
-) -> str | None:
-    """The owner `route` finds for `topics` in `scope`, auditing each expert it skipped.
+def _route(store: Store, *, topics: Iterable[str], scope: str, context: IngestContext) -> Routing:
+    """What `route` finds for `topics` in `scope`; it writes nothing.
 
     The dispute's items are all in `scope`, so that is the one item scope an expert must read.
     """
-    routing = route(
+    return route(
         topics=list(dict.fromkeys(topics)),
         scope=scope,
         item_scopes=[scope],
@@ -62,6 +75,10 @@ def _routed_owner(
         graph=context.graph,
         store=store,
     )
+
+
+def _audit_skipped(store: Store, routing: Routing, *, context: IngestContext, actor: str) -> None:
+    """Audit `expert_skipped` once for each expert the routing skipped, as it is applied."""
     for expert in routing.skipped:
         audit(
             store,
@@ -71,7 +88,6 @@ def _routed_owner(
             actor=actor,
             now=context.now(),
         )
-    return routing.owner
 
 
 def open_or_join(store: Store, a: Item, b: Item, *, context: IngestContext, actor: str) -> Dispute:
@@ -107,18 +123,14 @@ def open_or_join(store: Store, a: Item, b: Item, *, context: IngestContext, acto
         if joined != target.item_ids:
             dispute = store.update_dispute(target.id, item_ids=joined, actor=actor)
     else:
-        owner = _routed_owner(
-            store,
-            topics=[*a.core.topics, *b.core.topics],
-            scope=scope,
-            context=context,
-            actor=actor,
-        )
+        topics = [*a.core.topics, *b.core.topics]
+        routing = _route(store, topics=topics, scope=scope, context=context)
+        _audit_skipped(store, routing, context=context, actor=actor)
         dispute = Dispute(
             id=new_item_id(),
             scope=scope,
             item_ids=[a.core.id, b.core.id],
-            owner=owner,
+            owner=routing.owner,
             opened_at=now,
         )
         store.open_dispute(dispute, actor=actor)
@@ -202,9 +214,10 @@ def reroute_open_disputes(store: Store, *, context: IngestContext, actor: str) -
     """Route again every open dispute whose owner is none, unknown to the graph or no longer a
     reader of its scope; the disputes whose owner changed, as updated.
 
-    Routing runs as when the dispute opened, over its members' topics, each skipped expert
-    audited `expert_skipped`. A dispute is updated only when the owner found differs from
-    the stored one, so one that routes to no one again is neither rewritten nor reported.
+    Routing runs as when the dispute opened, over its members' topics. A dispute is updated
+    only when the owner found differs from the stored one, and only then is each skipped
+    expert audited `expert_skipped`: one that routes to no one again is neither rewritten nor
+    reported, and a read-only command's run on an unchanged store appends nothing.
     """
     updated: list[Dispute] = []
     for dispute in store.list_disputes(open_only=True):
@@ -212,15 +225,181 @@ def reroute_open_disputes(store: Store, *, context: IngestContext, actor: str) -
             continue
         members = (store.get(member_id, INGEST_READER) for member_id in dispute.item_ids)
         topics = [topic for member in members if member is not None for topic in member.core.topics]
-        owner = _routed_owner(
-            store, topics=topics, scope=dispute.scope, context=context, actor=actor
-        )
+        routing = _route(store, topics=topics, scope=dispute.scope, context=context)
+        owner = routing.owner
         if owner == dispute.owner:
             continue
+        _audit_skipped(store, routing, context=context, actor=actor)
         updated.append(
             store.update_dispute(dispute.id, owner="clear" if owner is None else owner, actor=actor)
         )
     return updated
+
+
+class RulingOutcome(StrEnum):
+    KEEP = "keep"
+    REPLACE = "replace"
+    CONTEXTS = "contexts"
+
+
+class RulingResult(BaseModel):
+    dispute_id: str
+    ruling_id: str
+    outcome: RulingOutcome
+    superseded: list[str]
+
+
+_RULING_BLOCKED = (
+    "the ruling's claim is blocked by a tombstone in this scope: a forget --everyone or the "
+    "ruler's own forget of the same claim stands"
+)
+
+
+def rule(
+    store: Store,
+    dispute_id: str,
+    *,
+    outcome: RulingOutcome,
+    owner: str,
+    claim: str | None = None,
+    keep_id: str | None = None,
+    context: IngestContext,
+    blocklist: Sequence[str],
+    actor: str,
+) -> RulingResult:
+    """The topic owner settles an open dispute: keep one member, replace every member with
+    `claim`, or rule that they hold in different contexts, refined by `claim` (spec Disputes
+    and rulings).
+
+    It refuses, writing nothing, a dispute that is not open or names a member without a row
+    (`NotFound`, naming the dispute), and a keep_id outside the dispute or an empty claim
+    (`ValueError`). Anyone but the dispute's owner, and an owner who no longer reads its
+    scope, gets `NotAuthorised`, audited `refused_rule` once per member: a ruling is a
+    server-side approval, whose approver must read the scope now.
+
+    The ruling is a decision item the owner wrote and approved, unsigned: the kept claim
+    verbatim, or `claim` as the deterministic rules and `blocklist` redact it. Its one source
+    is the ruling, captured now, so a retraction tombstone never blocks it; a forget one, for
+    everyone or by the owner, does, and then nothing is written, `RulingBlocked` says why and
+    every member is audited `reject_tombstone`. The ruling skips merge and classification
+    and is written in one batch with its links: keep and replace supersede every member,
+    different contexts refine each and return it to active, or to contested when its votes
+    meet the threshold; the dispute closes with the ruling. Open-question matching (step 7)
+    is M4's. It opens a batch, so it is never called inside one.
+    """
+    dispute = store.get_dispute(dispute_id)
+    if dispute is None or dispute.closed_at is not None:
+        raise NotFound(dispute_id)
+    members: list[Item] = []
+    for member_id in dispute.item_ids:
+        member = store.get(member_id, INGEST_READER)
+        if member is None:  # forgotten through store.forget, which leaves the dispute as it is
+            raise NotFound(dispute_id)
+        members.append(member)
+    now = context.now()
+    if owner != dispute.owner or not context.graph.can_read(owner, dispute.scope):
+        for member_id in dispute.item_ids:
+            audit(store, action="refused_rule", item_id=member_id, actor=actor, now=now)
+        raise NotAuthorised("not the dispute's owner")
+    if outcome is RulingOutcome.KEEP:
+        kept = next((member for member in members if member.core.id == keep_id), None)
+        if kept is None:
+            raise ValueError("the item to keep is not in the dispute")
+        text, project = kept.core.claim, kept.core.project
+    else:
+        if claim is None or not claim.strip():
+            raise ValueError("claim must not be empty")
+        text = redact_text(claim, blocklist=blocklist).text
+        projects = {member.core.project for member in members}
+        project = projects.pop() if len(projects) == 1 else None
+    ruling = _ruling_item(
+        dispute,
+        members,
+        text=text,
+        project=project,
+        owner=owner,
+        store=store,
+        authority=context.source_authority,
+        now=now,
+    )
+    superseded: list[str] = []
+    try:
+        with store.batch():
+            if tombstoned(store, ruling):
+                raise RulingBlocked(_RULING_BLOCKED)
+            store.insert([ruling], actor=actor)
+            for member in members:
+                if outcome is RulingOutcome.CONTEXTS:
+                    store.link(ruling.core.id, LinkType.REFINES, member.core.id, actor=actor)
+                    contested = _contested_by_votes(store, member.core.id, context=context)
+                    store.update_state(
+                        member.core.id,
+                        status=Status.CONTESTED if contested else Status.ACTIVE,
+                        audit_action="rule",
+                        actor=actor,
+                    )
+                    continue
+                store.update_state(
+                    member.core.id,
+                    status=Status.SUPERSEDED,
+                    valid_to=max(member.core.valid_from, now),
+                    audit_action="supersede",
+                    actor=actor,
+                )
+                store.link(ruling.core.id, LinkType.SUPERSEDES, member.core.id, actor=actor)
+                superseded.append(member.core.id)
+            store.close_dispute(dispute_id, closed_at=now, ruling_id=ruling.core.id, actor=actor)
+    except RulingBlocked:
+        # The batch rolled back, so the rejections are audited after it.
+        for member_id in dispute.item_ids:
+            audit(store, action="reject_tombstone", item_id=member_id, actor=actor, now=now)
+        raise
+    return RulingResult(
+        dispute_id=dispute_id, ruling_id=ruling.core.id, outcome=outcome, superseded=superseded
+    )
+
+
+def _ruling_item(
+    dispute: Dispute,
+    members: Sequence[Item],
+    *,
+    text: str,
+    project: str | None,
+    owner: str,
+    store: Store,
+    authority: Mapping[str, float],
+    now: datetime,
+) -> Item:
+    """The ruling's decision item: `text` on every member's topics in the dispute's scope,
+    written and approved by `owner` now, active at the trust `authority` gives a ruling."""
+    person = store.get_person(owner)
+    core = SignedCore(
+        id=new_item_id(),
+        kind=Kind.DECISION,
+        claim=text,
+        topics=sorted({topic for member in members for topic in member.core.topics}),
+        project=project,
+        scope=Scope.parse(dispute.scope),
+        author=Author(
+            person_id=owner,
+            display_name=owner if person is None else person.display_name,
+            harvester_id=KB_RULE_HARVESTER_ID,
+        ),
+        valid_from=now,
+        valid_from_explicit=True,
+        sources=[
+            Source(
+                type="ruling",
+                link=f"dispute://{dispute.id}",
+                excerpt=text[:EXCERPT_MAX],
+                captured_at=now,
+            )
+        ],
+        extraction_confidence=1.0,
+        approval=Approval(approver=owner, approved_at=now),
+    )
+    unrated = Item(core=core, status=Status.ACTIVE)
+    return unrated.model_copy(update={"trust": base_trust(unrated, authority)})
 
 
 def open_dispute_of(store: Store, item: Item) -> Dispute | None:

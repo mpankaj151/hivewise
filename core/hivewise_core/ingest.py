@@ -77,10 +77,10 @@ from hivewise_core.disputes import leave_open_disputes, open_or_join
 from hivewise_core.errors import CandidateError, NotFound
 from hivewise_core.ingest_context import (
     INGEST_READER,
-    KB_ADD_HARVESTER_ID,
     IngestContext,
     audit,
     has_open_notice,
+    is_kb_add,
     notice_for_item,
     tombstoned,
 )
@@ -291,7 +291,7 @@ def _verify_and_authorise(store: Store, item: Item, context: IngestContext) -> s
     if core.approval is None:  # _require_approved refused it before anything was written
         raise CandidateError(f"ingest takes approved candidates; {core.id} is not")
     approver, scope = core.approval.approver, str(core.scope)
-    if core.author.harvester_id == KB_ADD_HARVESTER_ID:
+    if is_kb_add(item):
         # Verified by its approval: the approver is a known person who reads the scope now.
         # can_read alone would pass an unknown approver in their own person scope.
         known = approver in context.graph.readers_of(scope)

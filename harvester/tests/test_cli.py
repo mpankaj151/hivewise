@@ -24,8 +24,8 @@ from hivewise_core.keys import load_private_key_pem, public_key_text, verify_cor
 from hivewise_core.models import Completion, OfflineCompleter, TokenBudget, Usage
 from hivewise_core.owners import OwnersFile
 from hivewise_core.privacy.pipeline import Roles
-from hivewise_core.records import KeyRecord, Person
-from hivewise_core.schema import Item, Kind, LinkType, Scope, Source, Status
+from hivewise_core.records import Dispute, KeyRecord, Person
+from hivewise_core.schema import Author, Item, Kind, LinkType, Scope, Source, Status, new_item_id
 from hivewise_core.store import Reader, SearchHit, SearchQuery
 from hivewise_core.testing.factories import make_item
 from hivewise_harvester import cli, review, team
@@ -1807,3 +1807,235 @@ def test_an_m2b_legacy_pair_is_adopted_as_a_dispute_once(tmp_path: Path) -> None
         assert adoptions(solo) == [1, 1]
     finally:
         solo.store.close()
+
+    # And kb rule settles it.
+    result = _rule(dispute.id, "--keep", a.core.id, "--dir", d)
+    assert result.exit_code == 0 and result.stdout.startswith(f"ruled {dispute.id}: keep"), (
+        result.output
+    )
+
+
+def test_kb_status_reads_its_audit_first_and_a_rerun_appends_nothing(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, 'scope = "person:solo"', 'scope = "team:platform"')
+    # Carol, the one listed expert, reads only finance; Bob is a second reader of
+    # team:platform, and Dee, who wrote both members, reads it not: routing finds no one.
+    (tmp_path / "owners.toml").write_text('[[owners]]\ntopic = "cache"\nexperts = ["p3"]\n')
+    dee = Author(person_id="p9", display_name="Dee", harvester_id="h9")
+    solo = open_solo(tmp_path)
+    try:
+        for person in (
+            Person(person_id="p2", display_name="Bob", teams=["platform"]),
+            Person(person_id="p3", display_name="Carol", teams=["finance"]),
+        ):
+            solo.store.put_person(person, actor="t")
+        a, b = (
+            make_item(Status.DISPUTED, claim=claim, scope=solo.scope, author=dee, topics=["cache"])
+            for claim in ("The cache TTL is 60 seconds.", "The cache TTL is 300 seconds.")
+        )
+        solo.store.insert([a, b], actor="t")
+        ownerless = Dispute(
+            id=new_item_id(),
+            scope="team:platform",
+            item_ids=[a.core.id, b.core.id],
+            owner=None,
+            opened_at=datetime.now(UTC),
+        )
+        solo.store.open_dispute(ownerless, actor="t")
+        before = solo.store.query_audit()
+    finally:
+        solo.store.close()
+
+    def audit_count() -> int:
+        return len(_snapshot(tmp_path)[1])
+
+    # The first run upserts the [solo] person into team:platform, after it read its audit: its
+    # own write is not the last activity it reports.
+    code, out = run("status", "--json", "--dir", d)
+    report = json.loads(out)
+    assert code == 0 and report["disputes_without_owner"] == [ownerless.id]
+    assert report["last_activity"] == before[-1].time.isoformat()
+    after_first = audit_count()
+    assert after_first > len(before)
+    # Routing the ownerless dispute to no one again is not applied, so it audits no skip.
+    for command in (["status"], ["status", "--json"], ["disputes"]):
+        code, _ = run(*command, "--dir", d)
+        assert code == 0 and audit_count() == after_first
+    assert _solo_disputes(tmp_path) == [ownerless]
+
+
+# --- kb rule ---------------------------------------------------------------------------------
+
+
+def _rule(*args: str) -> Any:
+    return runner.invoke(app, ["rule", *args])
+
+
+def _solo_dispute(directory: Path, *claims: str) -> tuple[str, list[str]]:
+    """An open dispute the [solo] person owns over one disputed item per claim, written
+    straight to the store; its id and its members' ids."""
+    solo = open_solo(directory)
+    try:
+        items = [
+            make_item(Status.DISPUTED, claim=claim, scope=solo.scope, author=solo.author)
+            for claim in claims
+        ]
+        solo.store.insert(items, actor="t")
+        dispute = Dispute(
+            id=new_item_id(),
+            scope=str(solo.scope),
+            item_ids=[item.core.id for item in items],
+            owner=solo.person_id,
+            opened_at=datetime.now(UTC),
+        )
+        solo.store.open_dispute(dispute, actor="t")
+        return dispute.id, dispute.item_ids
+    finally:
+        solo.store.close()
+
+
+def _stored(directory: Path, item_id: str) -> Item:
+    solo = open_solo(directory)
+    try:
+        item = solo.store.get(item_id, solo.reader)
+        assert item is not None
+        return item
+    finally:
+        solo.store.close()
+
+
+def _dispute(directory: Path, dispute_id: str) -> Any:
+    solo = open_solo(directory)
+    try:
+        return solo.store.get_dispute(dispute_id)
+    finally:
+        solo.store.close()
+
+
+def test_kb_rule_keep_from_the_cli_and_its_exit_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _script_classifier(monkeypatch)
+    first = _added("The cache TTL is 60 seconds.", "--dir", d)
+    second = _added("The cache TTL is 300 seconds.", "--dir", d)
+    [dispute] = _solo_disputes(tmp_path)
+    assert dispute.owner == "solo"
+
+    # A --keep id outside the dispute, and an empty claim: exit 2, the message, no traceback.
+    for args, message in (
+        (["--keep", str(ULID())], "the item to keep is not in the dispute"),
+        (["--replace", ""], "claim must not be empty"),
+        (["--contexts", " "], "claim must not be empty"),
+    ):
+        result = _rule(dispute.id, *args, "--dir", d)
+        assert (result.exit_code, result.stderr.strip()) == (2, message)
+        assert "Traceback" not in result.output and isinstance(result.exception, SystemExit)
+    # Exactly one outcome: none, or two, is a usage error.
+    for args in ([], ["--keep", first, "--replace", "x"], ["--replace", "x", "--contexts", "y"]):
+        result = _rule(dispute.id, *args, "--dir", d)
+        assert result.exit_code == 2 and "Usage:" in result.output
+        assert "exactly one of --keep, --replace or --contexts" in result.output
+
+    # Someone other than the owner: the CLI acts as the [solo] person, so "other" asks. The
+    # owner "solo" still reads person:solo, so the reroute keeps it, and rule refuses "other".
+    _rewrite_config(tmp_path, 'person_id = "solo"', 'person_id = "other"')
+    result = _rule(dispute.id, "--keep", first, "--dir", d)
+    _rewrite_config(tmp_path, 'person_id = "other"', 'person_id = "solo"')
+    assert (result.exit_code, result.stderr.strip()) == (1, "not allowed: not the dispute's owner")
+    assert _solo_disputes(tmp_path) == [dispute]
+
+    # A stored owner no one is: the reroute inside the same command gives it back to "solo".
+    solo = open_solo(tmp_path)
+    try:
+        solo.store.update_dispute(dispute.id, owner="ghost", actor="t")
+    finally:
+        solo.store.close()
+    result = _rule(dispute.id, "--keep", first, "--dir", d)
+    [ruled] = _solo_disputes(tmp_path)
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [
+        f"ruled {dispute.id}: keep, ruling {ruled.ruling_id}, superseded 2"
+    ]
+    assert ruled.owner == "solo" and ruled.closed_at is not None
+    assert _stored(tmp_path, ruled.ruling_id).core.claim == "The cache TTL is 60 seconds."
+    assert {_stored(tmp_path, i).status for i in (first, second)} == {Status.SUPERSEDED}
+    # A closed dispute is ruled once.
+    result = _rule(dispute.id, "--keep", first, "--dir", d)
+    assert (result.exit_code, result.stderr.strip()) == (1, f"not found: {dispute.id}")
+
+    # The configured blocklist applies to a --replace claim.
+    _rewrite_config(tmp_path, "blocklist = []", 'blocklist = ["zebra"]')
+    replaced, members = _solo_dispute(tmp_path, "Deploys pause on Fridays.", "Deploys never pause.")
+    result = _rule(replaced, "--replace", "Deploys pause for zebra.", "--dir", d)
+    ruling_id = _dispute(tmp_path, replaced).ruling_id
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [
+        f"ruled {replaced}: replace, ruling {ruling_id}, superseded 2"
+    ]
+    ruling = _stored(tmp_path, ruling_id)
+    [source] = ruling.core.sources
+    for text in (ruling.core.claim, source.excerpt):
+        assert text == "Deploys pause for [REDACTED:blocklist]." and "zebra" not in str(text)
+    assert {_stored(tmp_path, i).status for i in members} == {Status.SUPERSEDED}
+
+
+def test_kb_rule_blocked_by_a_tombstone_exits_2_and_says_why(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    claim = "The cache TTL is 60 seconds."
+    dispute_id, (kept, _) = _solo_dispute(tmp_path, claim, "The cache TTL is 300 seconds.")
+    solo = open_solo(tmp_path)
+    try:
+        copy = make_item(claim=claim, scope=solo.scope, author=solo.author)
+        solo.store.insert([copy], actor="t")
+    finally:
+        solo.store.close()
+    code, _ = run("forget", copy.core.id, "--everyone", "--dir", d)
+    assert code == 0
+
+    result = _rule(dispute_id, "--keep", kept, "--dir", d)
+    assert result.exit_code == 2 and result.stdout == ""
+    assert result.stderr.strip() == (
+        "the ruling's claim is blocked by a tombstone in this scope: a forget --everyone or "
+        "the ruler's own forget of the same claim stands"
+    )
+    stored = _dispute(tmp_path, dispute_id)
+    assert stored.closed_at is None and stored.ruling_id is None
+    assert _stored(tmp_path, kept).status is Status.DISPUTED
+    # Every rejection is audited, one per member, so kb status counts it.
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["rejections"] == {"tombstone": 2}
+
+
+def test_kb_rule_settles_a_topic_less_dispute_in_a_team_solo_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, 'scope = "person:solo"', 'scope = "team:platform"')
+    _script_classifier(monkeypatch)
+    # No --topic: no listed expert and no top author, so route's sole-reader rule names solo.
+    first = _added("The cache TTL is 60 seconds.", "--dir", d)
+    second = _added("The cache TTL is 300 seconds.", "--dir", d)
+    [dispute] = _solo_disputes(tmp_path)
+    code, out = run("disputes", "--dir", d)
+    assert code == 0
+    assert out.splitlines()[0] == f"dispute {dispute.id}  scope team:platform  owner solo"
+
+    result = _rule(dispute.id, "--keep", second, "--dir", d)
+    [ruled] = _solo_disputes(tmp_path)
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [
+        f"ruled {dispute.id}: keep, ruling {ruled.ruling_id}, superseded 2"
+    ]
+    ruling = _stored(tmp_path, ruled.ruling_id)
+    assert (str(ruling.core.scope), ruling.core.claim, ruling.core.topics) == (
+        "team:platform",
+        "The cache TTL is 300 seconds.",
+        [],
+    )
+    assert (ruling.core.author.person_id, ruling.core.author.display_name) == ("solo", "Me")
+    assert {_stored(tmp_path, i).status for i in (first, second)} == {Status.SUPERSEDED}

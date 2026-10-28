@@ -13,7 +13,7 @@ import typer
 from hivewise_connectors.sessions.facets import latest_facet_model, session_browser_present
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import Config, build_classifier
-from hivewise_core.errors import HivewiseError, NotFound
+from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound
 from hivewise_core.ingest import check_person_input
 from hivewise_core.schema import Kind
 from hivewise_harvester.harvest import load_status, save_status
@@ -38,6 +38,9 @@ def _with_solo(directory: Path, body: Callable[[Solo], int]) -> None:
         code = body(solo)
     except NotFound as exc:
         typer.echo(f"not found: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    except NotAuthorised as exc:
+        typer.echo(f"not allowed: {exc}", err=True)
         raise typer.Exit(1) from exc
     except HivewiseError as exc:
         typer.echo(str(exc), err=True)

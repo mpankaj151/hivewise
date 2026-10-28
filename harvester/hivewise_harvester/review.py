@@ -38,7 +38,7 @@ from ulid import ULID
 from hivewise_core.connectors import document_key
 from hivewise_core.errors import BudgetExhausted, CandidateError, NotFound
 from hivewise_core.ingest import WriteResult, check_person_input, ingest
-from hivewise_core.ingest_context import KB_ADD_HARVESTER_ID, IngestContext
+from hivewise_core.ingest_context import IngestContext, is_kb_add
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.records import KeyRecord
@@ -214,12 +214,7 @@ def _signed(
     """`items`, each signed by `signer` when there is one, except a kb_add candidate."""
     if signer is None:
         return list(items)
-    return [
-        sign_items([item], *signer)[0]
-        if item.core.author.harvester_id != KB_ADD_HARVESTER_ID
-        else item
-        for item in items
-    ]
+    return [item if is_kb_add(item) else sign_items([item], *signer)[0] for item in items]
 
 
 def _write(

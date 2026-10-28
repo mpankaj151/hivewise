@@ -1,5 +1,5 @@
 """The kb command line: init, add, search, status, forget, brief, serve, harvest, review,
-hook, key and disputes."""
+hook, key, disputes and rule."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ from hivewise_harvester.cli._common import (
     _with_solo,
 )
 from hivewise_harvester.cli.review_cmd import _expire, review_app, write_line
-from hivewise_harvester.cli.team_cmd import disputes, key_app
+from hivewise_harvester.cli.team_cmd import disputes, kb_rule, key_app
 from hivewise_harvester.harvest import build_connectors, build_roles, load_status
 from hivewise_harvester.harvest import harvest as run_harvest
 from hivewise_harvester.hook import render_brief, session_start
@@ -54,6 +54,7 @@ app = typer.Typer(
 app.add_typer(review_app, name="review")
 app.add_typer(key_app, name="key")
 app.command(name="disputes")(disputes)
+app.command(name="rule")(kb_rule)
 hook_app = typer.Typer(help="Hooks an agent harness runs.", no_args_is_help=True)
 app.add_typer(hook_app, name="hook")
 
@@ -254,6 +255,9 @@ def status(
     ingest rejections by reason and the disputes no one is eligible to own."""
 
     def body(solo: Solo) -> int:
+        # The audit is read before this run writes anything, so the last activity it reports
+        # is never its own.
+        audit = solo.store.query_audit()
         # Routing runs again first for a dispute whose owner is no longer eligible, so the
         # disputes reported without one are those routing finds no one for now. The context
         # classifies nothing, so it has no spend to keep.
@@ -261,7 +265,6 @@ def status(
         reroute_open_disputes(solo.store, context=context, actor=solo.person_id)
         meta = solo.store.get_meta()
         leaves = _text_leaves_machine(solo.config)
-        audit = solo.store.query_audit()
         harvested = load_status(solo.directory)
         documents = review.queue(solo.store, reviewer=solo.reader.person_id)
         queue = {

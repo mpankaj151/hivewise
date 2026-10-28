@@ -1,17 +1,18 @@
-"""The kb team commands: key list and disputes."""
+"""The kb team commands: key list, disputes and rule."""
 
 from __future__ import annotations
 
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import typer
 
 from hivewise_core import serving
 from hivewise_core.config import build_classifier
-from hivewise_core.disputes import reroute_open_disputes
+from hivewise_core.disputes import RulingOutcome, reroute_open_disputes, rule
+from hivewise_core.errors import RulingBlocked
 from hivewise_core.records import Dispute, KeyRecord
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Item
@@ -104,6 +105,79 @@ def disputes(as_json: JsonOption = False, directory: DirOption = Path(".")) -> N
             for member_id in dispute.item_ids:
                 member = solo.store.get(member_id, solo.reader)
                 typer.echo(f"  {member_id}  (missing)" if member is None else _member_line(member))
+        return 0
+
+    _with_solo(directory, body)
+
+
+def kb_rule(
+    ctx: typer.Context,
+    dispute_id: str,
+    keep: Annotated[
+        str | None,
+        typer.Option(
+            "--keep", metavar="ITEM_ID", help="Keep this member's claim; every member is superseded"
+        ),
+    ] = None,
+    replace: Annotated[
+        str | None,
+        typer.Option("--replace", metavar="CLAIM", help="Supersede every member with this claim"),
+    ] = None,
+    contexts: Annotated[
+        str | None,
+        typer.Option(
+            "--contexts",
+            metavar="CLAIM",
+            help="The members hold in different contexts, as this claim says; each stays",
+        ),
+    ] = None,
+    directory: DirOption = Path("."),
+) -> None:
+    """Settle a dispute you own with one outcome: --keep one member, --replace them all, or
+    --contexts. The ruling is a decision item you write and approve, and a claim you give is
+    stored as the deterministic redaction rules and kb.toml's privacy blocklist leave it.
+    Routing runs again first for a dispute whose owner is no longer eligible. A tombstoned
+    claim is refused with the reason, exit 2."""
+    given = [
+        (outcome, value)
+        for outcome, value in (
+            (RulingOutcome.KEEP, keep),
+            (RulingOutcome.REPLACE, replace),
+            (RulingOutcome.CONTEXTS, contexts),
+        )
+        if value is not None
+    ]
+    if len(given) != 1:
+        ctx.fail("give exactly one of --keep, --replace or --contexts")
+    [(outcome, value)] = given
+    keeps = outcome is RulingOutcome.KEEP
+
+    def body(solo: Solo) -> int:
+        # A ruling classifies nothing, so the context has no spend to keep.
+        context = team.ingest_context(solo, build_classifier(solo.config))
+        # A dispute whose stored owner is no longer eligible is ruled by the owner routed now.
+        reroute_open_disputes(solo.store, context=context, actor=solo.person_id)
+        try:
+            result = rule(
+                solo.store,
+                dispute_id,
+                outcome=outcome,
+                owner=solo.person_id,
+                claim=None if keeps else value,
+                keep_id=value if keeps else None,
+                context=context,
+                blocklist=solo.config.privacy.blocklist,
+                actor=solo.person_id,
+            )
+        except (RulingBlocked, ValueError) as exc:
+            # Exit 2, as kb add's block does. A ValueError (a keep outside the dispute, an
+            # empty claim) is no HivewiseError, so _with_solo would let it escape.
+            typer.echo(str(exc), err=True)
+            return 2
+        typer.echo(
+            f"ruled {result.dispute_id}: {result.outcome.value}, ruling {result.ruling_id}, "
+            f"superseded {len(result.superseded)}"
+        )
         return 0
 
     _with_solo(directory, body)
