@@ -285,6 +285,15 @@ class Store(Protocol):
         """The item's votes, by time and then principal id."""
         ...
 
+    def flagged_votes(self, scopes: Sequence[str] | None) -> list[Vote]:
+        """Every vote flagged `injection_suspect` whose item is live and in one of `scopes`,
+        by item id and then principal id.
+
+        scopes=None means every scope (the unrestricted solo reader); an empty scopes
+        returns [], never every scope. It reads every vote, with no cap like a search's k.
+        """
+        ...
+
     # Notices. put_notice upserts by id. get_notice ignores dismissal and takes no reader: it
     # is for core authority checks only, as get_key is. These audit with the notice's item_id.
     def put_notice(self, notice: Notice, *, actor: str) -> None: ...

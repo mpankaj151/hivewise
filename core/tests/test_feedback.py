@@ -4,6 +4,7 @@ votes never count toward it, and the topic owner confirms a contested item back 
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterator, Sequence
 from typing import Any, Literal
 
@@ -303,6 +304,7 @@ def test_every_path_to_contested_notifies_the_owner_once(
     _feedback(store, context, a.core.id, EVE_HUMAN)
     assert len(_contested_notices(store, "p1", a)) == 1
     assert _skipped(store) == (["p2"] if path == "feedback_past_an_ineligible_expert" else [])
+    assert store.list_notices("p2") == []  # no notice reaches a non-reader
 
 
 def test_agent_votes_never_contest(store: Store, clock: FakeClock) -> None:
@@ -395,7 +397,9 @@ def test_feedback_on_an_item_that_is_not_live_is_refused_before_any_write(
         assert store.query_audit() == audit_before
 
 
-def test_a_flagged_note_is_stored_flagged_and_still_counts(store: Store, clock: FakeClock) -> None:
+def test_a_flagged_note_is_stored_flagged_and_still_counts(
+    store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
     context = _context(clock)
     a = _kept(store, "Deploys freeze on Fridays.")
     b = _kept(store, "The cache TTL is 60 seconds.")
@@ -429,6 +433,13 @@ def test_a_flagged_note_is_stored_flagged_and_still_counts(store: Store, clock: 
         ],
         key=lambda pair: (pair[0].core.id, pair[1].principal.id),
     )
+
+    # Every flagged note is found through the store's flagged-vote read, never a search,
+    # whose k would cap the items it reaches and silently drop a note past it.
+    def no_search(*args: object, **kwargs: object) -> None:
+        raise AssertionError("flagged_notes must not search")
+
+    monkeypatch.setattr(store, "search", no_search)
     assert flagged_notes(store, reader=SOLO) == expected
     assert flagged_notes(store, reader=PLATFORM) == expected
     assert flagged_notes(store, reader=FINANCE) == []  # shown only to readers of the item
@@ -473,6 +484,9 @@ def test_set_contested_writes_its_notice_past_an_open_notice_of_another_kind(
     store.put_notice(wider, actor="t")
     assert has_open_notice(store, a.core.id, NoticeKind.WIDER_CONFLICT)
     assert not has_open_notice(store, a.core.id, NoticeKind.CONTESTED)
+    # Asked for one recipient, only that person's notices count.
+    assert has_open_notice(store, a.core.id, NoticeKind.WIDER_CONFLICT, recipient="p1")
+    assert not has_open_notice(store, a.core.id, NoticeKind.WIDER_CONFLICT, recipient="p3")
 
     set_contested(store, a, context=context, actor="t")
     assert _got(store, a.core.id).status is Status.CONTESTED
@@ -487,6 +501,29 @@ def test_set_contested_writes_its_notice_past_an_open_notice_of_another_kind(
     [fresh] = _contested_notices(store, "p1", a)
     assert fresh.id != contested.id
     assert store.get_notice(wider.id) == wider  # the other kind's notice is untouched
+
+
+def test_a_contested_item_whose_owner_changed_notifies_the_new_owner(
+    store: Store, clock: FakeClock
+) -> None:
+    context = _context(clock, owners=_owners("p1"))
+    a = _kept(store, "Deploys freeze on Fridays.", topics=["deploy"])
+    _contest(store, context, a)
+    [to_p1] = _contested_notices(store, "p1", a)
+    b = _kept(store, "Deploys never freeze.", topics=["deploy"])
+    open_or_join(store, a, b, context=context, actor="t")
+    assert _got(store, a.core.id).status is Status.DISPUTED  # it keeps its votes
+
+    # owners.toml now lists Eve (p5), who reads team:platform, so she is the owner when the
+    # dispute closes and the item is contested again.
+    moved = dataclasses.replace(context, owners=_owners("p5"))
+    leave_open_disputes(store, b.core.id, context=moved, actor="t")
+    assert _got(store, a.core.id).status is Status.CONTESTED
+    [to_p5] = _contested_notices(store, "p5", a)
+    assert _contested_notices(store, "p1", a) == [to_p1]  # the former owner's stays as it was
+    # Contested again for the same owner, the open notice stops a second.
+    set_contested(store, _got(store, a.core.id), context=moved, actor="t")
+    assert _contested_notices(store, "p5", a) == [to_p5]
 
 
 def test_set_contested_writes_valid_to_flags_and_its_audit_action(

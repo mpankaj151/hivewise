@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal
 
 from hivewise_core.errors import CandidateError, NotFound, StoreError
 from hivewise_core.models import Embedder
+from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.ranking import boost, cosine, reciprocal_rank_fusion
 from hivewise_core.records import (
     AuditEvent,
@@ -806,6 +807,18 @@ class MemoryStore:
 
     def list_votes(self, item_id: str) -> list[Vote]:
         return sorted(self._votes.get(item_id, {}).values(), key=lambda v: (v.time, v.principal.id))
+
+    def flagged_votes(self, scopes: Sequence[str] | None) -> list[Vote]:
+        allowed = None if scopes is None else set(scopes)
+        found: list[Vote] = []
+        for item_id, by_principal in self._votes.items():
+            row = self._rows.get(item_id)
+            if row is None or row.item.status not in LIVE_STATUSES:
+                continue
+            if allowed is not None and str(row.item.core.scope) not in allowed:
+                continue
+            found.extend(vote for vote in by_principal.values() if INJECTION_SUSPECT in vote.flags)
+        return sorted(found, key=lambda v: (v.item_id, v.principal.id))
 
     # --- notices -------------------------------------------------------------------------
 

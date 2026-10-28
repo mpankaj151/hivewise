@@ -34,12 +34,13 @@ from hivewise_core.ingest_context import (
     IngestContext,
     audit,
     audit_skipped,
+    dismiss_item_notices,
     servable,
     tombstoned,
 )
 from hivewise_core.owners import Routing, route
 from hivewise_core.privacy.redact import redact_text
-from hivewise_core.records import Dispute
+from hivewise_core.records import Dispute, NoticeKind
 from hivewise_core.schema import (
     EXCERPT_MAX,
     Approval,
@@ -266,8 +267,9 @@ def rule(
     is the ruling, captured now, so a retraction tombstone never blocks it; a forget one, for
     everyone or by the owner, does, and then nothing is written, `RulingBlocked` says why and
     every member is audited `reject_tombstone`. The ruling skips merge and classification
-    and is written in one batch with its links: keep and replace supersede every member,
-    different contexts refine each and return it to active, or to contested when its votes
+    and is written in one batch with its links: keep and replace supersede every member and
+    dismiss its open `contested` notices, different contexts refine each and return it to
+    active, or to contested when its votes
     meet the threshold (`set_contested`, which notifies its topic owner); the dispute closes
     with the ruling. Open-question matching (step 7) is M4's. It opens a batch, so it is
     never called inside one.
@@ -326,6 +328,10 @@ def rule(
                     actor=actor,
                 )
                 store.link(ruling.core.id, LinkType.SUPERSEDES, member.core.id, actor=actor)
+                # No prompt to confirm it outlives a superseded item.
+                dismiss_item_notices(
+                    store, member.core.id, NoticeKind.CONTESTED, now=now, actor=actor
+                )
                 superseded.append(member.core.id)
             store.close_dispute(dispute_id, closed_at=now, ruling_id=ruling.core.id, actor=actor)
     except RulingBlocked:

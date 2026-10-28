@@ -163,18 +163,26 @@ def notice_for_item(item: Item, *, kind: NoticeKind, recipient: str, now: dateti
     )
 
 
-def _open_notices(store: Store, item_id: str, kind: NoticeKind) -> list[Notice]:
-    """The undismissed `kind` notices about the item, to anyone, in notice order."""
+def _open_notices(
+    store: Store, item_id: str, kind: NoticeKind, recipient: str | None = None
+) -> list[Notice]:
+    """The undismissed `kind` notices about the item, to `recipient` (to anyone when None),
+    in notice order."""
     return [
         notice
         for notice in store.notices_for(item_id)
-        if notice.kind is kind and notice.dismissed_at is None
+        if notice.kind is kind
+        and notice.dismissed_at is None
+        and (recipient is None or notice.recipient == recipient)
     ]
 
 
-def has_open_notice(store: Store, item_id: str, kind: NoticeKind) -> bool:
-    """Whether an undismissed `kind` notice about the item waits for anyone."""
-    return bool(_open_notices(store, item_id, kind))
+def has_open_notice(
+    store: Store, item_id: str, kind: NoticeKind, *, recipient: str | None = None
+) -> bool:
+    """Whether an undismissed `kind` notice about the item waits for `recipient`, or for
+    anyone when `recipient` is None."""
+    return bool(_open_notices(store, item_id, kind, recipient))
 
 
 def dismiss_item_notices(

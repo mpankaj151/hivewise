@@ -31,12 +31,20 @@ from hivewise_core.ingest_context import (
     IngestContext,
     is_kb_add,
     is_kb_rule,
+    notice_for_item,
     tombstoned,
 )
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Completion, FakeEmbedder, TokenBudget, Usage
 from hivewise_core.owners import OwnersEntry, OwnersFile
-from hivewise_core.records import Dispute, Person, Principal, TombstoneKind, keyed_hash
+from hivewise_core.records import (
+    Dispute,
+    NoticeKind,
+    Person,
+    Principal,
+    TombstoneKind,
+    keyed_hash,
+)
 from hivewise_core.schema import (
     EXCERPT_MAX,
     Approval,
@@ -876,6 +884,35 @@ def test_a_future_dated_member_gets_valid_to_equal_to_its_valid_from(
     for member, ends in ((a, now), (b, later)):
         got = _got(store, member.core.id)
         assert (got.status, got.valid_to) == (Status.SUPERSEDED, ends)
+
+
+@pytest.mark.parametrize("outcome", [RulingOutcome.KEEP, RulingOutcome.REPLACE])
+def test_a_ruling_that_supersedes_a_contested_member_dismisses_its_contested_prompt(
+    store: Store, clock: FakeClock, outcome: RulingOutcome
+) -> None:
+    context = _context(clock)
+    contested = _kept(store, "The cache TTL is 60 seconds.", status=Status.CONTESTED)
+    other = _kept(store, "The cache TTL is 300 seconds.")
+    prompt = notice_for_item(contested, kind=NoticeKind.CONTESTED, recipient="p1", now=clock.now)
+    wider = notice_for_item(
+        contested, kind=NoticeKind.WIDER_CONFLICT, recipient="p1", now=clock.now
+    )
+    for notice in (prompt, wider):
+        store.put_notice(notice, actor="t")
+    dispute = _open(store, context, contested, other)
+    now = clock.tick(hours=1)
+
+    given: dict[str, Any] = (
+        {"keep_id": other.core.id}
+        if outcome is RulingOutcome.KEEP
+        else {"claim": "The cache TTL is 120 seconds."}
+    )
+    _rule(store, dispute, outcome, context=context, **given)
+    assert _got(store, contested.core.id).status is Status.SUPERSEDED
+    # No prompt is left to confirm a superseded item; only that kind is dismissed.
+    assert store.get_notice(prompt.id) == prompt.replace(dismissed_at=now)
+    assert store.get_notice(wider.id) == wider
+    assert [n.kind for n in store.list_notices("p1")] == [NoticeKind.WIDER_CONFLICT]
 
 
 def test_ruling_trust_follows_the_configured_ruling_authority(

@@ -51,6 +51,7 @@ import sqlite_vec
 
 from hivewise_core.errors import CandidateError, NotFound, StoreError
 from hivewise_core.models import Embedder
+from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.ranking import boost, reciprocal_rank_fusion
 from hivewise_core.records import (
     AuditEvent,
@@ -1181,6 +1182,25 @@ class SqliteStore:
             (Vote.model_validate_json(r["record_json"]) for r in rows),
             key=lambda v: (v.time, v.principal.id),
         )
+
+    def flagged_votes(self, scopes: Sequence[str] | None) -> list[Vote]:
+        if scopes is not None and not scopes:
+            return []
+        live = sorted(s.value for s in LIVE_STATUSES)
+        where = [
+            f"i.status IN ({_marks(len(live))})",
+            "EXISTS (SELECT 1 FROM json_each(v.record_json, '$.flags') WHERE value = ?)",
+        ]
+        params: list[Any] = [*live, INJECTION_SUSPECT]
+        if scopes is not None:
+            where.append(f"i.scope IN ({_marks(len(scopes))})")
+            params.extend(scopes)
+        rows = self._conn.execute(
+            "SELECT v.record_json FROM votes v JOIN items i ON i.id = v.item_id "
+            f"WHERE {' AND '.join(where)} ORDER BY v.item_id, v.principal_id",
+            params,
+        )
+        return [Vote.model_validate_json(r["record_json"]) for r in rows]
 
     # --- notices -------------------------------------------------------------------------
 

@@ -1378,6 +1378,32 @@ class StoreContract:
         with pytest.raises(NotFound):
             store.record_vote(new_item_id(), ALICE_HUMAN, "wrong", actor="p1")
 
+    def test_flagged_votes_are_the_flagged_votes_on_live_items_in_the_scopes(
+        self, store: Store
+    ) -> None:
+        platform = make_item()  # team:platform
+        finance = make_item(
+            claim="Invoices close on the 5th.", scope=Scope(kind="team", id="finance"), author=BOB
+        )
+        gone = make_item(Status.SUPERSEDED, claim="Deploys happen on Monday.")
+        store.insert([platform, finance, gone], actor="ingest")
+        flags = ["injection_suspect"]
+        bobs = store.record_vote(platform.core.id, BOB_HUMAN, "wrong", "x", flags=flags, actor="p2")
+        agents = store.record_vote(
+            platform.core.id, agent_for("p1"), "wrong", flags=flags, actor="agent:p1"
+        )
+        store.record_vote(platform.core.id, ALICE_HUMAN, "helpful", "fine", actor="p1")
+        theirs = store.record_vote(finance.core.id, BOB_HUMAN, "wrong", flags=flags, actor="p2")
+        store.record_vote(gone.core.id, ALICE_HUMAN, "wrong", flags=flags, actor="p1")
+
+        # A flagged vote in a readable scope, by item id and then principal id; an unflagged
+        # vote, one on an item in another scope and one on an item no longer live are not.
+        assert store.flagged_votes(["person:p1", "team:platform"]) == [agents, bobs]
+        assert store.flagged_votes(["team:finance"]) == [theirs]
+        everyone = sorted([agents, bobs, theirs], key=lambda v: (v.item_id, v.principal.id))
+        assert store.flagged_votes(None) == everyone
+        assert store.flagged_votes([]) == []
+
     def test_an_invalid_vote_is_refused_naming_only_the_type(self, store: Store) -> None:
         item = make_item()
         store.insert([item], actor="ingest")

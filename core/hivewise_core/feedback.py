@@ -108,7 +108,8 @@ def set_contested(
     `contested_by_votes` holds. `valid_to` and `flags`, when given, are written in the same
     `update_state`. The owner is the one `route` finds for the item's topics in its scope,
     always a reader of it, and each expert routing skipped is audited `expert_skipped`. The
-    owner gets a `contested` notice unless an undismissed one about the item waits; with no
+    owner gets a `contested` notice unless an undismissed one about the item already waits
+    for them, so an owner who changed since an earlier contest is notified afresh; with no
     owner, none is written. It opens no batch: every caller is inside one.
     """
     store.update_state(
@@ -121,11 +122,10 @@ def set_contested(
     )
     routing = _routing(store, item, context)
     audit_skipped(store, routing, context=context, actor=actor)
-    if routing.owner is None or has_open_notice(store, item.core.id, NoticeKind.CONTESTED):
+    owner = routing.owner
+    if owner is None or has_open_notice(store, item.core.id, NoticeKind.CONTESTED, recipient=owner):
         return
-    notice = notice_for_item(
-        item, kind=NoticeKind.CONTESTED, recipient=routing.owner, now=context.now()
-    )
+    notice = notice_for_item(item, kind=NoticeKind.CONTESTED, recipient=owner, now=context.now())
     store.put_notice(notice, actor=actor)
 
 
@@ -266,10 +266,6 @@ def confirm(
     return confirmed
 
 
-def _search_scopes(reader: Reader) -> set[str] | None:
-    return None if reader.scopes is None else set(reader.scopes)
-
-
 def unlisted_contested(
     store: Store, *, owners: OwnersFile, graph: ScopeGraph, reader: Reader
 ) -> list[Item]:
@@ -279,7 +275,8 @@ def unlisted_contested(
     (spec Topic owners). A fallback owner from routing can only confirm, so these are the
     items `kb status` shows an admin, who can retract them (spec Data flows > Feedback).
     """
-    query = SearchQuery(scopes=_search_scopes(reader), statuses={Status.CONTESTED}, k=SEARCH_MAX)
+    scopes = None if reader.scopes is None else set(reader.scopes)
+    query = SearchQuery(scopes=scopes, statuses={Status.CONTESTED}, k=SEARCH_MAX)
     unlisted = [
         hit.item
         for hit in store.search(query, reader)
@@ -292,16 +289,19 @@ def unlisted_contested(
 
 
 def flagged_notes(store: Store, *, reader: Reader) -> list[tuple[Item, Vote]]:
-    """Every vote whose note was flagged injection_suspect, on a servable item the reader
-    can read, with its item, by item id and then principal id.
+    """Every vote whose note was flagged injection_suspect, on a live item the reader can
+    read, with its item, by item id and then principal id.
 
-    A flagged note is shown only in review and `kb status` (spec Privacy pipeline).
+    A flagged note is shown only in review and `kb status` (spec Privacy pipeline), so the
+    store's `flagged_votes` reads every one, with no cap like a search's k.
     """
-    query = SearchQuery(scopes=_search_scopes(reader), k=SEARCH_MAX)
-    found = [
-        (hit.item, vote)
-        for hit in store.search(query, reader)
-        for vote in store.list_votes(hit.item.core.id)
-        if INJECTION_SUSPECT in vote.flags
-    ]
-    return sorted(found, key=lambda pair: (pair[0].core.id, pair[1].principal.id))
+    scopes = None if reader.scopes is None else sorted(reader.scopes)
+    items: dict[str, Item | None] = {}
+    found: list[tuple[Item, Vote]] = []
+    for vote in store.flagged_votes(scopes):
+        if vote.item_id not in items:
+            items[vote.item_id] = store.get(vote.item_id, reader)
+        item = items[vote.item_id]
+        if item is not None:
+            found.append((item, vote))
+    return found
