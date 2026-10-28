@@ -36,7 +36,7 @@ from hivewise_core.errors import BudgetExhausted, CompletionInvalid, HivewiseErr
 from hivewise_core.ingest import DISAGREEMENT, check_person_input, tombstoned
 from hivewise_core.models import DATA_CLOSE, DATA_OPEN, Completer, TokenBudget, data_block
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, KEY_COMPROMISED
-from hivewise_core.privacy.redact import redact_text
+from hivewise_core.privacy.redact import MASK_PATTERN, redact_text
 from hivewise_core.privacy.screen import screen_chunk
 from hivewise_core.ranking import boost, reciprocal_rank_fusion
 from hivewise_core.sanitize import one_line_safe
@@ -197,14 +197,21 @@ def kb_search(
     topics: Sequence[str] | None = None,
     as_of: datetime | None = None,
     k: int = 10,
+    blocklist: Sequence[str] = (),
 ) -> list[Citation]:
     """The items `reader` may read that match `query`, best first.
 
-    The store embeds the query itself. Statuses are left to the store's rule, servable
-    items and superseded ones too when `as_of` is set, so `as_of` reaches the past.
+    The store embeds the query itself, so it sees only the query as deterministic redaction
+    with `blocklist` leaves it; when redaction fails nothing is searched and there are no
+    results. Statuses are left to the store's rule, servable items and superseded ones too
+    when `as_of` is set, so `as_of` reaches the past.
     """
+    try:
+        text = redact_text(query, blocklist=blocklist).text
+    except RedactionError:
+        return []
     search = SearchQuery(
-        text=query,
+        text=text,
         scopes=_scopes(scope),
         kinds=None if kinds is None else set(kinds),
         project=project,
@@ -241,9 +248,9 @@ def answer_prompt(question: str, citations: Sequence[Citation]) -> str:
     )
 
 
-# Words too common to tie a question to a claim: articles, auxiliaries, wh-words, and common
-# prepositions, conjunctions and pronouns. Content words are three characters or longer,
-# so a shorter word needs no entry.
+# Words too common to tie a question to a claim: articles, auxiliaries, wh-words, common
+# prepositions, conjunctions and pronouns, and contractions typed without their apostrophe.
+# Content words are three characters or longer, so a shorter word needs no entry.
 _STOPWORDS = frozenset(
     {
         # articles and determiners
@@ -260,6 +267,10 @@ _STOPWORDS = frozenset(
         # pronouns
         *("you", "your", "she", "her", "him", "his", "its", "our", "they", "them", "their"),
         *("there", "here"),
+        # contractions without their apostrophe
+        *("dont", "doesnt", "didnt", "isnt", "arent", "wasnt", "werent", "cant", "couldnt"),
+        *("wont", "wouldnt", "shouldnt", "hasnt", "havent", "hadnt", "thats", "whats"),
+        *("theres", "youre", "theyre", "were", "ive", "youve", "weve", "theyve"),
     }
 )
 _EDGE_PUNCTUATION = re.compile(r"^\W+|\W+$")
@@ -268,8 +279,14 @@ _EDGE_PUNCTUATION = re.compile(r"^\W+|\W+$")
 def content_words(text: str) -> frozenset[str]:
     """The words of `text` that can tie a question to a claim: the tokens of
     `normalise_claim(text)`, each with leading and trailing punctuation stripped, that are
-    three characters or longer and not stopwords."""
-    tokens = (_EDGE_PUNCTUATION.sub("", token) for token in normalise_claim(text).split())
+    three characters or longer and not stopwords.
+
+    Redaction masks are removed first, each as a space: a mask names what was hidden, not
+    what the text is about, so a question and a claim that share only a mask share no
+    content word. They are removed from the raw text because `normalise_claim` casefolds,
+    and `MASK_PATTERN` matches only the mask as `redact_text` writes it."""
+    unmasked = MASK_PATTERN.sub(" ", text)
+    tokens = (_EDGE_PUNCTUATION.sub("", token) for token in normalise_claim(unmasked).split())
     return frozenset(word for word in tokens if len(word) >= 3 and word not in _STOPWORDS)
 
 

@@ -34,6 +34,7 @@ from hivewise_core.errors import BudgetExhausted, CandidateError, NotFound
 from hivewise_core.ingest import WriteResult, check_person_input, ingest
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.privacy.redact import redact_text
+from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Item, Kind, SignedCore, Status
 from hivewise_core.store import SEARCH_MAX, Reader, SearchQuery, Store
 
@@ -238,6 +239,14 @@ def reject(store: Store, item_ids: Sequence[str], *, actor: str) -> list[str]:
     return discarded
 
 
+def clean_topics(topics: Iterable[str], *, blocklist: Sequence[str]) -> list[str]:
+    """Each topic a person typed as deterministic redaction with `blocklist` leaves it, as
+    one safe line, since a reviewer's terminal prints it; a topic that cleans to nothing is
+    dropped. Raises `RedactionError` when redaction fails."""
+    cleaned = (one_line_safe(redact_text(topic, blocklist=blocklist).text) for topic in topics)
+    return [topic for topic in cleaned if topic]
+
+
 def edit(
     store: Store,
     item_id: str,
@@ -250,14 +259,16 @@ def edit(
     """Rewrite an unapproved candidate's claim, kind or topics; None leaves a field as it is.
 
     A new claim is stored as deterministic redaction with `blocklist` leaves it, since the
-    classify model and the embedder read it. The edited core is validated afresh. Raises
-    `ValueError` for a refused claim or kind, `RedactionError` when redaction fails, before
-    anything is read or written, `NotFound` for an unknown id and `CandidateError` for an
-    item that is not an unapproved candidate.
+    classify model and the embedder read it, and new topics are cleaned by `clean_topics`.
+    The edited core is validated afresh. Raises `ValueError` for a refused claim or kind,
+    `RedactionError` when redaction fails, before anything is read or written, `NotFound`
+    for an unknown id and `CandidateError` for an item that is not an unapproved candidate.
     """
     check_person_input(claim=claim, kind=kind)
     if claim is not None:
         claim = redact_text(claim, blocklist=blocklist).text
+    if topics is not None:
+        topics = clean_topics(topics, blocklist=blocklist)
     item = store.get(item_id, _SOLO_READER)
     if item is None:
         raise NotFound(item_id)

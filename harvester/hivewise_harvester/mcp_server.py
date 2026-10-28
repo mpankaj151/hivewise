@@ -107,6 +107,7 @@ def build_server(solo: Solo) -> MCPServer:
                 topics=topics,
                 as_of=_utc(as_of),
                 k=k,
+                blocklist=config.privacy.blocklist,
             )
 
     @server.tool()

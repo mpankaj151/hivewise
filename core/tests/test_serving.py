@@ -347,6 +347,22 @@ def test_content_words_drop_short_words_stopwords_and_edge_punctuation() -> None
     assert content_words("Who is it?") == frozenset()
 
 
+_CONTRACTIONS = (
+    *("dont", "doesnt", "didnt", "isnt", "arent", "wasnt", "werent", "cant", "couldnt"),
+    *("wont", "wouldnt", "shouldnt", "hasnt", "havent", "hadnt", "thats", "whats", "theres"),
+    *("youre", "theyre", "were", "ive", "youve", "weve", "theyve"),
+)
+
+
+def test_content_words_drop_mask_tokens_and_contractions() -> None:
+    assert content_words("[REDACTED:email] doesnt deploy on Tuesday") == {"deploy", "tuesday"}
+    assert content_words(" ".join(_CONTRACTIONS)) == frozenset()
+    # Two texts that share only a mask share no content word, and a mask between two words
+    # leaves them two.
+    assert content_words("Why does [REDACTED:aws-key] leak?") == {"leak"}
+    assert content_words("Uploads sign[REDACTED:aws-key]daily.") == {"uploads", "sign", "daily"}
+
+
 def test_kb_answer_answers_only_from_items_sharing_a_content_word_with_the_question(
     store: Store,
 ) -> None:
@@ -561,6 +577,38 @@ def test_kb_search_returns_only_servable_statuses(store: Store) -> None:
     assert [c.id for c in then] == [old.core.id]
     assert kb_search(store, reader=SOLO, query="deploys run here", kinds=[Kind.DECISION]) == []
     assert kb_search(store, reader=SOLO, query="deploys run here", scope="team:finance") == []
+
+
+def test_kb_search_redacts_the_query_before_the_store_sees_it(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kept = _kept(store, "Deploys sign uploads with a token.")
+    seen: list[str | None] = []
+    search = store.search
+
+    def recorded(query: SearchQuery, reader: Reader) -> list[SearchHit]:
+        seen.append(query.text)
+        return search(query, reader)
+
+    monkeypatch.setattr(store, "search", recorded)
+    key = "sk-ant-api03-" + "FAKE" * 10
+    found = kb_search(store, reader=SOLO, query=f"token {key} deploys")
+    assert seen[0] is not None and "FAKEFAKE" not in seen[0] and "[REDACTED:" in seen[0]
+    # The words around the mask still search.
+    assert [citation.id for citation in found] == [kept.core.id]
+
+    # The blocklist masks too.
+    found = kb_search(store, reader=SOLO, query="Zebulon deploys", blocklist=["Zebulon"])
+    assert seen[1] is not None and "[REDACTED:blocklist]" in seen[1] and "Zebulon" not in seen[1]
+    assert [citation.id for citation in found] == [kept.core.id]
+
+    # Redaction that fails finds nothing and searches nothing.
+    def broken(text: str, *, blocklist: Sequence[str] = ()) -> Any:
+        raise RedactionError("redaction failed: ValueError")
+
+    monkeypatch.setattr(serving, "redact_text", broken)
+    seen.clear()
+    assert (kb_search(store, reader=SOLO, query="deploys"), seen) == ([], [])
 
 
 def test_kb_add_queues_refuses_open_question_and_blocks_a_tombstone(store: Store) -> None:

@@ -21,14 +21,15 @@ from hivewise_core.errors import HivewiseError, RedactionError
 from hivewise_core.ingest import WriteOutcome, WriteResult
 from hivewise_core.models import Completion, OfflineCompleter, TokenBudget
 from hivewise_core.privacy.pipeline import Roles
-from hivewise_core.schema import Kind, Source, Status
-from hivewise_core.store import SearchQuery
+from hivewise_core.schema import Item, Kind, Source, Status
+from hivewise_core.store import Reader, SearchHit, SearchQuery
 from hivewise_core.testing.factories import make_item
 from hivewise_harvester import cli, review
 from hivewise_harvester.cli import _common, app
 from hivewise_harvester.cli.review_cmd import _header
 from hivewise_harvester.harvest import HarvestStatus, build_roles, load_status, save_status
 from hivewise_harvester.solo import open_solo
+from hivewise_sqlite.store import SqliteStore
 
 runner = CliRunner()
 
@@ -103,7 +104,7 @@ def test_add_accepts_kind_project_and_explicit_valid_from(tmp_path: Path) -> Non
         "--kind",
         "decision",
         "--project",
-        "git@github.com:acme/ledger",
+        "github.com/acme/ledger",
         "--valid-from",
         "2026-09-01",
         "--dir",
@@ -112,7 +113,7 @@ def test_add_accepts_kind_project_and_explicit_valid_from(tmp_path: Path) -> Non
     assert code == 0
     code, out = run("search", "ledger postgres", "--json", "--dir", d)
     [hit] = json.loads(out)
-    assert hit["kind"] == "decision" and hit["project"] == "git@github.com:acme/ledger"
+    assert hit["kind"] == "decision" and hit["project"] == "github.com/acme/ledger"
     assert hit["valid_from"].startswith("2026-09-01") and hit["valid_from_explicit"] is True
 
 
@@ -854,6 +855,146 @@ def test_add_and_review_edit_store_the_redacted_claim_and_refuse_when_redaction_
         assert result.exit_code == 1, result.output
         assert (result.stdout, result.stderr) == ("", "redaction failed: ValueError\n")
     assert _snapshot(tmp_path) == before
+
+
+def _everything(directory: Path) -> list[Item]:
+    """Every item in the store at `directory`, whatever its status."""
+    solo = open_solo(directory)
+    try:
+        return [
+            hit.item
+            for hit in solo.store.search(SearchQuery(statuses=set(Status), k=10), solo.reader)
+        ]
+    finally:
+        solo.store.close()
+
+
+def test_add_redacts_topics_link_and_project(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    code, _ = run(
+        "add",
+        "Deploys are Tuesday.",
+        "--topic",
+        "ops alice@example.com",
+        "--source-link",
+        "https://user:hunter2@host/x",
+        "--project",
+        "",
+        "--dir",
+        d,
+    )
+    assert code == 0
+    [stored] = _everything(tmp_path)
+    assert stored.status == Status.ACTIVE
+    assert "alice@example.com" not in json.dumps(stored.core.topics)
+    assert "hunter2" not in stored.core.sources[0].link
+    assert stored.core.topics == ["ops [REDACTED:email]"]
+    assert stored.core.sources[0].link == "https://user:[REDACTED:url-credentials]@host/x"
+    assert stored.core.project is None
+
+    # A project given is masked too, and each field is stored as one safe line.
+    code, _ = run(
+        "add",
+        "Exports are nightly.",
+        "--topic",
+        "billing\nexports",
+        "--source-link",
+        "file:///notes/\u202eexports.md",
+        "--project",
+        "acme\talice@example.com",
+        "--dir",
+        d,
+    )
+    assert code == 0
+    [exported] = [item for item in _everything(tmp_path) if item.core.id != stored.core.id]
+    assert exported.core.topics == ["billing exports"]
+    assert exported.core.sources[0].link == "file:///notes/exports.md"
+    assert exported.core.project == "acme [REDACTED:email]"
+
+
+def test_add_drops_an_empty_topic_and_refuses_an_empty_link(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    code, _ = run("add", "Deploys are Tuesday.", "--topic", "\u200b", "--topic", "ops", "--dir", d)
+    assert code == 0
+    [stored] = _everything(tmp_path)
+    assert stored.core.topics == ["ops"]
+
+    # A link that cleans to nothing refuses the claim before anything is written.
+    before = _snapshot(tmp_path)
+    result = runner.invoke(
+        app, ["add", "Exports are nightly.", "--source-link", " \n\u200b", "--dir", d]
+    )
+    assert result.exit_code == 1, result.output
+    assert (result.stdout, result.stderr) == ("", "source-link must not be empty\n")
+    assert _snapshot(tmp_path) == before
+
+
+def test_kb_search_cli_redacts_the_query(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, "blocklist = []", 'blocklist = ["Zebulon"]')
+    code, out = run("add", "Deploys sign uploads with a token.", "--dir", d)
+    assert code == 0 and out.startswith("added "), out
+    seen: list[str | None] = []
+    search = SqliteStore.search
+
+    def recorded(self: SqliteStore, query: SearchQuery, reader: Reader) -> list[SearchHit]:
+        seen.append(query.text)
+        return search(self, query, reader)
+
+    monkeypatch.setattr(SqliteStore, "search", recorded)
+    key = "sk-ant-api03-" + "FAKE" * 10
+    code, out = run("search", f"token {key} deploys for Zebulon", "--dir", d)
+    assert code == 0 and "Deploys sign uploads with a token." in out
+    [text] = seen
+    assert text is not None and "FAKEFAKE" not in text and "[REDACTED:" in text
+    assert "Zebulon" not in text and "[REDACTED:blocklist]" in text
+
+    # Redaction that fails searches nothing: no results, exit 1.
+    monkeypatch.setattr(cli, "redact_text", _broken_redaction)
+    seen.clear()
+    result = runner.invoke(app, ["search", "deploys", "--dir", d])
+    assert (result.exit_code, result.stdout, seen) == (1, "no results\n", [])
+
+
+def test_review_edit_redacts_its_topics_with_the_blocklist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, "blocklist = []", 'blocklist = ["Zebulon"]')
+    candidate = _put(tmp_path, "Uploads are signed.", link="file:///notes/uploads.md")
+    code, lines, _ = _review(
+        "edit",
+        candidate,
+        "--topic",
+        "ops Zebulon",
+        "--topic",
+        "\u200b",  # cleans to nothing, so it is dropped
+        "--topic",
+        "upload\nkeys",
+        "--dir",
+        d,
+    )
+    assert (code, lines) == (0, [f"edited {candidate}"])
+    [item] = _everything(tmp_path)
+    assert item.core.id == candidate
+    assert item.core.topics == ["ops [REDACTED:blocklist]", "upload keys"]
+    assert not any("Zebulon" in topic for topic in item.core.topics)
+
+    # A redaction that fails refuses the edit before anything is read: an unknown id gets
+    # the redaction error, not "not found".
+    before = _snapshot(tmp_path)
+    monkeypatch.setattr(review, "redact_text", _broken_redaction)
+    for target in (candidate, "01ARZ3NDEKTSV4RRFFQ69G5FAV"):
+        result = runner.invoke(app, ["review", "edit", target, "--topic", "ops", "--dir", d])
+        assert result.exit_code == 1, result.output
+        assert (result.stdout, result.stderr) == ("", "redaction failed: ValueError\n")
+    assert _snapshot(tmp_path) == before
+    [unchanged] = _everything(tmp_path)
+    assert unchanged.core.topics == item.core.topics
 
 
 E2E_FIXTURES = Path(__file__).parent / "fixtures" / "e2e"

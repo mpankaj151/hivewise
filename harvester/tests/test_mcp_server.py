@@ -23,6 +23,7 @@ from typer.testing import CliRunner
 from hivewise_core.config import CONFIG_FILENAME, default_config_toml
 from hivewise_core.errors import StoreError
 from hivewise_core.schema import Item, Kind, Status
+from hivewise_core.store import Reader, SearchHit, SearchQuery
 from hivewise_core.testing.factories import make_item
 from hivewise_harvester.cli import _common, app
 from hivewise_harvester.mcp_server import build_server
@@ -87,6 +88,31 @@ def test_kb_search_tool_maps_kinds_and_dates(solo: Solo) -> None:
     assert before["result"] == [] and len(after["result"]) == 2
     one = _call(server, "kb_search", {"query": "deploys", "k": 1})
     assert len(one["result"]) == 1
+
+
+def test_kb_search_tool_redacts_the_query_with_the_blocklist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    toml = default_config_toml()
+    assert "blocklist = []" in toml
+    (tmp_path / CONFIG_FILENAME).write_text(toml.replace("blocklist = []", 'blocklist = ["zebra"]'))
+    solo = open_solo(tmp_path)
+    try:
+        kept = _seed(solo, "Deploys happen on Tuesday.")
+        seen: list[str | None] = []
+        search = solo.store.search
+
+        def recorded(query: SearchQuery, reader: Reader) -> list[SearchHit]:
+            seen.append(query.text)
+            return search(query, reader)
+
+        monkeypatch.setattr(solo.store, "search", recorded)
+        out = _call(build_server(solo), "kb_search", {"query": "zebra deploys"})
+    finally:
+        solo.store.close()
+    [text] = seen
+    assert text is not None and "[REDACTED:blocklist]" in text and "zebra" not in text.lower()
+    assert [citation["id"] for citation in out["result"]] == [kept.core.id]
 
 
 def test_kb_answer_kb_brief_kb_add_tools(solo: Solo) -> None:

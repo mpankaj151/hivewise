@@ -14,7 +14,7 @@ from typing import Annotated, Any
 import typer
 
 from hivewise_core.config import CONFIG_FILENAME, default_config_toml
-from hivewise_core.errors import BudgetExhausted
+from hivewise_core.errors import BudgetExhausted, RedactionError
 from hivewise_core.ingest import WriteOutcome, ingest, tombstoned
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.project import project_for_cwd
@@ -89,17 +89,29 @@ def add(
     directory: DirOption = Path("."),
 ) -> None:
     """Add one claim by hand. It is approved by you and written immediately, unless the
-    classify budget is spent; then `kb review accept ID` writes it. The claim is stored as
-    the deterministic redaction rules and [privacy] blocklist leave it."""
+    classify budget is spent; then `kb review accept ID` writes it. The claim, its topics,
+    its source link and a project you give are stored as the deterministic redaction rules
+    and [privacy] blocklist leave them, the topics, link and project each as one line."""
     _check_person_input(claim, kind)
 
     def body(solo: Solo) -> int:
+        blocklist = solo.config.privacy.blocklist
         # The classify model and the embedder read the claim: only its redacted text goes on.
-        # A RedactionError stops the add before anything is written.
-        redacted = redact_text(claim, blocklist=solo.config.privacy.blocklist).text
+        # Every other field typed here is cleaned the same way, and a reviewer's terminal
+        # prints it, so it is kept to one safe line. A RedactionError stops the add before
+        # anything is written.
+        redacted = redact_text(claim, blocklist=blocklist).text
+        topics = review.clean_topics(topic or [], blocklist=blocklist)
+        link = one_line_safe(redact_text(source_link, blocklist=blocklist).text)
+        if not link:
+            typer.echo("source-link must not be empty", err=True)
+            return 1
         # The current directory's project by default, as `kb brief` reads it, so a claim
         # added in a checkout shows in that checkout's brief; --project "" stores none.
-        about = project_for_cwd(os.getcwd()) if project is None else project or None
+        if project is None:
+            about = project_for_cwd(os.getcwd())
+        else:
+            about = one_line_safe(redact_text(project, blocklist=blocklist).text) or None
         now = datetime.now(UTC)
         explicit = valid_from is not None
         starts = (
@@ -111,7 +123,7 @@ def add(
             id=new_item_id(),
             kind=kind,
             claim=redacted,
-            topics=topic or [],
+            topics=topics,
             project=about,
             scope=solo.scope,
             author=solo.author,
@@ -120,7 +132,7 @@ def add(
             sources=[
                 Source(
                     type="manual",
-                    link=source_link,
+                    link=link,
                     excerpt=redacted[:EXCERPT_MAX],
                     captured_at=now,
                 )
@@ -181,11 +193,17 @@ def search(
     as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Search the knowledge base by keyword and meaning."""
+    """Search the knowledge base by keyword and meaning. The query is searched, and so
+    embedded, as the deterministic redaction rules and [privacy] blocklist leave it."""
 
     def body(solo: Solo) -> int:
+        try:
+            query = redact_text(text, blocklist=solo.config.privacy.blocklist).text
+        except RedactionError:
+            typer.echo("no results")
+            return 1
         when = as_of.replace(tzinfo=UTC) if as_of and as_of.tzinfo is None else as_of
-        hits = solo.store.search(SearchQuery(text=text, k=k, as_of=when), solo.reader)
+        hits = solo.store.search(SearchQuery(text=query, k=k, as_of=when), solo.reader)
         if as_json:
             typer.echo(json.dumps([_hit_dict(h) for h in hits], indent=2))
             return 0
