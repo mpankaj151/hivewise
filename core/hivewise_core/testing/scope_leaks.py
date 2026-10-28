@@ -298,11 +298,21 @@ class ScopeLeakContract:
         store.link(daves.core.id, LinkType.SUPERSEDED_BY, org.core.id, actor="test")
         store.link(finance.core.id, LinkType.RELATED, daves.core.id, actor="test")
 
-        # A reader of each hidden item finds it by claim, by id and as a neighbour, and sees
-        # it as a link end and on the org item's history.
+        def probes(item: Item) -> tuple[SearchQuery, ...]:
+            """The searches each reader runs for the item: by claim, in its scope, any status."""
+            return (
+                SearchQuery(text=item.core.claim, k=SEARCH_MAX),
+                SearchQuery(text=item.core.claim, scopes={str(item.core.scope)}),
+                SearchQuery(text=item.core.claim, statuses=set(Status), k=SEARCH_MAX),
+            )
+
+        # A reader of each hidden item finds it by claim, by every probe, by id and as a
+        # neighbour, and sees it as a link end and on the org item's history.
         for item in hidden:
             assert store.get(item.core.id, alice) is not None
             assert item.core.id in _hit_ids(store.search(SearchQuery(text=item.core.claim), alice))
+            for query in probes(item):
+                assert item.core.id in _hit_ids(store.search(query, alice))
             assert store.history(item.core.id, alice) != []
             probe = make_item(claim=item.core.claim, scope=item.core.scope)
             near = store.neighbours(probe, SEARCH_MAX, graph.related(str(item.core.scope)))
@@ -310,8 +320,11 @@ class ScopeLeakContract:
         org_for_alice = store.get(org.core.id, alice)
         assert org_for_alice is not None
         assert {link.to_id for link in org_for_alice.links} == {platform.core.id, mine.core.id}
-        chain = [e for e in store.history(org.core.id, alice) if e.kind != "audit"]
+        org_history = store.history(org.core.id, alice)
+        chain = [e for e in org_history if e.kind != "audit"]
         assert {e.item_id for e in chain} == {mine.core.id, daves.core.id}
+        # Alice sees the org item's link events, so bob seeing none below is no empty read.
+        assert [e for e in org_history if (e.action or "").startswith("link:")]
         unrestricted = _stored(store, finance.core.id)
         assert [link.to_id for link in unrestricted.links] == [daves.core.id]
 
@@ -320,11 +333,7 @@ class ScopeLeakContract:
             reader = graph.reader(person_id)
             for item in hidden:
                 assert store.get(item.core.id, reader) is None
-                for query in (
-                    SearchQuery(text=item.core.claim, k=SEARCH_MAX),
-                    SearchQuery(text=item.core.claim, scopes={str(item.core.scope)}),
-                    SearchQuery(text=item.core.claim, statuses=set(Status), k=SEARCH_MAX),
-                ):
+                for query in probes(item):
                     assert hidden_ids.isdisjoint(_hit_ids(store.search(query, reader)))
                 with pytest.raises(NotFound):
                     store.history(item.core.id, reader)
