@@ -370,6 +370,22 @@ def refuse_managed_collections(item: Item, operation: str) -> None:
         )
 
 
+def superseded_predecessors(store: Store, item: Item) -> list[str]:
+    """The ids of the items `item` superseded, under both link encodings, each once.
+
+    In its own scope, the targets of its `supersedes` links, in link order; across scopes,
+    the narrower items whose `superseded_by` links point at it, in `links_to` order. Pass
+    the item as an unfiltered read gives it, with every link. The partner of
+    `still_superseded`: whoever withdraws an item gathers these first, and restores each
+    that is no longer superseded.
+    """
+    own_scope = [link.to_id for link in item.links if link.type is LinkType.SUPERSEDES]
+    across = [
+        from_id for from_id, kind in store.links_to(item.core.id) if kind is LinkType.SUPERSEDED_BY
+    ]
+    return list(dict.fromkeys([*own_scope, *across]))
+
+
 def still_superseded(store: Store, item_id: str) -> bool:
     """Whether a live item still supersedes the item (spec Status lifecycle).
 

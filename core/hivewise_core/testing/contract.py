@@ -34,7 +34,13 @@ from hivewise_core.schema import (
     Status,
     new_item_id,
 )
-from hivewise_core.store import InsertOutcome, Reader, SearchQuery, Store
+from hivewise_core.store import (
+    InsertOutcome,
+    Reader,
+    SearchQuery,
+    Store,
+    superseded_predecessors,
+)
 from hivewise_core.testing.factories import (
     ALICE_HUMAN,
     ALICE_PERSON,
@@ -1011,6 +1017,42 @@ class StoreContract:
         assert report.restored == []
         kept = store.get(a.core.id, SOLO)
         assert kept is not None and kept.status == Status.SUPERSEDED
+
+    def test_superseded_predecessors_reads_both_link_encodings(self, store: Store) -> None:
+        # w supersedes in its own scope through its supersedes links, and across scopes the
+        # narrower items name it through superseded_by links. What supersedes w, and any other
+        # link, is no predecessor.
+        w = make_item(claim="Retention is 90 days.")  # team:platform
+        old1, both, old2 = (make_item(claim=f"Retention is {n} days.") for n in (10, 20, 30))
+        mine = Scope(kind="person", id="p1")
+        n1, n2 = (make_item(scope=mine, claim=f"Retention is {n} days for me.") for n in (5, 6))
+        wider = make_item(scope=Scope(kind="org", id="acme"), claim="Retention is a year.")
+        newer = make_item(claim="Retention is 120 days.")
+        related = make_item(scope=mine, claim="Retention matters to me.")
+        store.insert([w, old1, both, old2, n1, n2, wider, newer, related], actor="ingest")
+        for target in (old1, both, old2):
+            store.link(w.core.id, LinkType.SUPERSEDES, target.core.id, actor="ingest")
+        for holder in (n2, both, n1):
+            store.link(holder.core.id, LinkType.SUPERSEDED_BY, w.core.id, actor="ingest")
+        store.link(w.core.id, LinkType.SUPERSEDED_BY, wider.core.id, actor="ingest")
+        store.link(newer.core.id, LinkType.SUPERSEDES, w.core.id, actor="ingest")
+        store.link(related.core.id, LinkType.DUPLICATE_OF, w.core.id, actor="ingest")
+        store.link(w.core.id, LinkType.REFINES, related.core.id, actor="ingest")
+
+        held = store.get(w.core.id, SOLO)
+        assert held is not None
+        # Its supersedes targets in link order, then the superseded_by holders in links_to
+        # order (by id), each once.
+        assert superseded_predecessors(store, held) == [
+            old1.core.id,
+            both.core.id,
+            old2.core.id,
+            *sorted([n1.core.id, n2.core.id]),
+        ]
+        lone = store.get(newer.core.id, SOLO)
+        assert lone is not None and superseded_predecessors(store, lone) == [w.core.id]
+        bare = store.get(related.core.id, SOLO)
+        assert bare is not None and superseded_predecessors(store, bare) == []
 
     @pytest.mark.parametrize("first", ["same-scope", "wider"])
     def test_forget_restores_a_predecessor_only_when_no_live_item_supersedes_it(

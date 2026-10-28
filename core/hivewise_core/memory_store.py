@@ -62,6 +62,7 @@ from hivewise_core.store import (
     refuse_managed_collections,
     revoked_key,
     still_superseded,
+    superseded_predecessors,
     updated_dispute,
     upserted_key,
 )
@@ -620,18 +621,7 @@ class MemoryStore:
     def forget(self, item_id: str, *, actor: str, everyone: bool = False) -> ErasureReport:
         row = self._row(item_id)
         item = row.item
-        # The items it superseded: in its scope, the targets of its supersedes links; across
-        # scopes, the narrower items whose superseded_by links point at it.
-        predecessors = list(
-            dict.fromkeys(
-                [link.to_id for link in item.links if link.type == LinkType.SUPERSEDES]
-                + [
-                    from_id
-                    for from_id, kind in self.links_to(item_id)
-                    if kind == LinkType.SUPERSEDED_BY
-                ]
-            )
-        )
+        predecessors = superseded_predecessors(self, item)
         unlinked = len(item.links) + self._unlink_incoming(item_id)
         self._drop_row(item_id)
         restored: list[str] = []
