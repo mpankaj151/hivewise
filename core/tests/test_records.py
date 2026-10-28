@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from pydantic import ValidationError
 
+from hivewise_core.errors import StoreError
 from hivewise_core.records import (
     AuditEvent,
     Dispute,
@@ -166,6 +167,11 @@ def test_dispute_needs_a_ulid_and_at_least_one_item() -> None:
         Dispute.model_validate({k: v for k, v in fields.items() if k != "owner"})
     with pytest.raises(ValidationError):
         Dispute.model_validate({**fields, "members": [a]})
+    # replace revalidates, and its StoreError names only the type, never an input value.
+    assert dispute.replace(owner=None) == dispute.model_copy(update={"owner": None})
+    with pytest.raises(StoreError) as refused:
+        dispute.replace(item_ids=[], scope="team:secret-scope")
+    assert str(refused.value) == "invalid Dispute: ValidationError"
 
 
 def test_principal_is_a_human_or_an_agent() -> None:
@@ -188,6 +194,11 @@ def test_vote_is_helpful_or_wrong_at_an_aware_time() -> None:
     for bad in ({"value": "maybe"}, {"time": datetime(2026, 1, 1)}, {"weight": 2}):
         with pytest.raises(ValidationError):
             Vote.model_validate({**fields, **bad})
+    # build validates the way replace does: a StoreError naming only the type.
+    assert Vote.build(**fields) == vote
+    with pytest.raises(StoreError) as refused:
+        Vote.build(**{**fields, "value": "maybe"})
+    assert str(refused.value) == "invalid Vote: ValidationError"
 
 
 def test_notice_kind_is_an_enum_and_the_excerpt_is_capped() -> None:

@@ -16,12 +16,17 @@ from hivewise_core.schema import EXCERPT_MAX, Author, normalise_claim
 class _Record(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    def replace(self, **update: Any) -> Self:
-        """A revalidated copy with fields changed; StoreError, naming only the type, if invalid."""
+    @classmethod
+    def build(cls, **fields: Any) -> Self:
+        """A validated record; StoreError naming only the type, never an input, if invalid."""
         try:
-            return self.model_validate({**self.model_dump(), **update})
+            return cls.model_validate(fields)
         except ValidationError as exc:
-            raise StoreError(f"invalid {type(self).__name__}: {type(exc).__name__}") from exc
+            raise StoreError(f"invalid {cls.__name__}: {type(exc).__name__}") from exc
+
+    def replace(self, **update: Any) -> Self:
+        """A revalidated copy with fields changed, through build."""
+        return self.build(**{**self.model_dump(), **update})
 
 
 class AuditEvent(_Record):

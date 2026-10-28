@@ -1092,6 +1092,35 @@ class StoreContract:
         with pytest.raises(NotFound):
             store.revoke_key("nope", revoked_at=clock.now, actor="p1")
 
+        # A re-put never undoes or moves a revocation: the stored revocation fields stand and
+        # only the other fields are replaced.
+        store.put_key(key.model_copy(update={"device_label": "phone"}), actor="p1")
+        reput = kept.model_copy(update={"device_label": "phone"})
+        assert store.get_key(key.key_id) == reput
+        store.put_key(
+            reput.model_copy(
+                update={
+                    "revoked_at": clock.now + timedelta(days=1),
+                    "compromised_since": T0 + timedelta(days=5),
+                    "reason": "found",
+                }
+            ),
+            actor="p1",
+        )
+        assert store.get_key(key.key_id) == reput
+        # A key with no revocation stored takes the incoming one, as any upserted field.
+        retired = tie_high.model_copy(update={"revoked_at": clock.now, "reason": "retired"})
+        store.put_key(retired, actor="p1")
+        assert store.get_key(tie_high.key_id) == retired
+        # A key never moves to another person, revoked or not; the refusal writes nothing.
+        audited = len(store.query_audit())
+        for stored_key in (reput, relabelled):
+            with pytest.raises(StoreError, match=r"^put_key cannot move a key to another person$"):
+                store.put_key(stored_key.model_copy(update={"person_id": "p2"}), actor="admin")
+        assert store.get_key(key.key_id) == reput and store.get_key("k-newer") == relabelled
+        assert [k.key_id for k in store.list_keys("p2")] == ["k-bob"]
+        assert len(store.query_audit()) == audited
+
     # --- disputes ----------------------------------------------------------------------------
 
     def test_disputes_open_update_close_and_list_by_scope_and_item(
@@ -1145,6 +1174,11 @@ class StoreContract:
         assert (closed.closed_at, closed.ruling_id) == (clock.now, ruling)
         assert closed.model_copy(update={"closed_at": None, "ruling_id": None}) == org
         assert store.get_dispute(org.id) == closed
+        # A second close never rewrites the ruling, and writes and audits nothing.
+        audited = len(store.query_audit())
+        with pytest.raises(StoreError, match="already closed"):
+            store.close_dispute(org.id, closed_at=clock.now, ruling_id=new_item_id(), actor="p2")
+        assert store.get_dispute(org.id) == closed and len(store.query_audit()) == audited
         assert store.list_disputes() == [finance, left]
         assert store.list_disputes(open_only=False) == [finance, closed, left]
         assert store.list_disputes(item_id=b) == [left]
@@ -1185,6 +1219,19 @@ class StoreContract:
         assert [v.principal for v in store.list_votes(other.core.id)] == [BOB_HUMAN]
         with pytest.raises(NotFound):
             store.record_vote(new_item_id(), ALICE_HUMAN, "wrong", actor="p1")
+
+    def test_an_invalid_vote_is_refused_naming_only_the_type(self, store: Store) -> None:
+        item = make_item()
+        store.insert([item], actor="ingest")
+        kept = store.record_vote(item.core.id, ALICE_HUMAN, "wrong", actor="p1")
+        audited = len(store.query_audit())
+        bad_value: Any = "maybe"
+        with pytest.raises(StoreError) as refused:
+            store.record_vote(item.core.id, ALICE_HUMAN, bad_value, actor="p1")
+        # The message names the record and exception types, never the input.
+        assert str(refused.value) == "invalid Vote: ValidationError"
+        assert store.list_votes(item.core.id) == [kept]
+        assert len(store.query_audit()) == audited
 
     # --- notices ------------------------------------------------------------------------------
 

@@ -194,9 +194,11 @@ class Store(Protocol):
     def tombstones_since(self, since: datetime) -> list[Tombstone]: ...
     def get_meta(self) -> KBMeta: ...
 
-    # Persons and keys. put_person and put_key upsert. revoke_key is idempotent: the first
-    # revoked_at stands, compromised_since only ever moves earlier, and None never clears a
-    # stored compromised_since or reason (see revoked_key). These audit with item_id None.
+    # Persons and keys. put_person upserts. put_key upserts by key_id, but a stored
+    # revoked_at, compromised_since or reason stands and a key never moves to another person
+    # (see upserted_key). revoke_key is idempotent: the first revoked_at stands,
+    # compromised_since only ever moves earlier, and None never clears a stored
+    # compromised_since or reason (see revoked_key). These audit with item_id None.
     def put_person(self, person: Person, *, actor: str) -> None: ...
     def get_person(self, person_id: str) -> Person | None: ...
     def list_persons(self) -> list[Person]:
@@ -220,7 +222,8 @@ class Store(Protocol):
     ) -> KeyRecord: ...
 
     # Disputes. open_dispute refuses an id already stored. update_dispute replaces item_ids
-    # when given and sets owner when given ("clear" sets it to None). These audit with
+    # when given and sets owner when given ("clear" sets it to None). close_dispute refuses a
+    # closed dispute, so a ruling is never rewritten (see closed_dispute). These audit with
     # item_id None.
     def open_dispute(self, dispute: Dispute, *, actor: str) -> None: ...
     def update_dispute(
@@ -344,6 +347,28 @@ def refuse_managed_collections(item: Item, operation: str) -> None:
         )
 
 
+def upserted_key(stored: KeyRecord | None, incoming: KeyRecord) -> KeyRecord:
+    """The record put_key stores, for every adapter.
+
+    A new key_id stores the incoming record. A stored one takes the incoming fields, except
+    that a stored revoked_at, compromised_since or reason stands, so a put never undoes or
+    moves a revocation; and a key never moves to another person (StoreError).
+    """
+    if stored is None:
+        return incoming
+    if incoming.person_id != stored.person_id:
+        raise StoreError("put_key cannot move a key to another person")
+    return incoming.replace(
+        revoked_at=incoming.revoked_at if stored.revoked_at is None else stored.revoked_at,
+        compromised_since=(
+            incoming.compromised_since
+            if stored.compromised_since is None
+            else stored.compromised_since
+        ),
+        reason=incoming.reason if stored.reason is None else stored.reason,
+    )
+
+
 def revoked_key(
     key: KeyRecord,
     *,
@@ -381,3 +406,13 @@ def updated_dispute(
     elif owner is not None:
         update["owner"] = owner
     return dispute.replace(**update)
+
+
+def closed_dispute(dispute: Dispute, *, closed_at: datetime, ruling_id: str | None) -> Dispute:
+    """The dispute after close_dispute, for every adapter.
+
+    StoreError for a dispute already closed, so its ruling is never rewritten.
+    """
+    if dispute.closed_at is not None:
+        raise StoreError(f"dispute {dispute.id} is already closed")
+    return dispute.replace(closed_at=closed_at, ruling_id=ruling_id)

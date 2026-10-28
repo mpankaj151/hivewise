@@ -57,9 +57,11 @@ from hivewise_core.store import (
     SearchHit,
     SearchQuery,
     Store,
+    closed_dispute,
     refuse_managed_collections,
     revoked_key,
     updated_dispute,
+    upserted_key,
 )
 
 # Attributes that configure the store rather than hold its state. batch() snapshots every
@@ -685,7 +687,7 @@ class MemoryStore:
         return [self._persons[person_id] for person_id in sorted(self._persons)]
 
     def put_key(self, key: KeyRecord, *, actor: str) -> None:
-        self._keys[key.key_id] = key
+        self._keys[key.key_id] = upserted_key(self._keys.get(key.key_id), key)
         self._audit_write(actor, "put_key", None)
 
     def get_key(self, key_id: str) -> KeyRecord | None:
@@ -746,7 +748,7 @@ class MemoryStore:
     def close_dispute(
         self, dispute_id: str, *, closed_at: datetime, ruling_id: str | None, actor: str
     ) -> Dispute:
-        closed = self._dispute(dispute_id).replace(closed_at=closed_at, ruling_id=ruling_id)
+        closed = closed_dispute(self._dispute(dispute_id), closed_at=closed_at, ruling_id=ruling_id)
         self._disputes[dispute_id] = closed
         self._audit_write(actor, "close_dispute", None)
         return closed
@@ -786,7 +788,7 @@ class MemoryStore:
         actor: str,
     ) -> Vote:
         self._row(item_id)
-        vote = Vote(
+        vote = Vote.build(
             item_id=item_id,
             principal=principal,
             value=value,

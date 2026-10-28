@@ -94,9 +94,11 @@ from hivewise_core.store import (
     SearchHit,
     SearchQuery,
     Store,
+    closed_dispute,
     refuse_managed_collections,
     revoked_key,
     updated_dispute,
+    upserted_key,
 )
 from hivewise_sqlite.connection import apply_migrations, ensure_meta, open_connection
 from hivewise_sqlite.rows import dt_to_s, item_to_params, row_to_item, s_to_dt
@@ -997,7 +999,7 @@ class SqliteStore:
 
     def put_key(self, key: KeyRecord, *, actor: str) -> None:
         with self._tx():
-            self._write_key(key)
+            self._write_key(upserted_key(self.get_key(key.key_id), key))
             self._audit_write(actor, "put_key", None)
 
     def get_key(self, key_id: str) -> KeyRecord | None:
@@ -1082,8 +1084,8 @@ class SqliteStore:
         self, dispute_id: str, *, closed_at: datetime, ruling_id: str | None, actor: str
     ) -> Dispute:
         with self._tx():
-            closed = self._require_dispute(dispute_id).replace(
-                closed_at=closed_at, ruling_id=ruling_id
+            closed = closed_dispute(
+                self._require_dispute(dispute_id), closed_at=closed_at, ruling_id=ruling_id
             )
             self._write_dispute(closed)
             self._audit_write(actor, "close_dispute", None)
@@ -1138,7 +1140,7 @@ class SqliteStore:
         flags: Sequence[str] = (),
         actor: str,
     ) -> Vote:
-        vote = Vote(
+        vote = Vote.build(
             item_id=item_id,
             principal=principal,
             value=value,
