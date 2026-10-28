@@ -1,0 +1,97 @@
+"""Ed25519 device keys: key ids, and signatures over an item's canonical signed core.
+
+Key and signature texts are base64url without padding. A text decodes only in its canonical
+form, so one key or signature has exactly one text.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import re
+from collections.abc import Sequence
+
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+
+from hivewise_core.records import KeyRecord
+from hivewise_core.schema import Item, SignedCore, canonical_signed_json
+
+_BASE64URL = re.compile(r"[A-Za-z0-9_-]*")
+
+
+def _encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _decode(text: str) -> bytes:
+    """The bytes a canonical base64url, unpadded text encodes; ValueError for any other text."""
+    if _BASE64URL.fullmatch(text) is None:
+        raise ValueError("not base64url without padding")
+    data = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    if _encode(data) != text:
+        raise ValueError("not the canonical base64url text")
+    return data
+
+
+def generate_private_key() -> Ed25519PrivateKey:
+    return Ed25519PrivateKey.generate()
+
+
+def public_key_text(key: Ed25519PrivateKey | Ed25519PublicKey) -> str:
+    """The public key as a KeyRecord stores it: base64url, no padding, of its raw bytes."""
+    public = key.public_key() if isinstance(key, Ed25519PrivateKey) else key
+    return _encode(public.public_bytes_raw())
+
+
+def key_id_for(public_key_text: str) -> str:
+    """The first 16 hex digits of the sha256 of the key's raw bytes; ValueError if malformed."""
+    return hashlib.sha256(_decode(public_key_text)).hexdigest()[:16]
+
+
+def sign_core(core: SignedCore, key: Ed25519PrivateKey) -> str:
+    """The base64url signature over the core's canonical signed JSON (RFC 8785)."""
+    return _encode(key.sign(canonical_signed_json(core)))
+
+
+def verify_core(core: SignedCore, signature: str, public_key_text: str) -> bool:
+    """Whether `signature` is the key's over `core`. False, never an error, for malformed input."""
+    try:
+        public = Ed25519PublicKey.from_public_bytes(_decode(public_key_text))
+        public.verify(_decode(signature), canonical_signed_json(core))
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+def sign_items(items: Sequence[Item], key: Ed25519PrivateKey, record: KeyRecord) -> list[Item]:
+    """Copies of `items`, each signed by `key` and naming `record` as its signer."""
+    return [
+        item.replace(signature=sign_core(item.core, key), signer_key_id=record.key_id)
+        for item in items
+    ]
+
+
+def private_key_pem(key: Ed25519PrivateKey) -> bytes:
+    """The private key as unencrypted PKCS8 PEM, the form `device.key` holds."""
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+
+
+def load_private_key_pem(data: bytes) -> Ed25519PrivateKey:
+    """The Ed25519 private key `data` holds; ValueError for anything else.
+
+    That covers malformed or truncated PEM, a passphrase-protected key, a public key and a
+    key of another algorithm. The error never carries the data.
+    """
+    try:
+        key = serialization.load_pem_private_key(data, password=None)
+    except (ValueError, TypeError, UnsupportedAlgorithm):
+        raise ValueError("not an unencrypted Ed25519 private key in PEM") from None
+    if not isinstance(key, Ed25519PrivateKey):
+        raise ValueError("not an unencrypted Ed25519 private key in PEM")
+    return key

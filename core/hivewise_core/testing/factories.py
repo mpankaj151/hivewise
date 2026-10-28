@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from hivewise_core.keys import key_id_for
 from hivewise_core.records import Dispute, KeyRecord, Person, Principal
 from hivewise_core.schema import (
     SCHEMA_VERSION,
@@ -87,13 +86,12 @@ def make_item(status: Status = Status.ACTIVE, **core_overrides: Any) -> Item:
 def make_key(person_id: str, **overrides: Any) -> KeyRecord:
     """A key record for person_id. The default public key is 32 zero bytes, base64url unpadded.
 
-    key_id is derived from the public key in effect the way an enrolled key's is (sha256 of the
-    raw bytes, first 16 hex digits), unless it is overridden.
+    key_id is derived from the public key in effect by key_id_for, as an enrolled key's is,
+    unless it is overridden.
     """
     public_key: str = overrides.get("public_key", "A" * 43)
-    raw = base64.urlsafe_b64decode(public_key + "=")
     base: dict[str, Any] = dict(
-        key_id=hashlib.sha256(raw).hexdigest()[:16],
+        key_id=key_id_for(public_key),
         person_id=person_id,
         device_label="test",
         public_key=public_key,

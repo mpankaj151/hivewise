@@ -1121,6 +1121,21 @@ class StoreContract:
         assert [k.key_id for k in store.list_keys("p2")] == ["k-bob"]
         assert len(store.query_audit()) == audited
 
+    def test_put_key_never_swaps_the_public_key_behind_a_key_id(self, store: Store) -> None:
+        key = make_key("p1")
+        store.put_key(key, actor="p1")
+        revoked = store.revoke_key(key.key_id, revoked_at=T0, actor="p1")
+        other = make_key("p1", key_id="k-other")
+        store.put_key(other, actor="p1")
+        audited = len(store.query_audit())
+        swapped = "B" * 43  # another 32 bytes, base64url unpadded
+        for stored_key in (revoked, other):
+            # The refusal names no key material, and writes nothing.
+            with pytest.raises(StoreError, match=r"^put_key cannot change a key's public key$"):
+                store.put_key(stored_key.model_copy(update={"public_key": swapped}), actor="p1")
+        assert store.get_key(key.key_id) == revoked and store.get_key("k-other") == other
+        assert len(store.query_audit()) == audited
+
     # --- disputes ----------------------------------------------------------------------------
 
     def test_disputes_open_update_close_and_list_by_scope_and_item(

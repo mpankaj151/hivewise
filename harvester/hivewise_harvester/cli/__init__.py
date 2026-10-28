@@ -1,5 +1,5 @@
-"""The kb command line: init, add, search, status, forget, brief, serve, harvest, review
-and hook."""
+"""The kb command line: init, add, search, status, forget, brief, serve, harvest, review,
+hook and key."""
 
 from __future__ import annotations
 
@@ -34,9 +34,11 @@ from hivewise_harvester.cli._common import (
     _with_solo,
 )
 from hivewise_harvester.cli.review_cmd import _expire, review_app, write_line
+from hivewise_harvester.cli.team_cmd import key_app
 from hivewise_harvester.harvest import build_connectors, build_roles, load_status
 from hivewise_harvester.harvest import harvest as run_harvest
 from hivewise_harvester.hook import render_brief, session_start
+from hivewise_harvester.keys import DEVICE_KEY_FILENAME, ensure_device_key, sign_items
 from hivewise_harvester.solo import Solo
 
 __all__ = ["app", "write_line"]
@@ -47,13 +49,14 @@ app = typer.Typer(
     pretty_exceptions_show_locals=False,
 )
 app.add_typer(review_app, name="review")
+app.add_typer(key_app, name="key")
 hook_app = typer.Typer(help="Hooks an agent harness runs.", no_args_is_help=True)
 app.add_typer(hook_app, name="hook")
 
 
 @app.command()
 def init(directory: DirOption = Path(".")) -> None:
-    """Create kb.toml and an empty SQLite store in DIRECTORY."""
+    """Create kb.toml, an empty SQLite store and this device's signing key in DIRECTORY."""
     path = directory / CONFIG_FILENAME
     if path.exists():
         typer.echo(f"{path} already exists; refusing to overwrite", err=True)
@@ -62,7 +65,9 @@ def init(directory: DirOption = Path(".")) -> None:
     path.write_text(default_config_toml())
 
     def body(solo: Solo) -> int:
+        _, record = ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))
         typer.echo(f"initialised {path} and {directory / solo.config.store.path}")
+        typer.echo(f"device key {record.key_id} in {directory / DEVICE_KEY_FILENAME}")
         return 0
 
     _with_solo(directory, body)
@@ -88,10 +93,11 @@ def add(
     ] = None,
     directory: DirOption = Path("."),
 ) -> None:
-    """Add one claim by hand. It is approved by you and written immediately, unless the
-    classify budget is spent; then `kb review accept ID` writes it. The claim, its topics,
-    its source link and a project you give are stored as the deterministic redaction rules
-    and [privacy] blocklist leave them, the topics, link and project each as one line."""
+    """Add one claim by hand. It is approved by you, signed with this device's key and
+    written immediately, unless the classify budget is spent; then `kb review accept ID`
+    writes it. The claim, its topics, its source link and a project you give are stored as
+    the deterministic redaction rules and [privacy] blocklist leave them, the topics, link
+    and project each as one line."""
     _check_person_input(claim, kind)
 
     def body(solo: Solo) -> int:
@@ -151,14 +157,16 @@ def add(
         if tombstoned(solo.store, item):
             typer.echo(_BLOCKED, err=True)
             return 2
+        key, record = ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))
         with _classifier(solo) as classifier:
             solo.store.put_candidate(item)
             approver = solo.author.person_id or solo.author.harvester_id
             approved = solo.store.approve(core.id, approver)
+            [signed] = sign_items([approved], key, record)
             try:
                 [result] = ingest(
                     solo.store,
-                    [approved],
+                    [signed],
                     actor=solo.author.person_id or "solo",
                     classifier=classifier,
                     shortlist_k=solo.config.ingest.shortlist_k,

@@ -1,0 +1,70 @@
+"""The solo install's team records: its one person, its scope graph and its owners file.
+
+In solo mode the single person is the admin.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from hivewise_core.owners import OwnersFile
+from hivewise_core.records import Person
+from hivewise_core.scopes import ScopeGraph
+from hivewise_harvester.solo import Solo
+
+OWNERS_FILENAME = "owners.toml"
+
+
+def ensure_person(solo: Solo) -> Person:
+    """The `[solo]` person's record, upserted to follow `[solo]`; the record as stored.
+
+    A missing record is written as the admin, a member of the `[solo] scope`'s team or org.
+    A stored one is rewritten only when its display name differs from `[solo]`'s or it lacks
+    the scope's team or org: the display name is taken, the team added to the teams it keeps
+    and the org set. Otherwise nothing is written.
+    """
+    person_id = solo.author.person_id or solo.author.harvester_id
+    display_name = solo.config.solo.display_name
+    scope = solo.scope
+    stored = solo.store.get_person(person_id)
+    if stored is None:
+        person = Person.build(
+            person_id=person_id,
+            display_name=display_name,
+            teams=[scope.id] if scope.kind == "team" else [],
+            org=scope.id if scope.kind == "org" else None,
+            admin=True,
+        )
+    else:
+        joins = scope.kind == "team" and scope.id not in stored.teams
+        person = stored.replace(
+            display_name=display_name,
+            teams=[*stored.teams, scope.id] if joins else stored.teams,
+            org=scope.id if scope.kind == "org" else stored.org,
+        )
+        if person == stored:
+            return stored
+    solo.store.put_person(person, actor=person.person_id)
+    return person
+
+
+def graph_for(solo: Solo) -> ScopeGraph:
+    """The scope graph of the stored persons, after ensure_person.
+
+    The `[solo]` person also reads the `[solo] scope`, which need not be their own person
+    scope: an M2b kb.toml may set `person_id` and `scope` independently.
+    """
+    person = ensure_person(solo)
+    return ScopeGraph.from_persons(
+        solo.store.list_persons(), extra={person.person_id: [str(solo.scope)]}
+    )
+
+
+def owners_path(solo: Solo) -> Path:
+    """owners.toml, beside kb.toml."""
+    return solo.directory / OWNERS_FILENAME
+
+
+def load_owners(solo: Solo) -> OwnersFile:
+    """The owners file; an absent one lists no experts."""
+    return OwnersFile.load(owners_path(solo))

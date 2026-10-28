@@ -65,6 +65,7 @@ class SoloConfig(_Section):
     display_name: str = "Me"
     harvester_id: str = "kb-cli"
     scope: str = "person:solo"
+    device_label: str = "kb-cli"
 
 
 class BudgetConfig(_Section):
@@ -165,6 +166,7 @@ def default_config_toml() -> str:
         'display_name = "Me"\n'
         'harvester_id = "kb-cli"\n'
         'scope = "person:solo"\n'
+        'device_label = "kb-cli"  # names this device\'s signing key in `kb key list`\n'
         "\n"
         "[harvest]\n"
         "chunk_chars = 6000  # most characters of source text per model call (at least 500)\n"

@@ -10,6 +10,9 @@ one unless `include_flagged`, then writes the document's approved candidates thr
 happened (`pending_write`): their approval was the human's decision, so they are written
 without `include_flagged`. An unapproved candidate is never written.
 
+With a signer, every item `accept` writes, freshly approved and pending write alike, is
+signed with the device key first, so the signature covers the core as approved.
+
 When the classify budget runs out, `accept` stops writing and says so in `stopped`. It
 still approves what later targets name, so the candidate in flight and every one after it
 stay pending write, and the next accept that names them writes them.
@@ -25,6 +28,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import AwareDatetime, BaseModel, Field
 from ulid import ULID
 
@@ -34,9 +38,11 @@ from hivewise_core.errors import BudgetExhausted, CandidateError, NotFound
 from hivewise_core.ingest import WriteResult, check_person_input, ingest
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.privacy.redact import redact_text
+from hivewise_core.records import KeyRecord
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Item, Kind, SignedCore, Status
 from hivewise_core.store import SEARCH_MAX, Reader, SearchQuery, Store
+from hivewise_harvester.keys import sign_items
 
 # edit() reads the candidate it rewrites; review runs in solo mode, where reads are unrestricted.
 _SOLO_READER = Reader(person_id="review", scopes=None)
@@ -165,6 +171,7 @@ def accept(
     include_flagged: bool,
     classifier: ClassifyRole,
     shortlist_k: int,
+    signer: tuple[Ed25519PrivateKey, KeyRecord] | None = None,
 ) -> AcceptReport:
     """Approve and write what each target names; see the module docstring.
 
@@ -195,7 +202,7 @@ def accept(
         if report.stopped is None:
             _write(
                 store,
-                approved,
+                approved if signer is None else sign_items(approved, *signer),
                 report,
                 actor=actor,
                 classifier=classifier,

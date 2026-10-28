@@ -20,6 +20,7 @@ from hivewise_harvester.cli._common import (
     _classifier,
     _with_solo,
 )
+from hivewise_harvester.keys import ensure_device_key
 from hivewise_harvester.solo import Solo
 
 review_app = typer.Typer(
@@ -124,10 +125,12 @@ def review_accept(
     ] = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Approve and write each target's candidates; injection-suspect ones need a flag."""
+    """Approve, sign with this device's key and write each target's candidates;
+    injection-suspect ones need a flag."""
 
     def body(solo: Solo) -> int:
         person = solo.config.solo.person_id
+        signer = ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))
         with _classifier(solo) as classifier:
             report = review.accept(
                 solo.store,
@@ -138,6 +141,7 @@ def review_accept(
                 include_flagged=include_flagged,
                 classifier=classifier,
                 shortlist_k=solo.config.ingest.shortlist_k,
+                signer=signer,
             )
         for result in report.written:
             typer.echo(write_line(result))

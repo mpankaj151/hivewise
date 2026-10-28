@@ -16,19 +16,23 @@ from typer.testing import CliRunner
 from ulid import ULID
 
 from hivewise_core.classify import ClassifyRole
-from hivewise_core.config import Config
+from hivewise_core.config import Config, default_config_toml
 from hivewise_core.errors import HivewiseError, RedactionError
 from hivewise_core.ingest import WriteOutcome, WriteResult
+from hivewise_core.keys import load_private_key_pem, public_key_text, verify_core
 from hivewise_core.models import Completion, OfflineCompleter, TokenBudget
+from hivewise_core.owners import OwnersFile
 from hivewise_core.privacy.pipeline import Roles
+from hivewise_core.records import KeyRecord, Person
 from hivewise_core.schema import Item, Kind, Source, Status
 from hivewise_core.store import Reader, SearchHit, SearchQuery
 from hivewise_core.testing.factories import make_item
-from hivewise_harvester import cli, review
+from hivewise_harvester import cli, review, team
 from hivewise_harvester.cli import _common, app
 from hivewise_harvester.cli.review_cmd import _header
 from hivewise_harvester.harvest import HarvestStatus, build_roles, load_status, save_status
-from hivewise_harvester.solo import open_solo
+from hivewise_harvester.keys import DEVICE_KEY_FILENAME
+from hivewise_harvester.solo import Solo, open_solo
 from hivewise_sqlite.store import SqliteStore
 
 runner = CliRunner()
@@ -1194,3 +1198,235 @@ def test_status_lists_every_path_text_leaves_the_machine(tmp_path: Path) -> None
     ]
     for hidden in ("ops-user", "hunter2", "7443", "classify-path", "8000"):
         assert hidden not in line
+
+
+# --- device keys and the solo person -------------------------------------------------------
+
+
+def _m2b_store(directory: Path) -> None:
+    """An M2b install: a kb.toml without the M3a keys and its store, but no device key."""
+    lines = default_config_toml().splitlines(keepends=True)
+    (directory / "kb.toml").write_text("".join(x for x in lines if "device_label" not in x))
+    open_solo(directory).store.close()
+
+
+def _key_list(*args: str) -> tuple[int, list[str], str]:
+    result = runner.invoke(app, ["key", "list", *args])
+    return result.exit_code, result.stdout.splitlines(), result.stderr
+
+
+def _key_line(key: KeyRecord) -> str:
+    revoked = key.revoked_at.isoformat() if key.revoked_at else "-"
+    since = key.compromised_since.isoformat() if key.compromised_since else "-"
+    return (
+        f"{key.key_id}  {key.device_label}  enrolled {key.enrolled_at.isoformat()}  "
+        f"revoked {revoked}  compromised-since {since}"
+    )
+
+
+def _solo_keys(directory: Path) -> list[KeyRecord]:
+    solo = open_solo(directory)
+    try:
+        return solo.store.list_keys("solo")
+    finally:
+        solo.store.close()
+
+
+def test_init_creates_a_device_key_and_key_list_shows_it(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    code, out = run("init", "--dir", d)
+    path = tmp_path / DEVICE_KEY_FILENAME
+    assert code == 0 and (path.stat().st_mode & 0o777) == 0o600
+    [record] = _solo_keys(tmp_path)
+    assert out.splitlines()[-1] == f"device key {record.key_id} in {path}"
+    assert record.public_key == public_key_text(load_private_key_pem(path.read_bytes()))
+    assert (record.person_id, record.device_label, record.revoked_at) == ("solo", "kb-cli", None)
+
+    code, lines, err = _key_list("--dir", d)
+    assert code == 0 and err == "" and lines == [_key_line(record)]
+    assert lines == [
+        f"{record.key_id}  kb-cli  enrolled {record.enrolled_at.isoformat()}  "
+        "revoked -  compromised-since -"
+    ]
+    code, json_lines, _ = _key_list("--json", "--dir", d)
+    assert code == 0
+    assert json.loads("\n".join(json_lines)) == [
+        {
+            "key_id": record.key_id,
+            "device_label": "kb-cli",
+            "enrolled_at": record.enrolled_at.isoformat(),
+            "revoked_at": None,
+            "compromised_since": None,
+        }
+    ]
+    # The private key never leaves device.key: no line of it is printed.
+    printed = "\n".join([out, *lines, *json_lines])
+    for pem_line in path.read_text().splitlines()[1:-1]:
+        assert pem_line not in printed
+
+    # A revoked key is listed with its revocation, before the key that replaced it.
+    revoked_at = datetime(2026, 10, 27, 12, 0, tzinfo=UTC)
+    solo = open_solo(tmp_path)
+    try:
+        solo.store.revoke_key(
+            record.key_id,
+            revoked_at=revoked_at,
+            compromised_since=revoked_at - timedelta(hours=6),
+            actor="solo",
+        )
+    finally:
+        solo.store.close()
+    code, lines, err = _key_list("--dir", d)
+    old, new = _solo_keys(tmp_path)
+    assert old.key_id == record.key_id and new.revoked_at is None
+    assert err.splitlines() == [
+        f"enrolled a new device key {new.key_id}; {record.key_id} stays revoked"
+    ]
+    assert code == 0 and lines == [_key_line(old), _key_line(new)]
+    assert lines[0].endswith(
+        "  revoked 2026-10-27T12:00:00+00:00  compromised-since 2026-10-27T06:00:00+00:00"
+    )
+
+
+def test_upgraded_store_without_a_key_gets_one_on_first_accept(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    _m2b_store(tmp_path)
+    link = "file:///notes/deploys.md"
+    pending = _put(tmp_path, "Deploys run on Tuesday.", link=link, age=timedelta(days=2))
+    fresh = _put(tmp_path, "Releases ship from main.", link=link)
+    solo = open_solo(tmp_path)
+    try:
+        solo.store.approve(pending, "solo")  # approved by an earlier accept, never written
+    finally:
+        solo.store.close()
+    path = tmp_path / DEVICE_KEY_FILENAME
+    assert not path.exists() and _solo_keys(tmp_path) == []
+
+    code, lines, err = _review("accept", link, "--dir", d)
+    assert code == 0 and err == "" and lines == [f"written {pending}", f"written {fresh}"]
+    assert (path.stat().st_mode & 0o777) == 0o600
+    [record] = _solo_keys(tmp_path)
+    assert record.public_key == public_key_text(load_private_key_pem(path.read_bytes()))
+    assert record.device_label == "kb-cli" and record.revoked_at is None
+    solo = open_solo(tmp_path)
+    try:
+        # The pending-write item and the freshly approved one are both signed by the key.
+        for item_id in (pending, fresh):
+            item = solo.store.get(item_id, solo.reader)
+            assert item is not None and item.status == Status.ACTIVE
+            assert item.signer_key_id == record.key_id and item.signature is not None
+            assert verify_core(item.core, item.signature, record.public_key)
+    finally:
+        solo.store.close()
+
+
+def test_upgraded_store_without_a_key_gets_one_on_first_key_list(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    _m2b_store(tmp_path)
+    path = tmp_path / DEVICE_KEY_FILENAME
+    assert not path.exists()
+    code, lines, err = _key_list("--dir", d)
+    [record] = _solo_keys(tmp_path)
+    assert code == 0 and err == "" and lines == [_key_line(record)]
+    assert record.revoked_at is None and lines[0].endswith("  revoked -  compromised-since -")
+    assert (path.stat().st_mode & 0o777) == 0o600
+    # The solo person is upserted too, as the admin of a solo install.
+    solo = open_solo(tmp_path)
+    try:
+        assert solo.store.get_person("solo") == Person(
+            person_id="solo", display_name="Me", admin=True
+        )
+    finally:
+        solo.store.close()
+
+
+def test_add_signs_the_item_with_the_device_key(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    [record] = _solo_keys(tmp_path)
+    code, out = run("add", "Deploys happen on Tuesday.", "--dir", d)
+    assert code == 0 and out.startswith("added "), out
+    solo = open_solo(tmp_path)
+    try:
+        item = solo.store.get(out.split()[1], solo.reader)
+        assert item is not None and item.signer_key_id == record.key_id
+        assert item.signature is not None
+        assert verify_core(item.core, item.signature, record.public_key)
+        assert solo.store.list_keys("solo") == [record]  # the enrolled key, reused
+    finally:
+        solo.store.close()
+
+
+def _put_person_events(solo: Solo) -> int:
+    return sum(1 for event in solo.store.query_audit() if event.action == "put_person")
+
+
+def test_ensure_person_follows_an_edited_display_name_and_scope(tmp_path: Path) -> None:
+    run("init", "--dir", str(tmp_path))
+    solo = open_solo(tmp_path)
+    try:
+        first = team.ensure_person(solo)
+        assert first == Person(person_id="solo", display_name="Me", admin=True)
+        assert solo.store.get_person("solo") == first and _put_person_events(solo) == 1
+        assert team.ensure_person(solo) == first and _put_person_events(solo) == 1
+    finally:
+        solo.store.close()
+    _rewrite_config(tmp_path, 'display_name = "Me"', 'display_name = "Ann"')
+    _rewrite_config(tmp_path, 'scope = "person:solo"', 'scope = "team:platform"')
+    solo = open_solo(tmp_path)
+    try:
+        edited = team.ensure_person(solo)
+        assert (edited.display_name, edited.teams, edited.org) == ("Ann", ["platform"], None)
+        assert edited.admin is True and solo.store.get_person("solo") == edited
+        assert _put_person_events(solo) == 2
+        # A third call finds nothing to change and appends no put_person event.
+        assert team.ensure_person(solo) == edited and _put_person_events(solo) == 2
+    finally:
+        solo.store.close()
+    # An org scope sets the org and keeps the teams already recorded.
+    _rewrite_config(tmp_path, 'scope = "team:platform"', 'scope = "org:acme"')
+    solo = open_solo(tmp_path)
+    try:
+        moved = team.ensure_person(solo)
+        assert (moved.display_name, moved.teams, moved.org) == ("Ann", ["platform"], "acme")
+        assert solo.store.get_person("solo") == moved and _put_person_events(solo) == 3
+    finally:
+        solo.store.close()
+
+
+def test_graph_for_reads_the_configured_solo_scope(tmp_path: Path) -> None:
+    run("init", "--dir", str(tmp_path))
+    # An M2b kb.toml may set a scope that is not person:<person_id>; the person still reads it.
+    _rewrite_config(tmp_path, 'scope = "person:solo"', 'scope = "person:legacy"')
+    solo = open_solo(tmp_path)
+    try:
+        graph = team.graph_for(solo)
+        assert solo.store.get_person("solo") == Person(
+            person_id="solo", display_name="Me", admin=True
+        )
+        assert graph.reader("solo").scopes == frozenset({"person:solo", "person:legacy"})
+        assert graph.is_admin("solo") and not graph.can_read("solo", "team:platform")
+    finally:
+        solo.store.close()
+    _rewrite_config(tmp_path, 'scope = "person:legacy"', 'scope = "team:platform"')
+    solo = open_solo(tmp_path)
+    try:
+        graph = team.graph_for(solo)
+        assert graph.readers_of("team:platform") == frozenset({"solo"})
+        assert graph.is_wider("team:platform", "person:solo")
+    finally:
+        solo.store.close()
+
+
+def test_owners_toml_is_read_beside_kb_toml(tmp_path: Path) -> None:
+    run("init", "--dir", str(tmp_path))
+    solo = open_solo(tmp_path)
+    try:
+        assert team.owners_path(solo) == tmp_path / "owners.toml"
+        assert team.load_owners(solo) == OwnersFile.empty()  # absent: no listed experts
+        (tmp_path / "owners.toml").write_text(
+            '[[owners]]\ntopic = "deploys"\nexperts = ["solo", "p2"]\n'
+        )
+        assert team.load_owners(solo).experts_for(["deploys"]) == ["solo", "p2"]
+    finally:
+        solo.store.close()

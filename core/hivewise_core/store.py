@@ -195,10 +195,10 @@ class Store(Protocol):
     def get_meta(self) -> KBMeta: ...
 
     # Persons and keys. put_person upserts. put_key upserts by key_id, but a stored
-    # revoked_at, compromised_since or reason stands and a key never moves to another person
-    # (see upserted_key). revoke_key is idempotent: the first revoked_at stands,
-    # compromised_since only ever moves earlier, and None never clears a stored
-    # compromised_since or reason (see revoked_key). These audit with item_id None.
+    # revoked_at, compromised_since or reason stands, and a key never moves to another person
+    # or takes another public key (see upserted_key). revoke_key is idempotent: the first
+    # revoked_at stands, compromised_since only ever moves earlier, and None never clears a
+    # stored compromised_since or reason (see revoked_key). These audit with item_id None.
     def put_person(self, person: Person, *, actor: str) -> None: ...
     def get_person(self, person_id: str) -> Person | None: ...
     def list_persons(self) -> list[Person]:
@@ -352,12 +352,15 @@ def upserted_key(stored: KeyRecord | None, incoming: KeyRecord) -> KeyRecord:
 
     A new key_id stores the incoming record. A stored one takes the incoming fields, except
     that a stored revoked_at, compromised_since or reason stands, so a put never undoes or
-    moves a revocation; and a key never moves to another person (StoreError).
+    moves a revocation; and a key never moves to another person, nor takes another public
+    key, so no re-put swaps the key material behind a trusted id (StoreError either way).
     """
     if stored is None:
         return incoming
     if incoming.person_id != stored.person_id:
         raise StoreError("put_key cannot move a key to another person")
+    if incoming.public_key != stored.public_key:
+        raise StoreError("put_key cannot change a key's public key")
     return incoming.replace(
         revoked_at=incoming.revoked_at if stored.revoked_at is None else stored.revoked_at,
         compromised_since=(
