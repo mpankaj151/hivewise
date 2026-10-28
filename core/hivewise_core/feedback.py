@@ -5,7 +5,10 @@ One vote per principal per item, and each vote recomputes the item's trust from 
 (`compute_trust`). Once the distinct people among an item's human "wrong" votes reach the
 configured threshold, an active item becomes contested and its topic owner is notified.
 `set_contested` is the one way any path makes an item contested, each exactly when
-`contested_by_votes` holds. Agent votes move trust and never count toward the threshold.
+`contested_by_votes` holds, and `settle_live` the one way an item leaving a dispute, a
+supersession or a hold returns to active or contested; an item it returns to active has its
+open `contested` notices dismissed. Agent votes move trust and never count toward the
+threshold.
 The topic owner confirms a contested item back to active, with its votes reset.
 
 A feedback note is text that enters through a tool: it is redacted, cut to `NOTE_MAX`
@@ -127,6 +130,49 @@ def set_contested(
         return
     notice = notice_for_item(item, kind=NoticeKind.CONTESTED, recipient=owner, now=context.now())
     store.put_notice(notice, actor=actor)
+
+
+def settle_live(
+    store: Store,
+    item: Item,
+    *,
+    context: IngestContext,
+    actor: str,
+    audit_action: str | None = None,
+    valid_to: Literal["clear"] | None = None,
+    flags: Sequence[str] | None = None,
+) -> None:
+    """Return an item leaving a dispute, a supersession or a hold to active, or to contested
+    when `contested_by_votes` holds: the one place that rule is written.
+
+    Contested goes through `set_contested`, which notifies the topic owner. Active is written
+    with `valid_to` and `flags` in one `update_state`, unless the item is active already (a
+    predecessor `store.forget` restored), and then every undismissed `contested` notice
+    about it is dismissed, whoever it went to: an active item is no one's to confirm.
+    `audit_action` audits the write either way; without one, a contest is audited `contest`
+    and a return to active `update_state`. It opens no batch: every caller is inside one.
+    """
+    if contested_by_votes(store, item.core.id, context=context):
+        set_contested(
+            store,
+            item,
+            context=context,
+            actor=actor,
+            audit_action=audit_action or "contest",
+            valid_to=valid_to,
+            flags=flags,
+        )
+        return
+    if item.status is not Status.ACTIVE:
+        store.update_state(
+            item.core.id,
+            status=Status.ACTIVE,
+            valid_to=valid_to,
+            flags=flags,
+            audit_action=audit_action or "update_state",
+            actor=actor,
+        )
+    dismiss_item_notices(store, item.core.id, NoticeKind.CONTESTED, now=context.now(), actor=actor)
 
 
 def _live(item: Item) -> Item:

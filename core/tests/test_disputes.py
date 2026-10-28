@@ -23,7 +23,7 @@ from hivewise_core.disputes import (
     reroute_open_disputes,
     rule,
 )
-from hivewise_core.errors import NotAuthorised, NotFound, RulingBlocked
+from hivewise_core.errors import NotAuthorised, NotFound, RulingBlocked, StoreError
 from hivewise_core.ingest import WriteOutcome, ingest
 from hivewise_core.ingest_context import (
     DISAGREEMENT,
@@ -442,6 +442,37 @@ def test_reroute_audits_a_skipped_expert_only_when_the_owner_changes(
     store.open_dispute(gone, actor="t")
     [updated] = reroute_open_disputes(store, context=context, actor="t")
     assert (updated.id, updated.owner) == (gone.id, None)
+    assert _skipped(store) == ["p2"]
+
+
+def test_reroute_writes_each_disputes_skip_audits_and_update_in_one_batch(
+    store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Bob (p2), the first listed expert for deploys, reads only finance: routing skips him.
+    owners = OwnersFile(entries=[OwnersEntry(topic="deploy*", experts=["p2", "p1"])])
+    context = _context(clock, persons=(ALICE_PERSON, BOB_PERSON), owners=owners)
+    a, b = (
+        _kept(store, claim, topics=["deploy"])
+        for claim in ("Deploys freeze on Fridays.", "Deploys never freeze.")
+    )
+    ghost = make_dispute([a.core.id, b.core.id], owner="ghost")  # no person "ghost"
+    store.open_dispute(ghost, actor="t")
+    events = store.query_audit()
+    real = store.update_dispute
+
+    def fails(*args: Any, **kwargs: Any) -> Dispute:
+        raise StoreError("update_dispute failed: OperationalError")
+
+    monkeypatch.setattr(store, "update_dispute", fails)
+    with pytest.raises(StoreError):
+        reroute_open_disputes(store, context=context, actor="t")
+    # The update failed, so no skip is audited for a routing that was never applied.
+    assert store.query_audit() == events and _skipped(store) == []
+    assert store.get_dispute(ghost.id) == ghost
+
+    monkeypatch.setattr(store, "update_dispute", real)
+    [updated] = reroute_open_disputes(store, context=context, actor="t")
+    assert (updated.id, updated.owner) == (ghost.id, "p1")
     assert _skipped(store) == ["p2"]
 
 

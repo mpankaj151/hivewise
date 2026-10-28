@@ -38,7 +38,7 @@ from pydantic import BaseModel
 
 from hivewise_core.disputes import leave_open_disputes
 from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound, StoreError
-from hivewise_core.feedback import contested_by_votes, set_contested
+from hivewise_core.feedback import settle_live
 from hivewise_core.ingest import recheck
 from hivewise_core.ingest_context import (
     INGEST_READER,
@@ -159,7 +159,7 @@ def _withdraw_writes[T](
        out of proposed answers, is M4's, with `kb_ask`; until then it does nothing.
     3. Restore: each item it superseded that is still superseded but that no live item
        supersedes any more (`still_superseded`) returns to active with valid_to cleared, or
-       to contested when its votes meet the threshold (`set_contested`); one `remove()`
+       to contested when its votes meet the threshold (`settle_live`); one `remove()`
        already returned to active (`store.forget` does, without the votes check) is
        contested the same way. One left active has its open `contested` notices dismissed.
 
@@ -218,7 +218,8 @@ def _unlink_remaining(store: Store, item_id: str, *, actor: str) -> int:
 def _restore(
     store: Store, end_id: str, *, was: Status | None, context: IngestContext, actor: str
 ) -> None:
-    """Return a predecessor of the withdrawn item to active or contested, if it is due.
+    """Return a predecessor of the withdrawn item to active or contested (`settle_live`), if
+    it is due, with valid_to cleared.
 
     Due when it is still superseded but no live item supersedes it now, or when `remove()`
     already returned it to active; otherwise it is left as it is.
@@ -230,13 +231,7 @@ def _restore(
     restored_by_remove = was is Status.SUPERSEDED and end.status is Status.ACTIVE
     if not (restorable or restored_by_remove):
         return
-    if contested_by_votes(store, end_id, context=context):
-        set_contested(store, end, context=context, actor=actor, valid_to="clear")
-        return
-    if restorable:
-        store.update_state(end_id, status=Status.ACTIVE, valid_to="clear", actor=actor)
-    # An active item is no one's to confirm: a notice from before it was superseded goes.
-    dismiss_item_notices(store, end_id, NoticeKind.CONTESTED, now=context.now(), actor=actor)
+    settle_live(store, end, context=context, actor=actor, valid_to="clear")
 
 
 def recheck_all(
@@ -651,9 +646,9 @@ def reapprove(
     `reject_approver_cannot_read_scope` or `reject_tombstone`, outside the batch so it
     stands, and the item is declined as `decline` declines it; the report carries the
     reason. Otherwise one batch makes the item active, or contested when its votes meet the
-    threshold, with valid_to cleared and key_compromised removed, audited `reapprove` (its
-    new provenance), and dismisses its held notices. After it commits the item is
-    re-checked, and the result carries it as it then stands.
+    threshold (`settle_live`), with valid_to cleared and key_compromised removed, audited
+    `reapprove` (its new provenance), and dismisses its held notices. After it commits the
+    item is re-checked, and the result carries it as it then stands.
     """
     item = _row(store, item_id)
     _check_signer(
@@ -670,25 +665,15 @@ def reapprove(
         return declined.model_copy(update={"reject_reason": problem})
     flags = [flag for flag in item.flags if flag != KEY_COMPROMISED]
     with store.batch():
-        if contested_by_votes(store, item_id, context=context):
-            set_contested(
-                store,
-                item,
-                context=context,
-                actor=actor,
-                audit_action="reapprove",
-                valid_to="clear",
-                flags=flags,
-            )
-        else:
-            store.update_state(
-                item_id,
-                status=Status.ACTIVE,
-                valid_to="clear",
-                flags=flags,
-                audit_action="reapprove",
-                actor=actor,
-            )
+        settle_live(
+            store,
+            item,
+            context=context,
+            actor=actor,
+            audit_action="reapprove",
+            valid_to="clear",
+            flags=flags,
+        )
         dismiss_item_notices(store, item_id, NoticeKind.HELD, now=context.now(), actor=actor)
     rechecked, deferred = recheck_all(store, [item_id], context=context, actor=actor)
     return ReapproveResult(item=_row(store, item_id), rechecked=rechecked, deferred=deferred)

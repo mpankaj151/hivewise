@@ -349,6 +349,48 @@ def test_every_path_to_contested_notifies_the_owner_once(
     assert store.list_notices("p2") == []  # no notice reaches a non-reader
 
 
+@pytest.mark.parametrize("ending", ["dispute_closure", "contexts_ruling"])
+def test_a_contested_item_disputed_then_settled_active_keeps_no_contested_notice(
+    store: Store, clock: FakeClock, ending: str
+) -> None:
+    # Contested by three wrong votes, then disputed, a's notice stays; once one voter
+    # switches to helpful, the dispute's end returns a to active, which no one can confirm.
+    context = _context(clock, owners=_owners("p1"))
+    a = _kept(store, "Deploys freeze on Fridays.", topics=["deploy"])
+    _contest(store, context, a)
+    [notice] = _contested_notices(store, "p1", a)
+    b = _kept(store, "Deploys never freeze.", topics=["deploy"])
+    dispute = open_or_join(store, a, b, context=context, actor="t")
+    assert _got(store, a.core.id).status is Status.DISPUTED
+    assert _contested_notices(store, "p1", a) == [notice]
+    _feedback(store, context, a.core.id, ALICE_HUMAN, "helpful")
+    assert not contested_by_votes(store, a.core.id, context=context)
+    now = clock.tick(hours=1)
+
+    if ending == "dispute_closure":
+        # b is superseded, so it leaves the dispute and the pair closes unruled.
+        store.update_state(b.core.id, status=Status.SUPERSEDED, actor="t")
+        assert leave_open_disputes(store, b.core.id, context=context, actor="t") == (
+            [dispute.id],
+            [dispute.id],
+        )
+    else:
+        rule(
+            store,
+            dispute.id,
+            outcome=RulingOutcome.CONTEXTS,
+            owner="p1",
+            claim="Deploys freeze on Fridays only in December.",
+            context=context,
+            blocklist=(),
+            actor="p1",
+        )
+    assert store.list_disputes() == []
+    assert _got(store, a.core.id).status is Status.ACTIVE
+    assert _contested_notices(store, "p1", a) == []
+    assert store.get_notice(notice.id) == notice.replace(dismissed_at=now)
+
+
 def test_agent_votes_never_contest(store: Store, clock: FakeClock) -> None:
     context = _context(clock, owners=_owners("p1"))
     a = _kept(store, "Deploys freeze on Fridays.", topics=["deploy"])
