@@ -84,6 +84,7 @@ from hivewise_core.schema import (
     normalise_claim,
 )
 from hivewise_core.store import (
+    SUPERSEDE_CHAIN,
     Capabilities,
     Clock,
     ErasureReport,
@@ -97,6 +98,7 @@ from hivewise_core.store import (
     closed_dispute,
     refuse_managed_collections,
     revoked_key,
+    still_superseded,
     updated_dispute,
     upserted_key,
 )
@@ -712,19 +714,20 @@ class SqliteStore:
             raise NotFound(item_id)
         own_time = s_to_dt(row["ingested_at"]) or datetime.fromisoformat(row["valid_from"])
         entries: list[HistoryEntry] = [
-            HistoryEntry(time=own_time, kind="supersedes", item_id=link.to_id)
+            HistoryEntry(time=own_time, kind=SUPERSEDE_CHAIN[link.type][0], item_id=link.to_id)
             for link in self._links(item_id, reader)
-            if link.type == LinkType.SUPERSEDES
+            if link.type in SUPERSEDE_CHAIN
         ]
-        superseders = self._conn.execute(
-            "SELECT i.id, i.ingested_at, i.valid_from, i.scope FROM links l "
-            "JOIN items i ON i.id = l.from_id WHERE l.to_id = ? AND l.type = ? ORDER BY i.rowid",
-            (item_id, LinkType.SUPERSEDES.value),
-        )
-        for s in superseders:
-            if reader.can_read(str(s["scope"])):
-                when = s_to_dt(s["ingested_at"]) or datetime.fromisoformat(s["valid_from"])
-                entries.append(HistoryEntry(time=when, kind="superseded_by", item_id=s["id"]))
+        for link_type, (_, received) in SUPERSEDE_CHAIN.items():
+            holders = self._conn.execute(
+                "SELECT i.id, i.ingested_at, i.valid_from, i.scope FROM links l JOIN items i "
+                "ON i.id = l.from_id WHERE l.to_id = ? AND l.type = ? ORDER BY i.rowid",
+                (item_id, link_type.value),
+            )
+            for s in holders:
+                if reader.can_read(str(s["scope"])):
+                    when = s_to_dt(s["ingested_at"]) or datetime.fromisoformat(s["valid_from"])
+                    entries.append(HistoryEntry(time=when, kind=received, item_id=s["id"]))
         for event in self.query_audit(item_id=item_id):
             if event.related_id is not None:
                 # A link event must not reveal an other end the reader cannot read.
@@ -808,11 +811,21 @@ class SqliteStore:
     # --- erasure -------------------------------------------------------------------
 
     def forget(self, item_id: str, *, actor: str, everyone: bool = False) -> ErasureReport:
-        live = sorted(s.value for s in LIVE_STATUSES)
         restored: list[str] = []
         with self._tx():
             item = self._load(self._require(item_id), None)
-            predecessors = [link.to_id for link in item.links if link.type == LinkType.SUPERSEDES]
+            # The items it superseded: in its scope, the targets of its supersedes links;
+            # across scopes, the narrower items whose superseded_by links point at it.
+            predecessors = list(
+                dict.fromkeys(
+                    [link.to_id for link in item.links if link.type == LinkType.SUPERSEDES]
+                    + [
+                        from_id
+                        for from_id, kind in self.links_to(item_id)
+                        if kind == LinkType.SUPERSEDED_BY
+                    ]
+                )
+            )
             keys: list[str | None] = [*author_keys(item.core.author)]
             if everyone:
                 keys.append(None)
@@ -824,12 +837,7 @@ class SqliteStore:
                 row = self._fetch(predecessor_id)
                 if row is None or row["status"] != Status.SUPERSEDED.value:
                     continue
-                still_superseded = self._conn.execute(
-                    "SELECT 1 FROM links l JOIN items i ON i.id = l.from_id "
-                    f"WHERE l.to_id = ? AND l.type = ? AND i.status IN ({_marks(len(live))})",
-                    (predecessor_id, LinkType.SUPERSEDES.value, *live),
-                ).fetchone()
-                if still_superseded is None:
+                if not still_superseded(self, predecessor_id):
                     predecessor = self._load(row, None).replace(status=Status.ACTIVE, valid_to=None)
                     self._write(predecessor)
                     restored.append(predecessor_id)

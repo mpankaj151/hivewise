@@ -47,6 +47,7 @@ from hivewise_core.schema import (
     normalise_claim,
 )
 from hivewise_core.store import (
+    SUPERSEDE_CHAIN,
     Capabilities,
     Clock,
     ErasureReport,
@@ -60,6 +61,7 @@ from hivewise_core.store import (
     closed_dispute,
     refuse_managed_collections,
     revoked_key,
+    still_superseded,
     updated_dispute,
     upserted_key,
 )
@@ -490,25 +492,25 @@ class MemoryStore:
         entries: list[HistoryEntry] = []
         own_time = row.item.ingested_at or row.item.core.valid_from
         for link in row.item.links:
-            if link.type != LinkType.SUPERSEDES:
+            if link.type not in SUPERSEDE_CHAIN:
                 continue
             target = self._rows.get(link.to_id)
             if target is not None and reader.can_read(target.item.core.scope):
-                entries.append(HistoryEntry(time=own_time, kind="supersedes", item_id=link.to_id))
+                held, _ = SUPERSEDE_CHAIN[link.type]
+                entries.append(HistoryEntry(time=own_time, kind=held, item_id=link.to_id))
         for other in self._rows.values():
             if other.item.core.id == item_id or not reader.can_read(other.item.core.scope):
                 continue
-            if any(
-                link.type == LinkType.SUPERSEDES and link.to_id == item_id
-                for link in other.item.links
-            ):
-                entries.append(
-                    HistoryEntry(
-                        time=other.item.ingested_at or other.item.core.valid_from,
-                        kind="superseded_by",
-                        item_id=other.item.core.id,
+            for link in other.item.links:
+                if link.to_id == item_id and link.type in SUPERSEDE_CHAIN:
+                    _, received = SUPERSEDE_CHAIN[link.type]
+                    entries.append(
+                        HistoryEntry(
+                            time=other.item.ingested_at or other.item.core.valid_from,
+                            kind=received,
+                            item_id=other.item.core.id,
+                        )
                     )
-                )
         for event in self._audit:
             if event.item_id != item_id:
                 continue
@@ -613,7 +615,18 @@ class MemoryStore:
     def forget(self, item_id: str, *, actor: str, everyone: bool = False) -> ErasureReport:
         row = self._row(item_id)
         item = row.item
-        predecessors = [link.to_id for link in item.links if link.type == LinkType.SUPERSEDES]
+        # The items it superseded: in its scope, the targets of its supersedes links; across
+        # scopes, the narrower items whose superseded_by links point at it.
+        predecessors = list(
+            dict.fromkeys(
+                [link.to_id for link in item.links if link.type == LinkType.SUPERSEDES]
+                + [
+                    from_id
+                    for from_id, kind in self.links_to(item_id)
+                    if kind == LinkType.SUPERSEDED_BY
+                ]
+            )
+        )
         unlinked = len(item.links) + self._unlink_incoming(item_id)
         self._drop_row(item_id)
         restored: list[str] = []
@@ -621,15 +634,7 @@ class MemoryStore:
             predecessor = self._rows.get(predecessor_id)
             if predecessor is None or predecessor.item.status != Status.SUPERSEDED:
                 continue
-            still_superseded = any(
-                r.item.status in LIVE_STATUSES
-                and any(
-                    link.type == LinkType.SUPERSEDES and link.to_id == predecessor_id
-                    for link in r.item.links
-                )
-                for r in self._rows.values()
-            )
-            if not still_superseded:
+            if not still_superseded(self, predecessor_id):
                 predecessor.item = predecessor.item.replace(status=Status.ACTIVE, valid_to=None)
                 restored.append(predecessor_id)
         keys: list[str | None] = [*author_keys(item.core.author)]

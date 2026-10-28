@@ -13,10 +13,19 @@ from datetime import UTC, datetime
 
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.owners import OwnersFile
-from hivewise_core.records import AuditEvent, Tombstone, TombstoneKind, author_keys, keyed_hash
-from hivewise_core.schema import Item
+from hivewise_core.records import (
+    AuditEvent,
+    Notice,
+    NoticeKind,
+    Tombstone,
+    TombstoneKind,
+    author_keys,
+    keyed_hash,
+)
+from hivewise_core.schema import Item, new_item_id
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Reader, Store
+from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY
 
 # Ingest reads back the items it acts on, whatever their scope: its checks are its own.
 INGEST_READER = Reader(person_id="ingest", scopes=None)
@@ -37,7 +46,8 @@ class IngestContext:
     """The classify role, the team's scope graph and owners file, and the clock ingest runs on.
 
     `server_side` marks an approval made on the server (a ruling, a held re-approval): it
-    needs no signature. `now` stamps every audit event core appends itself.
+    needs no signature. `source_authority` gives the trust a written item starts at, by its
+    first source's type. `now` stamps every audit event core appends itself.
     """
 
     classifier: ClassifyRole
@@ -46,7 +56,9 @@ class IngestContext:
     owners: OwnersFile
     server_side: bool = False
     contested_threshold: int = 3
-    source_authority: Mapping[str, float] = field(default_factory=dict)
+    source_authority: Mapping[str, float] = field(
+        default_factory=lambda: dict(DEFAULT_SOURCE_AUTHORITY)
+    )
     now: Callable[[], datetime] = _utc_now
 
 
@@ -89,3 +101,35 @@ def tombstoned(store: Store, item: Item) -> bool:
         if stone is not None and _blocks(stone, item):
             return True
     return False
+
+
+def notice_for_item(item: Item, *, kind: NoticeKind, recipient: str, now: datetime) -> Notice:
+    """A `kind` notice for `recipient` about the item, created at `now`.
+
+    It carries the item's first source's link, excerpt and captured_at, never its claim.
+    """
+    source = item.core.sources[0]
+    return Notice(
+        id=new_item_id(),
+        kind=kind,
+        recipient=recipient,
+        item_id=item.core.id,
+        source_link=source.link,
+        excerpt=source.excerpt,
+        captured_at=source.captured_at,
+        created_at=now,
+    )
+
+
+def has_open_notice(store: Store, item_id: str, kind: NoticeKind) -> bool:
+    """Whether an undismissed `kind` notice about the item waits for anyone.
+
+    Notices are listed by recipient, so it reads every stored person's: a notice goes only
+    to a reader of the item it names, and the scope graph knows its readers from the stored
+    persons.
+    """
+    return any(
+        notice.item_id == item_id and notice.kind is kind
+        for person in store.list_persons()
+        for notice in store.list_notices(person.person_id)
+    )

@@ -22,7 +22,7 @@ from hivewise_core.privacy.redact import redact_text
 from hivewise_core.project import normalise_project, project_for_cwd
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import EXCERPT_MAX, Item, Kind, SignedCore, Source, Status, new_item_id
-from hivewise_core.serving import kb_brief
+from hivewise_core.serving import _shadowed, kb_brief
 from hivewise_core.store import SearchQuery
 from hivewise_harvester import review, team
 from hivewise_harvester.cli._common import (
@@ -215,7 +215,8 @@ def search(
         # kb add reports it.
         query = redact_text(text, blocklist=solo.config.privacy.blocklist).text
         when = as_of.replace(tzinfo=UTC) if as_of and as_of.tzinfo is None else as_of
-        hits = solo.store.search(SearchQuery(text=query, k=k, as_of=when), solo.reader)
+        # Of a duplicate pair both found, only the wider or earlier copy, as kb_search shows.
+        hits = _shadowed(solo.store.search(SearchQuery(text=query, k=k, as_of=when), solo.reader))
         if as_json:
             typer.echo(json.dumps([_hit_dict(h) for h in hits], indent=2))
             return 0

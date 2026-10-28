@@ -1,6 +1,7 @@
 """The ingest write path: the id pre-step, step 1 (verify and authorise), the tombstone check,
 exact-duplicate merge, classify and act per pair, and write of approved items."""
 
+import dataclasses
 import functools
 import json
 from collections.abc import Iterator, Mapping, Sequence
@@ -31,7 +32,7 @@ from hivewise_core.keys import (
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Completion, FakeEmbedder, TokenBudget, Usage, data_payload
 from hivewise_core.owners import OwnersFile
-from hivewise_core.records import KeyRecord, TombstoneKind, keyed_hash
+from hivewise_core.records import KeyRecord, NoticeKind, Person, TombstoneKind, keyed_hash
 from hivewise_core.schema import (
     Approval,
     Author,
@@ -44,7 +45,8 @@ from hivewise_core.schema import (
     new_item_id,
 )
 from hivewise_core.scopes import ScopeGraph
-from hivewise_core.store import InsertResult, Store
+from hivewise_core.serving import kb_search
+from hivewise_core.store import InsertResult, Reader, SearchHit, Store
 from hivewise_core.testing.factories import (
     ALICE,
     ALICE_PERSON,
@@ -57,6 +59,7 @@ from hivewise_core.testing.factories import (
     make_item,
     make_key,
 )
+from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY
 from hivewise_sqlite.store import SqliteStore
 
 JUNE1 = datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
@@ -946,3 +949,323 @@ def test_a_rejections_audit_and_discard_land_together_or_not_at_all(
     assert _actions(store, item.core.id).count(action) == 1
     assert _actions(store, item.core.id)[-2:] == [action, "discard_candidate"]
     assert store.get(item.core.id, SOLO) is None
+
+
+# --- the cross-scope shortlist and the act table's second column -----------------------------
+
+ORG = ACME  # wider than team:platform and than every member's person scope
+DAVE = Person(person_id="p4", display_name="dave")  # in no team and no org
+
+
+class _SeesExisting:
+    """A classify completer that records each existing claim it is shown, and answers
+    unrelated to every pair."""
+
+    model_id = "sees-existing"
+
+    def __init__(self) -> None:
+        self.existing: list[str] = []
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        self.existing.append(json.loads(data_payload(prompt))["existing"]["claim"])
+        return Completion(data={"label": "unrelated"}, usage=CALL)
+
+
+def _by_claim(labels: Mapping[str, str]) -> ClassifyRole:
+    return ClassifyRole(_ByExistingClaim(dict(labels)), TokenBudget("classify", None))
+
+
+def _chain(store: Store, item_id: str, reader: Reader) -> list[tuple[str, str]]:
+    return [(e.kind, e.item_id) for e in store.history(item_id, reader) if e.kind != "audit"]
+
+
+def test_shortlist_covers_wider_and_narrower_never_unrelated(
+    store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    own = _write_active(store, claim="Deploys happen on Tuesdays.")
+    wider = _write_active(
+        store, scope=ORG, author=BOB, claim="Deploys happen on Tuesday, org wide."
+    )
+    narrower = _write_active(
+        store, scope=Scope(kind="person", id="p1"), claim="Deploys happen on Tuesday for me."
+    )
+    unrelated = _write_active(
+        store,
+        scope=Scope(kind="team", id="finance"),
+        author=BOB,
+        claim="Deploys happen on Tuesday in finance.",
+    )
+    asked: list[list[str]] = []
+    real = store.neighbours
+
+    def recorded(item: Item, k: int, scopes: Sequence[str]) -> list[SearchHit]:
+        asked.append(list(scopes))
+        return real(item, k, scopes)
+
+    monkeypatch.setattr(store, "neighbours", recorded)
+    seen = _SeesExisting()
+    role = ClassifyRole(seen, TokenBudget("classify", None))
+    cand = _signed(store, approved(store, claim="Deploys happen on Tuesday."))
+    [r] = ingest(store, [cand], actor="t", context=_context(store, clock, classifier=role))
+
+    assert r.outcome is WriteOutcome.WRITTEN
+    # Its own scope, then the wider org, then the narrower person scope of its one member.
+    assert asked == [["team:platform", "org:acme", "person:p1"]]
+    assert sorted(seen.existing) == sorted(i.core.claim for i in (own, wider, narrower))
+    assert unrelated.core.claim not in seen.existing
+
+
+@pytest.mark.parametrize(
+    "label", ["contradicts", "supersedes", "refines", "different_context", "duplicate"]
+)
+def test_cross_scope_never_changes_the_wider_item(
+    store: Store, clock: FakeClock, label: str
+) -> None:  # Review Focus 3; a fresh store per label
+    org = _write_active(store, scope=ORG, author=BOB, claim="Retention is 90 days.")
+    before = store.get(org.core.id, SOLO)
+    cand = approved(
+        store, claim=f"Retention is 30 days, {label}.", valid_from=T0 + timedelta(days=1)
+    )
+    [r] = ingest(
+        store, [_signed(store, cand)], actor="t", context=_context(store, clock, label=label)
+    )
+    assert store.get(org.core.id, SOLO) == before and r.outcome is WriteOutcome.WRITTEN
+    assert _actions(store, org.core.id) == ["insert"]  # no event names the wider item
+    got = _got(store, cand.core.id)  # the cross-scope branch ran on the narrower item
+    links = {
+        "duplicate": LinkType.DUPLICATE_OF,
+        "refines": LinkType.REFINES,
+        "different_context": LinkType.RELATED,
+    }
+    if label in links:
+        assert got.status is Status.ACTIVE and got.flags == []
+        assert [(link.type, link.to_id) for link in got.links] == [(links[label], org.core.id)]
+    else:
+        assert got.status is Status.ACTIVE and got.flags == ["wider_conflict"] and got.links == []
+
+
+def test_narrower_newer_contradiction_flags_wider_conflict_and_notifies_its_author(
+    store: Store, clock: FakeClock
+) -> None:
+    # has_open_notice reads the stored persons' notices: graph_for builds the graph from them.
+    for person in (ALICE_PERSON, BOB_PERSON):
+        store.put_person(person, actor="t")
+    org = _write_active(store, scope=ORG, author=BOB, claim="Retention is 90 days.")
+    cand = _signed(
+        store, approved(store, claim="Retention is 30 days.", valid_from=T0 + timedelta(days=1))
+    )
+    [r] = ingest(store, [cand], actor="t", context=_context(store, clock, label="contradicts"))
+
+    assert r.outcome is WriteOutcome.WRITTEN
+    got = _got(store, cand.core.id)
+    assert (got.status, got.flags, got.links) == (Status.ACTIVE, ["wider_conflict"], [])
+    assert _got(store, org.core.id).flags == [] and store.list_disputes() == []
+    [notice] = store.list_notices("p1")
+    source = cand.core.sources[0]
+    assert (notice.kind, notice.recipient, notice.item_id) == (
+        NoticeKind.WIDER_CONFLICT,
+        "p1",
+        cand.core.id,
+    )
+    assert (notice.source_link, notice.excerpt, notice.captured_at) == (
+        source.link,
+        source.excerpt,
+        source.captured_at,
+    )
+    assert (notice.created_at, notice.dismissed_at) == (clock.now, None)
+    assert store.list_notices("p2") == []
+
+    # A second wider item the narrower one contradicts adds no notice while that one is open.
+    clock.tick(hours=1)
+    again = _signed(store, approved(store, scope=ORG, author=BOB, claim="Retention is 120 days."))
+    labels = {cand.core.claim: "contradicts", org.core.claim: "unrelated"}
+    context = _context(store, clock, classifier=_by_claim(labels))
+    [r] = ingest(store, [again], actor="t", context=context)
+    assert r.outcome is WriteOutcome.WRITTEN
+    assert _got(store, cand.core.id).flags == ["wider_conflict"]  # once only
+    assert store.list_notices("p1") == [notice]
+
+    # Once it is dismissed, the next conflict asks again.
+    store.dismiss_notice(notice.id, dismissed_at=clock.now, actor="p1")
+    clock.tick(hours=1)
+    third = _signed(store, approved(store, scope=ORG, author=BOB, claim="Retention is 365 days."))
+    labels[again.core.claim] = "unrelated"
+    context = _context(store, clock, classifier=_by_claim(labels))
+    [r] = ingest(store, [third], actor="t", context=context)
+    assert r.outcome is WriteOutcome.WRITTEN
+    [fresh] = store.list_notices("p1")
+    assert fresh.id != notice.id and (fresh.item_id, fresh.created_at) == (cand.core.id, clock.now)
+    assert fresh.kind is NoticeKind.WIDER_CONFLICT
+
+
+def test_no_wider_conflict_notice_for_an_author_who_cannot_read_the_scope(
+    store: Store, clock: FakeClock
+) -> None:
+    team = _write_active(
+        store, author=Author(person_id="p4", display_name="dave", harvester_id="h4")
+    )
+    cand = _signed(store, approved(store, scope=ORG, author=BOB, valid_from=T0 + timedelta(days=1)))
+    context = dataclasses.replace(
+        _context(store, clock, label="contradicts"),
+        graph=ScopeGraph.from_persons([ALICE_PERSON, BOB_PERSON, DAVE]),
+    )
+    [r] = ingest(store, [cand], actor="t", context=context)
+
+    assert r.outcome is WriteOutcome.WRITTEN
+    assert _got(store, team.core.id).flags == ["wider_conflict"]
+    assert store.list_notices("p4", include_dismissed=True) == []
+    assert store.list_notices("p1") == store.list_notices("p2") == []
+    got = _got(store, cand.core.id)  # the wider candidate is written as it came
+    assert (got.status, got.flags, got.links) == (Status.ACTIVE, [], [])
+
+
+@pytest.mark.parametrize("candidate", ["narrower", "wider"])
+def test_wider_newer_supersedes_the_narrower(
+    store: Store, clock: FakeClock, candidate: str
+) -> None:
+    later = T0 + timedelta(days=1)
+    context = _context(store, clock, label="supersedes")
+    if candidate == "narrower":
+        # A late-arriving narrower item is written already superseded by the newer wider one.
+        wider = _write_active(
+            store, scope=ORG, author=BOB, claim="Retention is 90 days.", valid_from=later
+        )
+        before = store.get(wider.core.id, SOLO)
+        narrower = _signed(store, approved(store, claim="Retention is 30 days."))
+        [r] = ingest(store, [narrower], actor="t", context=context)
+        assert store.get(wider.core.id, SOLO) == before
+        assert _actions(store, wider.core.id) == ["insert"]
+    else:
+        narrower = _write_active(store, claim="Retention is 30 days.")
+        wider = _signed(
+            store,
+            approved(store, scope=ORG, author=BOB, claim="Retention is 90 days.", valid_from=later),
+        )
+        [r] = ingest(store, [wider], actor="t", context=context)
+        audit = [(e.action, e.item_id) for e in store.query_audit()]
+        assert ("supersede", narrower.core.id) in audit
+        w = _got(store, wider.core.id)  # written live, and nothing is written to it after
+        assert (w.status, w.valid_to, w.links, w.flags) == (Status.ACTIVE, None, [], [])
+        assert _actions(store, wider.core.id) == ["put_candidate", "approve", "insert"]
+
+    assert r.outcome is WriteOutcome.WRITTEN
+    n = _got(store, narrower.core.id)
+    assert (n.status, n.valid_to, n.flags) == (Status.SUPERSEDED, later, [])
+    assert n.links == [Link(type=LinkType.SUPERSEDED_BY, to_id=wider.core.id)]
+    assert store.list_notices("p1") == store.list_notices("p2") == []
+    assert _chain(store, narrower.core.id, SOLO) == [("superseded_by", wider.core.id)]
+    both = Reader(person_id="p1", scopes=frozenset({"team:platform", "org:acme"}))
+    assert _chain(store, wider.core.id, both) == [("supersedes", narrower.core.id)]
+    org_only = Reader(person_id="p9", scopes=frozenset({"org:acme"}))
+    assert _chain(store, wider.core.id, org_only) == []
+
+
+@pytest.mark.parametrize("offset", [timedelta(days=1), timedelta(0)], ids=["newer", "tied"])
+def test_wider_candidate_is_written_live_and_a_newer_narrower_neighbour_is_flagged(
+    store: Store, clock: FakeClock, offset: timedelta
+) -> None:
+    # A tie counts as the narrower being newer: it is flagged, never superseded.
+    team = _write_active(store, claim="Retention is 30 days.", valid_from=T0 + offset)
+    cand = _signed(store, approved(store, scope=ORG, author=BOB, claim="Retention is 90 days."))
+    [r] = ingest(store, [cand], actor="t", context=_context(store, clock, label="supersedes"))
+
+    assert r.outcome is WriteOutcome.WRITTEN
+    c, t = _got(store, cand.core.id), _got(store, team.core.id)
+    assert (c.status, c.valid_to, c.flags, c.links) == (Status.ACTIVE, None, [], [])
+    assert (t.status, t.valid_to, t.flags, t.links) == (
+        Status.ACTIVE,
+        None,
+        ["wider_conflict"],
+        [],
+    )
+    [notice] = store.list_notices("p1")
+    assert (notice.kind, notice.item_id) == (NoticeKind.WIDER_CONFLICT, team.core.id)
+    assert store.list_notices("p2") == []
+    assert not any(e.action == "supersede" for e in store.query_audit())
+
+
+@pytest.mark.parametrize("candidate", ["narrower", "wider"])
+def test_cross_scope_duplicate_links_narrower_duplicate_of_wider_and_search_shows_the_wider(
+    store: Store, clock: FakeClock, candidate: str
+) -> None:
+    claim = "Deploys happen on Tuesday."
+    sibling_claim = "Deploys need a green build on Tuesday."
+    # A sibling in the candidate's own scope: a cross-scope duplicate is not terminal, so the
+    # sibling's pair is still classified and acted on.
+    if candidate == "narrower":
+        wider = _write_active(store, scope=ORG, author=BOB, claim=claim)
+        sibling = _write_active(store, claim=sibling_claim)
+        cand = _signed(store, approved(store, claim=claim))
+        narrower_id, wider_id = cand.core.id, wider.core.id
+    else:
+        narrower = _write_active(store, claim=claim)
+        sibling = _write_active(store, scope=ORG, author=BOB, claim=sibling_claim)
+        cand = _signed(store, approved(store, scope=ORG, author=BOB, claim=claim))
+        narrower_id, wider_id = narrower.core.id, cand.core.id
+    labels = {claim: "duplicate", sibling_claim: "refines"}
+    context = _context(store, clock, classifier=_by_claim(labels))
+    [r] = ingest(store, [cand], actor="t", context=context)
+
+    # Both are kept: nothing merges across scopes.
+    assert r == WriteResult(id=cand.core.id, outcome=WriteOutcome.WRITTEN)
+    n, w = _got(store, narrower_id), _got(store, wider_id)
+    assert (n.status, w.status) == (Status.ACTIVE, Status.ACTIVE)
+    assert n.merged_sources == w.merged_sources == []
+    pair = [(link.type, link.to_id) for link in n.links if link.to_id == wider_id]
+    assert pair == [(LinkType.DUPLICATE_OF, wider_id)]
+    assert not any(link.to_id == narrower_id for link in w.links)
+    assert Link(type=LinkType.REFINES, to_id=sibling.core.id) in _got(store, cand.core.id).links
+    # Retrieval shows the wider one, to every reader of both.
+    for reader in (PLATFORM, SOLO):
+        found = [c.id for c in kb_search(store, reader=reader, query=claim) if c.claim == claim]
+        assert found == [wider_id]
+
+
+def test_a_wider_candidate_that_refines_links_refined_by_on_the_narrower_item(
+    store: Store, clock: FakeClock
+) -> None:
+    team = _write_active(store, claim="Retention is 30 days for platform logs.")
+    cand = _signed(store, approved(store, scope=ORG, author=BOB, claim="Retention is 30 days."))
+    [r] = ingest(store, [cand], actor="t", context=_context(store, clock, label="refines"))
+
+    assert r.outcome is WriteOutcome.WRITTEN
+    c, t = _got(store, cand.core.id), _got(store, team.core.id)
+    assert (c.status, c.links, c.flags) == (Status.ACTIVE, [], [])
+    assert [(link.type, link.to_id) for link in t.links] == [(LinkType.REFINED_BY, cand.core.id)]
+    assert (t.status, t.flags) == (Status.ACTIVE, [])
+    # history() reads the supersede chain only, never refines or refined_by.
+    assert _chain(store, team.core.id, SOLO) == _chain(store, cand.core.id, SOLO) == []
+
+
+def _sources_of(source_type: str) -> list[Source]:
+    return [Source(type=source_type, link="kb://add", excerpt="deploys", captured_at=T0)]
+
+
+def test_written_items_start_at_source_authority_trust(store: Store, clock: FakeClock) -> None:
+    claims = {
+        "manual": "Deploys need a green build.",
+        "session": "Deploys run on Tuesday.",
+        "carrier-pigeon": "Deploys freeze in December.",
+    }
+    items = [
+        _signed(store, approved(store, claim=claim, sources=_sources_of(source_type)))
+        for source_type, claim in claims.items()
+    ]
+    results = ingest(store, items, actor="t", context=_context(store, clock))
+    assert [r.outcome for r in results] == [WriteOutcome.WRITTEN] * 3
+    # A manual source starts at 0.6, a session at 0.5, and a type with no authority at 0.5.
+    assert [_got(store, i.core.id).trust for i in items] == [0.6, 0.5, 0.5]
+
+    # The context's authorities, as kb.toml sets them.
+    meeting = _signed(
+        store, approved(store, claim="Deploys need two reviewers.", sources=_sources_of("meeting"))
+    )
+    custom = dataclasses.replace(
+        _context(store, clock), source_authority={**DEFAULT_SOURCE_AUTHORITY, "meeting": 0.95}
+    )
+    ingest(store, [meeting], actor="t", context=custom)
+    assert _got(store, meeting.core.id).trust == 0.95
+    # write_approved, which only tests call, keeps the item's own 0.5.
+    plain = approved(store, claim="Deploys page the on-call.", sources=_sources_of("manual"))
+    write_approved(store, [plain], actor="t")
+    assert _got(store, plain.core.id).trust == 0.5

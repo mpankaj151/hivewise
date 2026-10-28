@@ -18,7 +18,7 @@ from hivewise_core.errors import (
     RedactionError,
     StoreError,
 )
-from hivewise_core.ingest import DISAGREEMENT, ingest
+from hivewise_core.ingest import DISAGREEMENT, WriteOutcome, ingest
 from hivewise_core.ingest_context import KB_ADD_HARVESTER_ID, IngestContext
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import (
@@ -39,6 +39,7 @@ from hivewise_core.schema import (
     SERVABLE_STATUSES,
     Item,
     Kind,
+    Link,
     LinkType,
     Scope,
     Source,
@@ -839,3 +840,119 @@ def test_kb_add_marks_its_candidate(store: Store) -> None:
     assert author.harvester_id == KB_ADD_HARVESTER_ID != ALICE.harvester_id
     assert (author.person_id, author.display_name) == (ALICE.person_id, ALICE.display_name)
     assert author == ALICE.model_copy(update={"harvester_id": KB_ADD_HARVESTER_ID})
+
+
+# --- a cross-scope duplicate pair: retrieval shows the wider copy -----------------------------
+
+ORG = Scope(kind="org", id="acme")
+TUESDAY = "Deploys happen on Tuesday."
+ALICE_READS = ScopeGraph.from_persons([ALICE_PERSON]).reader("p1")
+
+
+def _cross_scope_duplicate(store: Store) -> tuple[Item, Item]:
+    """(narrower, wider): a team:platform candidate at T0 ingested against an org:acme item
+    at T0 + 1d, labelled duplicate, so the narrower one links duplicate_of to the wider."""
+    wider = _kept(store, TUESDAY, scope=ORG, valid_from=T0 + timedelta(days=1))
+    candidate = make_item(Status.CANDIDATE, claim=TUESDAY)
+    store.put_candidate(candidate)
+    approved = store.approve(candidate.core.id, "p1")
+    role = ClassifyRole(FakeCompleter([{"label": "duplicate"}]), TokenBudget("classify", None))
+    [result] = ingest(store, [approved], actor="test", context=_server_side(role))
+    assert result.outcome is WriteOutcome.WRITTEN
+    narrower = store.get(candidate.core.id, SOLO)
+    assert narrower is not None and narrower.status is Status.ACTIVE
+    assert narrower.links == [Link(type=LinkType.DUPLICATE_OF, to_id=wider.core.id)]
+    return narrower, wider
+
+
+def _hit(item: Item) -> SearchHit:
+    return SearchHit(item=item, score=0.5, keyword_rank=None, vector_rank=None)
+
+
+def test_shadowed_drops_a_hit_only_when_its_duplicate_of_target_is_returned_too() -> None:
+    wider, other, lone_target = make_item(), make_item(), make_item()
+    narrower = make_item().replace(links=[Link(type=LinkType.DUPLICATE_OF, to_id=wider.core.id)])
+    orphan = make_item().replace(
+        links=[Link(type=LinkType.DUPLICATE_OF, to_id=lone_target.core.id)]
+    )
+    related = make_item().replace(links=[Link(type=LinkType.RELATED, to_id=wider.core.id)])
+    hits = [_hit(i) for i in (narrower, other, orphan, wider, related)]
+    kept = serving._shadowed(hits)
+    # The narrower copy gives way to its returned target; one whose target is not returned
+    # stays, as does any other link; the order is kept.
+    assert [h.item.core.id for h in kept] == [i.core.id for i in (other, orphan, wider, related)]
+    assert serving._shadowed([]) == []
+
+
+def test_kb_search_shows_the_wider_of_a_cross_scope_duplicate_pair(store: Store) -> None:
+    narrower, wider = _cross_scope_duplicate(store)
+    for reader in (ALICE_READS, SOLO):
+        assert [c.id for c in kb_search(store, reader=reader, query=TUESDAY)] == [wider.core.id]
+
+
+def test_kb_search_in_the_narrower_scope_returns_the_shadowed_copy(store: Store) -> None:
+    narrower, wider = _cross_scope_duplicate(store)
+    found = kb_search(store, reader=ALICE_READS, query=TUESDAY, scope="team:platform")
+    assert [c.id for c in found] == [narrower.core.id]
+    found = kb_search(store, reader=ALICE_READS, query=TUESDAY, scope="org:acme")
+    assert [c.id for c in found] == [wider.core.id]
+
+
+def test_kb_search_as_of_before_the_wider_valid_from_returns_the_shadowed_copy(
+    store: Store,
+) -> None:
+    narrower, wider = _cross_scope_duplicate(store)
+    then = T0 + timedelta(hours=12)
+    found = kb_search(store, reader=ALICE_READS, query=TUESDAY, as_of=then)
+    assert [c.id for c in found] == [narrower.core.id]
+    assert [c.id for c in kb_search(store, reader=ALICE_READS, query=TUESDAY)] == [wider.core.id]
+
+
+def test_kb_answer_answers_from_the_wider_of_a_cross_scope_duplicate_pair(store: Store) -> None:
+    narrower, wider = _cross_scope_duplicate(store)
+    reply = {
+        "status": "answered",
+        "answer": "Tuesday.",
+        "citation_ids": [narrower.core.id, wider.core.id],
+    }
+    completer = FakeCompleter([reply])
+    ans = kb_answer(store, reader=ALICE_READS, question=DEPLOYS, answer_completer=completer)
+    assert (ans.status, ans.answer) == ("answered", "Tuesday.")
+    # Only the wider copy reaches the prompt, so only it can be cited.
+    [prompt] = completer.prompts
+    assert json.loads(data_payload(prompt)) == [{"id": wider.core.id, "claim": TUESDAY}]
+    assert [c.id for c in ans.citations] == [wider.core.id]
+
+
+def _decision_pair(
+    store: Store, *, narrower_project: str | None = None, wider_project: str | None = None
+) -> tuple[Item, Item]:
+    """A servable team:platform decision linked duplicate_of to a servable org:acme one."""
+    claim = "We deploy with Argo."
+    wider = _kept(store, claim, kind=Kind.DECISION, scope=ORG, project=wider_project)
+    narrower = _kept(store, claim, kind=Kind.DECISION, project=narrower_project)
+    store.link(narrower.core.id, LinkType.DUPLICATE_OF, wider.core.id, actor="test")
+    return narrower, wider
+
+
+def test_kb_brief_omits_a_decision_shadowed_by_its_duplicate_of_target(
+    store: Store, clock: FakeClock
+) -> None:
+    narrower, wider = _decision_pair(store)
+    brief = kb_brief(store, reader=ALICE_READS, now=clock.now)
+    ids = [c.id for c in brief.decisions]
+    assert wider.core.id in ids and narrower.core.id not in ids
+    # Briefed for the narrower scope only, the narrower decision is what the brief holds.
+    team = kb_brief(store, reader=ALICE_READS, scope="team:platform", now=clock.now)
+    assert [c.id for c in team.decisions] == [narrower.core.id]
+
+
+def test_kb_brief_for_a_project_keeps_a_decision_whose_duplicate_of_target_has_another_project(
+    store: Store, clock: FakeClock
+) -> None:
+    narrower, wider = _decision_pair(store, narrower_project="x", wider_project="y")
+    in_x = kb_brief(store, reader=ALICE_READS, project="x", now=clock.now)
+    assert [c.id for c in in_x.decisions] == [narrower.core.id]
+    everywhere = kb_brief(store, reader=ALICE_READS, now=clock.now)
+    ids = [c.id for c in everywhere.decisions]
+    assert wider.core.id in ids and narrower.core.id not in ids

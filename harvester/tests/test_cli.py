@@ -24,7 +24,7 @@ from hivewise_core.models import Completion, OfflineCompleter, TokenBudget
 from hivewise_core.owners import OwnersFile
 from hivewise_core.privacy.pipeline import Roles
 from hivewise_core.records import KeyRecord, Person
-from hivewise_core.schema import Item, Kind, Source, Status
+from hivewise_core.schema import Item, Kind, LinkType, Scope, Source, Status
 from hivewise_core.store import Reader, SearchHit, SearchQuery
 from hivewise_core.testing.factories import make_item
 from hivewise_harvester import cli, review, team
@@ -1558,3 +1558,45 @@ def test_kb_status_counts_rejections_by_reason(tmp_path: Path) -> None:
     assert code == 0 and lines[at + 1 :] == ["rejections:", "  tombstone: 1", "  unsigned: 1"]
     code, out = run("status", "--json", "--dir", d)
     assert json.loads(out)["rejections"] == {"tombstone": 1, "unsigned": 1}
+
+
+def test_kb_add_trust_follows_the_configured_source_authority(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, "manual = 0.6", "manual = 0.8")
+    code, out = run("add", "Deploys are Tuesday.", "--dir", d)
+    assert code == 0 and out.startswith("added "), out
+    solo = open_solo(tmp_path)
+    try:
+        item = solo.store.get(out.split()[1], solo.reader)
+        assert item is not None and item.status is Status.ACTIVE and item.trust == 0.8
+    finally:
+        solo.store.close()
+
+
+def test_kb_search_shows_the_wider_of_a_cross_scope_duplicate_pair(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    claim = "Deploys happen on Tuesday."
+    solo = open_solo(tmp_path)
+    try:
+        narrower = make_item(claim=claim, scope=solo.scope, author=solo.author)
+        wider = make_item(
+            claim=claim,
+            scope=Scope(kind="org", id="acme"),
+            author=solo.author,
+            valid_from=narrower.core.valid_from + timedelta(days=1),
+        )
+        solo.store.insert([narrower, wider], actor="test")
+        solo.store.link(narrower.core.id, LinkType.DUPLICATE_OF, wider.core.id, actor="test")
+    finally:
+        solo.store.close()
+
+    for extra in ([], ["--json"]):
+        code, out = run("search", "tuesday deploys", *extra, "--dir", d)
+        assert code == 0 and wider.core.id in out and narrower.core.id not in out, out
+    # As of a time before the wider copy held, the search returns only the narrower one,
+    # and it is shown.
+    then = (narrower.core.valid_from + timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%S")
+    code, out = run("search", "tuesday deploys", "--as-of", then, "--dir", d)
+    assert code == 0 and narrower.core.id in out and wider.core.id not in out, out

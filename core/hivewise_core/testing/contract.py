@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -531,6 +531,65 @@ class StoreContract:
         assert link_audit(PLATFORM) == []
         assert "unlink:supersedes" in link_audit(FINANCE)
 
+    def test_history_reports_a_superseded_by_link_at_both_ends(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        # A cross-scope supersession is stored on the narrower item as superseded_by. The
+        # wider item's history shows the chain both ways: what it supersedes in its own scope
+        # and across scopes, and what supersedes it.
+        org = Scope(kind="org", id="acme")
+        older = make_item(scope=org, author=BOB, claim="Retention is 30 days.")
+        store.insert([older], actor="ingest")
+        clock.tick(days=1)
+        narrower = make_item(claim="Retention is 60 days.")  # team:platform, by Alice
+        store.insert([narrower], actor="ingest")
+        clock.tick(days=1)
+        wider = make_item(scope=org, author=BOB, claim="Retention is 90 days.")
+        store.insert([wider], actor="ingest")
+        clock.tick(days=1)
+        newest = make_item(scope=org, author=BOB, claim="Retention is 120 days.")
+        store.insert([newest], actor="ingest")
+        store.link(wider.core.id, LinkType.SUPERSEDES, older.core.id, actor="ingest")
+        store.link(narrower.core.id, LinkType.SUPERSEDED_BY, wider.core.id, actor="ingest")
+        store.link(newest.core.id, LinkType.SUPERSEDES, wider.core.id, actor="ingest")
+        times = {
+            item.core.id: T0 + timedelta(days=n)
+            for n, item in enumerate((older, narrower, wider, newest))
+        }
+
+        def chain(item: Item, reader: Reader) -> list[tuple[str, str, datetime]]:
+            return [
+                (e.kind, e.item_id, e.time)
+                for e in store.history(item.core.id, reader)
+                if e.kind != "audit"
+            ]
+
+        # The narrower item reports the link it holds, at its own time.
+        assert chain(narrower, PLATFORM) == [
+            ("superseded_by", wider.core.id, times[narrower.core.id])
+        ]
+        # The wider item reports it as a supersedes entry naming the narrower item, at the
+        # narrower item's time: both entries of one link carry the same time.
+        assert chain(wider, PLATFORM) == [
+            ("supersedes", narrower.core.id, times[narrower.core.id]),
+            ("supersedes", older.core.id, times[wider.core.id]),
+            ("superseded_by", newest.core.id, times[newest.core.id]),
+        ]
+        # A reader of the wider scope who cannot read the narrower one never sees it.
+        assert chain(wider, FINANCE) == [
+            ("supersedes", older.core.id, times[wider.core.id]),
+            ("superseded_by", newest.core.id, times[newest.core.id]),
+        ]
+        with pytest.raises(NotFound):
+            store.history(narrower.core.id, FINANCE)
+        # history() reads the supersede chain only: neither refines nor refined_by.
+        store.link(narrower.core.id, LinkType.REFINED_BY, newest.core.id, actor="ingest")
+        store.link(older.core.id, LinkType.REFINES, newest.core.id, actor="ingest")
+        assert [e for e, _, _ in chain(newest, PLATFORM)] == ["supersedes"]
+        assert chain(narrower, PLATFORM) == [
+            ("superseded_by", wider.core.id, times[narrower.core.id])
+        ]
+
     # --- search ----------------------------------------------------------------------
 
     CLAIMS = [
@@ -952,6 +1011,48 @@ class StoreContract:
         assert report.restored == []
         kept = store.get(a.core.id, SOLO)
         assert kept is not None and kept.status == Status.SUPERSEDED
+
+    @pytest.mark.parametrize("first", ["same-scope", "wider"])
+    def test_forget_restores_a_predecessor_only_when_no_live_item_supersedes_it(
+        self, store: Store, first: str
+    ) -> None:
+        # n is superseded twice: in its own scope by w1 (supersedes, stored on w1) and across
+        # scopes by the wider w2 (superseded_by, stored on n). Forgetting either superseder
+        # leaves n superseded while the other lives; forgetting the second restores it.
+        n = make_item(claim="Retention is 30 days.")
+        w1 = make_item(claim="Retention is 60 days.")
+        w2 = make_item(scope=Scope(kind="org", id="acme"), claim="Retention is 90 days.")
+        store.insert([n, w1, w2], actor="ingest")
+        store.link(w1.core.id, LinkType.SUPERSEDES, n.core.id, actor="ingest")
+        store.link(n.core.id, LinkType.SUPERSEDED_BY, w2.core.id, actor="ingest")
+        ends = T0 + timedelta(days=1)
+        store.update_state(n.core.id, status=Status.SUPERSEDED, valid_to=ends, actor="ingest")
+        order = [w1, w2] if first == "same-scope" else [w2, w1]
+
+        report = store.forget(order[0].core.id, actor="p1")
+        assert report.restored == []
+        kept = store.get(n.core.id, SOLO)
+        assert kept is not None and (kept.status, kept.valid_to) == (Status.SUPERSEDED, ends)
+
+        report = store.forget(order[1].core.id, actor="p1")
+        assert report.restored == [n.core.id]
+        restored = store.get(n.core.id, SOLO)
+        assert restored is not None
+        assert (restored.status, restored.valid_to, restored.links) == (Status.ACTIVE, None, [])
+
+    def test_forget_leaves_a_predecessor_whose_other_superseder_is_not_live(
+        self, store: Store
+    ) -> None:
+        # A superseder that is itself superseded (or otherwise not live) holds nothing down.
+        n = make_item(claim="Retention is 30 days.")
+        w1 = make_item(claim="Retention is 60 days.")
+        w2 = make_item(scope=Scope(kind="org", id="acme"), claim="Retention is 90 days.")
+        store.insert([n, w1, w2], actor="ingest")
+        store.link(w1.core.id, LinkType.SUPERSEDES, n.core.id, actor="ingest")
+        store.link(n.core.id, LinkType.SUPERSEDED_BY, w2.core.id, actor="ingest")
+        store.update_state(n.core.id, status=Status.SUPERSEDED, actor="ingest")
+        store.update_state(w2.core.id, status=Status.RETRACTED, actor="ingest")
+        assert store.forget(w1.core.id, actor="p1").restored == [n.core.id]
 
     # --- batches -------------------------------------------------------------------------
 

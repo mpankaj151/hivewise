@@ -14,16 +14,18 @@
   reads the scope.
 - Step 2, the tombstone check. A forget tombstone blocks the claim; a retraction tombstone
   only a copy whose every source was captured before it.
-- Step 3, the exact-duplicate merge, then the classified middle (steps 4 to 6), within the
-  candidate's own scope. It shortlists the candidate's live neighbours in rank order and asks
-  the `classify` role how the candidate relates to each, one pair at a time.
+- Step 3, the exact-duplicate merge, always within the candidate's own scope.
+- Steps 4 to 6. It shortlists the candidate's live neighbours in its own scope and in every
+  wider and narrower one (never an unrelated scope), in rank order, and asks the `classify`
+  role how the candidate relates to each, one pair at a time.
 
 A rejection (steps 1 and 2, and the pre-step's id conflict) is audited as
 `reject_<reason>`, its candidate row is discarded, and it is reported in the result.
 
-A `duplicate` label is terminal: the candidate merges into that neighbour and is discarded,
-and no later pair is classified. Otherwise the candidate is written once, with the status
-its `supersedes` pairs give it, and only a fresh write (WRITTEN) applies each pair:
+A same-scope `duplicate` label is terminal: the candidate merges into that neighbour and is
+discarded, and no later pair is classified. Otherwise the candidate is written once, with
+the trust its first source's type gives it and the status its `supersedes` pairs give it,
+and only a fresh write (WRITTEN) applies each pair. In the same scope:
 
 - supersedes, a neighbour with the same or an earlier valid_from: the candidate supersedes
   it. The neighbour becomes superseded with valid_to the candidate's valid_from, and the
@@ -36,6 +38,23 @@ its `supersedes` pairs give it, and only a fresh write (WRITTEN) applies each pa
 - refines: the candidate links `refines` to the neighbour.
 - different_context: the candidate links `related` to the neighbour.
 - unrelated: nothing.
+
+Across scopes only the narrower item of the pair changes, and each link it gets is stored on
+it, pointing at the wider one, which every reader of the narrower one can read:
+
+- duplicate: the narrower links `duplicate_of` to the wider, and both are kept; retrieval
+  shows the wider one.
+- refines: a narrower candidate links `refines` to the wider neighbour; a narrower
+  neighbour links `refined_by` to the wider candidate.
+- supersedes, the wider item strictly newer: the narrower is superseded and links
+  `superseded_by` to the wider. A narrower candidate is written superseded, with valid_to
+  the earliest such valid_from; a narrower neighbour gets valid_to the candidate's
+  valid_from. A narrower neighbour never supersedes a wider candidate.
+- supersedes with the narrower item newer or tied, and contradicts: the narrower gets the
+  `wider_conflict` flag, and its author, when a reader of its scope, a `wider_conflict`
+  notice asking for a wider-scoped copy, unless an undismissed one already waits. No dispute
+  opens.
+- different_context: the narrower links `related` to the wider.
 
 Open-question matching (step 7) is deferred to M4 with `kb_ask`: no M2b path creates an
 `open_question` item. A minimum similarity for the shortlist is deferred to M3's tuning on
@@ -57,9 +76,12 @@ from hivewise_core.ingest_context import (
     KB_ADD_HARVESTER_ID,
     IngestContext,
     audit,
+    has_open_notice,
+    notice_for_item,
     tombstoned,
 )
 from hivewise_core.keys import verify_core
+from hivewise_core.records import NoticeKind
 from hivewise_core.schema import (
     LIVE_STATUSES,
     Item,
@@ -68,9 +90,12 @@ from hivewise_core.schema import (
     Status,
     canonical_signed_json,
 )
+from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import InsertOutcome, Store
+from hivewise_core.trust import base_trust
 
 DISAGREEMENT = "disagreement"
+WIDER_CONFLICT = "wider_conflict"  # the flag on the narrower item of a cross-scope conflict
 
 
 class WriteOutcome(StrEnum):
@@ -172,15 +197,20 @@ def _write_one(
     status: Status = Status.ACTIVE,
     valid_to: datetime | None = None,
     now: datetime | None = None,
+    trust: float | None = None,
 ) -> WriteResult:
-    """Settle the candidate, else insert it with `status` and `valid_to`.
+    """Settle the candidate, else insert it with `status`, `valid_to` and `trust` (the
+    candidate's own when None).
 
     An insert rejection is final: insert audits it, and the candidate is discarded.
     """
     settled = _settle(store, item, actor=actor, now=now)
     if settled is not None:
         return settled
-    written = item.model_copy(update={"status": status, "valid_to": valid_to})
+    update: dict[str, object] = {"status": status, "valid_to": valid_to}
+    if trust is not None:
+        update["trust"] = trust
+    written = item.model_copy(update=update)
     [result] = store.insert([written], actor=actor)
     outcome = _INSERT_OUTCOMES[result.outcome]
     if outcome == WriteOutcome.REJECTED:
@@ -327,20 +357,26 @@ def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext)
     if settled is not None:
         return settled
     pairs: list[tuple[Item, ClassifyLabel]] = []
-    for hit in store.neighbours(item, context.shortlist_k, [str(item.core.scope)]):
+    scopes = context.graph.related(str(item.core.scope))
+    for hit in store.neighbours(item, context.shortlist_k, scopes):
         neighbour = hit.item
         if neighbour.status not in LIVE_STATUSES:
             continue
         label = classify_pair(item, neighbour, role=context.classifier)
-        if label is ClassifyLabel.DUPLICATE:
+        if label is ClassifyLabel.DUPLICATE and _same_scope(item, neighbour):
             with store.batch():
                 return _merge(store, item, neighbour, actor=actor)
         pairs.append((neighbour, label))
+    # Only a neighbour in the candidate's own scope or a wider one can supersede it: a wider
+    # candidate is never written superseded by a narrower neighbour.
     newer = [
         neighbour
         for neighbour, label in pairs
-        if label is ClassifyLabel.SUPERSEDES and _newer(neighbour, item)
+        if label is ClassifyLabel.SUPERSEDES
+        and _newer(neighbour, item)
+        and (_same_scope(item, neighbour) or _narrower(item, neighbour, context.graph) is item)
     ]
+    trust = base_trust(item, context.source_authority)
     with store.batch():
         # _write_one settles again, so a claim forgotten or written elsewhere while the pairs
         # were classified is still caught.
@@ -348,13 +384,22 @@ def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext)
         if newer:
             ends = min(neighbour.core.valid_from for neighbour in newer)
             result = _write_one(
-                store, item, actor=actor, status=Status.SUPERSEDED, valid_to=ends, now=now
+                store,
+                item,
+                actor=actor,
+                status=Status.SUPERSEDED,
+                valid_to=ends,
+                now=now,
+                trust=trust,
             )
         else:
-            result = _write_one(store, item, actor=actor, now=now)
+            result = _write_one(store, item, actor=actor, now=now, trust=trust)
         if result.outcome == WriteOutcome.WRITTEN:
             for neighbour, label in pairs:
-                _act(store, item, neighbour, label, actor=actor)
+                if _same_scope(item, neighbour):
+                    _act(store, item, neighbour, label, actor=actor)
+                else:
+                    _act_across_scopes(store, item, neighbour, label, actor=actor, context=context)
     return result
 
 
@@ -363,10 +408,22 @@ def _newer(neighbour: Item, candidate: Item) -> bool:
     return neighbour.core.valid_from > candidate.core.valid_from
 
 
+def _same_scope(candidate: Item, neighbour: Item) -> bool:
+    return candidate.core.scope == neighbour.core.scope
+
+
+def _narrower(candidate: Item, neighbour: Item, graph: ScopeGraph) -> Item:
+    """The narrower item of a pair in two related scopes: the candidate when the neighbour's
+    scope is wider than its own, else the neighbour."""
+    if graph.is_wider(str(neighbour.core.scope), str(candidate.core.scope)):
+        return candidate
+    return neighbour
+
+
 def _act(
     store: Store, candidate: Item, neighbour: Item, label: ClassifyLabel, *, actor: str
 ) -> None:
-    """Apply one pair's link or state change to a freshly written candidate."""
+    """Apply one same-scope pair's link or state change to a freshly written candidate."""
     cand_id, other_id = candidate.core.id, neighbour.core.id
     match label:
         case ClassifyLabel.SUPERSEDES if _newer(neighbour, candidate):
@@ -389,8 +446,72 @@ def _act(
             store.link(cand_id, LinkType.REFINES, other_id, actor=actor)
         case ClassifyLabel.DIFFERENT_CONTEXT:
             store.link(cand_id, LinkType.RELATED, other_id, actor=actor)
-        case _:  # unrelated; a duplicate never gets here
+        case _:  # unrelated; a same-scope duplicate never gets here
             pass
+
+
+def _act_across_scopes(
+    store: Store,
+    candidate: Item,
+    neighbour: Item,
+    label: ClassifyLabel,
+    *,
+    actor: str,
+    context: IngestContext,
+) -> None:
+    """Apply one cross-scope pair to a freshly written candidate.
+
+    Only the narrower item of the pair changes, and each link it gets is stored on it,
+    pointing at the wider one; nothing is written to the wider item.
+    """
+    narrower = _narrower(candidate, neighbour, context.graph)
+    wider = neighbour if narrower is candidate else candidate
+    low, high = narrower.core.id, wider.core.id
+    match label:
+        case ClassifyLabel.DUPLICATE:
+            store.link(low, LinkType.DUPLICATE_OF, high, actor=actor)
+        case ClassifyLabel.REFINES if narrower is candidate:
+            store.link(low, LinkType.REFINES, high, actor=actor)
+        case ClassifyLabel.REFINES:  # the wider candidate refines the narrower neighbour
+            store.link(low, LinkType.REFINED_BY, high, actor=actor)
+        case ClassifyLabel.SUPERSEDES if wider.core.valid_from > narrower.core.valid_from:
+            # A narrower candidate was written superseded already, with its valid_to.
+            if narrower is neighbour:
+                store.update_state(
+                    low,
+                    status=Status.SUPERSEDED,
+                    valid_to=candidate.core.valid_from,
+                    audit_action="supersede",
+                    actor=actor,
+                )
+            store.link(low, LinkType.SUPERSEDED_BY, high, actor=actor)
+        case ClassifyLabel.SUPERSEDES | ClassifyLabel.CONTRADICTS:
+            # The narrower item is newer or tied, or states another fact: it is flagged and
+            # its author asked for a wider-scoped copy. No dispute opens across scopes.
+            _add_flag(store, low, WIDER_CONFLICT, actor=actor)
+            _notify_wider_conflict(store, narrower, context=context, actor=actor)
+        case ClassifyLabel.DIFFERENT_CONTEXT:
+            store.link(low, LinkType.RELATED, high, actor=actor)
+        case _:  # unrelated
+            pass
+
+
+def _notify_wider_conflict(store: Store, item: Item, *, context: IngestContext, actor: str) -> None:
+    """Ask the narrower item's author, by one notice, to share a wider-scoped copy.
+
+    Only an author who reads the item's scope is asked: notices go only to readers of the
+    item they change, and a linked author of a team item need not be one. None is written
+    while an undismissed one about the item waits.
+    """
+    person_id = item.core.author.person_id
+    if person_id is None or not context.graph.can_read(person_id, str(item.core.scope)):
+        return
+    if has_open_notice(store, item.core.id, NoticeKind.WIDER_CONFLICT):
+        return
+    notice = notice_for_item(
+        item, kind=NoticeKind.WIDER_CONFLICT, recipient=person_id, now=context.now()
+    )
+    store.put_notice(notice, actor=actor)
 
 
 def _add_flag(store: Store, item_id: str, flag: str, *, actor: str) -> None:

@@ -25,6 +25,7 @@ from hivewise_core.records import (
     Vote,
 )
 from hivewise_core.schema import (
+    LIVE_STATUSES,
     Author,
     Item,
     Kind,
@@ -79,11 +80,24 @@ class SearchHit(BaseModel):
     vector_rank: int | None
 
 
+ChainKind = Literal["supersedes", "superseded_by"]
+
+
 class HistoryEntry(BaseModel):
     time: AwareDatetime
-    kind: Literal["supersedes", "superseded_by", "audit"]
+    kind: ChainKind | Literal["audit"]
     item_id: str
     action: str | None = None
+
+
+# The supersede chain history() reports, by link type: the entry kind on the item that holds
+# the link, then on the item it points at, each naming the other at the holder's time. A
+# same-scope supersession is stored on the newer item as `supersedes`, a cross-scope one on
+# the narrower item as `superseded_by`.
+SUPERSEDE_CHAIN: dict[LinkType, tuple[ChainKind, ChainKind]] = {
+    LinkType.SUPERSEDES: ("supersedes", "superseded_by"),
+    LinkType.SUPERSEDED_BY: ("superseded_by", "supersedes"),
+}
 
 
 class InsertOutcome(StrEnum):
@@ -345,6 +359,29 @@ def refuse_managed_collections(item: Item, operation: str) -> None:
             f"{operation} refuses {item.core.id}: it carries {', '.join(carried)}, "
             "which only link() and merge() may write"
         )
+
+
+def still_superseded(store: Store, item_id: str) -> bool:
+    """Whether a live item still supersedes the item (spec Status lifecycle).
+
+    True when a live item links `supersedes` to it (a same-scope supersession, stored on
+    the newer item), or it links `superseded_by` to a live item (a cross-scope one, stored
+    on the narrower item). The one rule every adapter's `forget` and withdrawal apply
+    before a superseded item returns to active. Store-internal, so its reads are unfiltered.
+    """
+    unfiltered = Reader(person_id="store", scopes=None)
+
+    def live(other_id: str) -> bool:
+        other = store.get(other_id, unfiltered)
+        return other is not None and other.status in LIVE_STATUSES
+
+    incoming = store.links_to(item_id)
+    if any(kind is LinkType.SUPERSEDES and live(from_id) for from_id, kind in incoming):
+        return True
+    item = store.get(item_id, unfiltered)
+    return item is not None and any(
+        link.type is LinkType.SUPERSEDED_BY and live(link.to_id) for link in item.links
+    )
 
 
 def upserted_key(stored: KeyRecord | None, incoming: KeyRecord) -> KeyRecord:

@@ -7,7 +7,7 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.errors import ConfigError
@@ -20,6 +20,7 @@ from hivewise_core.models import (
     OpenAICompatibleEmbedder,
     TokenBudget,
 )
+from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY
 
 CONFIG_FILENAME = "kb.toml"
 
@@ -119,9 +120,22 @@ class HarvestConfig(_Section):
 
 
 class IngestSettings(_Section):
-    """How ingest compares an approved item with the items already kept."""
+    """How ingest compares an approved item with the items already kept, and the trust a
+    written item starts at, by its first source's type (`source_authority`)."""
 
     shortlist_k: int = Field(default=10, ge=1)
+    source_authority: dict[str, float] = Field(
+        default_factory=lambda: dict(DEFAULT_SOURCE_AUTHORITY)
+    )
+
+    @field_validator("source_authority")
+    @classmethod
+    def _authority_in_range(cls, value: dict[str, float]) -> dict[str, float]:
+        """Each authority within [0, 1], laid over the defaults: a partial table overrides
+        only the types it names. The message names no value or type."""
+        if not all(0.0 <= authority <= 1.0 for authority in value.values()):
+            raise ValueError("every source authority must be between 0 and 1")
+        return {**DEFAULT_SOURCE_AUTHORITY, **value}
 
 
 class PrivacyConfig(_Section):
@@ -206,6 +220,16 @@ def default_config_toml() -> str:
         "\n"
         "[ingest]\n"
         "shortlist_k = 10  # similar items each approved item is classified against (at least 1)\n"
+        "\n"
+        "[ingest.source_authority]\n"
+        "# The trust, from 0 to 1, an item starts at by the type of its first source. A type\n"
+        "# left out keeps the value shown here, and a type no line names starts at 0.5.\n"
+        "session = 0.5  # agent sessions\n"
+        "memory = 0.5  # agent memory files\n"
+        "manual = 0.6  # kb add and the kb_add tool\n"
+        "meeting = 0.7  # meeting transcripts\n"
+        "slack = 0.4  # Slack messages\n"
+        "ruling = 0.9  # a topic owner's kb rule\n"
         "\n"
         "[privacy]\n"
         "blocklist = []  # names and words always redacted, whole word, any case\n"

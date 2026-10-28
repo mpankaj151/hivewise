@@ -4,6 +4,9 @@ Four pure, synchronous functions returning structured data, never free text: eve
 reaches the caller as a `Citation` whose text fields went through `one_line_safe`. The MCP
 server and the session-start hook are thin wrappers over them.
 
+Of a duplicate pair a call finds both of (a cross-scope one, linked `duplicate_of` from the
+narrower copy), `kb_search`, `kb_answer` and `kb_brief` show only the wider or earlier copy.
+
 `kb_answer` redacts the question deterministically, retrieves, and keeps only the hits that
 share a content word with the question (`content_words`): below that relevance floor a hit
 grounds nothing, and with none left the answer is `unknown` and no model is called. It then
@@ -190,6 +193,24 @@ def _scopes(scope: str | None) -> set[str] | None:
     return None if scope is None else {scope}
 
 
+def _shadowed(hits: Sequence[SearchHit]) -> list[SearchHit]:
+    """The hits, in order, less each one whose `duplicate_of` target is among them too.
+
+    The wider or earlier copy is then shown in its place. A target counts only when the
+    call's own search returned it, so every filter the call applied (kind, project, topics,
+    since, scope, as_of and the reader's scopes) holds by construction; otherwise the
+    narrower copy stays. It reads no store.
+    """
+    returned = {hit.item.core.id for hit in hits}
+    return [
+        hit
+        for hit in hits
+        if not any(
+            link.type is LinkType.DUPLICATE_OF and link.to_id in returned for link in hit.item.links
+        )
+    ]
+
+
 def kb_search(
     store: Store,
     *,
@@ -223,7 +244,7 @@ def kb_search(
         as_of=as_of,
         k=k,
     )
-    return [_citation(hit.item) for hit in store.search(search, reader)]
+    return [_citation(hit.item) for hit in _shadowed(store.search(search, reader))]
 
 
 def answer_prompt(question: str, citations: Sequence[Citation]) -> str:
@@ -387,9 +408,13 @@ def kb_answer(
         return _no_answer("unknown", ASK)
     words = content_words(question)
     try:
-        hits = store.search(
-            SearchQuery(text=question, scopes=_scopes(scope), as_of=as_of, k=min(k, ANSWER_K_MAX)),
-            reader,
+        hits = _shadowed(
+            store.search(
+                SearchQuery(
+                    text=question, scopes=_scopes(scope), as_of=as_of, k=min(k, ANSWER_K_MAX)
+                ),
+                reader,
+            )
         )
         # The relevance floor: a hit sharing no content word with the question grounds no
         # answer, so it never reaches the prompt.
@@ -472,7 +497,7 @@ def kb_brief(
     )
     servable = SearchQuery(scopes=scopes, project=project, k=SEARCH_MAX)
     return Brief(
-        decisions=_briefed(hit.item for hit in store.search(decisions, reader)),
+        decisions=_briefed(hit.item for hit in _shadowed(store.search(decisions, reader))),
         open_questions=[],
         disputes=_briefed(
             hit.item
