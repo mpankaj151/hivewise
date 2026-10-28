@@ -50,8 +50,8 @@ class OwnersFile(BaseModel):
         if not path.exists():
             return cls.empty()
         try:
-            data = _OwnersToml.model_validate(tomllib.loads(path.read_text()))
-        except (tomllib.TOMLDecodeError, ValidationError) as exc:
+            data = _OwnersToml.model_validate(tomllib.loads(path.read_text(encoding="utf-8")))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValidationError) as exc:
             # Never echo the file's contents: an error message reaches logs and terminals.
             raise ConfigError(f"{path}: {type(exc).__name__}") from None
         return cls(entries=data.owners)

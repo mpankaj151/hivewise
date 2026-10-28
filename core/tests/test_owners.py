@@ -99,14 +99,15 @@ def test_owners_file_patterns_order_and_missing_file(tmp_path: Path) -> None:
         ('[[owners]]\ntopic = "AKIA0000000000FAKE\n', "TOMLDecodeError"),
         ('[[owners]]\ntopic = "AKIA0000000000FAKE"\nexperts = "p1"\n', "ValidationError"),
         ('[[owner]]\ntopic = "AKIA0000000000FAKE"\nexperts = ["p1"]\n', "ValidationError"),
+        (b'[[owners]]\ntopic = "\xff"\nexperts = ["p1"]\n', "UnicodeDecodeError"),
     ],
-    ids=["bad_toml", "experts_not_a_list", "unknown_table"],
+    ids=["bad_toml", "experts_not_a_list", "unknown_table", "not_utf8"],
 )
 def test_a_malformed_owners_file_names_only_the_path_and_the_error_type(
-    tmp_path: Path, text: str, error_type: str
+    tmp_path: Path, text: str | bytes, error_type: str
 ) -> None:
     path = tmp_path / "owners.toml"
-    path.write_text(text)
+    path.write_bytes(text if isinstance(text, bytes) else text.encode())
     with pytest.raises(ConfigError) as excinfo:
         OwnersFile.load(path)
     assert str(excinfo.value) == f"{path}: {error_type}"
