@@ -17,4 +17,5 @@ jobs:
       - run: uv run mypy
       - run: uv run pytest
       - run: uv run python -m hivewise_evals --threshold 1.0
-      - run: uv run python -m hivewise_evals --suite corpus
+      - name: corpus gates (privacy, injections, conflict accuracy and outcomes, disputes, cross-scope leaks)
+        run: uv run python -m hivewise_evals --suite corpus

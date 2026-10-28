@@ -138,11 +138,11 @@ Items marked "M2b" or "before M2b" are first picks for the M2b plan. The final r
 - minor (deferred): truncation log names the limit rather than the kept length (pipeline.py:159).
 - minor (deferred, final fix wave): a flagged chunk whose extraction fails loses its injection_suspect signal; add `flagged: bool = False` to ExtractionFailure, set it in the pipeline, and have Task 12 write it into the needs-review file.
 - minor (deferred): punctuation-only claims such as "[REDACTED:email]." pass the whole-mask check (pipeline.py:94-96).
-- minor (deferred): tombstoned() does not consult retraction tombstones; nothing writes them in M2a.
-- minor (deferred): re-sending an already merged or blocked item to write_approved raises NotFound rather than NOOP.
+- minor (deferred): (done M3a) tombstoned() does not consult retraction tombstones; nothing writes them in M2a.
+- minor (deferred): (done M3a: through ingest a resent merged id is a NOOP naming its target; still open: `write_approved`, which runs no id pre-step and only tests call, sends a resent merged item whose candidate row is gone into `_settle`'s merge, whose unconditional `discard_candidate` raises `NotFound`. A resent blocked item is blocked again on both paths, since a rejection now discards a candidate row only when one is stored. R23's discard of a non-matching candidate row is unchanged) re-sending an already merged or blocked item to write_approved raises NotFound rather than NOOP.
 - minor (deferred): R23 discards whatever candidate row is stored on id_conflict, not necessarily the caller's copy (ingest.py:96-98); re-read and compare cores before discarding.
-- minor (deferred): re-sending an already merged or blocked item raises NotFound while a written one returns NOOP (ingest.py:70, :92); treat NotFound as already done.
-- minor (deferred): tombstoned ignores TombstoneKind (over-blocks retraction tombstones; none written yet).
+- minor (deferred): (done M3a: through ingest a resent merged id is a NOOP naming its target; still open: `write_approved`'s resent merged item whose candidate row is gone still raises `NotFound` from `_settle`'s merge, while a resent blocked item is blocked again on both paths. R23's discard of a non-matching candidate row is unchanged) re-sending an already merged or blocked item raises NotFound while a written one returns NOOP (ingest.py:70, :92); treat NotFound as already done.
+- minor (deferred): (done M3a) tombstoned ignores TombstoneKind (over-blocks retraction tombstones; none written yet).
 - minor (deferred): kb add MERGED/NOOP/REJECTED branches have no CLI test and no assert_never default (cli.py:125-138); test_cli setup steps unasserted (test_cli.py:61, :63).
 - minor (deferred): .zst decompression is tested only with a fake zstandard module.
 - minor (deferred): subagents check untested by the fixture layout (test_claude.py:58-64); add a tmp_path case.
