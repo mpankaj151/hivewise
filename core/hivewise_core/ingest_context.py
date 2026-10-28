@@ -1,8 +1,8 @@
 """What ingest needs to know about the team, and the helpers every ingest-side module shares.
 
-A leaf module: `ingest`, `serving`, the harvester and the CLI import these names from here,
-and it imports nothing from `ingest` or `serving`, so later modules that `ingest` imports can
-use them without a cycle.
+A leaf module: `ingest`, `disputes`, `serving`, the harvester and the CLI import these names
+from here, and it imports nothing from `ingest`, `disputes` or `serving`, so the modules that
+`ingest` imports can use them without a cycle.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from hivewise_core.records import (
     author_keys,
     keyed_hash,
 )
-from hivewise_core.schema import Item, new_item_id
+from hivewise_core.schema import SERVABLE_STATUSES, Item, Status, new_item_id
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Reader, Store
 from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY
@@ -35,6 +35,10 @@ INGEST_READER = Reader(person_id="ingest", scopes=None)
 KB_ADD_HARVESTER_ID = "kb-add"
 # The author harvester_id that marks a ruling's item.
 KB_RULE_HARVESTER_ID = "kb-rule"
+
+# The M2b flag on both sides of a contradiction, linked `related` both ways. M3a writes it no
+# more: it is read for a legacy pair not yet adopted as a dispute, and removed on adoption.
+DISAGREEMENT = "disagreement"
 
 
 def _utc_now() -> datetime:
@@ -101,6 +105,21 @@ def tombstoned(store: Store, item: Item) -> bool:
         if stone is not None and _blocks(stone, item):
             return True
     return False
+
+
+def servable(item: Item, *, scope: str | None, as_of: datetime | None) -> bool:
+    """Whether a search in `scope` as of `as_of` could return `item`; see `kb_search`.
+
+    Statuses follow the store's rule: servable items, and superseded ones too when `as_of` is
+    set, each only while valid at `as_of`.
+    """
+    if scope is not None and str(item.core.scope) != scope:
+        return False
+    if as_of is None:
+        return item.status in SERVABLE_STATUSES
+    if item.status not in SERVABLE_STATUSES and item.status != Status.SUPERSEDED:
+        return False
+    return item.core.valid_from <= as_of and (item.valid_to is None or item.valid_to > as_of)
 
 
 def notice_for_item(item: Item, *, kind: NoticeKind, recipient: str, now: datetime) -> Notice:

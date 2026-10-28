@@ -1,5 +1,5 @@
 """The kb command line: init, add, search, status, forget, brief, serve, harvest, review,
-hook and key."""
+hook, key and disputes."""
 
 from __future__ import annotations
 
@@ -14,7 +14,8 @@ from typing import Annotated, Any
 
 import typer
 
-from hivewise_core.config import CONFIG_FILENAME, default_config_toml
+from hivewise_core.config import CONFIG_FILENAME, build_classifier, default_config_toml
+from hivewise_core.disputes import reroute_open_disputes
 from hivewise_core.errors import BudgetExhausted
 from hivewise_core.ingest import WriteOutcome, ingest
 from hivewise_core.ingest_context import tombstoned
@@ -36,7 +37,7 @@ from hivewise_harvester.cli._common import (
     _with_solo,
 )
 from hivewise_harvester.cli.review_cmd import _expire, review_app, write_line
-from hivewise_harvester.cli.team_cmd import key_app
+from hivewise_harvester.cli.team_cmd import disputes, key_app
 from hivewise_harvester.harvest import build_connectors, build_roles, load_status
 from hivewise_harvester.harvest import harvest as run_harvest
 from hivewise_harvester.hook import render_brief, session_start
@@ -52,6 +53,7 @@ app = typer.Typer(
 )
 app.add_typer(review_app, name="review")
 app.add_typer(key_app, name="key")
+app.command(name="disputes")(disputes)
 hook_app = typer.Typer(help="Hooks an agent harness runs.", no_args_is_help=True)
 app.add_typer(hook_app, name="hook")
 
@@ -248,10 +250,15 @@ def status(
     as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Show item counts, source health, spend, the queue, where text leaves this machine and
-    the ingest rejections by reason."""
+    """Show item counts, source health, spend, the queue, where text leaves this machine, the
+    ingest rejections by reason and the disputes no one is eligible to own."""
 
     def body(solo: Solo) -> int:
+        # Routing runs again first for a dispute whose owner is no longer eligible, so the
+        # disputes reported without one are those routing finds no one for now. The context
+        # classifies nothing, so it has no spend to keep.
+        context = team.ingest_context(solo, build_classifier(solo.config))
+        reroute_open_disputes(solo.store, context=context, actor=solo.person_id)
         meta = solo.store.get_meta()
         leaves = _text_leaves_machine(solo.config)
         audit = solo.store.query_audit()
@@ -279,6 +286,9 @@ def status(
             "text_leaves_machine": leaves,
             # The M3a sections start here, in their fixed order; each is always present.
             "rejections": _rejections([event.action for event in audit]),
+            "disputes_without_owner": [
+                dispute.id for dispute in team.readable_disputes(solo) if dispute.owner is None
+            ],
         }
         if as_json:
             typer.echo(json.dumps(report, indent=2))
@@ -311,6 +321,9 @@ def status(
             typer.echo("rejections:")
             for reason, count in report["rejections"].items():
                 typer.echo(f"  {reason}: {count}")
+        if report["disputes_without_owner"]:
+            unowned = " ".join(report["disputes_without_owner"])
+            typer.echo(f"disputes without an eligible owner: {unowned}")
         return 0
 
     _with_solo(directory, body)
@@ -354,7 +367,12 @@ def brief(
 
     def body(solo: Solo) -> int:
         chosen = project_for_cwd(os.getcwd()) if project is None else project
-        result = kb_brief(solo.store, reader=solo.reader, project=chosen)
+        result = kb_brief(
+            solo.store,
+            reader=solo.reader,
+            project=chosen,
+            source_authority=solo.config.ingest.source_authority,
+        )
         typer.echo(result.model_dump_json(indent=2) if as_json else render_brief(result))
         return 0
 

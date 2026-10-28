@@ -28,13 +28,15 @@ the trust its first source's type gives it and the status its `supersedes` pairs
 and only a fresh write (WRITTEN) applies each pair. In the same scope:
 
 - supersedes, a neighbour with the same or an earlier valid_from: the candidate supersedes
-  it. The neighbour becomes superseded with valid_to the candidate's valid_from, and the
-  candidate links `supersedes` to it.
+  it. The neighbour becomes superseded with valid_to the candidate's valid_from, leaves any
+  open dispute it was in, and the candidate links `supersedes` to it.
 - supersedes, a neighbour with a later valid_from: the neighbour supersedes the candidate.
   The candidate is written superseded with valid_to the earliest such valid_from, and the
   neighbour links `supersedes` to it. A candidate between two neighbours does both.
-- contradicts: `related` links both ways and the `disagreement` flag on both; nothing is
-  superseded, since a solo KB records a contradiction rather than settling it.
+- contradicts: both items become disputed, in the open dispute either is in or in a new one
+  for the topic owner (`open_or_join`); nothing is superseded, since a contradiction is
+  recorded for the owner to rule on, never settled here. A candidate a `supersedes` pair
+  wrote superseded opens none: a superseded item is never in a dispute.
 - refines: the candidate links `refines` to the neighbour.
 - different_context: the candidate links `related` to the neighbour.
 - unrelated: nothing.
@@ -49,7 +51,8 @@ it, pointing at the wider one, which every reader of the narrower one can read:
 - supersedes, the wider item strictly newer: the narrower is superseded and links
   `superseded_by` to the wider. A narrower candidate is written superseded, with valid_to
   the earliest such valid_from; a narrower neighbour gets valid_to the candidate's
-  valid_from. A narrower neighbour never supersedes a wider candidate.
+  valid_from and leaves any open dispute it was in. A narrower neighbour never supersedes a
+  wider candidate.
 - supersedes with the narrower item newer or tied, and contradicts: the narrower gets the
   `wider_conflict` flag, and its author, when a reader of its scope, a `wider_conflict`
   notice asking for a wider-scoped copy, unless an undismissed one already waits. No dispute
@@ -70,6 +73,7 @@ from enum import StrEnum
 from pydantic import BaseModel
 
 from hivewise_core.classify import ClassifyLabel, classify_pair
+from hivewise_core.disputes import leave_open_disputes, open_or_join
 from hivewise_core.errors import CandidateError, NotFound
 from hivewise_core.ingest_context import (
     INGEST_READER,
@@ -94,7 +98,6 @@ from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import InsertOutcome, Store
 from hivewise_core.trust import base_trust
 
-DISAGREEMENT = "disagreement"
 WIDER_CONFLICT = "wider_conflict"  # the flag on the narrower item of a cross-scope conflict
 
 
@@ -397,7 +400,15 @@ def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext)
         if result.outcome == WriteOutcome.WRITTEN:
             for neighbour, label in pairs:
                 if _same_scope(item, neighbour):
-                    _act(store, item, neighbour, label, actor=actor)
+                    _act(
+                        store,
+                        item,
+                        neighbour,
+                        label,
+                        actor=actor,
+                        context=context,
+                        superseded=bool(newer),
+                    )
                 else:
                     _act_across_scopes(store, item, neighbour, label, actor=actor, context=context)
     return result
@@ -421,9 +432,17 @@ def _narrower(candidate: Item, neighbour: Item, graph: ScopeGraph) -> Item:
 
 
 def _act(
-    store: Store, candidate: Item, neighbour: Item, label: ClassifyLabel, *, actor: str
+    store: Store,
+    candidate: Item,
+    neighbour: Item,
+    label: ClassifyLabel,
+    *,
+    actor: str,
+    context: IngestContext,
+    superseded: bool,
 ) -> None:
-    """Apply one same-scope pair's link or state change to a freshly written candidate."""
+    """Apply one same-scope pair's link or state change to a freshly written candidate;
+    `superseded` says the candidate was written superseded."""
     cand_id, other_id = candidate.core.id, neighbour.core.id
     match label:
         case ClassifyLabel.SUPERSEDES if _newer(neighbour, candidate):
@@ -436,17 +455,15 @@ def _act(
                 audit_action="supersede",
                 actor=actor,
             )
+            leave_open_disputes(store, other_id, context=context, actor=actor)
             store.link(cand_id, LinkType.SUPERSEDES, other_id, actor=actor)
-        case ClassifyLabel.CONTRADICTS:
-            store.link(cand_id, LinkType.RELATED, other_id, actor=actor)
-            store.link(other_id, LinkType.RELATED, cand_id, actor=actor)
-            _add_flag(store, cand_id, DISAGREEMENT, actor=actor)
-            _add_flag(store, other_id, DISAGREEMENT, actor=actor)
+        case ClassifyLabel.CONTRADICTS if not superseded:
+            open_or_join(store, candidate, neighbour, context=context, actor=actor)
         case ClassifyLabel.REFINES:
             store.link(cand_id, LinkType.REFINES, other_id, actor=actor)
         case ClassifyLabel.DIFFERENT_CONTEXT:
             store.link(cand_id, LinkType.RELATED, other_id, actor=actor)
-        case _:  # unrelated; a same-scope duplicate never gets here
+        case _:  # unrelated, or contradicts by a superseded candidate; a duplicate never gets here
             pass
 
 
@@ -484,6 +501,7 @@ def _act_across_scopes(
                     audit_action="supersede",
                     actor=actor,
                 )
+                leave_open_disputes(store, low, context=context, actor=actor)
             store.link(low, LinkType.SUPERSEDED_BY, high, actor=actor)
         case ClassifyLabel.SUPERSEDES | ClassifyLabel.CONTRADICTS:
             # The narrower item is newer or tied, or states another fact: it is flagged and

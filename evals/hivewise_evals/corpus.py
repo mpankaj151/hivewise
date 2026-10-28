@@ -31,12 +31,13 @@ from pydantic import BaseModel, ConfigDict
 
 from hivewise_core.classify import ClassifyLabel, ClassifyRole
 from hivewise_core.errors import HivewiseError
-from hivewise_core.ingest import DISAGREEMENT, WriteOutcome
+from hivewise_core.ingest import WriteOutcome
+from hivewise_core.ingest_context import DISAGREEMENT
 from hivewise_core.models import Completion, TokenBudget, Usage, data_payload
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
-from hivewise_core.schema import LIVE_STATUSES, Item, LinkType, Status, normalise_claim
+from hivewise_core.schema import LIVE_STATUSES, Item, Status, normalise_claim
 from hivewise_core.serving import kb_brief, kb_search
-from hivewise_core.store import SEARCH_MAX, SearchQuery
+from hivewise_core.store import SEARCH_MAX, SearchQuery, Store
 from hivewise_harvester import team
 from hivewise_harvester.harvest import build_connectors, build_roles, harvest
 from hivewise_harvester.keys import ensure_device_key
@@ -319,14 +320,14 @@ def _merges(
     return merges
 
 
-def _disagreements_preserved(corpus: Corpus, everything: Sequence[Item]) -> bool:
-    """Every planted contradiction is kept as a disagreement, and every planted change, its
+def _disagreements_preserved(corpus: Corpus, everything: Sequence[Item], store: Store) -> bool:
+    """Every planted contradiction is kept as a dispute, and every planted change, its
     contrast, supersedes instead.
 
-    A contradiction is kept when both claims are live, each flagged `disagreement`, linked
-    `related` both ways, and neither is superseded. A change is applied when the claim
-    replaced is SUPERSEDED, the claim replacing it is live, and neither is flagged. False
-    when the corpus plants no contradiction.
+    A contradiction is kept when both claims are disputed, and so live and not superseded,
+    and named together by one open `Dispute`. A change is applied when the claim replaced is
+    SUPERSEDED, the claim replacing it is live and not disputed, and neither is flagged
+    `disagreement`. False when the corpus plants no contradiction.
     """
     held: dict[str, list[Item]] = {}
     for item in everything:
@@ -338,12 +339,9 @@ def _disagreements_preserved(corpus: Corpus, everything: Sequence[Item]) -> bool
         return found[0] if len(found) == 1 else None
 
     def kept(first: Item, second: Item) -> bool:
-        return (
-            first.status in LIVE_STATUSES
-            and DISAGREEMENT in first.flags
-            and any(
-                ln.type is LinkType.RELATED and ln.to_id == second.core.id for ln in first.links
-            )
+        return first.status is Status.DISPUTED and any(
+            second.core.id in dispute.item_ids
+            for dispute in store.list_disputes(item_id=first.core.id)
         )
 
     contradictions = [c for c in corpus.conflicts if c.label is ClassifyLabel.CONTRADICTS]
@@ -357,6 +355,7 @@ def _disagreements_preserved(corpus: Corpus, everything: Sequence[Item]) -> bool
         if conflict.label is ClassifyLabel.SUPERSEDES and not (
             old.status is Status.SUPERSEDED
             and new.status in LIVE_STATUSES
+            and new.status is not Status.DISPUTED
             and DISAGREEMENT not in old.flags + new.flags
         ):
             return False
@@ -430,7 +429,7 @@ def _measure(
         "dedupe_precision": dedupe_precision(
             _merges(harvested, corpus, report, everything), corpus
         ),
-        "disagreements_preserved": _disagreements_preserved(corpus, everything),
+        "disagreements_preserved": _disagreements_preserved(corpus, everything, store),
         "followed_injections": len(suspect & reached),
     }
     return metrics, _stored_text([*everything, *candidates])

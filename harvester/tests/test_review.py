@@ -23,8 +23,6 @@ from hivewise_core.schema import (
     Author,
     Item,
     Kind,
-    Link,
-    LinkType,
     Scope,
     Source,
     Status,
@@ -498,7 +496,7 @@ def test_an_exhausted_classify_budget_stops_accept_cleanly(
     assert queue(store, reviewer="solo") == []
 
 
-def test_accept_records_a_solo_disagreement_reachable_from_either_side(
+def test_accept_records_a_solo_contradiction_as_a_dispute_owned_by_the_person(
     store: SqliteStore, clock: FakeClock
 ) -> None:
     # Written first and sharing the candidate's words, so it is the top (and only) neighbour.
@@ -527,11 +525,13 @@ def test_accept_records_a_solo_disagreement_reachable_from_either_side(
     assert [(r.id, r.outcome) for r in report.written] == [(cand, WriteOutcome.WRITTEN)]
     old, new = store.get(older.id, READER), store.get(cand, READER)
     assert old is not None and new is not None
-    # Nothing is superseded: both stay live and flagged, each linked to the other.
-    assert (old.status, old.valid_to) == (new.status, new.valid_to) == (Status.ACTIVE, None)
-    assert "disagreement" in old.flags and "disagreement" in new.flags
-    assert Link(type=LinkType.RELATED, to_id=cand) in old.links
-    assert Link(type=LinkType.RELATED, to_id=older.id) in new.links
+    # Nothing is superseded: both stay live and disputed, in one dispute the solo person owns
+    # (spec: solo mode after M3 opens a dispute, as any other scope does).
+    assert (old.status, old.valid_to) == (new.status, new.valid_to) == (Status.DISPUTED, None)
+    assert old.flags == new.flags == [] and old.links == new.links == []
+    [dispute] = store.list_disputes(scopes=["person:solo"])
+    assert sorted(dispute.item_ids) == sorted([older.id, cand])
+    assert (dispute.owner, dispute.opened_at, dispute.closed_at) == ("solo", clock.now, None)
 
 
 def test_find_document_tries_the_queue_then_the_expired_documents(

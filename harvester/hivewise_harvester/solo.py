@@ -40,6 +40,11 @@ class Solo:
 
 
 def open_solo(directory: Path) -> Solo:
+    """The solo install in `directory`, its store open.
+
+    An M2b store's legacy disagreement pairs are adopted as disputes first, so every command
+    on an upgraded store sees them as disputes. A failure doing so closes the store again.
+    """
     config = load_config(directory)
     solo = config.solo
     path = directory / CONFIG_FILENAME
@@ -62,7 +67,7 @@ def open_solo(directory: Path) -> Solo:
         raise ConfigError(f"{path}: [solo].harvester_id is reserved")
     embedder = build_embedder(config.models.embed)
     store = SqliteStore(directory / config.store.path, embedder)
-    return Solo(
+    opened = Solo(
         config=config,
         store=store,
         reader=Reader(person_id=solo.person_id, scopes=None),
@@ -70,3 +75,11 @@ def open_solo(directory: Path) -> Solo:
         scope=scope,
         directory=directory,
     )
+    from hivewise_harvester import team  # team imports this module
+
+    try:
+        team.adopt_legacy_pairs(opened)
+    except BaseException:
+        store.close()
+        raise
+    return opened

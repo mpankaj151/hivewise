@@ -15,15 +15,19 @@ validates the reply against `ModelAnswer`. Its citations are only retrieved item
 names, so a model can add neither an item nor an instruction to the result. An outage never
 raises out: a model outage gives `unavailable` with the kept search results, a store outage
 `unavailable` with none, and an invalid reply `unknown` with the kept search results. A
-dispute is the store's to report: when the top kept hit, or an item the answer cites,
-carries `disagreement` and another side of it is still servable, the answer is `disputed`,
-cites every side and gives no answer. It never opens a question (D25).
+dispute is the store's to report: when the top kept hit, or an item the answer cites, has
+another side the reader can read and the search could return, the answer is `disputed`,
+cites every side, the better-supported first, and gives no answer. A disputed item's sides
+are the other members of its open `Dispute` record; an item an M2b store flagged
+`disagreement`, in a pair not yet adopted as a dispute, keeps its `related` partners that
+carry the flag too. It never opens a question (D25).
 
-`kb_brief` never lists an item flagged `injection_suspect` or `key_compromised`. `kb_add`
-queues a candidate for review and never approves or ingests it; a claim already kept or
-queued is reported `present` and never queued twice. Its candidate carries the
-`KB_ADD_HARVESTER_ID` marker as its author's harvester id, so ingest verifies it by its
-approval rather than a signature.
+`kb_brief` lists the members of every open dispute in the scopes the reader can read, newest
+dispute first, then the legacy pairs, and never an item flagged `injection_suspect` or
+`key_compromised`. `kb_add` queues a candidate for review and never approves or ingests it;
+a claim already kept or queued is reported `present` and never queued twice. Its candidate
+carries the `KB_ADD_HARVESTER_ID` marker as its author's harvester id, so ingest verifies it
+by its approval rather than a signature.
 """
 
 from __future__ import annotations
@@ -37,9 +41,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+from hivewise_core.disputes import open_dispute_of, sides_for
 from hivewise_core.errors import BudgetExhausted, CompletionInvalid, HivewiseError, RedactionError
-from hivewise_core.ingest import DISAGREEMENT, check_person_input
-from hivewise_core.ingest_context import KB_ADD_HARVESTER_ID, tombstoned
+from hivewise_core.ingest import check_person_input
+from hivewise_core.ingest_context import DISAGREEMENT, KB_ADD_HARVESTER_ID, servable, tombstoned
 from hivewise_core.models import DATA_CLOSE, DATA_OPEN, Completer, TokenBudget, data_block
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, KEY_COMPROMISED
 from hivewise_core.privacy.redact import MASK_PATTERN, redact_text
@@ -49,7 +54,6 @@ from hivewise_core.ranking import boost, reciprocal_rank_fusion
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import (
     EXCERPT_MAX,
-    SERVABLE_STATUSES,
     Author,
     Item,
     Kind,
@@ -62,6 +66,7 @@ from hivewise_core.schema import (
     normalise_claim,
 )
 from hivewise_core.store import SEARCH_MAX, Reader, SearchHit, SearchQuery, Store
+from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY, base_trust
 
 ANSWER_K_MAX = 50  # the most items kb_answer retrieves, and so puts in the answer prompt
 BRIEF_SINCE = timedelta(days=14)
@@ -329,21 +334,17 @@ def _confidence(hit: SearchHit, overlap: float) -> float:
     return round(min(1.0, max(0.0, hit.score / _BEST_SCORE * overlap)), 3)
 
 
-def _servable(item: Item, *, scope: str | None, as_of: datetime | None) -> bool:
-    """Whether a search in `scope` as of `as_of` could return `item`; see kb_search."""
-    if scope is not None and str(item.core.scope) != scope:
-        return False
-    if as_of is None:
-        return item.status in SERVABLE_STATUSES
-    if item.status not in SERVABLE_STATUSES and item.status != Status.SUPERSEDED:
-        return False
-    return item.core.valid_from <= as_of and (item.valid_to is None or item.valid_to > as_of)
-
-
 def _other_sides(
     store: Store, item: Item, *, reader: Reader, scope: str | None, as_of: datetime | None
 ) -> list[Item]:
-    """The servable items `item` links `related` that carry `disagreement` too."""
+    """The other sides of the item's dispute that `reader` can read and a search in `scope`
+    as of `as_of` could return.
+
+    A disputed item's are the other members of its open dispute (`sides_for`). Any other
+    item's are the legacy pair's: the items it links `related` that carry `disagreement` too.
+    """
+    if item.status is Status.DISPUTED:
+        return sides_for(store, item, reader=reader, scope=scope, as_of=as_of)
     related = (
         store.get(link.to_id, reader) for link in item.links if link.type == LinkType.RELATED
     )
@@ -352,19 +353,58 @@ def _other_sides(
         for other in related
         if other is not None
         and DISAGREEMENT in other.flags
-        and _servable(other, scope=scope, as_of=as_of)
+        and servable(other, scope=scope, as_of=as_of)
     ]
 
 
-def _disputed(items: Sequence[Item], sides: Mapping[str, list[Item]]) -> Answer | None:
-    """`disputed`, citing `items` and every other side, when any of them has one."""
+def _owner_of(store: Store, item: Item) -> str | None:
+    """The owner of the item's open dispute; None for a legacy pair or no dispute."""
+    if item.status is not Status.DISPUTED:
+        return None
+    dispute = open_dispute_of(store, item)
+    return None if dispute is None else dispute.owner
+
+
+def _support(
+    item: Item, *, owner: str | None, authority: Mapping[str, float]
+) -> tuple[float, int, float, bool, int, float, str]:
+    """The sort key that leads a dispute with its better-supported side (spec Disputes and
+    rulings > While open): an authoritative source over chat, then an explicit later
+    valid_from, then the topic owner's own item, then corroboration, then trust, then id."""
+    core = item.core
+    explicit = core.valid_from_explicit
+    return (
+        -base_trust(item, authority),
+        0 if explicit else 1,
+        -core.valid_from.timestamp() if explicit else 0.0,
+        owner is None or core.author.person_id != owner,
+        -len(item.corroborated_by),
+        -item.trust,
+        core.id,
+    )
+
+
+def _disputed(
+    items: Sequence[Item],
+    sides: Mapping[str, list[Item]],
+    *,
+    authority: Mapping[str, float],
+    owners: Mapping[str, str | None],
+) -> Answer | None:
+    """`disputed`, citing `items` and every other side, the better-supported first, when any
+    of them has one; each is ranked with the owner of the dispute of the item it is cited
+    for (`owners`, by that item's id)."""
     if not any(sides.get(item.core.id) for item in items):
         return None
-    cited: dict[str, Item] = {}
+    cited: dict[str, tuple[Item, str | None]] = {}
     for item in items:
+        owner = owners.get(item.core.id)
         for each in (item, *sides.get(item.core.id, [])):
-            cited.setdefault(each.core.id, each)
-    citations = [_citation(each) for each in cited.values()]
+            cited.setdefault(each.core.id, (each, owner))
+    ranked = sorted(
+        cited.values(), key=lambda pair: _support(pair[0], owner=pair[1], authority=authority)
+    )
+    citations = [_citation(each) for each, _ in ranked]
     return Answer(
         status="disputed", answer=None, confidence=0.0, suggestion=_DISPUTED, citations=citations
     )
@@ -392,9 +432,10 @@ def kb_answer(
     as_of: datetime | None = None,
     k: int = 5,
     blocklist: Sequence[str] = (),
+    source_authority: Mapping[str, float] = DEFAULT_SOURCE_AUTHORITY,
 ) -> Answer:
     """Answer `question` from the top `k` items `reader` may read, `k` at most
-    ANSWER_K_MAX; see the module docstring.
+    ANSWER_K_MAX; see the module docstring. `source_authority` ranks a dispute's sides.
 
     `unknown`, with the ASK suggestion, when redaction fails on the question, when no
     retrieved item shares a content word with it, or when the model answers unknown or
@@ -421,16 +462,22 @@ def kb_answer(
         relevant = [
             (hit, overlap) for hit in hits if (overlap := _overlap(words, hit.item.core.claim)) > 0
         ]
-        sides = {
-            hit.item.core.id: _other_sides(store, hit.item, reader=reader, scope=scope, as_of=as_of)
+        # A disputed hit, or one an M2b store flagged: only these can have another side.
+        sided = [
+            hit.item
             for hit, _ in relevant
-            if DISAGREEMENT in hit.item.flags
+            if hit.item.status is Status.DISPUTED or DISAGREEMENT in hit.item.flags
+        ]
+        sides = {
+            item.core.id: _other_sides(store, item, reader=reader, scope=scope, as_of=as_of)
+            for item in sided
         }
+        owners = {item.core.id: _owner_of(store, item) for item in sided}
     except HivewiseError:
         return _no_answer("unavailable", _STORE_DOWN)
     if not relevant:
         return _no_answer("unknown", ASK)
-    disputed = _disputed([relevant[0][0].item], sides)
+    disputed = _disputed([relevant[0][0].item], sides, authority=source_authority, owners=owners)
     if disputed is not None:
         return disputed
     retrieved = [(hit, overlap, _citation(hit.item)) for hit, overlap in relevant]
@@ -449,7 +496,9 @@ def kb_answer(
     grounding = [each for each in retrieved if each[2].id in named]
     if reply.status == "unknown" or not text or not grounding:
         return _no_answer("unknown", ASK)
-    disputed = _disputed([hit.item for hit, _, _ in grounding], sides)
+    disputed = _disputed(
+        [hit.item for hit, _, _ in grounding], sides, authority=source_authority, owners=owners
+    )
     if disputed is not None:
         return disputed
     best, overlap, _ = max(grounding, key=lambda each: each[0].score)
@@ -466,6 +515,50 @@ def _briefed(items: Iterable[Item]) -> list[Citation]:
     return [_citation(item) for item in items if not _UNBRIEFED.intersection(item.flags)]
 
 
+def _dispute_scopes(reader: Reader, scope: str | None) -> list[str] | None:
+    """The scopes whose disputes a brief lists: `scope` when the reader can read it, else
+    every scope the reader can read. None, every scope, only for the unrestricted reader."""
+    if scope is not None:
+        return [scope] if reader.can_read(scope) else []
+    return None if reader.scopes is None else sorted(reader.scopes)
+
+
+def _ranked(
+    items: Iterable[Item], *, owner: str | None, authority: Mapping[str, float]
+) -> list[Item]:
+    """A dispute's members, the better-supported first."""
+    return sorted(items, key=lambda item: _support(item, owner=owner, authority=authority))
+
+
+def _recorded_disputes(
+    store: Store,
+    *,
+    reader: Reader,
+    project: str | None,
+    scope: str | None,
+    authority: Mapping[str, float],
+) -> list[Item]:
+    """The members of each open dispute in the brief's scopes, newest dispute first.
+
+    A dispute counts only while two or more of its members are readable and servable, as
+    `sides_for` judges a side: a dispute left with one member is closed. Its members are
+    then kept when they are about `project`.
+    """
+    members: list[Item] = []
+    disputes = store.list_disputes(scopes=_dispute_scopes(reader, scope), open_only=True)
+    for dispute in reversed(disputes):
+        found = (store.get(member_id, reader) for member_id in dispute.item_ids)
+        sides = [m for m in found if m is not None and servable(m, scope=scope, as_of=None)]
+        if len(sides) < 2:
+            continue
+        members.extend(
+            member
+            for member in _ranked(sides, owner=dispute.owner, authority=authority)
+            if project is None or member.core.project == project
+        )
+    return members
+
+
 def kb_brief(
     store: Store,
     *,
@@ -474,16 +567,19 @@ def kb_brief(
     scope: str | None = None,
     since: datetime | None = None,
     now: datetime | None = None,
+    source_authority: Mapping[str, float] = DEFAULT_SOURCE_AUTHORITY,
 ) -> Brief:
     """Recent decisions and active disputes in `project` and `scope`, newest first.
 
     Decisions are the newest decision items ingested since `since`, by default 14 days
-    before `now`, itself the current time by default. Disputes are the servable items
-    flagged `disagreement`, whenever ingested, that still have another side `kb_answer`
-    would cite: a dispute left with one member is closed (spec Withdrawal), though the
-    survivor keeps its flag. No search filters on flags, so they are sought among up to
-    SEARCH_MAX items. Items flagged injection_suspect or key_compromised are dropped after
-    the search's k, so a brief can list fewer than k.
+    before `now`, itself the current time by default. Disputes are, first, the members of
+    every open dispute in the scopes `reader` can read (`scope` only, when given) that still
+    has two readable, servable members, newest dispute first and each dispute's
+    better-supported member first by `source_authority` (as `kb_answer` cites them); then
+    the legacy pairs: servable items flagged `disagreement`, not disputed, that still have
+    another side `kb_answer` would cite. No search filters on flags, so those are sought
+    among up to SEARCH_MAX items. Items flagged injection_suspect or key_compromised are
+    dropped after the search's k, so a brief can list fewer than k.
     """
     now = datetime.now(UTC) if now is None else now
     since = now - BRIEF_SINCE if since is None else since
@@ -495,16 +591,22 @@ def kb_brief(
         ingested_from=since,
         k=_BRIEF_DECISIONS,
     )
-    servable = SearchQuery(scopes=scopes, project=project, k=SEARCH_MAX)
+    everything = SearchQuery(scopes=scopes, project=project, k=SEARCH_MAX)
+    recorded = _recorded_disputes(
+        store, reader=reader, project=project, scope=scope, authority=source_authority
+    )
+    # A disputed item is a recorded dispute's member, listed above or closed with it.
+    legacy = (
+        hit.item
+        for hit in store.search(everything, reader)
+        if DISAGREEMENT in hit.item.flags
+        and hit.item.status is not Status.DISPUTED
+        and _other_sides(store, hit.item, reader=reader, scope=scope, as_of=None)
+    )
     return Brief(
         decisions=_briefed(hit.item for hit in _shadowed(store.search(decisions, reader))),
         open_questions=[],
-        disputes=_briefed(
-            hit.item
-            for hit in store.search(servable, reader)
-            if DISAGREEMENT in hit.item.flags
-            and _other_sides(store, hit.item, reader=reader, scope=scope, as_of=None)
-        ),
+        disputes=_briefed([*recorded, *legacy]),
     )
 
 

@@ -19,8 +19,9 @@ from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import Config, build_classifier, default_config_toml
 from hivewise_core.errors import HivewiseError, RedactionError
 from hivewise_core.ingest import WriteOutcome, WriteResult, ingest
+from hivewise_core.ingest_context import DISAGREEMENT
 from hivewise_core.keys import load_private_key_pem, public_key_text, verify_core
-from hivewise_core.models import Completion, OfflineCompleter, TokenBudget
+from hivewise_core.models import Completion, OfflineCompleter, TokenBudget, Usage
 from hivewise_core.owners import OwnersFile
 from hivewise_core.privacy.pipeline import Roles
 from hivewise_core.records import KeyRecord, Person
@@ -1600,3 +1601,209 @@ def test_kb_search_shows_the_wider_of_a_cross_scope_duplicate_pair(tmp_path: Pat
     then = (narrower.core.valid_from + timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%S")
     code, out = run("search", "tuesday deploys", "--as-of", then, "--dir", d)
     assert code == 0 and narrower.core.id in out and wider.core.id not in out, out
+
+
+# --- disputes through the CLI -----------------------------------------------------------
+
+
+class _Labels:
+    """A classify completer that answers `label` to every pair, at no cost."""
+
+    model_id = "scripted-classify"
+
+    def __init__(self, label: str) -> None:
+        self._label = label
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        return Completion(data={"label": self._label}, usage=Usage())
+
+
+def _script_classifier(monkeypatch: pytest.MonkeyPatch, label: str = "contradicts") -> None:
+    """Make every pair `kb add` classifies `label`: the offline classifier answers unrelated.
+
+    It patches the binding `_classifier` reads, so `kb add` picks it up.
+    """
+    monkeypatch.setattr(
+        _common,
+        "build_classifier",
+        lambda config: ClassifyRole(_Labels(label), TokenBudget("classify", None)),
+    )
+
+
+def _added(*args: str) -> str:
+    code, out = run("add", *args)
+    assert code == 0 and out.startswith("added "), out
+    return out.split()[1]
+
+
+def _solo_disputes(directory: Path) -> list[Any]:
+    solo = open_solo(directory)
+    try:
+        return solo.store.list_disputes(open_only=False)
+    finally:
+        solo.store.close()
+
+
+def test_kb_status_lists_disputes_without_an_eligible_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, 'scope = "person:solo"', 'scope = "team:platform"')
+    solo = open_solo(tmp_path)
+    try:
+        bob = Person(person_id="p2", display_name="Bob", teams=["platform"])
+        solo.store.put_person(bob, actor="t")
+    finally:
+        solo.store.close()
+    code, out = run("status", "--json", "--dir", d)
+    assert code == 0 and json.loads(out)["disputes_without_owner"] == []
+    _script_classifier(monkeypatch)
+    # No --topic: two people read team:platform, no expert is listed for no topic, and there is
+    # no top author on no topic, so route finds no one.
+    for claim in ("The cache TTL is 60 seconds.", "The cache TTL is 300 seconds."):
+        _added(claim, "--dir", d)
+    [dispute] = _solo_disputes(tmp_path)
+    assert (dispute.scope, dispute.owner) == ("team:platform", None)
+
+    code, out = run("status", "--dir", d)
+    lines = out.splitlines()
+    at = lines.index("text leaves this machine: no")  # its slot follows rejections: (none here)
+    assert code == 0 and lines[at + 1 :] == [f"disputes without an eligible owner: {dispute.id}"]
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["disputes_without_owner"] == [dispute.id]
+
+    # Bob moves to finance: the solo person is the scope's sole reader, and kb status routes
+    # the dispute to them before it reports.
+    solo = open_solo(tmp_path)
+    try:
+        solo.store.put_person(bob.replace(teams=["finance"]), actor="t")
+    finally:
+        solo.store.close()
+    code, out = run("status", "--dir", d)
+    assert code == 0 and "disputes without an eligible owner" not in out
+    [rerouted] = _solo_disputes(tmp_path)
+    assert (rerouted.id, rerouted.owner) == (dispute.id, "solo")
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["disputes_without_owner"] == []
+
+
+def test_kb_disputes_prints_each_members_date_and_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    code, out = run("disputes", "--dir", d)
+    assert (code, out) == (0, "")
+    _script_classifier(monkeypatch)
+    link = "https://wiki.example.com/cache"
+    first = _added(
+        "The cache TTL is 60 seconds.",
+        "--source-link",
+        link,
+        "--valid-from",
+        "2026-09-01",
+        "--dir",
+        d,
+    )
+    second = _added("The cache TTL is 300 seconds.", "--dir", d)
+    [dispute] = _solo_disputes(tmp_path)
+    assert sorted(dispute.item_ids) == sorted([first, second])
+    solo = open_solo(tmp_path)
+    try:
+        today = solo.store.get(second, solo.reader)
+        assert today is not None
+        when = today.core.valid_from.date().isoformat()
+    finally:
+        solo.store.close()
+    member = {
+        first: f"  {first}  disputed  2026-09-01 explicit  manual  {link}  "
+        "The cache TTL is 60 seconds.",
+        second: f"  {second}  disputed  {when}  manual  manual://kb-add  "
+        "The cache TTL is 300 seconds.",
+    }
+
+    code, out = run("disputes", "--dir", d)
+    assert code == 0
+    assert out.splitlines() == [
+        f"dispute {dispute.id}  scope person:solo  owner solo",
+        *(member[item_id] for item_id in dispute.item_ids),
+    ]
+    code, out = run("disputes", "--json", "--dir", d)
+    [entry] = json.loads(out)
+    assert (entry["id"], entry["scope"], entry["owner"]) == (dispute.id, "person:solo", "solo")
+    assert [m["id"] for m in entry["members"]] == dispute.item_ids
+    by_id = {m["id"]: m for m in entry["members"]}
+    for item_id, source_link in ((first, link), (second, "manual://kb-add")):
+        [source] = by_id[item_id]["sources"]
+        assert (source["type"], source["link"]) == ("manual", source_link)
+        assert datetime.fromisoformat(source["captured_at"]).tzinfo is not None
+    assert by_id[first]["valid_from"].startswith("2026-09-01")
+    code, out = run("brief", "--json", "--dir", d)
+    assert sorted(c["id"] for c in json.loads(out)["disputes"]) == sorted([first, second])
+
+    # A member forgotten directly leaves the record naming it: kb disputes marks it missing,
+    # and the brief, which needs two readable sides, lists nothing.
+    code, out = run("forget", first, "--dir", d)
+    assert code == 0
+    code, out = run("disputes", "--dir", d)
+    assert out.splitlines()[1:] == [
+        f"  {first}  (missing)" if item_id == first else member[item_id]
+        for item_id in dispute.item_ids
+    ]
+    code, out = run("disputes", "--json", "--dir", d)
+    [entry] = json.loads(out)
+    assert {"id": first, "missing": True} in entry["members"]
+    code, out = run("brief", "--json", "--dir", d)
+    assert code == 0 and json.loads(out)["disputes"] == []
+
+
+def test_an_m2b_legacy_pair_is_adopted_as_a_dispute_once(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    solo = open_solo(tmp_path)  # nothing to adopt yet
+    try:
+        a, b = (
+            make_item(claim=claim, scope=solo.scope, author=solo.author).model_copy(
+                update={"flags": [DISAGREEMENT]}
+            )
+            for claim in ("The cache TTL is 60 seconds.", "The cache TTL is 300 seconds.")
+        )
+        solo.store.insert([a, b], actor="test")
+        # The M2b contradicts act: related both ways, both flagged.
+        solo.store.link(a.core.id, LinkType.RELATED, b.core.id, actor="test")
+        solo.store.link(b.core.id, LinkType.RELATED, a.core.id, actor="test")
+    finally:
+        solo.store.close()
+    pair = sorted([a.core.id, b.core.id])
+
+    def adoptions(solo: Solo) -> list[int]:
+        return [
+            [e.action for e in solo.store.query_audit(item_id=item_id)].count("adopt_disagreement")
+            for item_id in pair
+        ]
+
+    code, out = run("disputes", "--dir", d)
+    lines = out.splitlines()
+    [dispute] = _solo_disputes(tmp_path)
+    assert code == 0 and lines[0] == f"dispute {dispute.id}  scope person:solo  owner solo"
+    assert sorted(line.split()[0] for line in lines[1:]) == pair == sorted(dispute.item_ids)
+    solo = open_solo(tmp_path)
+    try:
+        for item_id in pair:
+            got = solo.store.get(item_id, solo.reader)
+            assert got is not None and got.status is Status.DISPUTED
+            assert DISAGREEMENT not in got.flags
+        assert adoptions(solo) == [1, 1]
+    finally:
+        solo.store.close()
+
+    # Adopted once: a second kb disputes opens nothing and adopts nothing.
+    code, out = run("disputes", "--dir", d)
+    assert code == 0 and out.splitlines() == lines
+    assert _solo_disputes(tmp_path) == [dispute]
+    solo = open_solo(tmp_path)
+    try:
+        assert adoptions(solo) == [1, 1]
+    finally:
+        solo.store.close()

@@ -13,15 +13,15 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import Config, build_classifier
+from hivewise_core.disputes import open_or_join
 from hivewise_core.errors import CandidateError, StoreError
 from hivewise_core.ingest import (
-    DISAGREEMENT,
     WriteOutcome,
     WriteResult,
     ingest,
     write_approved,
 )
-from hivewise_core.ingest_context import IngestContext, tombstoned
+from hivewise_core.ingest_context import DISAGREEMENT, IngestContext, tombstoned
 from hivewise_core.keys import (
     generate_private_key,
     public_key_text,
@@ -380,17 +380,20 @@ def test_candidate_between_two_supersedes_neighbours(store: Store, clock: FakeCl
         assert n.links == [Link(type=LinkType.SUPERSEDES, to_id=cand.core.id)]
 
 
-def test_contradicts_links_both_directions_and_flags_both(store: Store, clock: FakeClock) -> None:
+def test_contradicts_disputes_both_and_opens_one_dispute(store: Store, clock: FakeClock) -> None:
     other = _write_active(store, claim="The cache TTL is 60 seconds.")
     cand = _signed(store, _approved_candidate(store, claim="The cache TTL is 300 seconds."))
     results = ingest(store, [cand], actor="a", context=_context(store, clock, label="contradicts"))
     assert results == [WriteResult(id=cand.core.id, outcome=WriteOutcome.WRITTEN)]
     c, o = _got(store, cand.core.id), _got(store, other.core.id)
-    # Nothing is superseded: both stay live, each reachable from the other.
-    assert (c.status, c.valid_to) == (o.status, o.valid_to) == (Status.ACTIVE, None)
-    assert c.links == [Link(type=LinkType.RELATED, to_id=other.core.id)]
-    assert o.links == [Link(type=LinkType.RELATED, to_id=cand.core.id)]
-    assert c.flags == [DISAGREEMENT] and o.flags == [DISAGREEMENT]
+    # Nothing is superseded: both stay live and disputed, recorded in one dispute rather than
+    # by M2b's related links and disagreement flag.
+    assert (c.status, c.valid_to) == (o.status, o.valid_to) == (Status.DISPUTED, None)
+    assert c.links == o.links == [] and c.flags == o.flags == []
+    [dispute] = store.list_disputes()
+    assert sorted(dispute.item_ids) == sorted([cand.core.id, other.core.id])
+    # Alice is the one reader of team:platform, so the dispute is hers.
+    assert (dispute.scope, dispute.owner, dispute.opened_at) == ("team:platform", "p1", clock.now)
 
 
 def test_two_neighbours_each_get_their_own_action(store: Store, clock: FakeClock) -> None:
@@ -444,8 +447,9 @@ def test_duplicate_terminates_and_merges(store: Store, clock: FakeClock) -> None
         assert (got.status, got.valid_to, got.links, got.flags) == (Status.ACTIVE, None, [], [])
 
 
-def test_adding_disagreement_keeps_existing_flags(store: Store, clock: FakeClock) -> None:
+def test_a_contradiction_leaves_every_flag_as_it_was(store: Store, clock: FakeClock) -> None:
     flagged = _write_active(store, claim="The cache TTL is 60 seconds.", flags=["low_confidence"])
+    # An M2b flag on an item with no partner is no dispute; a new contradiction writes none.
     already = _write_active(
         store, claim="The cache TTL is 90 seconds.", flags=[DISAGREEMENT, "low_confidence"]
     )
@@ -455,10 +459,14 @@ def test_adding_disagreement_keeps_existing_flags(store: Store, clock: FakeClock
     store.put_candidate(candidate)
     cand = _signed(store, store.approve(candidate.core.id, "p1"))
     ingest(store, [cand], actor="a", context=_context(store, clock, label="contradicts"))
-    assert _got(store, flagged.core.id).flags == ["low_confidence", DISAGREEMENT]
+    assert _got(store, flagged.core.id).flags == ["low_confidence"]
     assert _got(store, already.core.id).flags == [DISAGREEMENT, "low_confidence"]
-    # Contradicted twice, the candidate carries the flag once, beside its own.
-    assert _got(store, cand.core.id).flags == ["redaction_unverified", DISAGREEMENT]
+    assert _got(store, cand.core.id).flags == ["redaction_unverified"]
+    # Contradicted twice, the candidate is named once in the one dispute of all three.
+    [dispute] = store.list_disputes()
+    assert sorted(dispute.item_ids) == sorted(i.core.id for i in (flagged, already, cand))
+    for item in (flagged, already, cand):
+        assert _got(store, item.core.id).status is Status.DISPUTED
 
 
 def test_offline_classifier_writes_plainly(store: Store, clock: FakeClock) -> None:
@@ -507,6 +515,47 @@ def test_pair_actions_apply_only_to_a_fresh_write(store: Store, clock: FakeClock
     assert results == [WriteResult(id=cand.core.id, outcome=WriteOutcome.NOOP)]
     assert _got(store, older.core.id).status is Status.ACTIVE
     assert _got(store, cand.core.id).links == []
+
+
+def test_a_candidate_written_superseded_opens_no_dispute(store: Store, clock: FakeClock) -> None:
+    newer = _write_active(store, claim="Deploys on Tuesday.", valid_from=JUNE8)
+    other = _write_active(store, claim="Deploys on Monday.", valid_from=JUNE1)
+    cand = _signed(store, _approved_candidate(store, claim="Deploys on Friday.", valid_from=JUNE1))
+    labels = {newer.core.claim: "supersedes", other.core.claim: "contradicts"}
+    ingest(store, [cand], actor="a", context=_context(store, clock, classifier=_by_claim(labels)))
+    # A superseded item is never in a dispute, so its contradiction opens none.
+    assert _got(store, cand.core.id).status is Status.SUPERSEDED
+    assert _got(store, other.core.id).status is Status.ACTIVE
+    assert store.list_disputes(open_only=False) == []
+
+
+@pytest.mark.parametrize("superseder", ["cross-scope", "same-scope"])
+def test_superseding_a_disputed_item_removes_it_from_the_dispute_and_closes_a_pair(
+    store: Store, clock: FakeClock, superseder: str
+) -> None:
+    a = _write_active(store, claim="Retention is 30 days.")
+    b = _write_active(store, claim="Retention is 60 days.")
+    labels = {a.core.claim: "supersedes", b.core.claim: "unrelated"}
+    context = _context(store, clock, classifier=_by_claim(labels))  # b is never superseded
+    dispute = open_or_join(store, a, b, context=context, actor="t")
+    clock.tick(hours=1)
+    later = T0 + timedelta(days=1)
+    if superseder == "cross-scope":  # a newer org item supersedes the narrower a
+        newer = approved(
+            store, scope=ORG, author=BOB, claim="Retention is 90 days.", valid_from=later
+        )
+    else:
+        newer = approved(store, claim="Retention is 90 days.", valid_from=later)
+    [r] = ingest(store, [_signed(store, newer)], actor="t", context=context)
+
+    assert r.outcome is WriteOutcome.WRITTEN
+    gone, survivor = _got(store, a.core.id), _got(store, b.core.id)
+    assert (gone.status, gone.valid_to) == (Status.SUPERSEDED, later)
+    closed = store.get_dispute(dispute.id)
+    assert closed is not None and a.core.id not in closed.item_ids
+    assert (closed.item_ids, closed.closed_at, closed.ruling_id) == ([b.core.id], clock.now, None)
+    assert (survivor.status, survivor.valid_to) == (Status.ACTIVE, None)
+    assert store.list_disputes() == []
 
 
 def _fails_once(real: Any, before: Any = None) -> Any:

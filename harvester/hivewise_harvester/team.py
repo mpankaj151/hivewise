@@ -1,5 +1,5 @@
-"""The solo install's team records: its one person, its scope graph, its owners file and the
-ingest context built from them.
+"""The solo install's team records: its one person, its scope graph, its owners file, the
+ingest context built from them, and the adoption of an M2b store's disagreement pairs.
 
 In solo mode the single person is the admin.
 """
@@ -12,9 +12,11 @@ from datetime import datetime
 from pathlib import Path
 
 from hivewise_core.classify import ClassifyRole
+from hivewise_core.config import build_classifier
+from hivewise_core.disputes import adopt_legacy_disagreements, legacy_disagreement_pairs
 from hivewise_core.ingest_context import IngestContext
 from hivewise_core.owners import OwnersFile
-from hivewise_core.records import Person
+from hivewise_core.records import Dispute, Person
 from hivewise_core.scopes import ScopeGraph
 from hivewise_harvester.solo import Solo
 
@@ -95,3 +97,22 @@ def ingest_context(
         source_authority=solo.config.ingest.source_authority,
     )
     return context if now is None else dataclasses.replace(context, now=now)
+
+
+def adopt_legacy_pairs(solo: Solo) -> list[Dispute]:
+    """Adopt the store's M2b disagreement pairs as disputes; the disputes opened or joined.
+
+    With no pair it returns [] and builds no context, so it upserts no person and reads no
+    owners.toml. A pair is routed as any dispute is, with the classify role `[models]` names
+    (adoption classifies nothing, so it spends nothing).
+    """
+    if not legacy_disagreement_pairs(solo.store):
+        return []
+    context = ingest_context(solo, build_classifier(solo.config))
+    return adopt_legacy_disagreements(solo.store, context=context, actor=solo.person_id)
+
+
+def readable_disputes(solo: Solo) -> list[Dispute]:
+    """The open disputes in the scopes the `[solo]` reader can read, by opened_at."""
+    scopes = solo.reader.scopes
+    return solo.store.list_disputes(scopes=None if scopes is None else sorted(scopes))

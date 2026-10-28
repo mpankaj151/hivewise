@@ -130,6 +130,7 @@ def build_server(solo: Solo) -> MCPServer:
             as_of=_utc(as_of),
             k=k,
             blocklist=config.privacy.blocklist,
+            source_authority=config.ingest.source_authority,
         )
 
     @server.tool()
@@ -147,7 +148,12 @@ def build_server(solo: Solo) -> MCPServer:
         """Recent decisions and active disputes, newest first."""
         with refusals():
             return serving.kb_brief(
-                store, reader=reader, project=project, scope=scope, since=_utc(since)
+                store,
+                reader=reader,
+                project=project,
+                scope=scope,
+                since=_utc(since),
+                source_authority=config.ingest.source_authority,
             )
 
     @server.tool()
