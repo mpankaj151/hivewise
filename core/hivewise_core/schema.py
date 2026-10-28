@@ -62,6 +62,10 @@ class LinkType(StrEnum):
     ANSWERS = "answers"
     DUPLICATE_OF = "duplicate_of"
     RELATED = "related"
+    # A cross-scope link is stored with the narrower end, pointing at the wider one: these
+    # say the wider item supersedes or refines the narrower one that holds the link.
+    SUPERSEDED_BY = "superseded_by"
+    REFINED_BY = "refined_by"
 
 
 def _require_aware(value: datetime) -> datetime:

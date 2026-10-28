@@ -1,25 +1,69 @@
 """The ingest write path for approved candidates.
 
 `write_approved` is M2a's path: the spec's tombstone check, the exact-duplicate merge (step
-3) and the write (step 8). `ingest` adds the classified middle (steps 4 to 6), in solo mode
-and within the candidate's own scope. It shortlists the candidate's live neighbours in rank
-order and asks the `classify` role how the candidate relates to each, one pair at a time.
+3) and the write (step 8). `ingest` runs the spec's steps in order, for one `IngestContext`:
 
-A `duplicate` label is terminal: the candidate merges into that neighbour and is discarded,
-and no later pair is classified. Otherwise the candidate is written once, with the status
-its `supersedes` pairs give it, and only a fresh write (WRITTEN) applies each pair:
+- The id pre-step. An id a non-candidate row already holds is a no-op when the signed fields
+  match, else an `id_conflict` rejection; an id already recorded in an item's merged sources
+  is a no-op naming that item, and its candidate row is discarded. No step below runs.
+- Step 1, verify and authorise. A member push (not `server_side`, and not a `kb_add`
+  candidate) must be signed by an enrolled, unrevoked key whose person is the approver, and
+  the signature must hold over the core. The approver must read the item's scope now, in the
+  context's graph; the signed approved_at is never consulted. A `kb_add` candidate carries
+  no signature: it is verified by its approval, whose approver must be a known person who
+  reads the scope.
+- Step 2, the tombstone check. A forget tombstone blocks the claim; a retraction tombstone
+  only a copy whose every source was captured before it.
+- Step 3, the exact-duplicate merge, always within the candidate's own scope. Every merge
+  recomputes its target's trust (`compute_trust`), its new corroborator counted.
+- Steps 4 to 6. It shortlists the candidate's live neighbours in its own scope and in every
+  wider and narrower one (never an unrelated scope), in rank order, and asks the `classify`
+  role how the candidate relates to each, one pair at a time.
+
+A rejection (steps 1 and 2, and the pre-step's id conflict) is audited as
+`reject_<reason>`, its candidate row is discarded, and it is reported in the result.
+
+A same-scope `duplicate` label is terminal: the candidate merges into that neighbour and is
+discarded, and no later pair is classified. Otherwise the candidate is written once, with
+the trust its first source's type gives it and the status its `supersedes` pairs give it,
+and only a fresh write (WRITTEN) applies each pair. In the same scope:
 
 - supersedes, a neighbour with the same or an earlier valid_from: the candidate supersedes
-  it. The neighbour becomes superseded with valid_to the candidate's valid_from, and the
-  candidate links `supersedes` to it.
+  it. The neighbour becomes superseded with valid_to the candidate's valid_from, leaves any
+  open dispute it was in, its open `contested` notices are dismissed, and the candidate
+  links `supersedes` to it.
 - supersedes, a neighbour with a later valid_from: the neighbour supersedes the candidate.
   The candidate is written superseded with valid_to the earliest such valid_from, and the
   neighbour links `supersedes` to it. A candidate between two neighbours does both.
-- contradicts: `related` links both ways and the `disagreement` flag on both; nothing is
-  superseded, since a solo KB records a contradiction rather than settling it.
+- contradicts: both items become disputed, in the open dispute either is in or in a new one
+  for the topic owner (`open_or_join`); nothing is superseded, since a contradiction is
+  recorded for the owner to rule on, never settled here. A candidate a `supersedes` pair
+  wrote superseded opens none: a superseded item is never in a dispute.
 - refines: the candidate links `refines` to the neighbour.
 - different_context: the candidate links `related` to the neighbour.
 - unrelated: nothing.
+
+Across scopes only the narrower item of the pair changes, and each link it gets is stored on
+it, pointing at the wider one, which every reader of the narrower one can read:
+
+- duplicate: the narrower links `duplicate_of` to the wider, and both are kept; retrieval
+  shows the wider one.
+- refines: a narrower candidate links `refines` to the wider neighbour; a narrower
+  neighbour links `refined_by` to the wider candidate.
+- supersedes, the wider item strictly newer: the narrower is superseded and links
+  `superseded_by` to the wider. A narrower candidate is written superseded, with valid_to
+  the earliest such valid_from; a narrower neighbour gets valid_to the candidate's
+  valid_from, leaves any open dispute it was in and has its open `contested` notices
+  dismissed. A narrower neighbour never supersedes a wider candidate.
+- supersedes with the narrower item newer or tied, and contradicts: the narrower gets the
+  `wider_conflict` flag, and its author, when a reader of its scope, a `wider_conflict`
+  notice asking for a wider-scoped copy, unless an undismissed one already waits. No dispute
+  opens.
+- different_context: the narrower links `related` to the wider.
+
+`recheck` re-runs steps 4 to 6 for an item that already has a row, when withdrawal restores
+or unlinks it: the same shortlist and acts, except that a same-scope duplicate never merges
+but links the later-ingested item `duplicate_of` the earlier one.
 
 Open-question matching (step 7) is deferred to M4 with `kb_ask`: no M2b path creates an
 `open_question` item. A minimum similarity for the shortlist is deferred to M3's tuning on
@@ -28,22 +72,40 @@ the golden corpus, so M2b classifies up to `shortlist_k` pairs.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from datetime import datetime
+from collections.abc import Iterator, Mapping, Sequence
+from datetime import UTC, datetime
 from enum import StrEnum
 
 from pydantic import BaseModel
 
-from hivewise_core.classify import ClassifyLabel, ClassifyRole, classify_pair
+from hivewise_core.classify import ClassifyLabel, classify_pair
+from hivewise_core.disputes import leave_open_disputes, open_or_join
 from hivewise_core.errors import CandidateError, NotFound
-from hivewise_core.records import author_keys, keyed_hash
-from hivewise_core.schema import LIVE_STATUSES, Item, Kind, LinkType, Status
-from hivewise_core.store import InsertOutcome, Reader, Store
+from hivewise_core.ingest_context import (
+    INGEST_READER,
+    IngestContext,
+    audit,
+    dismiss_item_notices,
+    has_open_notice,
+    is_kb_add,
+    notice_for_item,
+    tombstoned,
+)
+from hivewise_core.keys import verify_core
+from hivewise_core.records import NoticeKind
+from hivewise_core.schema import (
+    LIVE_STATUSES,
+    Item,
+    Kind,
+    LinkType,
+    Status,
+    canonical_signed_json,
+)
+from hivewise_core.scopes import ScopeGraph
+from hivewise_core.store import InsertOutcome, Store
+from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY, base_trust, compute_trust
 
-DISAGREEMENT = "disagreement"
-
-# Ingest reads back the items it acts on. It runs in solo mode, where reads are unrestricted.
-_INGEST_READER = Reader(person_id="ingest", scopes=None)
+WIDER_CONFLICT = "wider_conflict"  # the flag on the narrower item of a cross-scope conflict
 
 
 class WriteOutcome(StrEnum):
@@ -69,15 +131,6 @@ _INSERT_OUTCOMES = {
 }
 
 
-def tombstoned(store: Store, item: Item) -> bool:
-    """Whether a tombstone blocks this claim for this author, or for every author."""
-    secret = store.get_meta().secret
-    keys: list[str | None] = [*author_keys(item.core.author), None]
-    return any(
-        store.has_tombstone(keyed_hash(secret, item.content_hash, key)) is not None for key in keys
-    )
-
-
 def check_person_input(*, claim: str | None, kind: Kind | None) -> None:
     """Refuse a claim or kind a person may not give, before anything is written.
 
@@ -97,18 +150,22 @@ def write_approved(
     actor: str,
     status: Status = Status.ACTIVE,
     valid_to: datetime | None = None,
+    now: datetime | None = None,
 ) -> list[WriteResult]:
     """Write approved candidates in order: block tombstoned claims, merge exact duplicates.
 
     Every item is checked before the store is touched. A blocked or merged candidate is
     discarded, and so is one that insert rejects: a rejection is final, so the candidate never
-    shows as pending write. A created item gets `status` and `valid_to`. A failure while
+    shows as pending write. A tombstone block is audited `reject_tombstone` at `now` (the
+    current time by default). A created item gets `status` and `valid_to`. A failure while
     writing one item propagates and leaves it, and every item after it, approved but
-    unwritten, to be retried.
+    unwritten, to be retried. It runs no step-1 check and opens no batch (only tests call it
+    since M2b).
     """
     _require_approved(items, "write_approved")
     return [
-        _write_one(store, item, actor=actor, status=status, valid_to=valid_to) for item in items
+        _write_one(store, item, actor=actor, status=status, valid_to=valid_to, now=now)
+        for item in items
     ]
 
 
@@ -117,21 +174,23 @@ def ingest(
     items: Sequence[Item],
     *,
     actor: str,
-    classifier: ClassifyRole,
-    shortlist_k: int,
+    context: IngestContext,
 ) -> list[WriteResult]:
     """Ingest approved candidates in order; see the module docstring.
 
-    Every item is checked before the store is touched, and a blocked or exact-duplicate
-    candidate is settled before any pair is classified. `BudgetExhausted` from the classify
-    role propagates, as does any other failure, and leaves the candidate in flight, and every
-    one after it, approved but unwritten, to be retried.
+    Every item is checked before the store is touched, and a rejected, blocked or
+    exact-duplicate candidate is settled before any pair is classified. Each write group is
+    one store batch: the pre-step, step 1 and the settle (a rejection with its audit and
+    discard, or an exact-duplicate merge with its discard), a classified duplicate's merge
+    and discard, and the write with every pair's act (or, should the claim be tombstoned
+    meanwhile, the rejection). A failure inside one rolls the whole group back, so a
+    rejection's audit and its discard land together or not at all. `BudgetExhausted` from
+    the classify role propagates, as does any other failure, and leaves the candidate in
+    flight, and every one after it, approved but unwritten, to be retried. Every audit event
+    core appends is stamped `context.now()`.
     """
     _require_approved(items, "ingest")
-    return [
-        _ingest_one(store, item, actor=actor, classifier=classifier, shortlist_k=shortlist_k)
-        for item in items
-    ]
+    return [_ingest_one(store, item, actor=actor, context=context) for item in items]
 
 
 def _require_approved(items: Sequence[Item], operation: str) -> None:
@@ -147,11 +206,22 @@ def _write_one(
     actor: str,
     status: Status = Status.ACTIVE,
     valid_to: datetime | None = None,
+    now: datetime | None = None,
+    trust: float | None = None,
+    authority: Mapping[str, float] = DEFAULT_SOURCE_AUTHORITY,
 ) -> WriteResult:
-    settled = _settle(store, item, actor=actor)
+    """Settle the candidate, else insert it with `status`, `valid_to` and `trust` (the
+    candidate's own when None); a merge recomputes its target's trust under `authority`.
+
+    An insert rejection is final: insert audits it, and the candidate is discarded.
+    """
+    settled = _settle(store, item, actor=actor, now=now, authority=authority)
     if settled is not None:
         return settled
-    written = item.model_copy(update={"status": status, "valid_to": valid_to})
+    update: dict[str, object] = {"status": status, "valid_to": valid_to}
+    if trust is not None:
+        update["trust"] = trust
+    written = item.model_copy(update=update)
     [result] = store.insert([written], actor=actor)
     outcome = _INSERT_OUTCOMES[result.outcome]
     if outcome == WriteOutcome.REJECTED:
@@ -160,23 +230,46 @@ def _write_one(
     return WriteResult(id=item.core.id, outcome=outcome)
 
 
-def _settle(store: Store, item: Item, *, actor: str) -> WriteResult | None:
-    """Block a tombstoned claim or merge an exact duplicate; None when neither applies."""
+def _settle(
+    store: Store,
+    item: Item,
+    *,
+    actor: str,
+    now: datetime | None = None,
+    authority: Mapping[str, float] = DEFAULT_SOURCE_AUTHORITY,
+) -> WriteResult | None:
+    """Block a tombstoned claim or merge an exact duplicate; None when neither applies.
+
+    A tombstone match is an ingest rejection: audited `reject_tombstone` at `now`, then the
+    candidate is discarded. A merge recomputes its target's trust under `authority`. It
+    opens no batch, and neither does `_merge`: the caller decides the transaction.
+    """
     if tombstoned(store, item):
-        store.discard_candidate(item.core.id, actor=actor)
-        return WriteResult(id=item.core.id, outcome=WriteOutcome.BLOCKED, reason="tombstone")
+        return _reject(store, item, WriteOutcome.BLOCKED, "tombstone", actor=actor, now=now)
     duplicates = [
         found
         for found in store.find_by_content_hash(item.content_hash, str(item.core.scope))
         if found.core.id != item.core.id
     ]
     if duplicates:
-        return _merge(store, item, duplicates[0], actor=actor)
+        return _merge(store, item, duplicates[0], actor=actor, authority=authority)
     return None
 
 
-def _merge(store: Store, item: Item, target: Item, *, actor: str) -> WriteResult:
-    """Merge the candidate into `target` as a source, corroborating it, and discard it."""
+def _merge(
+    store: Store,
+    item: Item,
+    target: Item,
+    *,
+    actor: str,
+    authority: Mapping[str, float] = DEFAULT_SOURCE_AUTHORITY,
+) -> WriteResult:
+    """Merge the candidate into `target` as a source, corroborating it, and discard it;
+    then recompute the target's trust from its record, its new corroborator and its votes
+    included, under `authority`.
+
+    A signed item's merged entry and corroboration record its key.
+    """
     author = item.core.author
     corroborator = author.person_id if author.person_id != target.core.author.person_id else None
     store.merge(
@@ -186,43 +279,254 @@ def _merge(store: Store, item: Item, target: Item, *, actor: str) -> WriteResult
         corroborator,
         author=author,
         content_hash=item.content_hash,
+        signer_key_id=item.signer_key_id,
         actor=actor,
     )
     store.discard_candidate(item.core.id, actor=actor)
+    merged = store.get(target.core.id, INGEST_READER)
+    if merged is None:
+        raise NotFound(target.core.id)
+    votes = store.list_votes(target.core.id)
+    store.update_state(
+        target.core.id, trust=compute_trust(merged, votes, authority=authority), actor=actor
+    )
     return WriteResult(id=item.core.id, outcome=WriteOutcome.MERGED, target_id=target.core.id)
 
 
-def _ingest_one(
-    store: Store, item: Item, *, actor: str, classifier: ClassifyRole, shortlist_k: int
+def _known(store: Store, item: Item, *, actor: str, now: datetime) -> WriteResult | None:
+    """The spec's id pre-step; None when the id is new and every step runs.
+
+    An id a non-candidate row holds is a no-op when the signed fields match, else an
+    `id_conflict` rejection (nothing to discard: the row is no candidate). An id recorded in
+    an item's merged sources is a no-op naming that item, and its candidate row, when there
+    is one, is discarded.
+    """
+    row = store.get(item.core.id, INGEST_READER)
+    if row is not None and row.status is not Status.CANDIDATE:
+        if canonical_signed_json(row.core) == canonical_signed_json(item.core):
+            return WriteResult(id=item.core.id, outcome=WriteOutcome.NOOP)
+        return _reject(store, item, WriteOutcome.REJECTED, "id_conflict", actor=actor, now=now)
+    merged = store.merged_entry(item.core.id)
+    if merged is None:
+        return None
+    if row is not None:
+        store.discard_candidate(item.core.id, actor=actor)
+    return WriteResult(id=item.core.id, outcome=WriteOutcome.NOOP, target_id=merged[0])
+
+
+def _verify_and_authorise(store: Store, item: Item, context: IngestContext) -> str | None:
+    """Step 1: the reason the item is rejected, or None when it passes."""
+    core = item.core
+    if core.approval is None:  # _require_approved refused it before anything was written
+        raise CandidateError(f"ingest takes approved candidates; {core.id} is not")
+    approver, scope = core.approval.approver, str(core.scope)
+    if is_kb_add(item):
+        # Verified by its approval: the approver is a known person who reads the scope now.
+        # can_read alone would pass an unknown approver in their own person scope.
+        known = approver in context.graph.readers_of(scope)
+        return None if known else "approver_cannot_read_scope"
+    if not context.server_side:
+        problem = _signature_problem(store, item, approver)
+        if problem is not None:
+            return problem
+    # Read now, in the context's graph; the signed approved_at could be backdated.
+    return None if context.graph.can_read(approver, scope) else "approver_cannot_read_scope"
+
+
+def _signature_problem(store: Store, item: Item, approver: str) -> str | None:
+    """Why a member push's signature fails, or None when an enrolled, unrevoked key of the
+    approver signed its core."""
+    if item.signature is None or item.signer_key_id is None:
+        return "unsigned"
+    key = store.get_key(item.signer_key_id)
+    if key is None:
+        return "unknown_key"
+    if key.revoked_at is not None:
+        return "revoked_key"
+    if key.person_id != approver:
+        return "approver_not_key_person"
+    if not verify_core(item.core, item.signature, key.public_key):
+        return "bad_signature"
+    return None
+
+
+def _reject(
+    store: Store,
+    item: Item,
+    outcome: WriteOutcome,
+    reason: str,
+    *,
+    actor: str,
+    now: datetime | None,
 ) -> WriteResult:
-    settled = _settle(store, item, actor=actor)
+    """Reject the item: audit `reject_<reason>` at `now` (the current time when None), then
+    discard its candidate row, when there is one.
+
+    An item pushed without `put_candidate` has no row, and an id conflict's row is no
+    candidate. It opens no batch: inside the caller's, the audit and the discard land
+    together or not at all.
+    """
+    when = datetime.now(UTC) if now is None else now
+    audit(store, action=f"reject_{reason}", item_id=item.core.id, actor=actor, now=when)
+    row = store.get(item.core.id, INGEST_READER)
+    if row is not None and row.status is Status.CANDIDATE:
+        store.discard_candidate(item.core.id, actor=actor)
+    return WriteResult(id=item.core.id, outcome=outcome, reason=reason)
+
+
+def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext) -> WriteResult:
+    # Each write group is one batch. The shortlist and classify calls run between them, outside
+    # any batch, so a model call never runs under the write lock.
+    with store.batch():
+        now = context.now()
+        settled = _known(store, item, actor=actor, now=now)
+        if settled is None:
+            reason = _verify_and_authorise(store, item, context)
+            if reason is not None:
+                settled = _reject(store, item, WriteOutcome.REJECTED, reason, actor=actor, now=now)
+            else:
+                settled = _settle(
+                    store, item, actor=actor, now=now, authority=context.source_authority
+                )
     if settled is not None:
         return settled
     pairs: list[tuple[Item, ClassifyLabel]] = []
-    for hit in store.neighbours(item, shortlist_k, [str(item.core.scope)]):
-        neighbour = hit.item
-        if neighbour.status not in LIVE_STATUSES:
-            continue
-        label = classify_pair(item, neighbour, role=classifier)
-        if label is ClassifyLabel.DUPLICATE:
-            return _merge(store, item, neighbour, actor=actor)
+    for neighbour, label in _classified(store, item, context):
+        if label is ClassifyLabel.DUPLICATE and _same_scope(item, neighbour):
+            with store.batch():
+                return _merge(
+                    store, item, neighbour, actor=actor, authority=context.source_authority
+                )
         pairs.append((neighbour, label))
-    newer = [
+    newer = _superseding(item, pairs, context.graph)
+    trust = base_trust(item, context.source_authority)
+    with store.batch():
+        # _write_one settles again, so a claim forgotten or written elsewhere while the pairs
+        # were classified is still caught.
+        now = context.now()
+        if newer:
+            ends = min(neighbour.core.valid_from for neighbour in newer)
+            result = _write_one(
+                store,
+                item,
+                actor=actor,
+                status=Status.SUPERSEDED,
+                valid_to=ends,
+                now=now,
+                trust=trust,
+                authority=context.source_authority,
+            )
+        else:
+            result = _write_one(
+                store, item, actor=actor, now=now, trust=trust, authority=context.source_authority
+            )
+        if result.outcome == WriteOutcome.WRITTEN:
+            for neighbour, label in pairs:
+                if _same_scope(item, neighbour):
+                    _act(
+                        store,
+                        item,
+                        neighbour,
+                        label,
+                        actor=actor,
+                        context=context,
+                        superseded=bool(newer),
+                    )
+                else:
+                    _act_across_scopes(store, item, neighbour, label, actor=actor, context=context)
+    return result
+
+
+def recheck(store: Store, item: Item, *, context: IngestContext, actor: str) -> None:
+    """Re-run steps 4 to 6 for an item that already has a row (spec Ingest > Re-check).
+
+    The shortlist and the acts are `ingest`'s, with the item as the candidate, except that
+    a same-scope duplicate never merges: the item ingested later (ties by id) links
+    `duplicate_of` to the earlier one, and every other pair is still classified. A newer
+    neighbour that supersedes the item supersedes it here, as a late-arriving older
+    candidate is written superseded: valid_to the earliest such valid_from, out of any open
+    dispute, its open `contested` notices dismissed, and the link its pair's scopes call
+    for; its `contradicts` pairs then open no dispute. The shortlist and classify calls run
+    first, outside any batch; the acts then run in one batch this opens, so it is never
+    called inside one. `BudgetExhausted` and any other failure propagate before that batch
+    writes anything, or roll it back.
+    """
+    pairs = list(_classified(store, item, context))
+    newer = _superseding(item, pairs, context.graph)
+    with store.batch():
+        if newer:
+            ends = min(neighbour.core.valid_from for neighbour in newer)
+            _supersede(store, item.core.id, valid_to=ends, context=context, actor=actor)
+        for neighbour, label in pairs:
+            if not _same_scope(item, neighbour):
+                _act_across_scopes(store, item, neighbour, label, actor=actor, context=context)
+            elif label is ClassifyLabel.DUPLICATE:
+                later, earlier = sorted((item, neighbour), key=_ingestion_order, reverse=True)
+                store.link(later.core.id, LinkType.DUPLICATE_OF, earlier.core.id, actor=actor)
+            else:
+                _act(
+                    store,
+                    item,
+                    neighbour,
+                    label,
+                    actor=actor,
+                    context=context,
+                    superseded=bool(newer),
+                )
+
+
+def _classified(
+    store: Store, item: Item, context: IngestContext
+) -> Iterator[tuple[Item, ClassifyLabel]]:
+    """Each live neighbour on the item's shortlist, in rank order, with the label the
+    classify role gives the pair, one call per pair as it is asked for.
+
+    The shortlist covers the item's own scope and every wider and narrower one, never an
+    unrelated scope.
+    """
+    scopes = context.graph.related(str(item.core.scope))
+    for hit in store.neighbours(item, context.shortlist_k, scopes):
+        if hit.item.status in LIVE_STATUSES:
+            yield hit.item, classify_pair(item, hit.item, role=context.classifier)
+
+
+def _superseding(
+    item: Item, pairs: Sequence[tuple[Item, ClassifyLabel]], graph: ScopeGraph
+) -> list[Item]:
+    """The neighbours that supersede the item: labelled `supersedes`, and newer.
+
+    Only a neighbour in the item's own scope or a wider one can: a wider item is never
+    superseded by a narrower neighbour.
+    """
+    return [
         neighbour
         for neighbour, label in pairs
-        if label is ClassifyLabel.SUPERSEDES and _newer(neighbour, item)
+        if label is ClassifyLabel.SUPERSEDES
+        and _newer(neighbour, item)
+        and (_same_scope(item, neighbour) or _narrower(item, neighbour, graph) is item)
     ]
-    # _write_one settles again, so a claim forgotten or written elsewhere while the pairs were
-    # classified is still caught.
-    if newer:
-        ends = min(neighbour.core.valid_from for neighbour in newer)
-        result = _write_one(store, item, actor=actor, status=Status.SUPERSEDED, valid_to=ends)
-    else:
-        result = _write_one(store, item, actor=actor)
-    if result.outcome == WriteOutcome.WRITTEN:
-        for neighbour, label in pairs:
-            _act(store, item, neighbour, label, actor=actor)
-    return result
+
+
+def _ingestion_order(item: Item) -> tuple[datetime, str]:
+    """When the item was ingested, ties by id. insert stamps every row's ingested_at."""
+    return item.ingested_at or item.core.valid_from, item.core.id
+
+
+def _supersede(
+    store: Store, item_id: str, *, valid_to: datetime, context: IngestContext, actor: str
+) -> None:
+    """Make a stored item superseded, ending at `valid_to`: it leaves any open dispute it was
+    in, and its open `contested` notices are dismissed, since a superseded item is no longer
+    its owner's to confirm."""
+    store.update_state(
+        item_id,
+        status=Status.SUPERSEDED,
+        valid_to=valid_to,
+        audit_action="supersede",
+        actor=actor,
+    )
+    leave_open_disputes(store, item_id, context=context, actor=actor)
+    dismiss_item_notices(store, item_id, NoticeKind.CONTESTED, now=context.now(), actor=actor)
 
 
 def _newer(neighbour: Item, candidate: Item) -> bool:
@@ -230,34 +534,107 @@ def _newer(neighbour: Item, candidate: Item) -> bool:
     return neighbour.core.valid_from > candidate.core.valid_from
 
 
+def _same_scope(candidate: Item, neighbour: Item) -> bool:
+    return candidate.core.scope == neighbour.core.scope
+
+
+def _narrower(candidate: Item, neighbour: Item, graph: ScopeGraph) -> Item:
+    """The narrower item of a pair in two related scopes: the candidate when the neighbour's
+    scope is wider than its own, else the neighbour."""
+    if graph.is_wider(str(neighbour.core.scope), str(candidate.core.scope)):
+        return candidate
+    return neighbour
+
+
 def _act(
-    store: Store, candidate: Item, neighbour: Item, label: ClassifyLabel, *, actor: str
+    store: Store,
+    candidate: Item,
+    neighbour: Item,
+    label: ClassifyLabel,
+    *,
+    actor: str,
+    context: IngestContext,
+    superseded: bool,
 ) -> None:
-    """Apply one pair's link or state change to a freshly written candidate."""
+    """Apply one same-scope pair's link or state change to a freshly written candidate;
+    `superseded` says the candidate was written superseded."""
     cand_id, other_id = candidate.core.id, neighbour.core.id
     match label:
         case ClassifyLabel.SUPERSEDES if _newer(neighbour, candidate):
             store.link(other_id, LinkType.SUPERSEDES, cand_id, actor=actor)
         case ClassifyLabel.SUPERSEDES:
-            store.update_state(
-                other_id,
-                status=Status.SUPERSEDED,
-                valid_to=candidate.core.valid_from,
-                audit_action="supersede",
-                actor=actor,
+            _supersede(
+                store, other_id, valid_to=candidate.core.valid_from, context=context, actor=actor
             )
             store.link(cand_id, LinkType.SUPERSEDES, other_id, actor=actor)
-        case ClassifyLabel.CONTRADICTS:
-            store.link(cand_id, LinkType.RELATED, other_id, actor=actor)
-            store.link(other_id, LinkType.RELATED, cand_id, actor=actor)
-            _add_flag(store, cand_id, DISAGREEMENT, actor=actor)
-            _add_flag(store, other_id, DISAGREEMENT, actor=actor)
+        case ClassifyLabel.CONTRADICTS if not superseded:
+            open_or_join(store, candidate, neighbour, context=context, actor=actor)
         case ClassifyLabel.REFINES:
             store.link(cand_id, LinkType.REFINES, other_id, actor=actor)
         case ClassifyLabel.DIFFERENT_CONTEXT:
             store.link(cand_id, LinkType.RELATED, other_id, actor=actor)
-        case _:  # unrelated; a duplicate never gets here
+        case _:  # unrelated, or contradicts by a superseded candidate; a duplicate never gets here
             pass
+
+
+def _act_across_scopes(
+    store: Store,
+    candidate: Item,
+    neighbour: Item,
+    label: ClassifyLabel,
+    *,
+    actor: str,
+    context: IngestContext,
+) -> None:
+    """Apply one cross-scope pair to a freshly written candidate.
+
+    Only the narrower item of the pair changes, and each link it gets is stored on it,
+    pointing at the wider one; nothing is written to the wider item.
+    """
+    narrower = _narrower(candidate, neighbour, context.graph)
+    wider = neighbour if narrower is candidate else candidate
+    low, high = narrower.core.id, wider.core.id
+    match label:
+        case ClassifyLabel.DUPLICATE:
+            store.link(low, LinkType.DUPLICATE_OF, high, actor=actor)
+        case ClassifyLabel.REFINES if narrower is candidate:
+            store.link(low, LinkType.REFINES, high, actor=actor)
+        case ClassifyLabel.REFINES:  # the wider candidate refines the narrower neighbour
+            store.link(low, LinkType.REFINED_BY, high, actor=actor)
+        case ClassifyLabel.SUPERSEDES if wider.core.valid_from > narrower.core.valid_from:
+            # A narrower candidate was written superseded already, with its valid_to.
+            if narrower is neighbour:
+                _supersede(
+                    store, low, valid_to=candidate.core.valid_from, context=context, actor=actor
+                )
+            store.link(low, LinkType.SUPERSEDED_BY, high, actor=actor)
+        case ClassifyLabel.SUPERSEDES | ClassifyLabel.CONTRADICTS:
+            # The narrower item is newer or tied, or states another fact: it is flagged and
+            # its author asked for a wider-scoped copy. No dispute opens across scopes.
+            _add_flag(store, low, WIDER_CONFLICT, actor=actor)
+            _notify_wider_conflict(store, narrower, context=context, actor=actor)
+        case ClassifyLabel.DIFFERENT_CONTEXT:
+            store.link(low, LinkType.RELATED, high, actor=actor)
+        case _:  # unrelated
+            pass
+
+
+def _notify_wider_conflict(store: Store, item: Item, *, context: IngestContext, actor: str) -> None:
+    """Ask the narrower item's author, by one notice, to share a wider-scoped copy.
+
+    Only an author who reads the item's scope is asked: notices go only to readers of the
+    item they change, and a linked author of a team item need not be one. None is written
+    while an undismissed one about the item waits.
+    """
+    person_id = item.core.author.person_id
+    if person_id is None or not context.graph.can_read(person_id, str(item.core.scope)):
+        return
+    if has_open_notice(store, item.core.id, NoticeKind.WIDER_CONFLICT):
+        return
+    notice = notice_for_item(
+        item, kind=NoticeKind.WIDER_CONFLICT, recipient=person_id, now=context.now()
+    )
+    store.put_notice(notice, actor=actor)
 
 
 def _add_flag(store: Store, item_id: str, flag: str, *, actor: str) -> None:
@@ -265,7 +642,7 @@ def _add_flag(store: Store, item_id: str, flag: str, *, actor: str) -> None:
 
     `update_state(flags=...)` replaces the whole list, so the current one is read first.
     """
-    item = store.get(item_id, _INGEST_READER)
+    item = store.get(item_id, INGEST_READER)
     if item is None:
         raise NotFound(item_id)
     if flag not in item.flags:

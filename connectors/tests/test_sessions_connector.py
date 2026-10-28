@@ -7,7 +7,14 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import pytest
-from opencode_fixture import EARLY, LEGACY_ONLY, V2_ONLY, build_opencode_db
+from opencode_fixture import (
+    EARLY,
+    LEGACY_ONLY,
+    V2_ONLY,
+    add_bare_root,
+    add_message,
+    build_opencode_db,
+)
 from opencode_fixture import ROOT as OPENCODE_ROOT
 from opencode_fixture import at as opencode_at
 
@@ -16,7 +23,7 @@ from hivewise_connectors.sessions.claude import parse_claude
 from hivewise_connectors.sessions.codex import parse_codex
 from hivewise_connectors.sessions.copilot import parse_copilot
 from hivewise_connectors.sessions.facets import Facet, load_facet, render_facet
-from hivewise_connectors.sessions.opencode import parse_opencode
+from hivewise_connectors.sessions.opencode import OpenCodeReader, parse_opencode
 from hivewise_connectors.sessions.transcript import Transcript, file_mtime, render_turns
 from hivewise_core.config import Config, default_config_toml
 from hivewise_core.connectors import Connector, Document, FetchResult
@@ -777,6 +784,67 @@ def test_copilot_and_opencode_sessions_are_discovered(src: Sources, fixtures: Pa
     assert links(later) == [f"session://opencode/{V2_ONLY}"] and later.waiting == 0
     again = sessions.fetch_since(later.next_cursor, now=now + timedelta(seconds=1), limit=10)
     assert again.documents == [] and again.next_cursor == later.next_cursor
+
+
+def test_scan_skips_the_parse_of_an_unchanged_opencode_session(
+    src: Sources, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An OpenCode session is parsed once per end time, as a file is once per mtime: its end,
+    read without its messages, is checked against the cursor first. One that has not settled
+    is not parsed, and one recorded ignored stays counted unparsed."""
+    bare = "ses_fixture_bare"  # a root with no messages: nothing to harvest
+    build_opencode_db(src.opencode_db)
+    add_bare_root(src.opencode_db, bare, minutes=90)
+    parsed: list[str] = []
+    parse = OpenCodeReader.parse
+
+    def counted(self: OpenCodeReader, session_id: str) -> Transcript | None:
+        parsed.append(session_id)
+        return parse(self, session_id)
+
+    monkeypatch.setattr(OpenCodeReader, "parse", counted)
+    sessions = SessionsConnector(
+        claude_projects_dir=src.claude_dir,
+        codex_sessions_dir=src.codex_dir,
+        copilot_state_dir=src.copilot_dir,
+        opencode_db=src.opencode_db,
+        session_browser_dir=None,
+        settle=SETTLE,
+        facet_grace=GRACE,
+        clis=["opencode"],
+    )
+    opencode = {sid: f"session://opencode/{sid}" for sid in (EARLY, OPENCODE_ROOT, LEGACY_ONLY)}
+
+    # V2_ONLY and the bare root ended inside the settle window: live, and never parsed.
+    early = sessions.fetch_since(
+        None, now=opencode_at(60) + SETTLE - timedelta(seconds=1), limit=10
+    )
+    assert links(early) == list(opencode.values()) and early.waiting == 2
+    assert sorted(parsed) == sorted(opencode)
+
+    parsed.clear()
+    now = opencode_at(120) + SETTLE
+    first = sessions.fetch_since(early.next_cursor, now=now, limit=10)
+    assert links(first) == [f"session://opencode/{V2_ONLY}"]
+    assert (first.ignored, first.waiting) == (1, 0)
+    assert sorted(parsed) == sorted([V2_ONLY, bare])
+    assert entries(first.next_cursor)[f"opencode:{bare}"] == {
+        "ended_at": opencode_at(90).isoformat(timespec="microseconds"),
+        "ignored": True,
+    }
+
+    # Nothing has changed: nothing is parsed, and the ignored session is still counted.
+    parsed.clear()
+    second = sessions.fetch_since(first.next_cursor, now=now, limit=10)
+    assert (second.documents, second.ignored, second.waiting, parsed) == ([], first.ignored, 0, [])
+    assert second.next_cursor == first.next_cursor
+
+    # A resumed session ends later: it alone is parsed, and served again.
+    add_message(src.opencode_db, OPENCODE_ROOT, minutes=100, text="Ship the rename.")
+    third = sessions.fetch_since(second.next_cursor, now=now, limit=10)
+    assert links(third) == [opencode[OPENCODE_ROOT]] and parsed == [OPENCODE_ROOT]
+    assert done(third)[f"opencode:{OPENCODE_ROOT}"] == opencode_at(100)
+    assert third.ignored == first.ignored
 
 
 # [harvest.sessions] as an M2a kb.toml wrote it: before Copilot CLI and OpenCode, no `clis`.

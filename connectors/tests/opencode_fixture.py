@@ -212,11 +212,40 @@ def build_opencode_db(path: Path, *, v2: bool = True, legacy: bool = True) -> Pa
     return path
 
 
+def add_bare_root(path: Path, session_id: str, *, minutes: float, v2: bool = True) -> None:
+    """Add a root session with no messages to the v2 session table, or the legacy one."""
+    conn = sqlite3.connect(path)
+    try:
+        table = "session_v2" if v2 else "session"
+        row = _session_row(session_id, None, CWD, minutes)
+        conn.execute(f"INSERT INTO {table} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", row)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def add_message(path: Path, session_id: str, *, minutes: float, text: str) -> None:
+    """Add one v2 user message to ``session_id``, sent ``minutes`` after ROOT was created."""
+    conn = sqlite3.connect(path)
+    try:
+        sent = _ms(minutes)
+        conn.execute(
+            "INSERT INTO session_message VALUES (?, ?, 'user', 99, ?, ?, ?)",
+            (f"msg_added_{sent}", session_id, sent, sent, _data({"text": text}, minutes)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _session_rows(extra: list[tuple[str, str | None, str, float]]) -> list[tuple[object, ...]]:
-    return [
-        (sid, "proj", parent, "slug", directory, "Title", "1.0.0", _ms(minutes), _ms(minutes))
-        for sid, parent, directory, minutes in [*_SESSIONS, *extra]
-    ]
+    return [_session_row(*session) for session in [*_SESSIONS, *extra]]
+
+
+def _session_row(
+    sid: str, parent: str | None, directory: str, minutes: float
+) -> tuple[object, ...]:
+    return (sid, "proj", parent, "slug", directory, "Title", "1.0.0", _ms(minutes), _ms(minutes))
 
 
 def _v2(conn: sqlite3.Connection) -> None:

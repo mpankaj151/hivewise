@@ -93,7 +93,12 @@ def session_start(stdin: str, *, directory: Path) -> str:
     except HivewiseError:
         return ""
     try:
-        brief = kb_brief(solo.store, reader=solo.reader, project=project)
+        brief = kb_brief(
+            solo.store,
+            reader=solo.reader,
+            project=project,
+            source_authority=solo.config.ingest.source_authority,
+        )
     except HivewiseError:
         return ""
     finally:

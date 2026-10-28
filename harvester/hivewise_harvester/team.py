@@ -1,0 +1,119 @@
+"""The solo install's team records: its one person, its scope graph, its owners file, the
+ingest context built from them, and the adoption of an M2b store's disagreement pairs.
+
+In solo mode the single person is the admin.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
+
+from hivewise_core.classify import ClassifyRole
+from hivewise_core.config import build_classifier
+from hivewise_core.disputes import adopt_legacy_disagreements, legacy_disagreement_pairs
+from hivewise_core.ingest_context import IngestContext
+from hivewise_core.owners import OwnersFile
+from hivewise_core.records import Dispute, Person
+from hivewise_core.scopes import ScopeGraph
+from hivewise_harvester.solo import Solo
+
+OWNERS_FILENAME = "owners.toml"
+
+
+def ensure_person(solo: Solo) -> Person:
+    """The `[solo]` person's record, upserted to follow `[solo]`; the record as stored.
+
+    A missing record is written as the admin, a member of the `[solo] scope`'s team or org.
+    A stored one is rewritten only when its display name differs from `[solo]`'s or it lacks
+    the scope's team or org: the display name is taken, the team added to the teams it keeps
+    and the org set. Otherwise nothing is written.
+    """
+    person_id = solo.person_id
+    display_name = solo.config.solo.display_name
+    scope = solo.scope
+    stored = solo.store.get_person(person_id)
+    if stored is None:
+        person = Person.build(
+            person_id=person_id,
+            display_name=display_name,
+            teams=[scope.id] if scope.kind == "team" else [],
+            org=scope.id if scope.kind == "org" else None,
+            admin=True,
+        )
+    else:
+        joins = scope.kind == "team" and scope.id not in stored.teams
+        person = stored.replace(
+            display_name=display_name,
+            teams=[*stored.teams, scope.id] if joins else stored.teams,
+            org=scope.id if scope.kind == "org" else stored.org,
+        )
+        if person == stored:
+            return stored
+    solo.store.put_person(person, actor=person.person_id)
+    return person
+
+
+def graph_for(solo: Solo) -> ScopeGraph:
+    """The scope graph of the stored persons, after ensure_person.
+
+    The `[solo]` person also reads the `[solo] scope`, which need not be their own person
+    scope: an M2b kb.toml may set `person_id` and `scope` independently.
+    """
+    person = ensure_person(solo)
+    return ScopeGraph.from_persons(
+        solo.store.list_persons(), extra={person.person_id: [str(solo.scope)]}
+    )
+
+
+def owners_path(solo: Solo) -> Path:
+    """owners.toml, beside kb.toml."""
+    return solo.directory / OWNERS_FILENAME
+
+
+def load_owners(solo: Solo) -> OwnersFile:
+    """The owners file; an absent one lists no experts."""
+    return OwnersFile.load(owners_path(solo))
+
+
+def ingest_context(
+    solo: Solo,
+    classifier: ClassifyRole,
+    *,
+    server_side: bool = False,
+    now: Callable[[], datetime] | None = None,
+) -> IngestContext:
+    """The context the solo install ingests with: `graph_for` (which upserts the `[solo]`
+    person), the owners file and `[ingest]`, its contested threshold and source authorities
+    included. `now` is the store's clock when given; the current time otherwise."""
+    context = IngestContext(
+        classifier=classifier,
+        shortlist_k=solo.config.ingest.shortlist_k,
+        graph=graph_for(solo),
+        owners=load_owners(solo),
+        server_side=server_side,
+        contested_threshold=solo.config.ingest.contested_threshold,
+        source_authority=solo.config.ingest.source_authority,
+    )
+    return context if now is None else dataclasses.replace(context, now=now)
+
+
+def adopt_legacy_pairs(solo: Solo) -> list[Dispute]:
+    """Adopt the store's M2b disagreement pairs as disputes; the disputes opened or joined.
+
+    With no pair it returns [] and builds no context, so it upserts no person and reads no
+    owners.toml. A pair is routed as any dispute is, with the classify role `[models]` names
+    (adoption classifies nothing, so it spends nothing).
+    """
+    if not legacy_disagreement_pairs(solo.store):
+        return []
+    context = ingest_context(solo, build_classifier(solo.config))
+    return adopt_legacy_disagreements(solo.store, context=context, actor=solo.person_id)
+
+
+def readable_disputes(solo: Solo) -> list[Dispute]:
+    """The open disputes in the scopes the `[solo]` reader can read, by opened_at."""
+    scopes = solo.reader.scopes
+    return solo.store.list_disputes(scopes=None if scopes is None else sorted(scopes))

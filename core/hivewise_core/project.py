@@ -46,6 +46,20 @@ def normalise_remote(url: str) -> str:
     return _tidy(url)
 
 
+def normalise_project(project: str) -> str:
+    """A project a person or a tool names, as a project is stored: a git remote, given as a
+    URL or scp-like, normalised by `normalise_remote`; anything else untouched.
+
+    An id already normalised (``host/path``) or a folder name, which `project_for_cwd`
+    returns with its case and any ``.git`` kept, must still match what `kb brief` looks up,
+    so only a value `normalise_remote` would read as a remote is changed.
+    """
+    remote = project.strip()
+    if "://" in remote or _SCP_LIKE.match(remote):
+        return normalise_remote(remote)
+    return project
+
+
 def project_for_cwd(cwd: str | None) -> str | None:
     """The normalised origin remote of a working directory, else the directory's own name.
 

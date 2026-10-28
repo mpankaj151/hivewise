@@ -13,7 +13,7 @@ import typer
 from hivewise_connectors.sessions.facets import latest_facet_model, session_browser_present
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import Config, build_classifier
-from hivewise_core.errors import HivewiseError, NotFound
+from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound
 from hivewise_core.ingest import check_person_input
 from hivewise_core.schema import Kind
 from hivewise_harvester.harvest import load_status, save_status
@@ -39,6 +39,9 @@ def _with_solo(directory: Path, body: Callable[[Solo], int]) -> None:
     except NotFound as exc:
         typer.echo(f"not found: {exc}", err=True)
         raise typer.Exit(1) from exc
+    except NotAuthorised as exc:
+        typer.echo(f"not allowed: {exc}", err=True)
+        raise typer.Exit(1) from exc
     except HivewiseError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
@@ -62,10 +65,36 @@ def _classifier(solo: Solo) -> Iterator[ClassifyRole]:
     try:
         yield classifier
     finally:
-        status = load_status(solo.directory)
-        budget = classifier.budget
-        status.spend[budget.role] = status.spend.get(budget.role, 0) + budget.spent
-        save_status(solo.directory, status)
+        _add_spend(solo, classifier)
+
+
+@contextmanager
+def _withdrawal_classifier(solo: Solo) -> Iterator[ClassifyRole]:
+    """The classify role for one withdrawal's re-checks (`kb forget`, `kb retract`), with a
+    fresh budget.
+
+    Unlike `_classifier`, it reads no status file first: an unreadable one must never block
+    an erasure, a retraction or a hold. Its spend is added to harvest-status.json however
+    the run ends, best-effort: when the file cannot be read or written, one stderr line says
+    so, naming the error type, and the command's exit code stands.
+    """
+    classifier = build_classifier(solo.config)
+    try:
+        yield classifier
+    finally:
+        try:
+            _add_spend(solo, classifier)
+        except (HivewiseError, OSError) as exc:
+            typer.echo(f"harvest status not updated ({type(exc).__name__})", err=True)
+
+
+def _add_spend(solo: Solo, classifier: ClassifyRole) -> None:
+    """Add the role's spend to harvest-status.json as the file is now, so what a harvest
+    saved meanwhile is kept."""
+    status = load_status(solo.directory)
+    budget = classifier.budget
+    status.spend[budget.role] = status.spend.get(budget.role, 0) + budget.spent
+    save_status(solo.directory, status)
 
 
 def _check_person_input(claim: str | None, kind: Kind | None) -> None:

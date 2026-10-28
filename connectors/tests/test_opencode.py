@@ -15,11 +15,16 @@ from opencode_fixture import (
     ROOT,
     STARTED,
     V2_ONLY,
+    add_bare_root,
     at,
     build_opencode_db,
 )
 
-from hivewise_connectors.sessions.opencode import discover_opencode, parse_opencode
+from hivewise_connectors.sessions.opencode import (
+    OpenCodeReader,
+    discover_opencode,
+    parse_opencode,
+)
 from hivewise_connectors.sessions.transcript import Turn, render_turns
 
 
@@ -154,6 +159,63 @@ def test_opened_read_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
         opencode.close()
 
 
+BARE_V2 = "ses_fixture_bare_v2"  # a root with no messages, in v2
+BARE_LEGACY = "ses_fixture_bare_legacy"  # a root with no messages, only in legacy
+
+
+def test_reader_opens_once_and_ended_at_reads_no_message_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = build_opencode_db(tmp_path / "opencode.db")
+    add_bare_root(db, BARE_V2, minutes=90)
+    add_bare_root(db, BARE_LEGACY, minutes=95, v2=False)
+    opened: list[sqlite3.Connection] = []
+    statements: list[str] = []
+    columns: set[tuple[str, str]] = set()
+    connect = sqlite3.connect
+
+    def authorise(action: int, table: str | None, column: str | None, *_: object) -> int:
+        if action == sqlite3.SQLITE_READ and table is not None and column is not None:
+            columns.add((table, column))
+        return sqlite3.SQLITE_OK
+
+    def recording(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        conn.set_authorizer(authorise)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", recording)
+
+    with OpenCodeReader(db) as reader:
+        assert reader.available
+        roots = reader.roots()
+        assert roots == [EARLY, ROOT, V2_ONLY, BARE_V2, LEGACY_ONLY, BARE_LEGACY]
+        statements.clear()
+        columns.clear()
+        ended = {root: reader.ended_at(root) for root in roots}
+        # One query per tree, over the message times alone: no session row is read again
+        # and no message's data is read at all.
+        assert len(statements) == len(roots)
+        assert all(sql.startswith("SELECT MAX(time_created)") for sql in statements)
+        assert columns == {
+            (table, column)
+            for table in ("session_message", "message")
+            for column in ("session_id", "time_created")
+        }
+        # The same end time a parse gives, a message-less root's own creation time included.
+        for root in roots:
+            transcript = reader.parse(root)
+            assert transcript is not None and ended[root] == transcript.ended_at
+        assert ended[ROOT] == at(7)  # the sub-agent's reply ends ROOT's tree
+        assert (ended[BARE_V2], ended[BARE_LEGACY]) == (at(90), at(95))
+        assert reader.ended_at("ses_not_there") is None
+    assert len(opened) == 1
+    # Closed, the reader reads nothing.
+    assert (reader.roots(), reader.ended_at(ROOT), reader.parse(ROOT)) == ([], None, None)
+
+
 def test_neither_layout_yields_nothing(tmp_path: Path) -> None:
     unrelated = build_opencode_db(tmp_path / "unrelated.db", v2=False, legacy=False)
     # A table from each layout is not a layout, and nor is a v2 store without seq.
@@ -178,6 +240,7 @@ def test_neither_layout_yields_nothing(tmp_path: Path) -> None:
     for db in (unrelated, partial, no_seq):
         assert list(discover_opencode(db)) == []
         assert parse_opencode(db, ROOT) is None
+        _assert_unavailable(db)
 
 
 def test_missing_or_unopenable_db_yields_nothing(tmp_path: Path) -> None:
@@ -201,6 +264,7 @@ def test_missing_or_unopenable_db_yields_nothing(tmp_path: Path) -> None:
         for db in candidates:
             assert list(discover_opencode(db)) == []
             assert parse_opencode(db, ROOT) is None
+            _assert_unavailable(db)
     finally:
         locked.chmod(0o755)
     # A read-only open never creates the file it was pointed at.
@@ -212,6 +276,13 @@ def test_a_session_that_is_not_in_the_db_has_no_transcript(tmp_path: Path) -> No
     db = build_opencode_db(tmp_path / "opencode.db")
 
     assert parse_opencode(db, "ses_not_there") is None
+
+
+def _assert_unavailable(db: Path) -> None:
+    """A reader of ``db`` is unavailable and reads nothing."""
+    with OpenCodeReader(db) as reader:
+        assert not reader.available
+        assert (reader.roots(), reader.ended_at(ROOT), reader.parse(ROOT)) == ([], None, None)
 
 
 def _data_files(db: Path) -> list[Path]:

@@ -7,16 +7,23 @@ existence checks (`_fetch`, `_require`, `_candidate`, insert's deciding outcome 
 inside the block and no other connection can write between the check and the write. Another
 process waits on the connection's busy_timeout instead of racing; if the wait runs out, the
 BEGIN fails and `_tx()` raises StoreError naming only the exception type. Every write goes
-through a helper (`_write`, `_delete_rows`, `_audit_row`, `_put_tombstone_row`) that never
-commits on its own.
+through a helper (`_write`, `_delete_rows`, `_audit_row`, `_put_tombstone_row`, and for the
+team records `_write_key`, `_write_dispute`, `_write_notice`) or a statement inside the
+mutator's own `_tx()`, and none of them commits on its own.
+
+Batches: `batch()` holds one real `_tx()` for its whole block and sets `_in_batch`, and while
+it is set `_tx()` yields without BEGIN or COMMIT, so every mutator called inside the block
+joins the batch's transaction. A failure inside a nested `_tx()` propagates untouched, and the
+batch's own `_tx()` rolls back every write of the batch. `batch()` inside a batch raises
+StoreError.
 
 The connection keeps sqlite3's legacy transaction control (isolation_level DEFERRED), under
 which the module opens a transaction implicitly only before an INSERT, UPDATE, DELETE or
 REPLACE that runs while none is open. Inside `_tx()` one is always open, so the module adds
 no BEGIN of its own, and `commit()` and `rollback()` end the transaction `_tx()` began.
-`_tx()` blocks do not nest, and a write outside one would leave an implicit transaction open,
-so the next `_tx()`'s BEGIN fails (sqlite3's "cannot start a transaction within a
-transaction", chained under the StoreError) rather than let the write go unnoticed.
+Outside a batch `_tx()` blocks do not nest, and a write outside one would leave an implicit
+transaction open, so the next `_tx()`'s BEGIN fails (sqlite3's "cannot start a transaction
+within a transaction", chained under the StoreError) rather than let the write go unnoticed.
 
 The embedder never runs while the write lock is held on the common path. `put_candidate` and
 `edit_candidate` embed before `_tx()`, since the vector depends only on the arguments.
@@ -24,13 +31,16 @@ The embedder never runs while the write lock is held on the common path. `put_ca
 plans again inside to decide; only an item created by the second pass and not the first
 (another writer removed its row in between) is embedded under the lock. A promoted row is
 never re-embedded: its canonical bytes equal the stored ones, so its vector still fits.
+The one exception is a batch, which holds the lock for its whole block: `insert`'s planning
+pass then runs inside it, so a claim it creates is embedded under the lock. Ingest's batches
+embed nothing else; its shortlist (`neighbours`) and classify calls run outside any batch.
 """
 
 from __future__ import annotations
 
 import sqlite3
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -41,13 +51,20 @@ import sqlite_vec
 
 from hivewise_core.errors import CandidateError, NotFound, StoreError
 from hivewise_core.models import Embedder
+from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.ranking import boost, reciprocal_rank_fusion
 from hivewise_core.records import (
     AuditEvent,
     ConnectorState,
+    Dispute,
     KBMeta,
+    KeyRecord,
+    Notice,
+    Person,
+    Principal,
     Tombstone,
     TombstoneKind,
+    Vote,
     author_keys,
     keyed_hash,
 )
@@ -68,6 +85,7 @@ from hivewise_core.schema import (
     normalise_claim,
 )
 from hivewise_core.store import (
+    SUPERSEDE_CHAIN,
     Capabilities,
     Clock,
     ErasureReport,
@@ -78,7 +96,13 @@ from hivewise_core.store import (
     SearchHit,
     SearchQuery,
     Store,
+    closed_dispute,
     refuse_managed_collections,
+    revoked_key,
+    still_superseded,
+    superseded_predecessors,
+    updated_dispute,
+    upserted_key,
 )
 from hivewise_sqlite.connection import apply_migrations, ensure_meta, open_connection
 from hivewise_sqlite.rows import dt_to_s, item_to_params, row_to_item, s_to_dt
@@ -106,8 +130,21 @@ ON CONFLICT(id) DO UPDATE SET
 """
 
 
+# The notices naming one item, for notices_for and delete_notices_for alike. item_id is not a
+# column; a co-contributor notice's is JSON null and never matches.
+_NOTICE_NAMES_ITEM = "json_extract(record_json, '$.item_id') = ?"
+
+
 def _marks(count: int) -> str:
     return ",".join("?" * count)
+
+
+def _in_notice_order(rows: Iterable[sqlite3.Row]) -> list[Notice]:
+    """The rows' notices by created_at, then id: the order every notice listing returns."""
+    return sorted(
+        (Notice.model_validate_json(r["record_json"]) for r in rows),
+        key=lambda n: (n.created_at, n.id),
+    )
 
 
 @dataclass
@@ -127,9 +164,22 @@ class SqliteStore:
         self._meta = ensure_meta(self._conn, embedder)
         self._embedder = embedder
         self._clock: Clock = clock or (lambda: datetime.now(UTC))
+        self._in_batch = False
 
     def close(self) -> None:
         self._conn.close()
+
+    @contextmanager
+    def batch(self) -> Iterator[None]:
+        """One transaction for every mutating call inside the block; see the module docstring."""
+        if self._in_batch:
+            raise StoreError("batches do not nest")
+        with self._tx():
+            self._in_batch = True
+            try:
+                yield
+            finally:
+                self._in_batch = False
 
     # --- helpers -------------------------------------------------------------------
 
@@ -138,7 +188,14 @@ class SqliteStore:
 
     @contextmanager
     def _tx(self) -> Iterator[None]:
-        """One write transaction: BEGIN IMMEDIATE, commit on exit, roll back on any error."""
+        """One write transaction: BEGIN IMMEDIATE, commit on exit, roll back on any error.
+
+        Inside a batch it joins the batch's transaction: no BEGIN, no COMMIT, and an error
+        propagates for the batch to roll back.
+        """
+        if self._in_batch:
+            yield
+            return
         try:
             self._conn.execute("BEGIN IMMEDIATE")
         except sqlite3.OperationalError as exc:
@@ -210,22 +267,23 @@ class SqliteStore:
             if reader is None or reader.can_read(str(r["scope"]))
         ]
 
+    @staticmethod
+    def _merged_source(row: sqlite3.Row) -> MergedSource:
+        return MergedSource(
+            entry_id=row["entry_id"],
+            item_id=row["item_id"],
+            author=Author.model_validate_json(row["author_json"]),
+            content_hash=row["content_hash"],
+            signer_key_id=row["signer_key_id"],
+            ingested_at=datetime.fromisoformat(row["ingested_at"]),
+            source=Source.model_validate_json(row["source_json"]),
+        )
+
     def _merged(self, item_id: str) -> list[MergedSource]:
         rows = self._conn.execute(
             "SELECT * FROM merged_sources WHERE target_id = ? ORDER BY rowid", (item_id,)
         )
-        return [
-            MergedSource(
-                entry_id=r["entry_id"],
-                item_id=r["item_id"],
-                author=Author.model_validate_json(r["author_json"]),
-                content_hash=r["content_hash"],
-                signer_key_id=r["signer_key_id"],
-                ingested_at=datetime.fromisoformat(r["ingested_at"]),
-                source=Source.model_validate_json(r["source_json"]),
-            )
-            for r in rows
-        ]
+        return [self._merged_source(r) for r in rows]
 
     def _corroborations(self, item_id: str) -> list[Corroboration]:
         rows = self._conn.execute(
@@ -283,12 +341,16 @@ class SqliteStore:
         )
 
     def _delete_rows(self, item_id: str) -> None:
-        """Remove the item, its index entries, outgoing links and merge entries. Never commits."""
+        """Remove the item, its index entries, outgoing links, merge entries and votes.
+
+        Never commits.
+        """
         for table in ("items_fts", "items_vec", "items"):
             self._conn.execute(f"DELETE FROM {table} WHERE id = ?", (item_id,))
         self._conn.execute("DELETE FROM links WHERE from_id = ?", (item_id,))
         self._conn.execute("DELETE FROM merged_sources WHERE target_id = ?", (item_id,))
         self._conn.execute("DELETE FROM corroborations WHERE target_id = ?", (item_id,))
+        self._conn.execute("DELETE FROM votes WHERE item_id = ?", (item_id,))
 
     # --- candidates ----------------------------------------------------------------
 
@@ -667,19 +729,20 @@ class SqliteStore:
             raise NotFound(item_id)
         own_time = s_to_dt(row["ingested_at"]) or datetime.fromisoformat(row["valid_from"])
         entries: list[HistoryEntry] = [
-            HistoryEntry(time=own_time, kind="supersedes", item_id=link.to_id)
+            HistoryEntry(time=own_time, kind=SUPERSEDE_CHAIN[link.type][0], item_id=link.to_id)
             for link in self._links(item_id, reader)
-            if link.type == LinkType.SUPERSEDES
+            if link.type in SUPERSEDE_CHAIN
         ]
-        superseders = self._conn.execute(
-            "SELECT i.id, i.ingested_at, i.valid_from, i.scope FROM links l "
-            "JOIN items i ON i.id = l.from_id WHERE l.to_id = ? AND l.type = ? ORDER BY i.rowid",
-            (item_id, LinkType.SUPERSEDES.value),
-        )
-        for s in superseders:
-            if reader.can_read(str(s["scope"])):
-                when = s_to_dt(s["ingested_at"]) or datetime.fromisoformat(s["valid_from"])
-                entries.append(HistoryEntry(time=when, kind="superseded_by", item_id=s["id"]))
+        for link_type, (_, received) in SUPERSEDE_CHAIN.items():
+            holders = self._conn.execute(
+                "SELECT i.id, i.ingested_at, i.valid_from, i.scope FROM links l JOIN items i "
+                "ON i.id = l.from_id WHERE l.to_id = ? AND l.type = ? ORDER BY i.rowid",
+                (item_id, link_type.value),
+            )
+            for s in holders:
+                if reader.can_read(str(s["scope"])):
+                    when = s_to_dt(s["ingested_at"]) or datetime.fromisoformat(s["valid_from"])
+                    entries.append(HistoryEntry(time=when, kind=received, item_id=s["id"]))
         for event in self.query_audit(item_id=item_id):
             if event.related_id is not None:
                 # A link event must not reveal an other end the reader cannot read.
@@ -763,11 +826,10 @@ class SqliteStore:
     # --- erasure -------------------------------------------------------------------
 
     def forget(self, item_id: str, *, actor: str, everyone: bool = False) -> ErasureReport:
-        live = sorted(s.value for s in LIVE_STATUSES)
         restored: list[str] = []
         with self._tx():
             item = self._load(self._require(item_id), None)
-            predecessors = [link.to_id for link in item.links if link.type == LinkType.SUPERSEDES]
+            predecessors = superseded_predecessors(self, item)
             keys: list[str | None] = [*author_keys(item.core.author)]
             if everyone:
                 keys.append(None)
@@ -779,12 +841,7 @@ class SqliteStore:
                 row = self._fetch(predecessor_id)
                 if row is None or row["status"] != Status.SUPERSEDED.value:
                     continue
-                still_superseded = self._conn.execute(
-                    "SELECT 1 FROM links l JOIN items i ON i.id = l.from_id "
-                    f"WHERE l.to_id = ? AND l.type = ? AND i.status IN ({_marks(len(live))})",
-                    (predecessor_id, LinkType.SUPERSEDES.value, *live),
-                ).fetchone()
-                if still_superseded is None:
+                if not still_superseded(self, predecessor_id):
                     predecessor = self._load(row, None).replace(status=Status.ACTIVE, valid_to=None)
                     self._write(predecessor)
                     restored.append(predecessor_id)
@@ -921,6 +978,336 @@ class SqliteStore:
             (content_hash, scope, *live),
         ).fetchall()
         return [self._load(r, None) for r in rows]
+
+    # --- persons and keys ------------------------------------------------------------------
+
+    def put_person(self, person: Person, *, actor: str) -> None:
+        with self._tx():
+            self._conn.execute(
+                "INSERT INTO persons(person_id, record_json) VALUES (?, ?) "
+                "ON CONFLICT(person_id) DO UPDATE SET record_json = excluded.record_json",
+                (person.person_id, person.model_dump_json()),
+            )
+            self._audit_write(actor, "put_person", None)
+
+    def get_person(self, person_id: str) -> Person | None:
+        row = self._conn.execute(
+            "SELECT record_json FROM persons WHERE person_id = ?", (person_id,)
+        ).fetchone()
+        return None if row is None else Person.model_validate_json(row["record_json"])
+
+    def list_persons(self) -> list[Person]:
+        rows = self._conn.execute("SELECT record_json FROM persons ORDER BY person_id")
+        return [Person.model_validate_json(r["record_json"]) for r in rows]
+
+    def _write_key(self, key: KeyRecord) -> None:
+        """Upsert one key record. Never commits."""
+        self._conn.execute(
+            "INSERT INTO keys(key_id, person_id, revoked_at, record_json) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(key_id) DO UPDATE SET person_id = excluded.person_id, "
+            "revoked_at = excluded.revoked_at, record_json = excluded.record_json",
+            (key.key_id, key.person_id, dt_to_s(key.revoked_at), key.model_dump_json()),
+        )
+
+    def put_key(self, key: KeyRecord, *, actor: str) -> None:
+        with self._tx():
+            self._write_key(upserted_key(self.get_key(key.key_id), key))
+            self._audit_write(actor, "put_key", None)
+
+    def get_key(self, key_id: str) -> KeyRecord | None:
+        row = self._conn.execute(
+            "SELECT record_json FROM keys WHERE key_id = ?", (key_id,)
+        ).fetchone()
+        return None if row is None else KeyRecord.model_validate_json(row["record_json"])
+
+    def list_keys(self, person_id: str) -> list[KeyRecord]:
+        rows = self._conn.execute("SELECT record_json FROM keys WHERE person_id = ?", (person_id,))
+        return sorted(
+            (KeyRecord.model_validate_json(r["record_json"]) for r in rows),
+            key=lambda k: (k.enrolled_at, k.key_id),
+        )
+
+    def revoke_key(
+        self,
+        key_id: str,
+        *,
+        revoked_at: datetime,
+        compromised_since: datetime | None = None,
+        reason: str | None = None,
+        actor: str,
+    ) -> KeyRecord:
+        with self._tx():
+            stored = self.get_key(key_id)
+            if stored is None:
+                raise NotFound(key_id)
+            revoked = revoked_key(
+                stored, revoked_at=revoked_at, compromised_since=compromised_since, reason=reason
+            )
+            self._write_key(revoked)
+            self._audit_write(actor, "revoke_key", None)
+        return revoked
+
+    # --- disputes ------------------------------------------------------------------------
+
+    def _write_dispute(self, dispute: Dispute) -> None:
+        """Upsert one dispute and replace its item index. Never commits."""
+        self._conn.execute(
+            "INSERT INTO disputes(id, scope, closed_at, record_json) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET scope = excluded.scope, "
+            "closed_at = excluded.closed_at, record_json = excluded.record_json",
+            (dispute.id, dispute.scope, dt_to_s(dispute.closed_at), dispute.model_dump_json()),
+        )
+        self._conn.execute("DELETE FROM dispute_items WHERE dispute_id = ?", (dispute.id,))
+        self._conn.executemany(
+            "INSERT OR IGNORE INTO dispute_items(dispute_id, item_id) VALUES (?, ?)",
+            [(dispute.id, item_id) for item_id in dispute.item_ids],
+        )
+
+    def _require_dispute(self, dispute_id: str) -> Dispute:
+        dispute = self.get_dispute(dispute_id)
+        if dispute is None:
+            raise NotFound(dispute_id)
+        return dispute
+
+    def open_dispute(self, dispute: Dispute, *, actor: str) -> None:
+        with self._tx():
+            if self.get_dispute(dispute.id) is not None:
+                raise StoreError(f"dispute {dispute.id} already exists")
+            self._write_dispute(dispute)
+            self._audit_write(actor, "open_dispute", None)
+
+    def update_dispute(
+        self,
+        dispute_id: str,
+        *,
+        item_ids: Sequence[str] | None = None,
+        owner: str | None | Literal["clear"] = None,
+        actor: str,
+    ) -> Dispute:
+        with self._tx():
+            updated = updated_dispute(
+                self._require_dispute(dispute_id), item_ids=item_ids, owner=owner
+            )
+            self._write_dispute(updated)
+            self._audit_write(actor, "update_dispute", None)
+        return updated
+
+    def close_dispute(
+        self, dispute_id: str, *, closed_at: datetime, ruling_id: str | None, actor: str
+    ) -> Dispute:
+        with self._tx():
+            closed = closed_dispute(
+                self._require_dispute(dispute_id), closed_at=closed_at, ruling_id=ruling_id
+            )
+            self._write_dispute(closed)
+            self._audit_write(actor, "close_dispute", None)
+        return closed
+
+    def get_dispute(self, dispute_id: str) -> Dispute | None:
+        row = self._conn.execute(
+            "SELECT record_json FROM disputes WHERE id = ?", (dispute_id,)
+        ).fetchone()
+        return None if row is None else Dispute.model_validate_json(row["record_json"])
+
+    def list_disputes(
+        self,
+        *,
+        scopes: Sequence[str] | None = None,
+        item_id: str | None = None,
+        open_only: bool = True,
+    ) -> list[Dispute]:
+        where: list[str] = ["1 = 1"]
+        params: list[Any] = []
+        if scopes is not None:
+            wanted = sorted(set(scopes))
+            if not wanted:
+                return []
+            where.append(f"d.scope IN ({_marks(len(wanted))})")
+            params.extend(wanted)
+        if item_id is not None:
+            where.append(
+                "EXISTS (SELECT 1 FROM dispute_items di "
+                "WHERE di.dispute_id = d.id AND di.item_id = ?)"
+            )
+            params.append(item_id)
+        if open_only:
+            where.append("d.closed_at IS NULL")
+        rows = self._conn.execute(
+            f"SELECT d.record_json FROM disputes d WHERE {' AND '.join(where)}", params
+        )
+        return sorted(
+            (Dispute.model_validate_json(r["record_json"]) for r in rows),
+            key=lambda d: (d.opened_at, d.id),
+        )
+
+    # --- votes ---------------------------------------------------------------------------
+
+    def record_vote(
+        self,
+        item_id: str,
+        principal: Principal,
+        value: Literal["helpful", "wrong"],
+        note: str | None = None,
+        *,
+        flags: Sequence[str] = (),
+        actor: str,
+    ) -> Vote:
+        vote = Vote.build(
+            item_id=item_id,
+            principal=principal,
+            value=value,
+            note=note,
+            flags=list(flags),
+            time=self._now(),
+        )
+        with self._tx():
+            self._require(item_id)
+            self._conn.execute(
+                "INSERT INTO votes(item_id, principal_id, record_json) VALUES (?, ?, ?) "
+                "ON CONFLICT(item_id, principal_id) DO UPDATE SET "
+                "record_json = excluded.record_json",
+                (item_id, principal.id, vote.model_dump_json()),
+            )
+            self._audit_write(actor, "record_vote", item_id)
+        return vote
+
+    def clear_votes(self, item_id: str, *, actor: str) -> None:
+        with self._tx():
+            self._conn.execute("DELETE FROM votes WHERE item_id = ?", (item_id,))
+            self._audit_write(actor, "clear_votes", item_id)
+
+    def list_votes(self, item_id: str) -> list[Vote]:
+        rows = self._conn.execute("SELECT record_json FROM votes WHERE item_id = ?", (item_id,))
+        return sorted(
+            (Vote.model_validate_json(r["record_json"]) for r in rows),
+            key=lambda v: (v.time, v.principal.id),
+        )
+
+    def flagged_votes(self, scopes: Sequence[str] | None) -> list[Vote]:
+        if scopes is not None and not scopes:
+            return []
+        live = sorted(s.value for s in LIVE_STATUSES)
+        where = [
+            f"i.status IN ({_marks(len(live))})",
+            "EXISTS (SELECT 1 FROM json_each(v.record_json, '$.flags') WHERE value = ?)",
+        ]
+        params: list[Any] = [*live, INJECTION_SUSPECT]
+        if scopes is not None:
+            where.append(f"i.scope IN ({_marks(len(scopes))})")
+            params.extend(scopes)
+        rows = self._conn.execute(
+            "SELECT v.record_json FROM votes v JOIN items i ON i.id = v.item_id "
+            f"WHERE {' AND '.join(where)} ORDER BY v.item_id, v.principal_id",
+            params,
+        )
+        return [Vote.model_validate_json(r["record_json"]) for r in rows]
+
+    # --- notices -------------------------------------------------------------------------
+
+    def _write_notice(self, notice: Notice) -> None:
+        """Upsert one notice. Never commits."""
+        self._conn.execute(
+            "INSERT INTO notices(id, recipient, dismissed_at, record_json) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET recipient = excluded.recipient, "
+            "dismissed_at = excluded.dismissed_at, record_json = excluded.record_json",
+            (notice.id, notice.recipient, dt_to_s(notice.dismissed_at), notice.model_dump_json()),
+        )
+
+    def put_notice(self, notice: Notice, *, actor: str) -> None:
+        with self._tx():
+            self._write_notice(notice)
+            self._audit_write(actor, "put_notice", notice.item_id)
+
+    def get_notice(self, notice_id: str) -> Notice | None:
+        row = self._conn.execute(
+            "SELECT record_json FROM notices WHERE id = ?", (notice_id,)
+        ).fetchone()
+        return None if row is None else Notice.model_validate_json(row["record_json"])
+
+    def list_notices(self, recipient: str, *, include_dismissed: bool = False) -> list[Notice]:
+        sql = "SELECT record_json FROM notices WHERE recipient = ?"
+        if not include_dismissed:
+            sql += " AND dismissed_at IS NULL"
+        return _in_notice_order(self._conn.execute(sql, (recipient,)))
+
+    def notices_for(self, item_id: str) -> list[Notice]:
+        rows = self._conn.execute(
+            f"SELECT record_json FROM notices WHERE {_NOTICE_NAMES_ITEM}", (item_id,)
+        )
+        return _in_notice_order(rows)
+
+    def dismiss_notice(self, notice_id: str, *, dismissed_at: datetime, actor: str) -> Notice:
+        with self._tx():
+            stored = self.get_notice(notice_id)
+            if stored is None:
+                raise NotFound(notice_id)
+            dismissed = stored.replace(dismissed_at=dismissed_at)
+            self._write_notice(dismissed)
+            self._audit_write(actor, "dismiss_notice", stored.item_id)
+        return dismissed
+
+    def delete_notices_for(self, item_id: str, *, actor: str) -> int:
+        with self._tx():
+            cursor = self._conn.execute(
+                f"DELETE FROM notices WHERE {_NOTICE_NAMES_ITEM}", (item_id,)
+            )
+            self._audit_write(actor, "delete_notices_for", item_id)
+        return cursor.rowcount
+
+    # --- withdrawal ----------------------------------------------------------------------
+
+    def links_to(self, item_id: str) -> list[tuple[str, LinkType]]:
+        rows = self._conn.execute(
+            "SELECT from_id, type FROM links WHERE to_id = ? ORDER BY from_id, type", (item_id,)
+        )
+        return [(r["from_id"], LinkType(r["type"])) for r in rows]
+
+    def delete_item(self, item_id: str, *, actor: str) -> None:
+        with self._tx():
+            self._require(item_id)
+            self._conn.execute("DELETE FROM links WHERE to_id = ?", (item_id,))
+            self._delete_rows(item_id)
+            self._audit_write(actor, "delete_item", item_id)
+
+    def items_signed_by(self, key_id: str, *, ingested_after: datetime | None = None) -> list[Item]:
+        sql = "SELECT * FROM items WHERE signer_key_id = ?"
+        params: list[Any] = [key_id]
+        if ingested_after is not None:
+            sql += " AND ingested_at > ?"
+            params.append(dt_to_s(ingested_after))
+        rows = self._conn.execute(sql + " ORDER BY id", params).fetchall()
+        return [self._load(r, None) for r in rows]
+
+    def live_items_flagged(self, flag: str) -> list[Item]:
+        live = sorted(s.value for s in LIVE_STATUSES)
+        rows = self._conn.execute(
+            f"SELECT * FROM items WHERE status IN ({_marks(len(live))}) "
+            "AND EXISTS (SELECT 1 FROM json_each(items.flags_json) WHERE value = ?) ORDER BY id",
+            (*live, flag),
+        ).fetchall()
+        return [self._load(r, None) for r in rows]
+
+    def merged_entries_by_key(
+        self, key_id: str, *, ingested_after: datetime | None = None
+    ) -> list[tuple[str, str]]:
+        where = "signer_key_id = ?"
+        params: list[Any] = [key_id]
+        if ingested_after is not None:
+            where += " AND ingested_at > ?"
+            params.append(dt_to_s(ingested_after))
+        entries: list[tuple[str, str]] = []
+        for table in ("merged_sources", "corroborations"):
+            rows = self._conn.execute(
+                f"SELECT target_id, entry_id FROM {table} WHERE {where} ORDER BY rowid", params
+            )
+            entries.extend((r["target_id"], r["entry_id"]) for r in rows)
+        return entries
+
+    def merged_entry(self, item_id: str) -> tuple[str, MergedSource] | None:
+        row = self._conn.execute(
+            "SELECT * FROM merged_sources WHERE item_id = ? ORDER BY rowid LIMIT 1", (item_id,)
+        ).fetchone()
+        return None if row is None else (row["target_id"], self._merged_source(row))
 
 
 if TYPE_CHECKING:

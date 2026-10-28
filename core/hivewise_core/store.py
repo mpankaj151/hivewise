@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
 from datetime import datetime
 from enum import StrEnum
 from typing import Literal, Protocol
@@ -10,8 +11,31 @@ from typing import Literal, Protocol
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from hivewise_core.errors import StoreError
-from hivewise_core.records import AuditEvent, ConnectorState, KBMeta, Tombstone, TombstoneKind
-from hivewise_core.schema import Author, Item, Kind, LinkType, Scope, SignedCore, Source, Status
+from hivewise_core.records import (
+    AuditEvent,
+    ConnectorState,
+    Dispute,
+    KBMeta,
+    KeyRecord,
+    Notice,
+    Person,
+    Principal,
+    Tombstone,
+    TombstoneKind,
+    Vote,
+)
+from hivewise_core.schema import (
+    LIVE_STATUSES,
+    Author,
+    Item,
+    Kind,
+    LinkType,
+    MergedSource,
+    Scope,
+    SignedCore,
+    Source,
+    Status,
+)
 
 Clock = Callable[[], datetime]
 
@@ -56,11 +80,24 @@ class SearchHit(BaseModel):
     vector_rank: int | None
 
 
+ChainKind = Literal["supersedes", "superseded_by"]
+
+
 class HistoryEntry(BaseModel):
     time: AwareDatetime
-    kind: Literal["supersedes", "superseded_by", "audit"]
+    kind: ChainKind | Literal["audit"]
     item_id: str
     action: str | None = None
+
+
+# The supersede chain history() reports, by link type: the entry kind on the item that holds
+# the link, then on the item it points at, each naming the other at the holder's time. A
+# same-scope supersession is stored on the newer item as `supersedes`, a cross-scope one on
+# the narrower item as `superseded_by`.
+SUPERSEDE_CHAIN: dict[LinkType, tuple[ChainKind, ChainKind]] = {
+    LinkType.SUPERSEDES: ("supersedes", "superseded_by"),
+    LinkType.SUPERSEDED_BY: ("superseded_by", "supersedes"),
+}
 
 
 class InsertOutcome(StrEnum):
@@ -92,10 +129,21 @@ class Capabilities(BaseModel):
 
 
 class Store(Protocol):
-    """M1 subset of the spec's store interface.
+    """The spec's store interface as far as M3a needs it.
 
-    M3 extends it with keys, tokens, disputes, votes and questions.
+    Items, candidates and their supporting records, plus the team records: persons, keys,
+    disputes, votes and notices. Tokens and questions come later. Every mutating call takes an
+    actor and is audit-logged.
     """
+
+    # Transactions. Inside `with store.batch():` every mutating call joins one transaction:
+    # a clean exit commits all of them, an exception that leaves the block rolls all of them
+    # back, and reads inside see the uncommitted writes. Outside a batch each mutating call is
+    # its own transaction. Batches do not nest: batch() inside a batch raises StoreError.
+    # An error caught inside the block does not undo that call's own partial writes, so let
+    # errors leave the block. An audit event written inside a batch that then raises is rolled
+    # back with it, so a refusal audit that precedes a raise belongs outside the batch.
+    def batch(self) -> AbstractContextManager[None]: ...
 
     # Items and candidates. put_candidate, and insert for a row it would create, refuse an
     # item carrying links, merged_sources or corroborated_by: those arrive only through link()
@@ -160,6 +208,155 @@ class Store(Protocol):
     def tombstones_since(self, since: datetime) -> list[Tombstone]: ...
     def get_meta(self) -> KBMeta: ...
 
+    # Persons and keys. put_person upserts. put_key upserts by key_id, but a stored
+    # revoked_at, compromised_since or reason stands, and a key never moves to another person
+    # or takes another public key (see upserted_key). revoke_key is idempotent: the first
+    # revoked_at stands, compromised_since only ever moves earlier, and None never clears a
+    # stored compromised_since or reason (see revoked_key). These audit with item_id None.
+    def put_person(self, person: Person, *, actor: str) -> None: ...
+    def get_person(self, person_id: str) -> Person | None: ...
+    def list_persons(self) -> list[Person]:
+        """Every person, by person_id."""
+        ...
+
+    def put_key(self, key: KeyRecord, *, actor: str) -> None: ...
+    def get_key(self, key_id: str) -> KeyRecord | None: ...
+    def list_keys(self, person_id: str) -> list[KeyRecord]:
+        """The person's keys, revoked or not, by enrolled_at and then key_id."""
+        ...
+
+    def revoke_key(
+        self,
+        key_id: str,
+        *,
+        revoked_at: datetime,
+        compromised_since: datetime | None = None,
+        reason: str | None = None,
+        actor: str,
+    ) -> KeyRecord: ...
+
+    # Disputes. open_dispute refuses an id already stored. update_dispute replaces item_ids
+    # when given and sets owner when given ("clear" sets it to None). close_dispute refuses a
+    # closed dispute, so a ruling is never rewritten (see closed_dispute). These audit with
+    # item_id None.
+    def open_dispute(self, dispute: Dispute, *, actor: str) -> None: ...
+    def update_dispute(
+        self,
+        dispute_id: str,
+        *,
+        item_ids: Sequence[str] | None = None,
+        owner: str | None | Literal["clear"] = None,
+        actor: str,
+    ) -> Dispute: ...
+    def close_dispute(
+        self, dispute_id: str, *, closed_at: datetime, ruling_id: str | None, actor: str
+    ) -> Dispute: ...
+    def get_dispute(self, dispute_id: str) -> Dispute | None: ...
+    def list_disputes(
+        self,
+        *,
+        scopes: Sequence[str] | None = None,
+        item_id: str | None = None,
+        open_only: bool = True,
+    ) -> list[Dispute]:
+        """Disputes by opened_at, then id.
+
+        scopes=None means every scope (ingest and admin paths, and the unrestricted solo
+        reader); an empty scopes returns [], never every scope. item_id keeps the disputes
+        naming that item.
+        """
+        ...
+
+    # Votes: one per (item_id, principal.id), stamped with the store's clock; a later vote
+    # replaces it. record_vote needs the item's row. delete_item and forget drop an item's votes
+    # with the row, under their own audit event.
+    def record_vote(
+        self,
+        item_id: str,
+        principal: Principal,
+        value: Literal["helpful", "wrong"],
+        note: str | None = None,
+        *,
+        flags: Sequence[str] = (),
+        actor: str,
+    ) -> Vote: ...
+    def clear_votes(self, item_id: str, *, actor: str) -> None: ...
+    def list_votes(self, item_id: str) -> list[Vote]:
+        """The item's votes, by time and then principal id."""
+        ...
+
+    def flagged_votes(self, scopes: Sequence[str] | None) -> list[Vote]:
+        """Every vote flagged `injection_suspect` whose item is live and in one of `scopes`,
+        by item id and then principal id.
+
+        scopes=None means every scope (the unrestricted solo reader); an empty scopes
+        returns [], never every scope. It reads every vote, with no cap like a search's k.
+        """
+        ...
+
+    # Notices. put_notice upserts by id. get_notice ignores dismissal and takes no reader: it
+    # is for core authority checks only, as get_key is. These audit with the notice's item_id.
+    def put_notice(self, notice: Notice, *, actor: str) -> None: ...
+    def get_notice(self, notice_id: str) -> Notice | None: ...
+    def list_notices(self, recipient: str, *, include_dismissed: bool = False) -> list[Notice]:
+        """The recipient's notices, by created_at and then id."""
+        ...
+
+    def dismiss_notice(self, notice_id: str, *, dismissed_at: datetime, actor: str) -> Notice: ...
+    def notices_for(self, item_id: str) -> list[Notice]:
+        """Every notice naming item_id, dismissed or not and to any recipient, ordered as
+        list_notices orders them (created_at, then id).
+
+        A notice with item_id None (a co-contributor notice) never matches. It takes no
+        reader: it is for core checks only, as get_notice is.
+        """
+        ...
+
+    def delete_notices_for(self, item_id: str, *, actor: str) -> int:
+        """Delete every notice, dismissed or not, naming item_id; return how many.
+
+        A notice with item_id None (a co-contributor notice) is never touched.
+        """
+        ...
+
+    # Withdrawal. Ingest-internal and unfiltered: none of these takes a reader.
+    def links_to(self, item_id: str) -> list[tuple[str, LinkType]]:
+        """Every (from_id, type) of a link whose to_id is the item, by from_id and then type."""
+        ...
+
+    def delete_item(self, item_id: str, *, actor: str) -> None:
+        """Remove the item without a tombstone; NotFound when absent.
+
+        The row goes with its index entries, its links both ways, its merged and corroboration
+        entries and its votes.
+        """
+        ...
+
+    def items_signed_by(self, key_id: str, *, ingested_after: datetime | None = None) -> list[Item]:
+        """Items of any status signed by the key, ingested strictly after the time, by id."""
+        ...
+
+    def live_items_flagged(self, flag: str) -> list[Item]:
+        """Live items whose flags hold the flag, by id."""
+        ...
+
+    def merged_entries_by_key(
+        self, key_id: str, *, ingested_after: datetime | None = None
+    ) -> list[tuple[str, str]]:
+        """(target_id, entry_id) of the key's merged sources and then its corroborations.
+
+        Each kind in the order merge appended them across every target, ingested strictly
+        after the time. entry_id is the id merge minted, never the merged item's id.
+        """
+        ...
+
+    def merged_entry(self, item_id: str) -> tuple[str, MergedSource] | None:
+        """The target id and the first merged source, in merge order, whose item_id is this id.
+
+        Corroborations never match.
+        """
+        ...
+
     @property
     def capabilities(self) -> Capabilities: ...
 
@@ -180,3 +377,116 @@ def refuse_managed_collections(item: Item, operation: str) -> None:
             f"{operation} refuses {item.core.id}: it carries {', '.join(carried)}, "
             "which only link() and merge() may write"
         )
+
+
+def superseded_predecessors(store: Store, item: Item) -> list[str]:
+    """The ids of the items `item` superseded, under both link encodings, each once.
+
+    In its own scope, the targets of its `supersedes` links, in link order; across scopes,
+    the narrower items whose `superseded_by` links point at it, in `links_to` order. Pass
+    the item as an unfiltered read gives it, with every link. The partner of
+    `still_superseded`: whoever withdraws an item gathers these first, and restores each
+    that is no longer superseded.
+    """
+    own_scope = [link.to_id for link in item.links if link.type is LinkType.SUPERSEDES]
+    across = [
+        from_id for from_id, kind in store.links_to(item.core.id) if kind is LinkType.SUPERSEDED_BY
+    ]
+    return list(dict.fromkeys([*own_scope, *across]))
+
+
+def still_superseded(store: Store, item_id: str) -> bool:
+    """Whether a live item still supersedes the item (spec Status lifecycle).
+
+    True when a live item links `supersedes` to it (a same-scope supersession, stored on
+    the newer item), or it links `superseded_by` to a live item (a cross-scope one, stored
+    on the narrower item). The one rule every adapter's `forget` and withdrawal apply
+    before a superseded item returns to active. Store-internal, so its reads are unfiltered.
+    """
+    unfiltered = Reader(person_id="store", scopes=None)
+
+    def live(other_id: str) -> bool:
+        other = store.get(other_id, unfiltered)
+        return other is not None and other.status in LIVE_STATUSES
+
+    incoming = store.links_to(item_id)
+    if any(kind is LinkType.SUPERSEDES and live(from_id) for from_id, kind in incoming):
+        return True
+    item = store.get(item_id, unfiltered)
+    return item is not None and any(
+        link.type is LinkType.SUPERSEDED_BY and live(link.to_id) for link in item.links
+    )
+
+
+def upserted_key(stored: KeyRecord | None, incoming: KeyRecord) -> KeyRecord:
+    """The record put_key stores, for every adapter.
+
+    A new key_id stores the incoming record. A stored one takes the incoming fields, except
+    that a stored revoked_at, compromised_since or reason stands, so a put never undoes or
+    moves a revocation; and a key never moves to another person, nor takes another public
+    key, so no re-put swaps the key material behind a trusted id (StoreError either way).
+    """
+    if stored is None:
+        return incoming
+    if incoming.person_id != stored.person_id:
+        raise StoreError("put_key cannot move a key to another person")
+    if incoming.public_key != stored.public_key:
+        raise StoreError("put_key cannot change a key's public key")
+    return incoming.replace(
+        revoked_at=incoming.revoked_at if stored.revoked_at is None else stored.revoked_at,
+        compromised_since=(
+            incoming.compromised_since
+            if stored.compromised_since is None
+            else stored.compromised_since
+        ),
+        reason=incoming.reason if stored.reason is None else stored.reason,
+    )
+
+
+def revoked_key(
+    key: KeyRecord,
+    *,
+    revoked_at: datetime,
+    compromised_since: datetime | None,
+    reason: str | None,
+) -> KeyRecord:
+    """The key after one more revoke_key call, for every adapter.
+
+    The first revoked_at stands. compromised_since becomes the earlier of the stored and the
+    given time, and a given reason replaces the stored one; None never clears either.
+    """
+    since = key.compromised_since
+    if compromised_since is not None:
+        since = compromised_since if since is None else min(since, compromised_since)
+    return key.replace(
+        revoked_at=revoked_at if key.revoked_at is None else key.revoked_at,
+        compromised_since=since,
+        reason=key.reason if reason is None else reason,
+    )
+
+
+def updated_dispute(
+    dispute: Dispute,
+    *,
+    item_ids: Sequence[str] | None,
+    owner: str | None | Literal["clear"],
+) -> Dispute:
+    """The dispute after update_dispute, for every adapter. StoreError if it becomes invalid."""
+    update: dict[str, object] = {}
+    if item_ids is not None:
+        update["item_ids"] = list(item_ids)
+    if owner == "clear":
+        update["owner"] = None
+    elif owner is not None:
+        update["owner"] = owner
+    return dispute.replace(**update)
+
+
+def closed_dispute(dispute: Dispute, *, closed_at: datetime, ruling_id: str | None) -> Dispute:
+    """The dispute after close_dispute, for every adapter.
+
+    StoreError for a dispute already closed, so its ruling is never rewritten.
+    """
+    if dispute.closed_at is not None:
+        raise StoreError(f"dispute {dispute.id} is already closed")
+    return dispute.replace(closed_at=closed_at, ruling_id=ruling_id)

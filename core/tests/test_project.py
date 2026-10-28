@@ -4,7 +4,25 @@ from pathlib import Path
 
 import pytest
 
-from hivewise_core.project import normalise_remote, project_for_cwd
+from hivewise_core.project import normalise_project, normalise_remote, project_for_cwd
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        # A remote, as a URL or scp-like, is normalised as normalise_remote does.
+        ("git@github.com:acme/ledger", "github.com/acme/ledger"),
+        ("https://ci-bot:tok3n@GitHub.com/acme/ledger.git", "github.com/acme/ledger"),
+        # Anything else passes untouched: an id already normalised, and a folder name as
+        # project_for_cwd gives it, case and suffix kept, so it still matches the brief.
+        ("github.com/acme/ledger", "github.com/acme/ledger"),
+        ("ledger", "ledger"),
+        ("MyApp", "MyApp"),
+        ("repo.git", "repo.git"),
+    ],
+)
+def test_normalise_project_normalises_only_a_remote(given: str, expected: str) -> None:
+    assert normalise_project(given) == expected
 
 
 @pytest.mark.parametrize(

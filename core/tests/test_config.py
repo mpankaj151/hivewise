@@ -27,6 +27,7 @@ from hivewise_core.models import (
     OpenAICompatibleCompleter,
     OpenAICompatibleEmbedder,
 )
+from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY
 
 ALL_CLIS = ("claude", "codex", "copilot", "opencode")
 
@@ -98,7 +99,11 @@ def test_default_config_has_every_role_and_harvest_section() -> None:
         "screen": 200_000,
         "classify": 200_000,
     }
-    assert cfg.ingest.model_dump() == {"shortlist_k": 10}
+    assert cfg.ingest.model_dump() == {
+        "shortlist_k": 10,
+        "contested_threshold": 3,
+        "source_authority": DEFAULT_SOURCE_AUTHORITY,
+    }
     assert harvest.sessions.model_dump() == {
         "enabled": True,
         "clis": ["claude", "codex"],  # an M2a kb.toml has no clis: it keeps its two (D11)
@@ -168,6 +173,7 @@ def test_harvest_defaults_are_overridable_and_bounded(tmp_path: Path) -> None:
         "[harvest.budget_tokens]\nscreen = -1\n",
         "[harvest.budget_tokens]\nclassify = -1\n",
         "[ingest]\nshortlist_k = 0\n",
+        "[ingest]\ncontested_threshold = 0\n",
         "[ingest]\nthreshold = 0.8\n",
         "[models.extract]\nmax_output_tokens = 10\n",
         "[models.screen]\nprovider = 'carrier-pigeon'\n",
@@ -260,6 +266,33 @@ def test_new_sections_are_overridable(tmp_path: Path) -> None:
     cfg = load_config(tmp_path)
     assert (cfg.models.classify.provider, cfg.models.classify.model) == ("openai", "qwen2.5:7b")
     assert cfg.harvest.budget_tokens.classify == 1234 and cfg.ingest.shortlist_k == 3
+
+
+def test_a_partial_source_authority_table_keeps_the_other_defaults(tmp_path: Path) -> None:
+    (tmp_path / CONFIG_FILENAME).write_text("[ingest.source_authority]\nslack = 0.3\n")
+    cfg = load_config(tmp_path)
+    assert cfg.ingest.source_authority == {**DEFAULT_SOURCE_AUTHORITY, "slack": 0.3}
+    # A type no default names is kept beside them.
+    (tmp_path / CONFIG_FILENAME).write_text("[ingest.source_authority]\nwiki = 0.8\n")
+    assert load_config(tmp_path).ingest.source_authority == {
+        **DEFAULT_SOURCE_AUTHORITY,
+        "wiki": 0.8,
+    }
+
+
+@pytest.mark.parametrize("value", ["7", "-0.1", "1.01", "nan"])
+def test_a_source_authority_value_outside_zero_to_one_is_a_config_error(
+    tmp_path: Path, value: str
+) -> None:
+    (tmp_path / CONFIG_FILENAME).write_text(f"[ingest.source_authority]\nmeeting = {value}\n")
+    with pytest.raises(ConfigError, match=r"ingest\.source_authority: ") as info:
+        load_config(tmp_path)
+    assert str(tmp_path / CONFIG_FILENAME) in str(info.value)
+    assert value not in str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+    # The edges hold.
+    for edge in ("0", "1"):
+        (tmp_path / CONFIG_FILENAME).write_text(f"[ingest.source_authority]\nmeeting = {edge}\n")
+        assert load_config(tmp_path).ingest.source_authority["meeting"] == float(edge)
 
 
 def test_build_classifier_caps_only_a_live_role(monkeypatch: pytest.MonkeyPatch) -> None:

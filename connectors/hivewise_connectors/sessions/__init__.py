@@ -12,9 +12,12 @@ later end time, and never otherwise.
 Harvest is incremental. The cursor also records, for each session decided on, the mtime its
 file had when it was read: the stat taken before the parse, never a later one, which could
 postdate what was read. A file whose mtime is the recorded one is not parsed again, since an
-unchanged file cannot hold a later end. OpenCode sessions, which have no file, and sessions
-waiting for a summary are parsed on every run. A cursor from before mtimes were recorded
-holds plain end times; its sessions are parsed once more and recorded with their mtimes.
+unchanged file cannot hold a later end. An OpenCode session has no file, so its end, read
+from its messages' times without their text, stands in for the mtime: one that ended no
+later than its recorded end is not parsed again, and one whose end cannot be read is
+parsed. The database is read through one reader per fetch. Sessions waiting for a summary
+are parsed on every run. A cursor from before mtimes were recorded holds plain end times;
+its sessions are parsed once more and recorded with their mtimes.
 
 A session is harvested in facets mode when session-browser has summarised it. A summary
 enriched before the session's end, as for a resumed session that session-browser has not yet
@@ -24,8 +27,9 @@ a summary a session waits while session-browser is installed and the session end
 ``facet_grace`` ago, since one may still come. After that, or when session-browser is not
 installed, native mode harvests the transcript's own turns. A transcript with no user turn,
 as for a session whose prompts came through the Agent SDK, is served only in facets mode;
-without a summary it is recorded as ignored (ruling R45). An ignored session's unchanged file
-is not parsed again unless a summary that can stand for its recorded end arrives.
+without a summary it is recorded as ignored (ruling R45). An ignored session's unchanged file,
+or unchanged OpenCode end, is not parsed again unless a summary that can stand for its
+recorded end arrives.
 
 Accepted caveats:
 
@@ -56,7 +60,7 @@ from hivewise_connectors.sessions.facets import (
     render_facet,
     session_browser_present,
 )
-from hivewise_connectors.sessions.opencode import discover_opencode, parse_opencode
+from hivewise_connectors.sessions.opencode import OpenCodeReader
 from hivewise_connectors.sessions.transcript import Transcript, file_mtime, render_turns
 from hivewise_core.connectors import Document, FetchResult
 from hivewise_core.project import project_for_cwd
@@ -261,7 +265,11 @@ class SessionsConnector:
         with no record holds nothing. One whose mtime is the one its session was decided at
         is not parsed: it holds nothing new, and when its session was ignored it still holds
         nothing, unless a summary that can stand for it has since arrived. An OpenCode
-        session is settled once it ended at or before ``cutoff``.
+        session is settled once it ended at or before ``cutoff``, and one that ended after
+        it is not parsed. Its end is read before the parse, without its messages' data, and
+        the file rule applies to it with that end for the mtime: one that ended no later
+        than its recorded end is not parsed. One whose end cannot be read is parsed, and
+        the parse settles it.
         """
         settled: list[tuple[Transcript, datetime | None]] = []
         live = 0
@@ -275,12 +283,12 @@ class SessionsConnector:
                         live += 1  # still being written, or only just finished
                         continue
                     prior = done.get(key)
-                    if prior is not None and prior.mtime == written:
-                        if not prior.ignored:
-                            continue
-                        if not self._summarised(key, prior):
-                            nothing.add(key)
-                            continue
+                    if (
+                        prior is not None
+                        and prior.mtime == written
+                        and self._still_decided(key, prior, nothing)
+                    ):
+                        continue
                     transcript = source.parse(path)
                     if file_mtime(path) != written:
                         live += 1  # resumed while it was read: it has not settled
@@ -291,19 +299,49 @@ class SessionsConnector:
                     nothing.add(key)
                 else:
                     settled.append((transcript, written))
-        # An absent or unreadable database yields no session, never an error.
-        opencode: Iterable[str] = (
-            discover_opencode(self.opencode_db) if "opencode" in self.clis else ()
-        )
-        for session_id in opencode:
-            transcript = parse_opencode(self.opencode_db, session_id)
-            if transcript is None:
-                continue
-            if transcript.ended_at > cutoff:
-                live += 1
-            else:
-                settled.append((transcript, None))
+        if "opencode" not in self.clis:
+            return settled, live, nothing
+        # One reader for the whole scan. An absent or unreadable database yields no session,
+        # never an error.
+        with OpenCodeReader(self.opencode_db) as reader:
+            for session_id in reader.roots():
+                key = f"opencode:{session_id}"
+                # Its end, read without its messages' data, stands in for a file's mtime. None
+                # decides nothing: the parse settles the session.
+                ended = reader.ended_at(session_id)
+                if ended is not None and ended > cutoff:
+                    live += 1
+                    continue
+                prior = done.get(key)
+                if (
+                    ended is not None
+                    and prior is not None
+                    and prior.ended_at >= ended
+                    and self._still_decided(key, prior, nothing)
+                ):
+                    continue
+                transcript = reader.parse(session_id)
+                if transcript is None:
+                    continue
+                if transcript.ended_at > cutoff:
+                    live += 1
+                else:
+                    settled.append((transcript, None))
         return settled, live, nothing
+
+    def _still_decided(self, key: str, prior: _Done, nothing: set[str]) -> bool:
+        """Whether a session unchanged since it was decided as ``prior`` stays decided,
+        unparsed.
+
+        A harvested one does. An ignored one does, and is added to ``nothing``, unless a
+        summary that can stand for its recorded end has since arrived: then it is parsed.
+        """
+        if not prior.ignored:
+            return True
+        if self._summarised(key, prior):
+            return False
+        nothing.add(key)
+        return True
 
     def _summarised(self, key: str, prior: _Done) -> bool:
         """Whether an ignored session now has a summary that can stand for its recorded end.

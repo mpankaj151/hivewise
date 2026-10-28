@@ -1,10 +1,36 @@
-from datetime import UTC, datetime
+import base64
+import hashlib
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import ValidationError
 
-from hivewise_core.records import AuditEvent, KBMeta, author_keys, keyed_hash
-from hivewise_core.schema import Author
+from hivewise_core.errors import StoreError
+from hivewise_core.records import (
+    AuditEvent,
+    Dispute,
+    Identities,
+    KBMeta,
+    KeyRecord,
+    Notice,
+    NoticeKind,
+    Person,
+    Principal,
+    Vote,
+    author_keys,
+    keyed_hash,
+)
+from hivewise_core.schema import EXCERPT_MAX, Author, new_item_id
+from hivewise_core.testing.factories import (
+    ALICE_HUMAN,
+    ALICE_PERSON,
+    BOB_HUMAN,
+    BOB_PERSON,
+    T0,
+    agent_for,
+    make_dispute,
+    make_key,
+)
 
 
 def test_author_keys_linked_and_unlinked() -> None:
@@ -59,3 +85,149 @@ def test_kbmeta_secret_is_hidden_from_repr_and_str() -> None:
     meta = KBMeta(embedding_model="m", embedding_dimension=4, schema_version=1, secret="s3cret")
     assert "s3cret" not in repr(meta) and "s3cret" not in str(meta)
     assert meta.secret == "s3cret"
+
+
+def test_identities_default_to_unlinked_and_forbid_extras() -> None:
+    blank = Identities()
+    assert (blank.oidc_subject, blank.slack_user_id, blank.git_email, blank.speaker_names) == (
+        None,
+        None,
+        None,
+        [],
+    )
+    linked = Identities(
+        oidc_subject="sub-1", slack_user_id="U1", git_email="a@example.com", speaker_names=["Al"]
+    )
+    assert Identities.model_validate_json(linked.model_dump_json()) == linked
+    with pytest.raises(ValidationError):
+        Identities.model_validate({"email": "a@example.com"})
+    with pytest.raises(ValidationError):
+        linked.git_email = "b@example.com"  # type: ignore[misc]
+
+
+def test_person_needs_an_id_and_a_name_and_defaults_to_a_non_admin() -> None:
+    alice = Person(person_id="p1", display_name="Alice", teams=["platform"], org="acme")
+    bob = Person(person_id="p2", display_name="Bob", teams=["finance"], org="acme")
+    assert (alice, bob) == (ALICE_PERSON, BOB_PERSON)
+    assert not ALICE_PERSON.admin and not BOB_PERSON.admin
+    bare = Person(person_id="p3", display_name="Carol")
+    assert (bare.identities, bare.teams, bare.org, bare.admin) == (Identities(), [], None, False)
+    assert Person.model_validate_json(ALICE_PERSON.model_dump_json()) == ALICE_PERSON
+    for bad in (
+        {"person_id": "", "display_name": "Carol"},
+        {"person_id": "p3", "display_name": ""},
+    ):
+        with pytest.raises(ValidationError):
+            Person.model_validate(bad)
+    with pytest.raises(ValidationError):
+        Person.model_validate({"person_id": "p3", "display_name": "Carol", "role": "admin"})
+    with pytest.raises(ValidationError):
+        ALICE_PERSON.admin = True  # type: ignore[misc]
+
+
+def test_key_record_times_are_aware_and_make_key_derives_the_id() -> None:
+    key = make_key("p1")
+    zero_key = base64.urlsafe_b64decode("A" * 43 + "=")
+    assert zero_key == bytes(32)
+    assert key == KeyRecord(
+        key_id=hashlib.sha256(zero_key).hexdigest()[:16],
+        person_id="p1",
+        device_label="test",
+        public_key="A" * 43,
+        enrolled_at=T0,
+    )
+    assert (key.revoked_at, key.compromised_since, key.reason) == (None, None, None)
+    assert KeyRecord.model_validate_json(key.model_dump_json()) == key
+    # The id follows an overridden public key, and an explicit id wins.
+    other = base64.urlsafe_b64encode(bytes(range(32))).decode().rstrip("=")
+    assert (
+        make_key("p1", public_key=other).key_id == hashlib.sha256(bytes(range(32))).hexdigest()[:16]
+    )
+    assert make_key("p1", public_key=other, key_id="k-explicit").key_id == "k-explicit"
+    with pytest.raises(ValidationError, match="timezone"):
+        make_key("p1", enrolled_at=datetime(2026, 1, 1))
+    with pytest.raises(ValidationError, match="timezone"):
+        make_key("p1", revoked_at=datetime(2026, 1, 1))
+    with pytest.raises(ValidationError):
+        KeyRecord.model_validate({**key.model_dump(), "secret": "x"})
+
+
+def test_dispute_needs_a_ulid_and_at_least_one_item() -> None:
+    a, b = new_item_id(), new_item_id()
+    dispute = make_dispute([a, b], scope="team:platform", owner="p1", opened_at=T0)
+    assert dispute.item_ids == [a, b] and len(dispute.id) == 26
+    assert (dispute.closed_at, dispute.ruling_id) == (None, None)
+    assert Dispute.model_validate_json(dispute.model_dump_json()) == dispute
+    fields = dispute.model_dump()
+    for bad in ({"item_ids": []}, {"id": "short"}, {"opened_at": datetime(2026, 1, 1)}):
+        with pytest.raises(ValidationError):
+            Dispute.model_validate({**fields, **bad})
+    # owner has no default: a dispute always says whether it has one.
+    with pytest.raises(ValidationError):
+        Dispute.model_validate({k: v for k, v in fields.items() if k != "owner"})
+    with pytest.raises(ValidationError):
+        Dispute.model_validate({**fields, "members": [a]})
+    # replace revalidates, and its StoreError names only the type, never an input value.
+    assert dispute.replace(owner=None) == dispute.model_copy(update={"owner": None})
+    with pytest.raises(StoreError) as refused:
+        dispute.replace(item_ids=[], scope="team:secret-scope")
+    assert str(refused.value) == "invalid Dispute: ValidationError"
+
+
+def test_principal_is_a_human_or_an_agent() -> None:
+    alice = Principal(id="p1", person_id="p1", kind="human")
+    bob = Principal(id="p2", person_id="p2", kind="human")
+    assert (alice, bob) == (ALICE_HUMAN, BOB_HUMAN)
+    assert agent_for("p1") == Principal(id="agent:p1", person_id="p1", kind="agent")
+    assert Principal.model_validate_json(agent_for("p2").model_dump_json()) == agent_for("p2")
+    with pytest.raises(ValidationError):
+        Principal.model_validate({"id": "bot", "person_id": None, "kind": "bot"})
+    with pytest.raises(ValidationError):
+        Principal.model_validate({"id": "p1", "kind": "human"})
+
+
+def test_vote_is_helpful_or_wrong_at_an_aware_time() -> None:
+    vote = Vote(item_id=new_item_id(), principal=ALICE_HUMAN, value="wrong", note="stale", time=T0)
+    assert vote.flags == []
+    assert Vote.model_validate_json(vote.model_dump_json()) == vote
+    fields = vote.model_dump()
+    for bad in ({"value": "maybe"}, {"time": datetime(2026, 1, 1)}, {"weight": 2}):
+        with pytest.raises(ValidationError):
+            Vote.model_validate({**fields, **bad})
+    # build validates the way replace does: a StoreError naming only the type.
+    assert Vote.build(**fields) == vote
+    with pytest.raises(StoreError) as refused:
+        Vote.build(**{**fields, "value": "maybe"})
+    assert str(refused.value) == "invalid Vote: ValidationError"
+
+
+def test_notice_kind_is_an_enum_and_the_excerpt_is_capped() -> None:
+    assert [k.value for k in NoticeKind] == [
+        "wider_conflict",
+        "co_contributor",
+        "held",
+        "contested",
+    ]
+    notice = Notice(
+        id=new_item_id(),
+        recipient="p2",
+        kind=NoticeKind.CO_CONTRIBUTOR,
+        item_id=None,
+        source_link="slack://m/9",
+        excerpt="x" * EXCERPT_MAX,
+        captured_at=T0,
+        created_at=T0 + timedelta(hours=1),
+    )
+    assert notice.dismissed_at is None
+    assert Notice.model_validate_json(notice.model_dump_json()) == notice
+    fields = notice.model_dump()
+    assert Notice.model_validate({**fields, "kind": "held"}).kind is NoticeKind.HELD
+    for bad in (
+        {"excerpt": "x" * (EXCERPT_MAX + 1)},
+        {"kind": "flagged"},
+        {"id": "short"},
+        {"created_at": datetime(2026, 1, 1)},
+        {"claim": "Deploys happen on Tuesday."},
+    ):
+        with pytest.raises(ValidationError):
+            Notice.model_validate({**fields, **bad})

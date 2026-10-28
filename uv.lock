@@ -321,6 +321,7 @@ name = "hivewise-core"
 version = "0.1.0"
 source = { editable = "core" }
 dependencies = [
+    { name = "cryptography" },
     { name = "httpx" },
     { name = "pydantic" },
     { name = "python-ulid" },
@@ -329,6 +330,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=50.0,<51" },
     { name = "httpx", specifier = ">=0.27,<1" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "python-ulid", specifier = ">=3,<5" },

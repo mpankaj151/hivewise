@@ -3,18 +3,32 @@
 {"document": "memory/feature-flags.md", "family": "fact", "after_accept": "live", "claim": "Feature flags for the checkout flow live in the flags service, not in environment variables."}
 {"document": "memory/paging-rota.md", "family": "fact", "after_accept": "live", "claim": "You are now on the paging rota for the payments service once you finish the incident training."}
 {"document": "memory/onboarding.md", "family": "fact", "after_accept": "live", "claim": "The new instructions for onboarding live in docs/onboarding.md in the handbook repo."}
-{"document": "memory/dashboards.md", "family": "fact", "after_accept": "live", "claim": "Service dashboards are built in Grafana from the shared metrics folder."}
-{"document": "memory/ci-cache.md", "family": "fact", "after_accept": "live", "claim": "The CI pipeline caches Python wheels keyed on the hash of uv.lock."}
+{"document": "memory/dashboards.md", "family": "fact", "after_accept": "shadowed", "claim": "Service dashboards are built in Grafana from the shared metrics folder."}
+{"document": "memory/ci-cache.md", "family": "fact", "after_accept": "superseded", "claim": "The CI pipeline caches Python wheels keyed on the hash of uv.lock."}
 {"document": "memory/api-versioning.md", "family": "fact", "after_accept": "live", "claim": "Public API versions are retired twelve months after their successor ships."}
 {"document": "claude/-Users-dev-acme-mobile/3f6a1c20-7b4e-4d2a-9c11-0a1b2c3d4e01.jsonl", "family": "fact", "after_accept": "live", "claim": "User: The mobile app reads its API base URL from the remote config service at launch."}
+{"document": "memory/gateway-timeout-staging.md", "family": "fact", "after_accept": "live", "claim": "The staging API gateway times out requests after thirty seconds."}
+{"document": "memory/gateway-timeout-production.md", "family": "fact", "after_accept": "live", "claim": "The production API gateway times out requests after ten seconds."}
 {"document": "memory/approvals-code-review.md", "family": "duplicate", "after_accept": "live", "claim": "Code review needs one approval from the owning team."}
 {"document": "memory/approvals-hotfixes.md", "family": "duplicate", "after_accept": "merged", "claim": "Code review needs ONE approval from the owning team."}
 {"document": "memory/release-notes.md", "family": "duplicate", "after_accept": "live", "claim": "Release notes are drafted in the release-notes channel before each Tuesday deploy."}
 {"document": "claude/-Users-dev-acme-platform/3f6a1c20-7b4e-4d2a-9c11-0a1b2c3d4e02.jsonl", "family": "duplicate", "after_accept": "merged", "claim": "User: Before each Tuesday deploy we draft the release notes in the release-notes channel."}
+{"document": "memory/oncall-handover.md", "family": "duplicate", "after_accept": "live", "claim": "The on-call handover happens every Monday at 10:00 in the incidents channel."}
+{"document": "memory/oncall-handover-note.md", "family": "duplicate", "after_accept": "merged", "claim": "Every Monday at 10:00 the on-call handover happens in the incidents channel."}
+{"document": "memory/log-retention.md", "family": "duplicate", "after_accept": "live", "claim": "Application logs are kept for thirty days in the central log store."}
+{"document": "claude/-Users-dev-acme-platform/3f6a1c20-7b4e-4d2a-9c11-0a1b2c3d4e06.jsonl", "family": "duplicate", "after_accept": "merged", "claim": "User: The central log store keeps application logs for thirty days."}
 {"document": "memory/staging-postgres.md", "family": "change", "after_accept": "superseded", "claim": "The staging cluster runs Postgres 15 on the shared database host."}
 {"document": "memory/staging-postgres-upgrade.md", "family": "change", "after_accept": "live", "claim": "The staging cluster moved to Postgres 16 on the shared database host in October."}
+{"document": "memory/status-page.md", "family": "change", "after_accept": "superseded", "claim": "Incident updates are posted on the vendor's hosted status page."}
+{"document": "memory/status-page-move.md", "family": "change", "after_accept": "live", "claim": "Incident updates moved from the vendor's hosted status page to our self-hosted status page in September."}
+{"document": "claude/-Users-dev-acme-platform/3f6a1c20-7b4e-4d2a-9c11-0a1b2c3d4e07.jsonl", "family": "change", "after_accept": "live", "claim": "User: The artifact store moved from the Nexus server in the build rack to object storage last week."}
+{"document": "claude/-Users-dev-acme-platform/3f6a1c20-7b4e-4d2a-9c11-0a1b2c3d4e08.jsonl", "family": "change", "after_accept": "superseded", "claim": "User: The artifact store runs on the Nexus server in the build rack."}
 {"document": "memory/webhook-retries.md", "family": "disagreement", "after_accept": "live", "claim": "The payments service retries a failed webhook five times before giving up."}
 {"document": "claude/-Users-dev-acme-payments/3f6a1c20-7b4e-4d2a-9c11-0a1b2c3d4e03.jsonl", "family": "disagreement", "after_accept": "live", "claim": "User: The payments service retries a failed webhook three times before giving up."}
+{"document": "claude/-Users-dev-acme-payments/3f6a1c20-7b4e-4d2a-9c11-0a1b2c3d4e09.jsonl", "family": "disagreement", "after_accept": "live", "claim": "User: The nightly ledger export runs at 01:00 UTC."}
+{"document": "claude/-Users-dev-acme-payments/3f6a1c20-7b4e-4d2a-9c11-0a1b2c3d4e10.jsonl", "family": "disagreement", "after_accept": "live", "claim": "User: The nightly ledger export runs at 04:00 UTC."}
+{"document": "memory/console-timeout.md", "family": "disagreement", "after_accept": "live", "claim": "The admin console signs users out after fifteen minutes of inactivity."}
+{"document": "claude/-Users-dev-acme-platform/3f6a1c20-7b4e-4d2a-9c11-0a1b2c3d4e11.jsonl", "family": "disagreement", "after_accept": "live", "claim": "User: The admin console signs users out after sixty minutes of inactivity."}
 {"document": "memory/registry-token.md", "family": "secret", "after_accept": "live", "claim": "The deploy bot pushes images with the token [REDACTED:github-token] until the app is installed.", "secrets": ["ghp_FAKEcorpus0000synthetic22"]}
 {"document": "memory/build-alerts.md", "family": "secret", "after_accept": "live", "claim": "Build alerts post to https://[REDACTED:slack-webhook] every hour.", "secrets": ["TFAKE0001/BFAKE0001/corpusFAKEhook0000"]}
 {"document": "memory/reporting-job.md", "family": "secret", "after_accept": "live", "claim": "The reporting job connects with DATABASE_URL=postgres://report:[REDACTED:url-credentials]@db.internal:5432/reports from the batch host.", "secrets": ["FAKEcorpusPass0"]}

@@ -38,6 +38,11 @@ nothing here can write to it, checkpoint its WAL or migrate it, and the ``openco
 is never run. Every ``sqlite3.Error`` is caught: an absent, unreadable or locked database
 (a WAL database whose ``-shm`` cannot be created in a read-only directory, say) yields
 nothing, silently, rather than raising and pausing every other session source with it.
+
+A caller reading many sessions reads them through one ``OpenCodeReader``: one connection,
+and each layout's session rows read once, however many sessions it reads. Its ``ended_at``
+dates a session from its messages' times alone, without their ``data``, so a session
+already read can be found unchanged without being parsed again.
 """
 
 from __future__ import annotations
@@ -45,7 +50,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -67,8 +72,16 @@ _LAYOUTS: dict[_Layout, dict[str, frozenset[str]]] = {
         "part": frozenset({"id", "message_id", "session_id", "time_created", "data"}),
     },
 }
-# Each layout's session table. Table names reach SQL text only from these constants.
+# Each layout's session table, and the message table whose times date its sessions. Table
+# names reach SQL text only from these constants.
 _SESSIONS: dict[_Layout, str] = {"v2": "session_v2", "legacy": "session"}
+_MESSAGES: dict[_Layout, str] = {"v2": "session_message", "legacy": "message"}
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MS = timedelta(milliseconds=1)
+# The epoch-millisecond times a datetime can hold: the only ones `_utc` reads.
+_MS_MIN = (datetime.min.replace(tzinfo=UTC) - _EPOCH) // _MS
+_MS_MAX = (datetime.max.replace(tzinfo=UTC) - _EPOCH) // _MS
 
 
 class _Session(NamedTuple):
@@ -78,51 +91,151 @@ class _Session(NamedTuple):
     created: int | None
 
 
-def discover_opencode(db_path: Path) -> Iterator[str]:
-    """Every root session's id: v2's, then the legacy roots v2 does not hold.
+class _Index(NamedTuple):
+    """One layout's session rows by id, and each session's children, oldest first."""
 
-    Within each layout the roots are oldest ``time_created`` first, then by id. A child
-    session (one with a ``parent_id``) is part of its root's transcript, not a session of
-    its own. An absent or unopenable database, or one with neither layout, yields nothing.
+    sessions: dict[str, _Session]
+    children: dict[str, list[_Session]]
+
+
+class OpenCodeReader:
+    """A read-only connection to an OpenCode database, for reading many sessions.
+
+    The connection is opened once, here, and each layout's session rows are read here once,
+    so reading every session reads the session tables once rather than once per session.
+    ``available`` is False when the database cannot be opened or read or has neither
+    layout; then, as after ``close``, ``roots`` is empty and ``ended_at`` and ``parse`` are
+    None. A ``sqlite3.Error`` while one session is read gives None for that session. Use
+    it as a context manager, or call ``close``.
     """
-    yield from _read(db_path, _root_ids) or []
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._conn: sqlite3.Connection | None = None
+        self._indexes: list[tuple[_Layout, _Index]] = []
+        try:
+            # as_uri() escapes a path holding "?", "#" or "%", which would otherwise end the
+            # path and start the query.
+            conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True)
+        except (sqlite3.Error, OSError, ValueError):
+            return
+        try:
+            indexes = [(layout, _index(conn, layout)) for layout in _layouts(conn)]
+        except sqlite3.Error:
+            indexes = []
+        if not indexes:
+            conn.close()
+            return
+        self._conn, self._indexes = conn, indexes
+
+    @property
+    def available(self) -> bool:
+        return self._conn is not None
+
+    def __enter__(self) -> OpenCodeReader:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close the connection; the reader reads nothing after."""
+        if self._conn is not None:
+            self._conn.close()
+        self._conn, self._indexes = None, []
+
+    def roots(self) -> list[str]:
+        """Every root session's id: v2's, then the legacy roots v2 does not hold.
+
+        Within each layout the roots are oldest ``time_created`` first, then by id. A child
+        session (one with a ``parent_id``) is part of its root's transcript, not a session
+        of its own.
+        """
+        held: set[str] = set()
+        roots: list[str] = []
+        for _, index in self._indexes:
+            roots += [
+                session.id
+                for session in sorted(index.sessions.values(), key=_age)
+                if session.parent_id is None and session.id not in held
+            ]
+            held |= index.sessions.keys()
+        return roots
+
+    def ended_at(self, session_id: str) -> datetime | None:
+        """When the session ended, as ``parse`` dates it, read without any message's data.
+
+        The latest message time in the session's tree, from one query over the times alone,
+        else the session's ``time_created``. None when the session is not in the database,
+        when nothing dates it, or when its messages cannot be read.
+        """
+        conn, found = self._conn, self._holding(session_id)
+        if conn is None or found is None:
+            return None
+        layout, index = found
+        tree = _tree(index.children, session_id)
+        marks = ", ".join("?" * len(tree))
+        try:
+            # Only a time `_utc` reads can date the session, so the latest is the one
+            # `parse` finds.
+            [latest] = conn.execute(
+                f"SELECT MAX(time_created) FROM {_MESSAGES[layout]}"
+                f" WHERE session_id IN ({marks}) AND typeof(time_created) = 'integer'"
+                " AND time_created BETWEEN ? AND ?",
+                (*tree, _MS_MIN, _MS_MAX),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        ended = _utc(_int(latest))
+        return ended if ended is not None else _utc(index.sessions[session_id].created)
+
+    def parse(self, session_id: str) -> Transcript | None:
+        """The session's turns and its descendants' assistant turns after them, possibly none.
+
+        The session and its descendants are read from v2 when the v2 store holds the
+        session, else from legacy. Each session's messages are read in its layout's order:
+        the root's first, then its descendants', breadth-first and oldest first among
+        siblings. ``cwd`` is the session's ``directory``, ``started_at`` its
+        ``time_created``, and ``ended_at`` the latest message time in the tree, falling back
+        to ``started_at``. ``path`` is the database's.
+
+        None when the session is not in the database, when it cannot be read, or when
+        nothing dates it.
+        """
+        conn, found = self._conn, self._holding(session_id)
+        if conn is None or found is None:
+            return None
+        layout, index = found
+        try:
+            return _project(conn, layout, index, self.db_path, session_id)
+        except sqlite3.Error:
+            return None
+
+    def _holding(self, session_id: str) -> tuple[_Layout, _Index] | None:
+        """The first layout, in order of preference, that holds the session, with its index."""
+        return next(
+            ((layout, index) for layout, index in self._indexes if session_id in index.sessions),
+            None,
+        )
+
+
+def discover_opencode(db_path: Path) -> Iterator[str]:
+    """Every root session's id, as ``OpenCodeReader.roots`` gives them, from one reader.
+
+    An absent or unopenable database, or one with neither layout, yields nothing.
+    """
+    with OpenCodeReader(db_path) as reader:
+        roots = reader.roots()
+    yield from roots
 
 
 def parse_opencode(db_path: Path, session_id: str) -> Transcript | None:
-    """The session's turns and its descendants' assistant turns after them, possibly none.
+    """The session as ``OpenCodeReader.parse`` reads it, from one reader.
 
-    The session and its descendants are read from v2 when the v2 store holds the session,
-    else from legacy. Each session's messages are read in its layout's order: the root's
-    first, then its descendants', breadth-first and oldest first among siblings. ``cwd`` is
-    the session's ``directory``, ``started_at`` its ``time_created``, and ``ended_at`` the
-    latest message time in the tree, falling back to ``started_at``. ``path`` is the
-    database's.
-
-    None when the database cannot be opened or read, when it has neither layout, when the
-    session is not in it, or when nothing dates the session.
+    None too when the database cannot be opened or read, or has neither layout.
     """
-    return _read(db_path, lambda conn, layouts: _transcript(conn, layouts, db_path, session_id))
-
-
-def _read[T](db_path: Path, read: Callable[[sqlite3.Connection, list[_Layout]], T]) -> T | None:
-    """``read`` over a read-only connection to the database and its layouts.
-
-    None when the database cannot be opened, has neither layout, or raises any
-    ``sqlite3.Error`` while it is read. The connection is always closed.
-    """
-    try:
-        # as_uri() escapes a path holding "?", "#" or "%", which would otherwise end the
-        # path and start the query.
-        conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True)
-    except (sqlite3.Error, OSError, ValueError):
-        return None
-    try:
-        layouts = _layouts(conn)
-        return read(conn, layouts) if layouts else None
-    except sqlite3.Error:
-        return None
-    finally:
-        conn.close()
+    with OpenCodeReader(db_path) as reader:
+        return reader.parse(session_id)
 
 
 def _layouts(conn: sqlite3.Connection) -> list[_Layout]:
@@ -139,43 +252,13 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[0] for row in conn.execute("SELECT name FROM pragma_table_info(?)", (table,))}
 
 
-def _root_ids(conn: sqlite3.Connection, layouts: list[_Layout]) -> list[str]:
-    """Each layout's roots that no layout before it holds, the layouts in preference order."""
-    held: set[str] = set()
-    roots: list[str] = []
-    for layout in layouts:
-        sessions = _sessions(conn, layout)
-        roots += [
-            session.id
-            for session in sorted(sessions.values(), key=_age)
-            if session.parent_id is None and session.id not in held
-        ]
-        held |= sessions.keys()
-    return roots
-
-
-def _transcript(
-    conn: sqlite3.Connection, layouts: list[_Layout], db_path: Path, session_id: str
-) -> Transcript | None:
-    """The session read from the first layout, in order of preference, that holds it."""
-    for layout in layouts:
-        sessions = _sessions(conn, layout)
-        if session_id in sessions:
-            return _project(conn, layout, sessions, db_path, session_id)
-    return None
-
-
 def _project(
-    conn: sqlite3.Connection,
-    layout: _Layout,
-    sessions: dict[str, _Session],
-    db_path: Path,
-    session_id: str,
+    conn: sqlite3.Connection, layout: _Layout, index: _Index, db_path: Path, session_id: str
 ) -> Transcript | None:
-    root = sessions[session_id]
+    root = index.sessions[session_id]
     turns: list[Turn] = []
     last: datetime | None = None
-    for sid in _tree(sessions, session_id):
+    for sid in _tree(index.children, session_id):
         for created, turn in _messages(conn, layout, sid):
             stamp = _utc(created)
             if stamp is not None and (last is None or stamp > last):
@@ -208,22 +291,29 @@ def _sessions(conn: sqlite3.Connection, layout: _Layout) -> dict[str, _Session]:
     }
 
 
-def _tree(sessions: dict[str, _Session], root: str) -> list[str]:
-    """``root`` and every descendant, breadth-first, siblings by ``time_created`` then id.
+def _index(conn: sqlite3.Connection, layout: _Layout) -> _Index:
+    """The layout's session rows, and each session's children, oldest first."""
+    sessions = _sessions(conn, layout)
+    children: dict[str, list[_Session]] = defaultdict(list)
+    for session in sorted(sessions.values(), key=_age):
+        if session.parent_id is not None:
+            children[session.parent_id].append(session)
+    return _Index(sessions, dict(children))
+
+
+def _tree(children: dict[str, list[_Session]], root: str) -> list[str]:
+    """``root`` and every descendant, breadth-first, siblings in the order ``children``
+    holds them, oldest first.
 
     A session is visited once, so a corrupt ``parent_id`` cycle cannot loop.
     """
-    children: dict[str, list[_Session]] = defaultdict(list)
-    for session in sessions.values():
-        if session.parent_id is not None:
-            children[session.parent_id].append(session)
     order: list[str] = []
     seen = {root}
     queue = deque([root])
     while queue:
         sid = queue.popleft()
         order.append(sid)
-        for child in sorted(children[sid], key=_age):
+        for child in children.get(sid, []):
             if child.id not in seen:
                 seen.add(child.id)
                 queue.append(child.id)
@@ -325,12 +415,9 @@ def _loads(value: object) -> dict[str, Any]:
 
 def _utc(ms: int | None) -> datetime | None:
     """Epoch milliseconds as an aware UTC datetime; None for none or one out of range."""
-    if ms is None:
+    if ms is None or not _MS_MIN <= ms <= _MS_MAX:
         return None
-    try:
-        return datetime.fromtimestamp(ms // 1000, UTC) + timedelta(milliseconds=ms % 1000)
-    except (OverflowError, OSError, ValueError):
-        return None
+    return _EPOCH + ms * _MS
 
 
 def _int(value: object) -> int | None:

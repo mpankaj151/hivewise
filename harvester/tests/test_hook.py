@@ -6,19 +6,20 @@ import json
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
 
 from hivewise_core.config import CONFIG_FILENAME, default_config_toml
-from hivewise_core.ingest import DISAGREEMENT
+from hivewise_core.ingest_context import DISAGREEMENT
 from hivewise_core.models import DATA_CLOSE, DATA_OPEN
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Item, Kind, LinkType
 from hivewise_core.serving import Brief, kb_brief
 from hivewise_core.testing.factories import make_item
-from hivewise_harvester import cli
+from hivewise_harvester import cli, hook
 from hivewise_harvester.cli import app
 from hivewise_harvester.hook import render_brief, session_start
 from hivewise_harvester.solo import open_solo
@@ -52,7 +53,8 @@ def _seed(
     """Active items in the solo KB at `directory`, created with the default kb.toml if new.
 
     The disputes are flagged `disagreement` and linked `related` to one another both ways,
-    as ingest records a contradiction, so each has another side to be a dispute with.
+    as M2b recorded a contradiction, so each has another side to be a dispute with; the next
+    `open_solo` adopts them as one dispute.
     """
     directory.mkdir(parents=True, exist_ok=True)
     if not (directory / CONFIG_FILENAME).exists():
@@ -232,3 +234,26 @@ def test_kb_hook_session_start_prints_one_json_object_and_always_exits_0(
     result = runner.invoke(app, ["hook", "session-start", "--dir", str(kb)], input=_event(checkout))
     assert (result.exit_code, result.stdout) == (0, "")
     assert result.stderr.strip() == "kb hook session-start: no brief (RuntimeError)"
+
+
+def test_session_start_briefs_with_the_configured_source_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The brief orders a dispute's sides by source authority, so it must read kb.toml's.
+    checkout = _git_checkout(tmp_path, remote="https://github.com/acme/app.git")
+    kb = tmp_path / "kb"
+    _seed(kb, project="github.com/acme/app", decisions=["Deploy on Tuesday."])
+    config = (kb / CONFIG_FILENAME).read_text()
+    assert config.count("meeting = 0.7") == 1
+    (kb / CONFIG_FILENAME).write_text(config.replace("meeting = 0.7", "meeting = 0.2"))
+    seen: list[Any] = []
+    real = hook.kb_brief
+
+    def recorded(*args: Any, **kwargs: Any) -> Brief:
+        seen.append(kwargs.get("source_authority"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(hook, "kb_brief", recorded)
+    assert session_start(_event(checkout), directory=kb)
+    [authority] = seen
+    assert isinstance(authority, dict) and authority["meeting"] == 0.2

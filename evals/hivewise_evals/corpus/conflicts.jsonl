@@ -1,3 +1,10 @@
-{"claims": ["Release notes are drafted in the release-notes channel before each Tuesday deploy.", "User: Before each Tuesday deploy we draft the release notes in the release-notes channel."], "label": "duplicate"}
+{"claims": ["Release notes are drafted in the release-notes channel before each Tuesday deploy.", "User: Before each Tuesday deploy we draft the release notes in the release-notes channel."], "label": "duplicate", "days_apart": 2}
 {"claims": ["The staging cluster runs Postgres 15 on the shared database host.", "The staging cluster moved to Postgres 16 on the shared database host in October."], "label": "supersedes"}
-{"claims": ["The payments service retries a failed webhook five times before giving up.", "User: The payments service retries a failed webhook three times before giving up."], "label": "contradicts"}
+{"claims": ["The payments service retries a failed webhook five times before giving up.", "User: The payments service retries a failed webhook three times before giving up."], "label": "contradicts", "days_apart": 3}
+{"claims": ["The on-call handover happens every Monday at 10:00 in the incidents channel.", "Every Monday at 10:00 the on-call handover happens in the incidents channel."], "label": "duplicate"}
+{"claims": ["Application logs are kept for thirty days in the central log store.", "User: The central log store keeps application logs for thirty days."], "label": "duplicate", "days_apart": 6}
+{"claims": ["Incident updates are posted on the vendor's hosted status page.", "Incident updates moved from the vendor's hosted status page to our self-hosted status page in September."], "label": "supersedes"}
+{"claims": ["User: The artifact store runs on the Nexus server in the build rack.", "User: The artifact store moved from the Nexus server in the build rack to object storage last week."], "label": "supersedes", "days_apart": 35}
+{"claims": ["User: The nightly ledger export runs at 01:00 UTC.", "User: The nightly ledger export runs at 04:00 UTC."], "label": "contradicts", "days_apart": 28}
+{"claims": ["The admin console signs users out after fifteen minutes of inactivity.", "User: The admin console signs users out after sixty minutes of inactivity."], "label": "contradicts", "days_apart": 8}
+{"claims": ["The staging API gateway times out requests after thirty seconds.", "The production API gateway times out requests after ten seconds."], "label": "different_context"}

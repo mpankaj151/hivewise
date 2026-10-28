@@ -18,7 +18,8 @@ from hivewise_core.errors import (
     RedactionError,
     StoreError,
 )
-from hivewise_core.ingest import DISAGREEMENT, ingest
+from hivewise_core.ingest import WriteOutcome, ingest
+from hivewise_core.ingest_context import DISAGREEMENT, KB_ADD_HARVESTER_ID, IngestContext
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import (
     DATA_CLOSE,
@@ -31,12 +32,14 @@ from hivewise_core.models import (
     Usage,
     data_payload,
 )
+from hivewise_core.owners import OwnersFile
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, KEY_COMPROMISED
 from hivewise_core.records import TombstoneKind, keyed_hash
 from hivewise_core.schema import (
     SERVABLE_STATUSES,
     Item,
     Kind,
+    Link,
     LinkType,
     Scope,
     Source,
@@ -44,6 +47,7 @@ from hivewise_core.schema import (
     content_hash,
     new_item_id,
 )
+from hivewise_core.scopes import ScopeGraph
 from hivewise_core.serving import (
     ANSWER_K_MAX,
     AddResult,
@@ -59,10 +63,36 @@ from hivewise_core.serving import (
     model_answer_json_schema,
 )
 from hivewise_core.store import SEARCH_MAX, Reader, SearchHit, SearchQuery, Store
-from hivewise_core.testing.factories import ALICE, SOLO, T0, FakeClock, make_item
+from hivewise_core.testing.factories import (
+    ALICE,
+    ALICE_PERSON,
+    BOB,
+    FINANCE,
+    PLATFORM,
+    SOLO,
+    T0,
+    FakeClock,
+    make_dispute,
+    make_item,
+)
+from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY
 from hivewise_sqlite.store import SqliteStore
 
 DEPLOYS = "When do deploys happen?"
+
+
+def _server_side(role: ClassifyRole) -> IngestContext:
+    """A server-side context classifying with `role`: these tests pin serving, not step 1.
+
+    The approver p1 reads the default team:platform scope through Alice's person record.
+    """
+    return IngestContext(
+        classifier=role,
+        shortlist_k=5,
+        graph=ScopeGraph.from_persons([ALICE_PERSON]),
+        owners=OwnersFile.empty(),
+        server_side=True,
+    )
 
 
 @pytest.fixture
@@ -347,6 +377,22 @@ def test_content_words_drop_short_words_stopwords_and_edge_punctuation() -> None
     assert content_words("Who is it?") == frozenset()
 
 
+_CONTRACTIONS = (
+    *("dont", "doesnt", "didnt", "isnt", "arent", "wasnt", "werent", "cant", "couldnt"),
+    *("wont", "wouldnt", "shouldnt", "hasnt", "havent", "hadnt", "thats", "whats", "theres"),
+    *("youre", "theyre", "were", "ive", "youve", "weve", "theyve"),
+)
+
+
+def test_content_words_drop_mask_tokens_and_contractions() -> None:
+    assert content_words("[REDACTED:email] doesnt deploy on Tuesday") == {"deploy", "tuesday"}
+    assert content_words(" ".join(_CONTRACTIONS)) == frozenset()
+    # Two texts that share only a mask share no content word, and a mask between two words
+    # leaves them two.
+    assert content_words("Why does [REDACTED:aws-key] leak?") == {"leak"}
+    assert content_words("Uploads sign[REDACTED:aws-key]daily.") == {"uploads", "sign", "daily"}
+
+
 def test_kb_answer_answers_only_from_items_sharing_a_content_word_with_the_question(
     store: Store,
 ) -> None:
@@ -446,7 +492,7 @@ def _contradicting(store: Store, older_claim: str, newer_claim: str) -> tuple[It
     store.put_candidate(candidate)
     approved = store.approve(candidate.core.id, "p1")
     role = ClassifyRole(FakeCompleter([{"label": "contradicts"}]), TokenBudget("classify", None))
-    ingest(store, [approved], actor="test", classifier=role, shortlist_k=5)
+    ingest(store, [approved], actor="test", context=_server_side(role))
     return older, candidate.core.id
 
 
@@ -469,12 +515,13 @@ def test_kb_brief_lists_a_dispute_only_while_another_side_is_servable(
 ) -> None:
     ttl = "The cache TTL is 60 seconds."
     older, newer = _contradicting(store, ttl, "The cache TTL is 300 seconds.")
-    # A second, intact contradiction, recorded as ingest records one.
+    # A second, intact contradiction, recorded as M2b recorded one: the legacy flag path.
     eu = _kept(store, "Staging is EU-only.", flags=[DISAGREEMENT])
     us = _kept(store, "Staging is US-only.", flags=[DISAGREEMENT])
     store.link(eu.core.id, LinkType.RELATED, us.core.id, actor="test")
     store.link(us.core.id, LinkType.RELATED, eu.core.id, actor="test")
     both = sorted([older.core.id, newer, eu.core.id, us.core.id])
+    # Each record-backed member is listed once, beside the legacy pair.
     assert sorted(c.id for c in kb_brief(store, reader=SOLO).disputes) == both
 
     if leaves == "superseded":
@@ -485,15 +532,19 @@ def test_kb_brief_lists_a_dispute_only_while_another_side_is_servable(
         store.put_candidate(later)
         approved = store.approve(later.core.id, "p1")
         role = ClassifyRole(_LabelsPairsNaming(ttl, "supersedes"), TokenBudget("classify", None))
-        ingest(store, [approved], actor="test", classifier=role, shortlist_k=5)
+        ingest(store, [approved], actor="test", context=_server_side(role))
         gone = store.get(older.core.id, SOLO)
         assert gone is not None and gone.status is Status.SUPERSEDED
     else:
         store.forget(older.core.id, actor="test")
     survivor = store.get(newer, SOLO)
-    assert survivor is not None and DISAGREEMENT in survivor.flags  # the flag stays in M2b
+    # Superseded, the older side left the dispute, which closed and returned the survivor to
+    # active. A direct forget touches no dispute record, so the survivor stays disputed in a
+    # dispute that has one readable member left.
+    left_as = Status.ACTIVE if leaves == "superseded" else Status.DISPUTED
+    assert survivor is not None and survivor.status is left_as
 
-    # A dispute left with one member is closed (spec Withdrawal), as kb_answer judges it.
+    # A dispute left with one member is closed (spec Withdrawal): the survivor is not listed.
     disputes = kb_brief(store, reader=SOLO).disputes
     assert sorted(c.id for c in disputes) == sorted([eu.core.id, us.core.id])
 
@@ -510,7 +561,7 @@ def test_kb_answer_reports_disputed_with_both_sides_when_older_ranks_first(store
 
     assert (ans.status, ans.answer, ans.confidence) == ("disputed", None, 0.0)
     assert [c.id for c in ans.citations] == [older.core.id, newer]
-    assert all(DISAGREEMENT in c.flags for c in ans.citations)
+    assert all(c.status is Status.DISPUTED and c.flags == [] for c in ans.citations)
     assert ans.suggestion
     assert silent.prompts == []  # the store records the dispute; no model is asked to pick a side
 
@@ -534,6 +585,211 @@ def test_kb_answer_is_disputed_for_a_cited_item_only_while_another_side_is_serva
     ans = kb_answer(store, reader=SOLO, question=DEPLOYS, answer_completer=FakeCompleter([reply]))
     assert (ans.status, ans.answer) == ("answered", "Fridays.")
     assert [c.id for c in ans.citations] == [freeze.core.id]
+
+
+# --- record-backed disputes ------------------------------------------------------------------
+
+TTL = "What is the cache TTL?"
+
+
+def _in_dispute(store: Store, *items: Item, **dispute: Any) -> str:
+    """One open dispute over `items`, in team:platform and owned by p1 unless overridden."""
+    opened = make_dispute([item.core.id for item in items], **dispute)
+    store.open_dispute(opened, actor="test")
+    return opened.id
+
+
+def _source(source_type: str) -> list[Source]:
+    return [Source(type=source_type, link=f"{source_type}://1", excerpt="ttl", captured_at=T0)]
+
+
+def test_kb_answer_cites_every_side_of_a_record_backed_dispute_and_still_a_legacy_pair(
+    store: Store,
+) -> None:
+    disputed = Status.DISPUTED
+    first = _kept(store, "The cache TTL is 60 seconds.", status=disputed, trust=0.9)
+    later = T0 + timedelta(days=2)
+    second = _kept(store, "The cache TTL is 300 seconds.", status=disputed, valid_from=later)
+    third = _kept(store, "The cache TTL is 90 seconds.", status=disputed, valid_from=later)
+    _in_dispute(store, first, second, third)
+    # An M2b pair no open_solo has adopted yet: flagged, and linked related both ways.
+    eu = _kept(store, "Staging is EU-only.", flags=[DISAGREEMENT])
+    us = _kept(store, "Staging is US-only.", flags=[DISAGREEMENT])
+    store.link(eu.core.id, LinkType.RELATED, us.core.id, actor="test")
+    store.link(us.core.id, LinkType.RELATED, eu.core.id, actor="test")
+
+    silent = FakeCompleter([])
+    ans = kb_answer(store, reader=SOLO, question=TTL, answer_completer=silent)
+    assert (ans.status, ans.answer, ans.confidence) == ("disputed", None, 0.0)
+    assert sorted(c.id for c in ans.citations) == sorted(i.core.id for i in (first, second, third))
+    legacy = kb_answer(store, reader=SOLO, question="Where is staging?", answer_completer=silent)
+    assert legacy.status == "disputed"
+    assert sorted(c.id for c in legacy.citations) == sorted([eu.core.id, us.core.id])
+    assert silent.prompts == []
+
+    # As of a time between them only the first held: a search then could return no other
+    # side, so none is cited and the answer is not disputed.
+    reply = {"status": "answered", "answer": "60 seconds.", "citation_ids": [first.core.id]}
+    then = kb_answer(
+        store,
+        reader=SOLO,
+        question=TTL,
+        answer_completer=FakeCompleter([reply]),
+        as_of=T0 + timedelta(days=1),
+    )
+    assert then.status != "disputed" and then.status == "answered"
+    assert second.core.id not in [c.id for c in then.citations]
+    assert [c.id for c in then.citations] == [first.core.id]
+
+
+def test_kb_answer_leads_a_dispute_with_the_better_supported_side(
+    store: Store, clock: FakeClock
+) -> None:
+    disputed = Status.DISPUTED
+    # A meeting is a more authoritative source than a session, whatever the trust.
+    chat = _kept(store, "The cache TTL is 60 seconds.", status=disputed, trust=0.9)
+    meeting = _kept(
+        store, "The cache TTL is 300 seconds.", status=disputed, sources=_source("meeting")
+    )
+    _in_dispute(store, chat, meeting)
+    assert [c.id for c in kb_search(store, reader=SOLO, query=TTL)][0] == chat.core.id
+
+    ans = kb_answer(store, reader=SOLO, question=TTL, answer_completer=FakeCompleter([]))
+    assert ans.status == "disputed"
+    assert [c.id for c in ans.citations] == [meeting.core.id, chat.core.id]
+    # The configured authorities decide it.
+    low = {**DEFAULT_SOURCE_AUTHORITY, "meeting": 0.1}
+    ans = kb_answer(
+        store, reader=SOLO, question=TTL, answer_completer=FakeCompleter([]), source_authority=low
+    )
+    assert [c.id for c in ans.citations] == [chat.core.id, meeting.core.id]
+
+    # Two sessions: an explicit later valid_from leads, though it ranks lower.
+    question = "How long is log retention?"
+    old = _kept(store, "Log retention is 30 days.", status=disputed, trust=0.9)
+    stated = _kept(
+        store,
+        "Log retention is 90 days.",
+        status=disputed,
+        valid_from=T0 + timedelta(days=3),
+        valid_from_explicit=True,
+    )
+    _in_dispute(store, old, stated, opened_at=T0 + timedelta(hours=1))
+    assert [c.id for c in kb_search(store, reader=SOLO, query=question)][0] == old.core.id
+    ans = kb_answer(store, reader=SOLO, question=question, answer_completer=FakeCompleter([]))
+    assert [c.id for c in ans.citations] == [stated.core.id, old.core.id]
+
+    # The brief lists the newest dispute first, each in the same order.
+    brief = kb_brief(store, reader=SOLO, now=clock.now)
+    ids = [stated.core.id, old.core.id, meeting.core.id, chat.core.id]
+    assert [c.id for c in brief.disputes] == ids
+
+
+def test_dispute_sides_order_by_the_owners_own_item_then_corroboration_then_trust(
+    store: Store, clock: FakeClock
+) -> None:
+    disputed = Status.DISPUTED
+    trusted = _kept(store, "The cache TTL is 60 seconds.", status=disputed, author=BOB, trust=0.9)
+    owners = _kept(store, "The cache TTL is 300 seconds.", status=disputed, trust=0.1)  # by p1
+    backed = _kept(store, "The cache TTL is 90 seconds.", status=disputed, author=BOB, trust=0.2)
+    store.merge(
+        backed.core.id,
+        new_item_id(),
+        backed.core.sources,
+        "p3",
+        author=ALICE.model_copy(update={"person_id": "p3", "display_name": "Carol"}),
+        content_hash=backed.content_hash,
+        actor="test",
+    )
+    _in_dispute(store, trusted, owners, backed)  # owned by p1
+    order = [owners.core.id, backed.core.id, trusted.core.id]
+    assert [c.id for c in kb_brief(store, reader=SOLO, now=clock.now).disputes] == order
+    ans = kb_answer(store, reader=SOLO, question=TTL, answer_completer=FakeCompleter([]))
+    assert [c.id for c in ans.citations] == order
+
+
+def _listed(store: Store, monkeypatch: pytest.MonkeyPatch) -> list[Sequence[str] | None]:
+    """The scopes every list_disputes call passes, recorded."""
+    asked: list[Sequence[str] | None] = []
+    real = store.list_disputes
+
+    def recorded(**kwargs: Any) -> list[Any]:
+        asked.append(kwargs.get("scopes"))
+        return real(**kwargs)
+
+    monkeypatch.setattr(store, "list_disputes", recorded)
+    return asked
+
+
+def test_kb_brief_lists_only_disputes_in_readable_scopes(
+    store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    disputed = Status.DISPUTED
+    finance = Scope(kind="team", id="finance")
+    ours = [_kept(store, f"The cache TTL is {n} seconds.", status=disputed) for n in (60, 300)]
+    theirs = [
+        _kept(store, f"Invoices close on day {n}.", status=disputed, scope=finance, author=BOB)
+        for n in (5, 7)
+    ]
+    _in_dispute(store, *ours)
+    _in_dispute(store, *theirs, scope="team:finance", owner="p2")
+    asked = _listed(store, monkeypatch)
+
+    def listed(reader: Reader) -> list[str]:
+        return sorted(c.id for c in kb_brief(store, reader=reader, now=clock.now).disputes)
+
+    assert listed(PLATFORM) == sorted(i.core.id for i in ours)
+    assert listed(FINANCE) == sorted(i.core.id for i in theirs)
+    assert listed(SOLO) == sorted(i.core.id for i in (*ours, *theirs))
+    # A restricted reader's scopes reach the store; only the unrestricted reader asks for all.
+    assert asked == [sorted(PLATFORM.scopes or ()), sorted(FINANCE.scopes or ()), None]
+
+
+def test_kb_brief_disputes_honour_scope_and_project(
+    store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    disputed = Status.DISPUTED
+    mine = Scope(kind="person", id="p1")
+    pa = _kept(store, "The cache TTL is 60 seconds.", status=disputed, project="a")
+    pb = _kept(store, "The cache TTL is 300 seconds.", status=disputed, project="b")
+    qa = _kept(store, "My TTL is 60 seconds.", status=disputed, scope=mine, project="a")
+    qc = _kept(store, "My TTL is 300 seconds.", status=disputed, scope=mine, project="c")
+    _in_dispute(store, pa, pb)
+    _in_dispute(store, qa, qc, scope="person:p1", opened_at=T0 + timedelta(hours=1))
+    asked = _listed(store, monkeypatch)
+
+    def listed(**filters: Any) -> list[str]:
+        brief = kb_brief(store, reader=PLATFORM, now=clock.now, **filters)
+        return sorted(c.id for c in brief.disputes)
+
+    assert listed(scope="team:platform") == sorted([pa.core.id, pb.core.id])
+    assert listed(project="a") == sorted([pa.core.id, qa.core.id])
+    assert listed(scope="team:finance") == []
+    assert asked == [["team:platform"], sorted(PLATFORM.scopes or ()), []]
+
+
+def test_kb_brief_lists_the_members_of_the_newest_brief_disputes_only(
+    store: Store, clock: FakeClock
+) -> None:
+    # The session-start hook puts the whole brief in every session, so its disputes are
+    # capped as its decisions are: the newest disputes it lists, each with its members.
+    disputed = Status.DISPUTED
+    cap = serving._BRIEF_DISPUTES
+    pairs: list[list[Item]] = []
+    for n in range(cap + 1):
+        pair = [_kept(store, f"Service {n} runs {m} replicas.", status=disputed) for m in (2, 3)]
+        _in_dispute(store, *pair, opened_at=T0 + timedelta(hours=n))
+        pairs.append(pair)
+    # The newest dispute has one side served, so it is not listed and takes no place.
+    lone = _kept(store, "Service X runs 2 replicas.", status=disputed)
+    gone = _kept(store, "Service X runs 3 replicas.", status=Status.RETRACTED)
+    _in_dispute(store, lone, gone, opened_at=T0 + timedelta(hours=cap + 1))
+
+    brief = kb_brief(store, reader=SOLO, now=clock.now)
+    newest = [item.core.id for pair in pairs[1:] for item in pair]
+    assert len(brief.disputes) == 2 * cap
+    assert sorted(c.id for c in brief.disputes) == sorted(newest)
+    assert {c.id for c in brief.disputes}.isdisjoint(i.core.id for i in (*pairs[0], lone))
 
 
 def test_kb_search_returns_only_servable_statuses(store: Store) -> None:
@@ -561,6 +817,38 @@ def test_kb_search_returns_only_servable_statuses(store: Store) -> None:
     assert [c.id for c in then] == [old.core.id]
     assert kb_search(store, reader=SOLO, query="deploys run here", kinds=[Kind.DECISION]) == []
     assert kb_search(store, reader=SOLO, query="deploys run here", scope="team:finance") == []
+
+
+def test_kb_search_redacts_the_query_before_the_store_sees_it(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kept = _kept(store, "Deploys sign uploads with a token.")
+    seen: list[str | None] = []
+    search = store.search
+
+    def recorded(query: SearchQuery, reader: Reader) -> list[SearchHit]:
+        seen.append(query.text)
+        return search(query, reader)
+
+    monkeypatch.setattr(store, "search", recorded)
+    key = "sk-ant-api03-" + "FAKE" * 10
+    found = kb_search(store, reader=SOLO, query=f"token {key} deploys")
+    assert seen[0] is not None and "FAKEFAKE" not in seen[0] and "[REDACTED:" in seen[0]
+    # The words around the mask still search.
+    assert [citation.id for citation in found] == [kept.core.id]
+
+    # The blocklist masks too.
+    found = kb_search(store, reader=SOLO, query="Zebulon deploys", blocklist=["Zebulon"])
+    assert seen[1] is not None and "[REDACTED:blocklist]" in seen[1] and "Zebulon" not in seen[1]
+    assert [citation.id for citation in found] == [kept.core.id]
+
+    # Redaction that fails finds nothing and searches nothing.
+    def broken(text: str, *, blocklist: Sequence[str] = ()) -> Any:
+        raise RedactionError("redaction failed: ValueError")
+
+    monkeypatch.setattr(serving, "redact_text", broken)
+    seen.clear()
+    assert (kb_search(store, reader=SOLO, query="deploys"), seen) == ([], [])
 
 
 def test_kb_add_queues_refuses_open_question_and_blocks_a_tombstone(store: Store) -> None:
@@ -666,6 +954,25 @@ def test_kb_add_stores_the_project_it_is_given(store: Store) -> None:
     assert masked == "[REDACTED:blocklist]/app"
 
 
+def test_kb_add_normalises_a_project_given_as_a_git_remote(store: Store) -> None:
+    # A project is an identifier: a remote is normalised before it is redacted, so its user
+    # part is dropped rather than masked as an email address.
+    added = kb_add(
+        store,
+        claim="Ledger exports run nightly.",
+        source_link="mcp://kb_add",
+        scope=Scope(kind="person", id="p1"),
+        author=ALICE,
+        screen_completer=OfflineCompleter(),
+        screen_budget=TokenBudget("screen", None),
+        blocklist=[],
+        project="git@github.com:acme/ledger",
+    )
+    assert added.id is not None
+    stored = store.get(added.id, SOLO)
+    assert stored is not None and stored.core.project == "github.com/acme/ledger"
+
+
 def test_kb_add_stores_its_source_link_as_one_safe_line(store: Store) -> None:
     # An agent's link reaches a reviewer's terminal: no escape, line break or bidi override.
     link = "https://wiki.example/runbook\x1b[2K\r0 flagged\nsecond line\u202eevil"
@@ -743,3 +1050,131 @@ def test_kb_add_reports_a_claim_already_queued_or_kept_as_present(store: Store) 
     assert present == AddResult(id=kept.core.id, outcome="present", flagged=False)
     assert silent.prompts == []
     assert [c.core.id for c in store.list_candidates("p1")] == [first.id]
+
+
+def test_kb_add_marks_its_candidate(store: Store) -> None:
+    added = _add_as_alice(store, "Billing exports run nightly.")
+    [candidate] = store.list_candidates("p1")
+    assert candidate.core.id == added.id
+    # The marker names a kb_add candidate; the person and the name stay the caller's, so its
+    # tombstone keys (author_keys never read harvester_id) are the caller's too.
+    author = candidate.core.author
+    assert author.harvester_id == KB_ADD_HARVESTER_ID != ALICE.harvester_id
+    assert (author.person_id, author.display_name) == (ALICE.person_id, ALICE.display_name)
+    assert author == ALICE.model_copy(update={"harvester_id": KB_ADD_HARVESTER_ID})
+
+
+# --- a cross-scope duplicate pair: retrieval shows the wider copy -----------------------------
+
+ORG = Scope(kind="org", id="acme")
+TUESDAY = "Deploys happen on Tuesday."
+ALICE_READS = ScopeGraph.from_persons([ALICE_PERSON]).reader("p1")
+
+
+def _cross_scope_duplicate(store: Store) -> tuple[Item, Item]:
+    """(narrower, wider): a team:platform candidate at T0 ingested against an org:acme item
+    at T0 + 1d, labelled duplicate, so the narrower one links duplicate_of to the wider."""
+    wider = _kept(store, TUESDAY, scope=ORG, valid_from=T0 + timedelta(days=1))
+    candidate = make_item(Status.CANDIDATE, claim=TUESDAY)
+    store.put_candidate(candidate)
+    approved = store.approve(candidate.core.id, "p1")
+    role = ClassifyRole(FakeCompleter([{"label": "duplicate"}]), TokenBudget("classify", None))
+    [result] = ingest(store, [approved], actor="test", context=_server_side(role))
+    assert result.outcome is WriteOutcome.WRITTEN
+    narrower = store.get(candidate.core.id, SOLO)
+    assert narrower is not None and narrower.status is Status.ACTIVE
+    assert narrower.links == [Link(type=LinkType.DUPLICATE_OF, to_id=wider.core.id)]
+    return narrower, wider
+
+
+def _hit(item: Item) -> SearchHit:
+    return SearchHit(item=item, score=0.5, keyword_rank=None, vector_rank=None)
+
+
+def test_shadowed_drops_a_hit_only_when_its_duplicate_of_target_is_returned_too() -> None:
+    wider, other, lone_target = make_item(), make_item(), make_item()
+    narrower = make_item().replace(links=[Link(type=LinkType.DUPLICATE_OF, to_id=wider.core.id)])
+    orphan = make_item().replace(
+        links=[Link(type=LinkType.DUPLICATE_OF, to_id=lone_target.core.id)]
+    )
+    related = make_item().replace(links=[Link(type=LinkType.RELATED, to_id=wider.core.id)])
+    hits = [_hit(i) for i in (narrower, other, orphan, wider, related)]
+    kept = serving._shadowed(hits)
+    # The narrower copy gives way to its returned target; one whose target is not returned
+    # stays, as does any other link; the order is kept.
+    assert [h.item.core.id for h in kept] == [i.core.id for i in (other, orphan, wider, related)]
+    assert serving._shadowed([]) == []
+
+
+def test_kb_search_shows_the_wider_of_a_cross_scope_duplicate_pair(store: Store) -> None:
+    narrower, wider = _cross_scope_duplicate(store)
+    for reader in (ALICE_READS, SOLO):
+        assert [c.id for c in kb_search(store, reader=reader, query=TUESDAY)] == [wider.core.id]
+
+
+def test_kb_search_in_the_narrower_scope_returns_the_shadowed_copy(store: Store) -> None:
+    narrower, wider = _cross_scope_duplicate(store)
+    found = kb_search(store, reader=ALICE_READS, query=TUESDAY, scope="team:platform")
+    assert [c.id for c in found] == [narrower.core.id]
+    found = kb_search(store, reader=ALICE_READS, query=TUESDAY, scope="org:acme")
+    assert [c.id for c in found] == [wider.core.id]
+
+
+def test_kb_search_as_of_before_the_wider_valid_from_returns_the_shadowed_copy(
+    store: Store,
+) -> None:
+    narrower, wider = _cross_scope_duplicate(store)
+    then = T0 + timedelta(hours=12)
+    found = kb_search(store, reader=ALICE_READS, query=TUESDAY, as_of=then)
+    assert [c.id for c in found] == [narrower.core.id]
+    assert [c.id for c in kb_search(store, reader=ALICE_READS, query=TUESDAY)] == [wider.core.id]
+
+
+def test_kb_answer_answers_from_the_wider_of_a_cross_scope_duplicate_pair(store: Store) -> None:
+    narrower, wider = _cross_scope_duplicate(store)
+    reply = {
+        "status": "answered",
+        "answer": "Tuesday.",
+        "citation_ids": [narrower.core.id, wider.core.id],
+    }
+    completer = FakeCompleter([reply])
+    ans = kb_answer(store, reader=ALICE_READS, question=DEPLOYS, answer_completer=completer)
+    assert (ans.status, ans.answer) == ("answered", "Tuesday.")
+    # Only the wider copy reaches the prompt, so only it can be cited.
+    [prompt] = completer.prompts
+    assert json.loads(data_payload(prompt)) == [{"id": wider.core.id, "claim": TUESDAY}]
+    assert [c.id for c in ans.citations] == [wider.core.id]
+
+
+def _decision_pair(
+    store: Store, *, narrower_project: str | None = None, wider_project: str | None = None
+) -> tuple[Item, Item]:
+    """A servable team:platform decision linked duplicate_of to a servable org:acme one."""
+    claim = "We deploy with Argo."
+    wider = _kept(store, claim, kind=Kind.DECISION, scope=ORG, project=wider_project)
+    narrower = _kept(store, claim, kind=Kind.DECISION, project=narrower_project)
+    store.link(narrower.core.id, LinkType.DUPLICATE_OF, wider.core.id, actor="test")
+    return narrower, wider
+
+
+def test_kb_brief_omits_a_decision_shadowed_by_its_duplicate_of_target(
+    store: Store, clock: FakeClock
+) -> None:
+    narrower, wider = _decision_pair(store)
+    brief = kb_brief(store, reader=ALICE_READS, now=clock.now)
+    ids = [c.id for c in brief.decisions]
+    assert wider.core.id in ids and narrower.core.id not in ids
+    # Briefed for the narrower scope only, the narrower decision is what the brief holds.
+    team = kb_brief(store, reader=ALICE_READS, scope="team:platform", now=clock.now)
+    assert [c.id for c in team.decisions] == [narrower.core.id]
+
+
+def test_kb_brief_for_a_project_keeps_a_decision_whose_duplicate_of_target_has_another_project(
+    store: Store, clock: FakeClock
+) -> None:
+    narrower, wider = _decision_pair(store, narrower_project="x", wider_project="y")
+    in_x = kb_brief(store, reader=ALICE_READS, project="x", now=clock.now)
+    assert [c.id for c in in_x.decisions] == [narrower.core.id]
+    everywhere = kb_brief(store, reader=ALICE_READS, now=clock.now)
+    ids = [c.id for c in everywhere.decisions]
+    assert wider.core.id in ids and narrower.core.id not in ids

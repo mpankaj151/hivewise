@@ -1,5 +1,5 @@
-"""The kb command line: init, add, search, status, forget, brief, serve, harvest, review
-and hook."""
+"""The kb command line: init, add, search, status, forget, brief, serve, harvest, review,
+hook, key, disputes, rule, feedback, confirm and retract."""
 
 from __future__ import annotations
 
@@ -7,22 +7,27 @@ import importlib.util
 import json
 import os
 import sys
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
 import typer
 
-from hivewise_core.config import CONFIG_FILENAME, default_config_toml
+from hivewise_core.config import CONFIG_FILENAME, build_classifier, default_config_toml
+from hivewise_core.disputes import reroute_open_disputes
 from hivewise_core.errors import BudgetExhausted
-from hivewise_core.ingest import WriteOutcome, ingest, tombstoned
+from hivewise_core.feedback import flagged_notes, unlisted_contested
+from hivewise_core.ingest import WriteOutcome, ingest
+from hivewise_core.ingest_context import tombstoned
 from hivewise_core.privacy.redact import redact_text
-from hivewise_core.project import project_for_cwd
+from hivewise_core.project import normalise_project, project_for_cwd
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import EXCERPT_MAX, Item, Kind, SignedCore, Source, Status, new_item_id
-from hivewise_core.serving import kb_brief
+from hivewise_core.serving import _shadowed, kb_brief
 from hivewise_core.store import SearchQuery
-from hivewise_harvester import review
+from hivewise_core.withdrawal import forget_item
+from hivewise_harvester import review, team
 from hivewise_harvester.cli._common import (
     _BLOCKED,
     DirOption,
@@ -32,11 +37,21 @@ from hivewise_harvester.cli._common import (
     _hit_dict,
     _text_leaves_machine,
     _with_solo,
+    _withdrawal_classifier,
 )
 from hivewise_harvester.cli.review_cmd import _expire, review_app, write_line
+from hivewise_harvester.cli.team_cmd import (
+    disputes,
+    kb_confirm,
+    kb_feedback,
+    kb_retract,
+    kb_rule,
+    key_app,
+)
 from hivewise_harvester.harvest import build_connectors, build_roles, load_status
 from hivewise_harvester.harvest import harvest as run_harvest
 from hivewise_harvester.hook import render_brief, session_start
+from hivewise_harvester.keys import DEVICE_KEY_FILENAME, ensure_device_key, sign_items
 from hivewise_harvester.solo import Solo
 
 __all__ = ["app", "write_line"]
@@ -47,13 +62,19 @@ app = typer.Typer(
     pretty_exceptions_show_locals=False,
 )
 app.add_typer(review_app, name="review")
+app.add_typer(key_app, name="key")
+app.command(name="disputes")(disputes)
+app.command(name="rule")(kb_rule)
+app.command(name="feedback")(kb_feedback)
+app.command(name="confirm")(kb_confirm)
+app.command(name="retract")(kb_retract)
 hook_app = typer.Typer(help="Hooks an agent harness runs.", no_args_is_help=True)
 app.add_typer(hook_app, name="hook")
 
 
 @app.command()
 def init(directory: DirOption = Path(".")) -> None:
-    """Create kb.toml and an empty SQLite store in DIRECTORY."""
+    """Create kb.toml, an empty SQLite store and this device's signing key in DIRECTORY."""
     path = directory / CONFIG_FILENAME
     if path.exists():
         typer.echo(f"{path} already exists; refusing to overwrite", err=True)
@@ -62,7 +83,9 @@ def init(directory: DirOption = Path(".")) -> None:
     path.write_text(default_config_toml())
 
     def body(solo: Solo) -> int:
+        _, record = ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))
         typer.echo(f"initialised {path} and {directory / solo.config.store.path}")
+        typer.echo(f"device key {record.key_id} in {directory / DEVICE_KEY_FILENAME}")
         return 0
 
     _with_solo(directory, body)
@@ -88,18 +111,34 @@ def add(
     ] = None,
     directory: DirOption = Path("."),
 ) -> None:
-    """Add one claim by hand. It is approved by you and written immediately, unless the
-    classify budget is spent; then `kb review accept ID` writes it. The claim is stored as
-    the deterministic redaction rules and [privacy] blocklist leave it."""
+    """Add one claim by hand. It is approved by you, signed with this device's key and
+    written immediately, unless the classify budget is spent; then `kb review accept ID`
+    writes it. The claim, its topics, its source link and a project you give are stored as
+    the deterministic redaction rules and [privacy] blocklist leave them, the topics, link
+    and project each as one line."""
     _check_person_input(claim, kind)
 
     def body(solo: Solo) -> int:
+        blocklist = solo.config.privacy.blocklist
         # The classify model and the embedder read the claim: only its redacted text goes on.
-        # A RedactionError stops the add before anything is written.
-        redacted = redact_text(claim, blocklist=solo.config.privacy.blocklist).text
+        # Every other field typed here is cleaned the same way, and a reviewer's terminal
+        # prints it, so it is kept to one safe line. A RedactionError stops the add before
+        # anything is written.
+        redacted = redact_text(claim, blocklist=blocklist).text
+        topics = review.clean_topics(topic or [], blocklist=blocklist)
+        link = one_line_safe(redact_text(source_link, blocklist=blocklist).text)
+        if not link:
+            typer.echo("source-link must not be empty", err=True)
+            return 1
         # The current directory's project by default, as `kb brief` reads it, so a claim
-        # added in a checkout shows in that checkout's brief; --project "" stores none.
-        about = project_for_cwd(os.getcwd()) if project is None else project or None
+        # added in a checkout shows in that checkout's brief; --project "" stores none. A
+        # project given as a git remote is an identifier, normalised as the default is
+        # before it is redacted, so its user part is dropped rather than masked.
+        if project is None:
+            about = project_for_cwd(os.getcwd())
+        else:
+            given = redact_text(normalise_project(project), blocklist=blocklist).text
+            about = one_line_safe(given) or None
         now = datetime.now(UTC)
         explicit = valid_from is not None
         starts = (
@@ -111,7 +150,7 @@ def add(
             id=new_item_id(),
             kind=kind,
             claim=redacted,
-            topics=topic or [],
+            topics=topics,
             project=about,
             scope=solo.scope,
             author=solo.author,
@@ -120,7 +159,7 @@ def add(
             sources=[
                 Source(
                     type="manual",
-                    link=source_link,
+                    link=link,
                     excerpt=redacted[:EXCERPT_MAX],
                     captured_at=now,
                 )
@@ -136,17 +175,19 @@ def add(
         if tombstoned(solo.store, item):
             typer.echo(_BLOCKED, err=True)
             return 2
+        key, record = ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))
         with _classifier(solo) as classifier:
+            # graph_for upserts the [solo] person: the first add after an upgrade writes it.
+            context = team.ingest_context(solo, classifier)
             solo.store.put_candidate(item)
-            approver = solo.author.person_id or solo.author.harvester_id
-            approved = solo.store.approve(core.id, approver)
+            approved = solo.store.approve(core.id, solo.person_id)
+            [signed] = sign_items([approved], key, record)
             try:
                 [result] = ingest(
                     solo.store,
-                    [approved],
+                    [signed],
                     actor=solo.author.person_id or "solo",
-                    classifier=classifier,
-                    shortlist_k=solo.config.ingest.shortlist_k,
+                    context=context,
                 )
             except BudgetExhausted as exc:
                 typer.echo(f"stopped: budget:{exc.role}")
@@ -181,11 +222,17 @@ def search(
     as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Search the knowledge base by keyword and meaning."""
+    """Search the knowledge base by keyword and meaning. The query is searched, and so
+    embedded, as the deterministic redaction rules and [privacy] blocklist leave it; if
+    redaction fails nothing is searched and it exits 1."""
 
     def body(solo: Solo) -> int:
+        # A RedactionError stops the search before the store sees the query, reported as
+        # kb add reports it.
+        query = redact_text(text, blocklist=solo.config.privacy.blocklist).text
         when = as_of.replace(tzinfo=UTC) if as_of and as_of.tzinfo is None else as_of
-        hits = solo.store.search(SearchQuery(text=text, k=k, as_of=when), solo.reader)
+        # Of a duplicate pair both found, only the wider or earlier copy, as kb_search shows.
+        hits = _shadowed(solo.store.search(SearchQuery(text=query, k=k, as_of=when), solo.reader))
         if as_json:
             typer.echo(json.dumps([_hit_dict(h) for h in hits], indent=2))
             return 0
@@ -202,17 +249,46 @@ def search(
     _with_solo(directory, body)
 
 
+_REJECT = "reject_"
+
+
+def _rejections(actions: list[str]) -> dict[str, int]:
+    """How many ingest rejections each reason has, from the `reject_<reason>` audit actions,
+    by reason."""
+    counts = Counter(a.removeprefix(_REJECT) for a in actions if a.startswith(_REJECT))
+    return dict(sorted(counts.items()))
+
+
 @app.command()
 def status(
     as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Show item counts, source health, spend, the queue and where text leaves this machine."""
+    """Show item counts, source health, spend, the queue, where text leaves this machine, the
+    ingest rejections by reason, the disputes no one is eligible to own, for an admin the
+    contested items no listed expert is eligible for, the flagged feedback notes, how many
+    notices wait for you, and how many held items your keys signed."""
 
     def body(solo: Solo) -> int:
+        # The audit is read before this run writes anything, so the last activity it reports
+        # is never its own.
+        audit = solo.store.query_audit()
+        # Routing runs again first for a dispute whose owner is no longer eligible, so the
+        # disputes reported without one are those routing finds no one for now. The context
+        # classifies nothing, so it has no spend to keep.
+        context = team.ingest_context(solo, build_classifier(solo.config))
+        reroute_open_disputes(solo.store, context=context, actor=solo.person_id)
+        # Contested items with no eligible listed expert are an admin's, who can retract
+        # them: a fallback owner from routing can only confirm (spec Data flows > Feedback).
+        unlisted = (
+            unlisted_contested(
+                solo.store, owners=context.owners, graph=context.graph, reader=solo.reader
+            )
+            if context.graph.is_admin(solo.person_id)
+            else []
+        )
         meta = solo.store.get_meta()
         leaves = _text_leaves_machine(solo.config)
-        audit = solo.store.query_audit()
         harvested = load_status(solo.directory)
         documents = review.queue(solo.store, reviewer=solo.reader.person_id)
         queue = {
@@ -235,6 +311,15 @@ def status(
             "needs_review": harvested.needs_review,
             "queue": queue,
             "text_leaves_machine": leaves,
+            # The M3a sections start here, in their fixed order; each is always present.
+            "rejections": _rejections([event.action for event in audit]),
+            "disputes_without_owner": [
+                dispute.id for dispute in team.readable_disputes(solo) if dispute.owner is None
+            ],
+            "contested_unlisted": [item.core.id for item in unlisted],
+            "flagged_notes": len(flagged_notes(solo.store, reader=solo.reader)),
+            "notices": len(solo.store.list_notices(solo.person_id)),
+            "held": len(review.held(solo.store, person_id=solo.person_id, reader=solo.reader)),
         }
         if as_json:
             typer.echo(json.dumps(report, indent=2))
@@ -262,6 +347,23 @@ def status(
             f"{queue['expired']} expired"
         )
         typer.echo("text leaves this machine: " + ("; ".join(leaves) if leaves else "no"))
+        # The M3a sections follow, in their fixed order, each omitted when it is empty.
+        if report["rejections"]:
+            typer.echo("rejections:")
+            for reason, count in report["rejections"].items():
+                typer.echo(f"  {reason}: {count}")
+        if report["disputes_without_owner"]:
+            unowned = " ".join(report["disputes_without_owner"])
+            typer.echo(f"disputes without an eligible owner: {unowned}")
+        if report["contested_unlisted"]:
+            contested = " ".join(report["contested_unlisted"])
+            typer.echo(f"contested without a listed expert: {contested}")
+        if report["flagged_notes"]:
+            typer.echo(f"flagged feedback notes: {report['flagged_notes']}")
+        if report["notices"]:
+            typer.echo(f"notices: {report['notices']}")
+        if report["held"]:
+            typer.echo(f"held: {report['held']}")
         return 0
 
     _with_solo(directory, body)
@@ -275,16 +377,30 @@ def forget(
     ] = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Erase one item and block its author from re-adding it."""
+    """Erase one item and block its author from re-adding it; with --everyone, block it for
+    every author. You may if you wrote it, are a listed expert for its topics who reads its
+    scope, are the person of its person scope, or are an admin (--everyone: only such an
+    expert or an admin). What it superseded is restored, what it was linked to is
+    re-checked, and co-contributors who read it are notified."""
 
     def body(solo: Solo) -> int:
-        report = solo.store.forget(
-            item_id, actor=solo.author.person_id or "solo", everyone=everyone
-        )
+        with _withdrawal_classifier(solo) as classifier:
+            context = team.ingest_context(solo, classifier)
+            erasure, withdrawal = forget_item(
+                solo.store,
+                item_id,
+                person_id=solo.person_id,
+                everyone=everyone,
+                context=context,
+                actor=solo.person_id,
+            )
         typer.echo(
-            f"forgot {item_id}: {report.tombstones} tombstones, {report.unlinked} links removed, "
-            f"restored {report.restored or 'nothing'}"
+            f"forgot {item_id}: {erasure.tombstones} tombstones, {erasure.unlinked} links removed, "
+            f"restored {withdrawal.restored or 'nothing'}, rechecked {len(withdrawal.rechecked)}, "
+            f"notified {len(withdrawal.notified)}"
         )
+        if withdrawal.deferred:
+            typer.echo(f"deferred re-checks: {len(withdrawal.deferred)}")
         return 0
 
     _with_solo(directory, body)
@@ -305,7 +421,12 @@ def brief(
 
     def body(solo: Solo) -> int:
         chosen = project_for_cwd(os.getcwd()) if project is None else project
-        result = kb_brief(solo.store, reader=solo.reader, project=chosen)
+        result = kb_brief(
+            solo.store,
+            reader=solo.reader,
+            project=chosen,
+            source_authority=solo.config.ingest.source_authority,
+        )
         typer.echo(result.model_dump_json(indent=2) if as_json else render_brief(result))
         return 0
 
