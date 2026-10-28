@@ -14,7 +14,7 @@ from typing import Annotated, Any
 import typer
 
 from hivewise_core.config import CONFIG_FILENAME, default_config_toml
-from hivewise_core.errors import BudgetExhausted, RedactionError
+from hivewise_core.errors import BudgetExhausted
 from hivewise_core.ingest import WriteOutcome, ingest, tombstoned
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.project import normalise_project, project_for_cwd
@@ -197,14 +197,13 @@ def search(
     directory: DirOption = Path("."),
 ) -> None:
     """Search the knowledge base by keyword and meaning. The query is searched, and so
-    embedded, as the deterministic redaction rules and [privacy] blocklist leave it."""
+    embedded, as the deterministic redaction rules and [privacy] blocklist leave it; if
+    redaction fails nothing is searched and it exits 1."""
 
     def body(solo: Solo) -> int:
-        try:
-            query = redact_text(text, blocklist=solo.config.privacy.blocklist).text
-        except RedactionError:
-            typer.echo("no results")
-            return 1
+        # A RedactionError stops the search before the store sees the query, reported as
+        # kb add reports it.
+        query = redact_text(text, blocklist=solo.config.privacy.blocklist).text
         when = as_of.replace(tzinfo=UTC) if as_of and as_of.tzinfo is None else as_of
         hits = solo.store.search(SearchQuery(text=query, k=k, as_of=when), solo.reader)
         if as_json:

@@ -953,11 +953,18 @@ def test_kb_search_cli_redacts_the_query(tmp_path: Path, monkeypatch: pytest.Mon
     assert text is not None and "FAKEFAKE" not in text and "[REDACTED:" in text
     assert "Zebulon" not in text and "[REDACTED:blocklist]" in text
 
-    # Redaction that fails searches nothing: no results, exit 1.
+    # Redaction that fails searches nothing and says so in one line naming the error type
+    # only, as kb add and kb review edit do; stdout stays empty, so --json gets no non-JSON.
     monkeypatch.setattr(cli, "redact_text", _broken_redaction)
     seen.clear()
-    result = runner.invoke(app, ["search", "deploys", "--dir", d])
-    assert (result.exit_code, result.stdout, seen) == (1, "no results\n", [])
+    for extra in ([], ["--json"]):
+        result = runner.invoke(app, ["search", "deploys", *extra, "--dir", d])
+        assert (result.exit_code, result.stdout, result.stderr) == (
+            1,
+            "",
+            "redaction failed: ValueError\n",
+        ), extra
+    assert seen == []
 
 
 def test_review_edit_redacts_its_topics_with_the_blocklist(
