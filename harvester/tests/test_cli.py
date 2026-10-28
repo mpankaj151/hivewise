@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -50,6 +51,15 @@ runner = CliRunner()
 def run(*args: str) -> tuple[int, str]:
     result = runner.invoke(app, list(args))
     return result.exit_code, result.output
+
+
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_BOX = re.compile(r"[\u2500-\u257f]")
+
+
+def _plain(text: str) -> str:
+    """Typer's usage error as plain text: under CI it renders a coloured, wrapped rich panel."""
+    return " ".join(_BOX.sub(" ", _ANSI.sub("", text)).split())
 
 
 def test_init_add_search_status_forget_round_trip(tmp_path: Path) -> None:
@@ -1948,8 +1958,8 @@ def test_kb_rule_keep_from_the_cli_and_its_exit_codes(
     # Exactly one outcome: none, or two, is a usage error.
     for args in ([], ["--keep", first, "--replace", "x"], ["--replace", "x", "--contexts", "y"]):
         result = _rule(dispute.id, *args, "--dir", d)
-        assert result.exit_code == 2 and "Usage:" in result.output
-        assert "exactly one of --keep, --replace or --contexts" in result.output
+        assert result.exit_code == 2 and "Usage:" in _plain(result.output)
+        assert "exactly one of --keep, --replace or --contexts" in _plain(result.output)
 
     # Someone other than the owner: the CLI acts as the [solo] person, so "other" asks. The
     # owner "solo" still reads person:solo, so the reroute keeps it, and rule refuses "other".
