@@ -10,9 +10,11 @@ with the ruling. Serving reads a dispute's sides from its record, and only those
 read and a search could return.
 
 It imports nothing from `ingest` or `serving` (`serving` imports `ingest`, which imports this
-module), only the leaf `ingest_context`. Every function writes plain store calls and opens no
-batch, except `rule`, which opens one for its writes, and `adopt_legacy_disagreements`, which
-opens one per pair; so neither is ever called inside a batch.
+module), only the leaf `ingest_context` and `feedback`, whose `set_contested` is the one way
+a member leaving a dispute becomes contested. Every function writes plain store calls and
+opens no batch, except `rule`, which opens one for its writes, and
+`adopt_legacy_disagreements`, which opens one per pair; so neither is ever called inside a
+batch.
 """
 
 from __future__ import annotations
@@ -24,12 +26,14 @@ from enum import StrEnum
 from pydantic import BaseModel
 
 from hivewise_core.errors import NotAuthorised, NotFound, RulingBlocked
+from hivewise_core.feedback import contested_by_votes, set_contested
 from hivewise_core.ingest_context import (
     DISAGREEMENT,
     INGEST_READER,
     KB_RULE_HARVESTER_ID,
     IngestContext,
     audit,
+    audit_skipped,
     servable,
     tombstoned,
 )
@@ -51,7 +55,7 @@ from hivewise_core.schema import (
 )
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Reader, Store
-from hivewise_core.trust import base_trust
+from hivewise_core.trust import compute_trust
 
 
 def _row(store: Store, item_id: str) -> Item:
@@ -75,19 +79,6 @@ def _route(store: Store, *, topics: Iterable[str], scope: str, context: IngestCo
         graph=context.graph,
         store=store,
     )
-
-
-def _audit_skipped(store: Store, routing: Routing, *, context: IngestContext, actor: str) -> None:
-    """Audit `expert_skipped` once for each expert the routing skipped, as it is applied."""
-    for expert in routing.skipped:
-        audit(
-            store,
-            action="expert_skipped",
-            item_id=None,
-            related_id=expert,
-            actor=actor,
-            now=context.now(),
-        )
 
 
 def open_or_join(store: Store, a: Item, b: Item, *, context: IngestContext, actor: str) -> Dispute:
@@ -125,7 +116,7 @@ def open_or_join(store: Store, a: Item, b: Item, *, context: IngestContext, acto
     else:
         topics = [*a.core.topics, *b.core.topics]
         routing = _route(store, topics=topics, scope=scope, context=context)
-        _audit_skipped(store, routing, context=context, actor=actor)
+        audit_skipped(store, routing, context=context, actor=actor)
         dispute = Dispute(
             id=new_item_id(),
             scope=scope,
@@ -142,19 +133,15 @@ def open_or_join(store: Store, a: Item, b: Item, *, context: IngestContext, acto
     return dispute
 
 
-def _contested_by_votes(store: Store, item_id: str, *, context: IngestContext) -> bool:
-    """Whether the distinct people among the item's human "wrong" votes reach the threshold.
-
-    Agent votes never count.
-    """
-    people = {
-        vote.principal.person_id
-        for vote in store.list_votes(item_id)
-        if vote.value == "wrong"
-        and vote.principal.kind == "human"
-        and vote.principal.person_id is not None
-    }
-    return len(people) >= context.contested_threshold
+def _settle_member(
+    store: Store, member: Item, *, context: IngestContext, audit_action: str, actor: str
+) -> None:
+    """Return a member leaving its dispute to active, or, through `set_contested`, which
+    notifies its topic owner, to contested when its votes meet the threshold."""
+    if contested_by_votes(store, member.core.id, context=context):
+        set_contested(store, member, context=context, actor=actor, audit_action=audit_action)
+        return
+    store.update_state(member.core.id, status=Status.ACTIVE, audit_action=audit_action, actor=actor)
 
 
 def leave_open_disputes(
@@ -164,8 +151,9 @@ def leave_open_disputes(
 
     A dispute left with one member closes with no ruling, and that member, while it is still
     disputed, returns to active, or to contested if its distinct human wrong votes meet the
-    threshold (spec Status lifecycle). The item's own row is never read or written: it may
-    already be superseded, retracted, held or gone.
+    threshold (spec Status lifecycle), which notifies its topic owner (`set_contested`).
+    The item's own row is never read or written: it may already be superseded, retracted,
+    held or gone.
     """
     left: list[str] = []
     closed: list[str] = []
@@ -182,12 +170,8 @@ def leave_open_disputes(
             survivor = store.get(survivor_id, INGEST_READER)
             if survivor is None or survivor.status is not Status.DISPUTED:
                 continue
-            contested = _contested_by_votes(store, survivor_id, context=context)
-            store.update_state(
-                survivor_id,
-                status=Status.CONTESTED if contested else Status.ACTIVE,
-                audit_action="dispute_closed",
-                actor=actor,
+            _settle_member(
+                store, survivor, context=context, audit_action="dispute_closed", actor=actor
             )
     return left, closed
 
@@ -229,7 +213,7 @@ def reroute_open_disputes(store: Store, *, context: IngestContext, actor: str) -
         owner = routing.owner
         if owner == dispute.owner:
             continue
-        _audit_skipped(store, routing, context=context, actor=actor)
+        audit_skipped(store, routing, context=context, actor=actor)
         updated.append(
             store.update_dispute(dispute.id, owner="clear" if owner is None else owner, actor=actor)
         )
@@ -284,8 +268,9 @@ def rule(
     every member is audited `reject_tombstone`. The ruling skips merge and classification
     and is written in one batch with its links: keep and replace supersede every member,
     different contexts refine each and return it to active, or to contested when its votes
-    meet the threshold; the dispute closes with the ruling. Open-question matching (step 7)
-    is M4's. It opens a batch, so it is never called inside one.
+    meet the threshold (`set_contested`, which notifies its topic owner); the dispute closes
+    with the ruling. Open-question matching (step 7) is M4's. It opens a batch, so it is
+    never called inside one.
     """
     dispute = store.get_dispute(dispute_id)
     if dispute is None or dispute.closed_at is not None:
@@ -331,13 +316,7 @@ def rule(
             for member in members:
                 if outcome is RulingOutcome.CONTEXTS:
                     store.link(ruling.core.id, LinkType.REFINES, member.core.id, actor=actor)
-                    contested = _contested_by_votes(store, member.core.id, context=context)
-                    store.update_state(
-                        member.core.id,
-                        status=Status.CONTESTED if contested else Status.ACTIVE,
-                        audit_action="rule",
-                        actor=actor,
-                    )
+                    _settle_member(store, member, context=context, audit_action="rule", actor=actor)
                     continue
                 store.update_state(
                     member.core.id,
@@ -399,7 +378,7 @@ def _ruling_item(
         approval=Approval(approver=owner, approved_at=now),
     )
     unrated = Item(core=core, status=Status.ACTIVE)
-    return unrated.model_copy(update={"trust": base_trust(unrated, authority)})
+    return unrated.model_copy(update={"trust": compute_trust(unrated, [], authority=authority)})
 
 
 def open_dispute_of(store: Store, item: Item) -> Dispute | None:

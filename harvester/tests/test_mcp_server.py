@@ -22,17 +22,19 @@ from typer.testing import CliRunner
 
 from hivewise_core.config import CONFIG_FILENAME, default_config_toml
 from hivewise_core.errors import StoreError
-from hivewise_core.ingest_context import KB_ADD_HARVESTER_ID
-from hivewise_core.schema import Item, Kind, Status
+from hivewise_core.ingest_context import KB_ADD_HARVESTER_ID, IngestContext
+from hivewise_core.records import Principal
+from hivewise_core.schema import Item, Kind, Status, new_item_id
 from hivewise_core.store import Reader, SearchHit, SearchQuery
 from hivewise_core.testing.factories import make_item
+from hivewise_harvester import team
 from hivewise_harvester.cli import _common, app
 from hivewise_harvester.mcp_server import build_server
 from hivewise_harvester.solo import Solo, open_solo
 
 runner = CliRunner()
 
-TOOLS = {"kb_search", "kb_answer", "kb_brief", "kb_add"}
+TOOLS = {"kb_search", "kb_answer", "kb_brief", "kb_add", "kb_feedback"}
 
 
 @pytest.fixture
@@ -220,6 +222,58 @@ def test_kb_add_tool_reports_a_refused_claim(solo: Solo) -> None:
     assert isinstance(content, TextContent)
     assert "open_question is not a kind a person can add" in content.text
     assert solo.store.list_candidates(solo.reader.person_id) == []
+
+
+def test_kb_feedback_tool_votes_as_an_agent_and_the_cli_as_a_human(
+    solo: Solo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kept = _seed(solo, "Deploys happen on Tuesday.")  # a session source: trust 0.5
+    built: list[IngestContext] = []
+    real = team.ingest_context
+
+    def counted(*args: Any, **kwargs: Any) -> IngestContext:
+        built.append(real(*args, **kwargs))
+        return built[-1]
+
+    monkeypatch.setattr(team, "ingest_context", counted)
+    server = build_server(solo)
+    _call(server, "kb_search", {"query": "deploys"})
+    # kb serve writes nothing until a write is asked for: the context, which upserts the
+    # person, is built on the first kb_feedback call.
+    assert built == [] and solo.store.get_person(solo.person_id) is None
+
+    out = _call(server, "kb_feedback", {"item_id": kept.core.id, "value": "wrong"})
+    assert out == {
+        "item_id": kept.core.id,
+        "trust": 0.45,
+        "status": "active",
+        "contested": False,
+        "flagged": False,
+    }
+    agent = Principal(id=f"agent:{solo.person_id}", person_id=solo.person_id, kind="agent")
+    [vote] = solo.store.list_votes(kept.core.id)
+    assert (vote.principal, vote.value, vote.note) == (agent, "wrong", None)
+    voted = [e for e in solo.store.query_audit(item_id=kept.core.id) if e.action == "record_vote"]
+    assert [e.actor for e in voted] == [agent.id]  # the agent principal, never the person alone
+    assert solo.store.get_person(solo.person_id) is not None
+    again = _call(
+        server, "kb_feedback", {"item_id": kept.core.id, "value": "helpful", "note": "Still so."}
+    )
+    assert again["trust"] == 0.53 and len(built) == 1  # one vote replaced; the context kept
+    missing = _result(server, "kb_feedback", {"item_id": new_item_id(), "value": "wrong"})
+    assert missing.is_error
+
+    # The CLI votes as the person, a principal of its own beside their agent.
+    code = runner.invoke(
+        app, ["feedback", kept.core.id, "wrong", "--dir", str(solo.directory)]
+    ).exit_code
+    assert code == 0
+    human = Principal(id=solo.person_id, person_id=solo.person_id, kind="human")
+    votes = {v.principal.id: v for v in solo.store.list_votes(kept.core.id)}
+    assert (votes[agent.id].value, votes[human.id].value) == ("helpful", "wrong")
+    assert votes[human.id].principal == human
+    got = solo.store.get(kept.core.id, solo.reader)
+    assert got is not None and got.trust == 0.38  # 0.5 + 0.03 - 0.15
 
 
 def test_tools_report_a_store_failure_in_one_line(

@@ -101,6 +101,7 @@ def test_default_config_has_every_role_and_harvest_section() -> None:
     }
     assert cfg.ingest.model_dump() == {
         "shortlist_k": 10,
+        "contested_threshold": 3,
         "source_authority": DEFAULT_SOURCE_AUTHORITY,
     }
     assert harvest.sessions.model_dump() == {
@@ -172,6 +173,7 @@ def test_harvest_defaults_are_overridable_and_bounded(tmp_path: Path) -> None:
         "[harvest.budget_tokens]\nscreen = -1\n",
         "[harvest.budget_tokens]\nclassify = -1\n",
         "[ingest]\nshortlist_k = 0\n",
+        "[ingest]\ncontested_threshold = 0\n",
         "[ingest]\nthreshold = 0.8\n",
         "[models.extract]\nmax_output_tokens = 10\n",
         "[models.screen]\nprovider = 'carrier-pigeon'\n",

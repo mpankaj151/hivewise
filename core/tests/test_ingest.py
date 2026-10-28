@@ -32,7 +32,14 @@ from hivewise_core.keys import (
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Completion, FakeEmbedder, TokenBudget, Usage, data_payload
 from hivewise_core.owners import OwnersFile
-from hivewise_core.records import KeyRecord, NoticeKind, Person, TombstoneKind, keyed_hash
+from hivewise_core.records import (
+    KeyRecord,
+    NoticeKind,
+    Person,
+    Principal,
+    TombstoneKind,
+    keyed_hash,
+)
 from hivewise_core.schema import (
     Approval,
     Author,
@@ -1315,3 +1322,37 @@ def test_written_items_start_at_source_authority_trust(store: Store, clock: Fake
     plain = approved(store, claim="Deploys page the on-call.", sources=_sources_of("manual"))
     write_approved(store, [plain], actor="t")
     assert _got(store, plain.core.id).trust == 0.5
+
+
+@pytest.mark.parametrize(
+    ("claim", "label"),
+    [("deploys happen on TUESDAY", "unrelated"), ("Deploys happen every Tuesday.", "duplicate")],
+    ids=["exact-duplicate", "classified-duplicate"],
+)
+def test_an_exact_duplicate_merge_recomputes_trust_under_the_configured_authority(
+    store: Store, clock: FakeClock, claim: str, label: str
+) -> None:
+    # The exact duplicate merges through _settle, the classified one in the classify loop.
+    live = _write_active(store, scope=ACME)  # by Alice, from the factory's "session" source
+    duplicate = _signed(store, approved(store, claim=claim, scope=ACME, author=BOB))
+    context = dataclasses.replace(
+        _context(store, clock, label=label),
+        source_authority={**DEFAULT_SOURCE_AUTHORITY, "session": 0.7},
+    )
+    [result] = ingest(store, [duplicate], actor="t", context=context)
+    assert result == WriteResult(
+        id=duplicate.core.id, outcome=WriteOutcome.MERGED, target_id=live.core.id
+    )
+    assert _got(store, live.core.id).trust == 0.8  # 0.7 and one corroborator
+
+
+def test_a_merge_recomputes_trust_with_the_targets_votes(store: Store) -> None:
+    # write_approved keeps the default authorities, and the target's votes still count.
+    live = _write_active(store, scope=ACME)
+    store.record_vote(
+        live.core.id, Principal(id="p3", person_id="p3", kind="human"), "wrong", actor="t"
+    )
+    duplicate = approved(store, claim="deploys happen on TUESDAY", scope=ACME, author=BOB)
+    [result] = write_approved(store, [duplicate], actor="t")
+    assert result.outcome is WriteOutcome.MERGED
+    assert _got(store, live.core.id).trust == 0.45  # 0.5 + 0.1 - 0.15

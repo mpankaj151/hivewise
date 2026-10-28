@@ -86,14 +86,15 @@ def ingest_context(
     now: Callable[[], datetime] | None = None,
 ) -> IngestContext:
     """The context the solo install ingests with: `graph_for` (which upserts the `[solo]`
-    person), the owners file and `[ingest]`, its source authorities included. `now` is the
-    store's clock when given; the current time otherwise."""
+    person), the owners file and `[ingest]`, its contested threshold and source authorities
+    included. `now` is the store's clock when given; the current time otherwise."""
     context = IngestContext(
         classifier=classifier,
         shortlist_k=solo.config.ingest.shortlist_k,
         graph=graph_for(solo),
         owners=load_owners(solo),
         server_side=server_side,
+        contested_threshold=solo.config.ingest.contested_threshold,
         source_authority=solo.config.ingest.source_authority,
     )
     return context if now is None else dataclasses.replace(context, now=now)

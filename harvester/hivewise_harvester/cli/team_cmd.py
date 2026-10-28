@@ -1,19 +1,21 @@
-"""The kb team commands: key list, disputes and rule."""
+"""The kb team commands: key list, disputes, rule, feedback and confirm."""
 
 from __future__ import annotations
 
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import typer
 
 from hivewise_core import serving
-from hivewise_core.config import build_classifier
+from hivewise_core.config import build_classifier, build_completer
 from hivewise_core.disputes import RulingOutcome, reroute_open_disputes, rule
 from hivewise_core.errors import RulingBlocked
-from hivewise_core.records import Dispute, KeyRecord
+from hivewise_core.feedback import confirm
+from hivewise_core.models import TokenBudget
+from hivewise_core.records import Dispute, KeyRecord, Principal
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Item
 from hivewise_harvester import team
@@ -178,6 +180,67 @@ def kb_rule(
             f"ruled {result.dispute_id}: {result.outcome.value}, ruling {result.ruling_id}, "
             f"superseded {len(result.superseded)}"
         )
+        return 0
+
+    _with_solo(directory, body)
+
+
+def kb_feedback(
+    item_id: str,
+    value: Annotated[
+        Literal["helpful", "wrong"], typer.Argument(help="Whether the item helped or is wrong")
+    ],
+    note: Annotated[
+        str | None,
+        typer.Option(
+            "--note", metavar="TEXT", help="Why; stored redacted, cut to 500 characters, screened"
+        ),
+    ] = None,
+    directory: DirOption = Path("."),
+) -> None:
+    """Vote an item helpful or wrong as yourself; a later vote replaces this one. The vote
+    moves the item's trust, and enough people's wrong votes make it contested, which asks
+    its topic owner to confirm it. A note is stored as the deterministic redaction rules and
+    kb.toml's privacy blocklist leave it, then screened; a flagged one shows in kb review
+    list and kb status, and the vote still counts."""
+
+    def body(solo: Solo) -> int:
+        config = solo.config
+        screen = config.models.screen
+        # The rule build_server uses: a fake screen is never capped.
+        limit = None if screen.provider == "fake" else config.harvest.budget_tokens.screen
+        person_id = solo.person_id
+        result = serving.kb_feedback(
+            solo.store,
+            item_id=item_id,
+            principal=Principal(id=person_id, person_id=person_id, kind="human"),
+            value=value,
+            note=note,
+            reader=solo.reader,
+            screen_completer=build_completer(screen),
+            screen_budget=TokenBudget("screen", limit),
+            blocklist=config.privacy.blocklist,
+            # Feedback classifies nothing, so the context has no spend to keep.
+            context=team.ingest_context(solo, build_classifier(config)),
+            actor=person_id,
+        )
+        typer.echo(f"voted {result.item_id}: {value}, trust {result.trust}, {result.status.value}")
+        return 0
+
+    _with_solo(directory, body)
+
+
+def kb_confirm(item_id: str, directory: DirOption = Path(".")) -> None:
+    """Confirm a contested item you are the topic owner of: it returns to active and its
+    votes reset."""
+
+    def body(solo: Solo) -> int:
+        # Confirming classifies nothing, so the context has no spend to keep.
+        context = team.ingest_context(solo, build_classifier(solo.config))
+        confirmed = confirm(
+            solo.store, item_id, person_id=solo.person_id, context=context, actor=solo.person_id
+        )
+        typer.echo(f"confirmed {confirmed.core.id}")
         return 0
 
     _with_solo(directory, body)

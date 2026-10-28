@@ -1,5 +1,8 @@
 """Serving: `kb_search`, `kb_answer`, `kb_brief` and `kb_add` over a store and a reader.
 
+`kb_feedback` and its `FeedbackResult` live in `feedback`, which `disputes` imports, and are
+re-exported here for the MCP server.
+
 Four pure, synchronous functions returning structured data, never free text: every item
 reaches the caller as a `Citation` whose text fields went through `one_line_safe`. The MCP
 server and the session-start hook are thin wrappers over them.
@@ -43,6 +46,8 @@ from pydantic import BaseModel, Field, ValidationError
 
 from hivewise_core.disputes import open_dispute_of, sides_for
 from hivewise_core.errors import BudgetExhausted, CompletionInvalid, HivewiseError, RedactionError
+from hivewise_core.feedback import FeedbackResult as FeedbackResult
+from hivewise_core.feedback import kb_feedback as kb_feedback
 from hivewise_core.ingest import check_person_input
 from hivewise_core.ingest_context import DISAGREEMENT, KB_ADD_HARVESTER_ID, servable, tombstoned
 from hivewise_core.models import DATA_CLOSE, DATA_OPEN, Completer, TokenBudget, data_block

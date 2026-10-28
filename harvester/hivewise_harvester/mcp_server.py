@@ -1,4 +1,5 @@
-"""The MCP server `kb serve` runs: kb_search, kb_answer, kb_brief and kb_add, solo only.
+"""The MCP server `kb serve` runs: kb_search, kb_answer, kb_brief, kb_add and kb_feedback,
+solo only.
 
 A thin layer over `hivewise_core.serving`: each tool passes its JSON arguments to one
 serving function and returns that function's model, which the SDK serves as structured
@@ -17,18 +18,28 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import Field
 
 from hivewise_core import serving
-from hivewise_core.config import build_answerer, build_completer
+from hivewise_core.config import build_answerer, build_classifier, build_completer
 from hivewise_core.errors import HivewiseError
+from hivewise_core.ingest_context import IngestContext
 from hivewise_core.models import TokenBudget
 from hivewise_core.project import project_for_cwd
+from hivewise_core.records import Principal
 from hivewise_core.schema import Kind
-from hivewise_core.serving import ANSWER_K_MAX, AddResult, Answer, Brief, Citation
+from hivewise_core.serving import (
+    ANSWER_K_MAX,
+    AddResult,
+    Answer,
+    Brief,
+    Citation,
+    FeedbackResult,
+)
 from hivewise_core.store import SEARCH_MAX
+from hivewise_harvester import team
 from hivewise_harvester.solo import Solo
 
 if TYPE_CHECKING:
@@ -56,7 +67,10 @@ def _utc(when: datetime | None) -> datetime | None:
 def build_server(solo: Solo) -> MCPServer:
     """An MCP server serving `solo`'s store as `solo`'s reader and author.
 
-    The answer and screen completers are built once, here, from `solo.config`.
+    The answer and screen completers are built once, here, from `solo.config`. The ingest
+    context kb_feedback needs is built on its first call and kept for the server's life:
+    building it upserts the `[solo]` person, and serving changes nothing on disk until a
+    write is asked for. Its classify role is never called, so it has no spend to keep.
     """
     from mcp.server import MCPServer
     from mcp.server.mcpserver.exceptions import ToolError
@@ -71,6 +85,15 @@ def build_server(solo: Solo) -> MCPServer:
     # model's host as egress.
     limit = None if screen.provider == "fake" else config.harvest.budget_tokens.screen
     screen_budget = TokenBudget("screen", limit)
+    # kb_feedback votes as the person's agent, never as the person.
+    agent = Principal(id=f"agent:{solo.person_id}", person_id=solo.person_id, kind="agent")
+    contexts: list[IngestContext] = []  # the one context, once kb_feedback has built it
+
+    def feedback_context() -> IngestContext:
+        if not contexts:
+            contexts.append(team.ingest_context(solo, build_classifier(config)))
+        return contexts[0]
+
     server = MCPServer("hivewise", instructions=INSTRUCTIONS)
 
     @contextmanager
@@ -191,6 +214,35 @@ def build_server(solo: Solo) -> MCPServer:
                 screen_budget=screen_budget,
                 blocklist=config.privacy.blocklist,
                 project=project_for_cwd(os.getcwd()) if project is None else project,
+            )
+
+    @server.tool()
+    async def kb_feedback(
+        item_id: Annotated[str, Field(description="The id of the item the vote is on")],
+        value: Annotated[
+            Literal["helpful", "wrong"], Field(description="Whether the item helped or is wrong")
+        ],
+        note: Annotated[
+            str | None, Field(description="Why, in a sentence; stored redacted with the vote")
+        ] = None,
+    ) -> FeedbackResult:
+        """Vote an item helpful or wrong; a later vote on the same item replaces this one.
+
+        The vote moves the item's trust. An agent's vote never makes an item contested.
+        """
+        with refusals():
+            return serving.kb_feedback(
+                store,
+                item_id=item_id,
+                principal=agent,
+                value=value,
+                note=note,
+                reader=reader,
+                screen_completer=screener,
+                screen_budget=screen_budget,
+                blocklist=config.privacy.blocklist,
+                context=feedback_context(),
+                actor=agent.id,
             )
 
     return server

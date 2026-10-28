@@ -120,10 +120,12 @@ class HarvestConfig(_Section):
 
 
 class IngestSettings(_Section):
-    """How ingest compares an approved item with the items already kept, and the trust a
+    """How ingest compares an approved item with the items already kept, how many distinct
+    people's human "wrong" votes contest an item (`contested_threshold`), and the trust a
     written item starts at, by its first source's type (`source_authority`)."""
 
     shortlist_k: int = Field(default=10, ge=1)
+    contested_threshold: int = Field(default=3, ge=1)
     source_authority: dict[str, float] = Field(
         default_factory=lambda: dict(DEFAULT_SOURCE_AUTHORITY)
     )
@@ -220,6 +222,9 @@ def default_config_toml() -> str:
         "\n"
         "[ingest]\n"
         "shortlist_k = 10  # similar items each approved item is classified against (at least 1)\n"
+        '# Distinct people whose "wrong" votes make an item contested (at least 1). An\n'
+        "# agent's vote moves trust and never counts toward it.\n"
+        "contested_threshold = 3\n"
         "\n"
         "[ingest.source_authority]\n"
         "# The trust, from 0 to 1, an item starts at by the type of its first source. A type\n"

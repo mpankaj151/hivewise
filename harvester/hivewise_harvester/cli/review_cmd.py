@@ -9,6 +9,7 @@ from typing import Annotated
 
 import typer
 
+from hivewise_core.feedback import flagged_notes
 from hivewise_core.ingest import WriteOutcome, WriteResult
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Kind
@@ -63,7 +64,9 @@ def write_line(result: WriteResult) -> str:
 
 @review_app.command(name="list")
 def review_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -> None:
-    """Expire stale candidates, then list the queue, one line per document."""
+    """Expire stale candidates, then list the queue, one line per document, then the expired
+    documents and the feedback notes the screen flagged, each section only when it has a
+    line."""
 
     def body(solo: Solo) -> int:
         _expire(solo)
@@ -78,6 +81,15 @@ def review_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -
             typer.echo(f"expired documents: {len(expired)} (kb review requeue KEY)")
         for doc in expired:
             typer.echo(f"  {_header(doc)}")
+        notes = flagged_notes(solo.store, reader=solo.reader)
+        if notes:
+            typer.echo("flagged feedback notes:")
+        for item, vote in notes:
+            # The note was redacted when the vote was cast; it prints as one safe line.
+            typer.echo(
+                f"  {item.core.id}  {one_line_safe(vote.principal.id)}  {vote.value}  "
+                f"{one_line_safe(vote.note or '')}"
+            )
         return 0
 
     _with_solo(directory, body)

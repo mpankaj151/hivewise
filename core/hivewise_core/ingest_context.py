@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from hivewise_core.classify import ClassifyRole
-from hivewise_core.owners import OwnersFile
+from hivewise_core.owners import OwnersFile, Routing
 from hivewise_core.records import (
     AuditEvent,
     Notice,
@@ -98,6 +98,19 @@ def audit(
     )
 
 
+def audit_skipped(store: Store, routing: Routing, *, context: IngestContext, actor: str) -> None:
+    """Audit `expert_skipped` once for each expert the routing skipped, as it is applied."""
+    for expert in routing.skipped:
+        audit(
+            store,
+            action="expert_skipped",
+            item_id=None,
+            related_id=expert,
+            actor=actor,
+            now=context.now(),
+        )
+
+
 def _blocks(stone: Tombstone, item: Item) -> bool:
     """A forget tombstone blocks the claim; a retraction blocks only a copy whose every source
     was captured before it, so a source captured since (a fresh ruling's) passes."""
@@ -150,8 +163,26 @@ def notice_for_item(item: Item, *, kind: NoticeKind, recipient: str, now: dateti
     )
 
 
+def _open_notices(store: Store, item_id: str, kind: NoticeKind) -> list[Notice]:
+    """The undismissed `kind` notices about the item, to anyone, in notice order."""
+    return [
+        notice
+        for notice in store.notices_for(item_id)
+        if notice.kind is kind and notice.dismissed_at is None
+    ]
+
+
 def has_open_notice(store: Store, item_id: str, kind: NoticeKind) -> bool:
     """Whether an undismissed `kind` notice about the item waits for anyone."""
-    return any(
-        notice.kind is kind and notice.dismissed_at is None for notice in store.notices_for(item_id)
-    )
+    return bool(_open_notices(store, item_id, kind))
+
+
+def dismiss_item_notices(
+    store: Store, item_id: str, kind: NoticeKind, *, now: datetime, actor: str
+) -> int:
+    """Dismiss, at `now`, every undismissed `kind` notice about the item, whoever it is
+    addressed to; how many. The notices are kept, dismissed. It opens no batch."""
+    waiting = _open_notices(store, item_id, kind)
+    for notice in waiting:
+        store.dismiss_notice(notice.id, dismissed_at=now, actor=actor)
+    return len(waiting)

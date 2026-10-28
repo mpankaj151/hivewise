@@ -14,7 +14,8 @@
   reads the scope.
 - Step 2, the tombstone check. A forget tombstone blocks the claim; a retraction tombstone
   only a copy whose every source was captured before it.
-- Step 3, the exact-duplicate merge, always within the candidate's own scope.
+- Step 3, the exact-duplicate merge, always within the candidate's own scope. Every merge
+  recomputes its target's trust (`compute_trust`), its new corroborator counted.
 - Steps 4 to 6. It shortlists the candidate's live neighbours in its own scope and in every
   wider and narrower one (never an unrelated scope), in rank order, and asks the `classify`
   role how the candidate relates to each, one pair at a time.
@@ -66,7 +67,7 @@ the golden corpus, so M2b classifies up to `shortlist_k` pairs.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 
@@ -96,7 +97,7 @@ from hivewise_core.schema import (
 )
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import InsertOutcome, Store
-from hivewise_core.trust import base_trust
+from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY, base_trust, compute_trust
 
 WIDER_CONFLICT = "wider_conflict"  # the flag on the narrower item of a cross-scope conflict
 
@@ -201,13 +202,14 @@ def _write_one(
     valid_to: datetime | None = None,
     now: datetime | None = None,
     trust: float | None = None,
+    authority: Mapping[str, float] = DEFAULT_SOURCE_AUTHORITY,
 ) -> WriteResult:
     """Settle the candidate, else insert it with `status`, `valid_to` and `trust` (the
-    candidate's own when None).
+    candidate's own when None); a merge recomputes its target's trust under `authority`.
 
     An insert rejection is final: insert audits it, and the candidate is discarded.
     """
-    settled = _settle(store, item, actor=actor, now=now)
+    settled = _settle(store, item, actor=actor, now=now, authority=authority)
     if settled is not None:
         return settled
     update: dict[str, object] = {"status": status, "valid_to": valid_to}
@@ -223,13 +225,18 @@ def _write_one(
 
 
 def _settle(
-    store: Store, item: Item, *, actor: str, now: datetime | None = None
+    store: Store,
+    item: Item,
+    *,
+    actor: str,
+    now: datetime | None = None,
+    authority: Mapping[str, float] = DEFAULT_SOURCE_AUTHORITY,
 ) -> WriteResult | None:
     """Block a tombstoned claim or merge an exact duplicate; None when neither applies.
 
     A tombstone match is an ingest rejection: audited `reject_tombstone` at `now`, then the
-    candidate is discarded. It opens no batch, and neither does `_merge`: the caller decides
-    the transaction.
+    candidate is discarded. A merge recomputes its target's trust under `authority`. It
+    opens no batch, and neither does `_merge`: the caller decides the transaction.
     """
     if tombstoned(store, item):
         return _reject(store, item, WriteOutcome.BLOCKED, "tombstone", actor=actor, now=now)
@@ -239,12 +246,21 @@ def _settle(
         if found.core.id != item.core.id
     ]
     if duplicates:
-        return _merge(store, item, duplicates[0], actor=actor)
+        return _merge(store, item, duplicates[0], actor=actor, authority=authority)
     return None
 
 
-def _merge(store: Store, item: Item, target: Item, *, actor: str) -> WriteResult:
-    """Merge the candidate into `target` as a source, corroborating it, and discard it.
+def _merge(
+    store: Store,
+    item: Item,
+    target: Item,
+    *,
+    actor: str,
+    authority: Mapping[str, float] = DEFAULT_SOURCE_AUTHORITY,
+) -> WriteResult:
+    """Merge the candidate into `target` as a source, corroborating it, and discard it;
+    then recompute the target's trust from its record, its new corroborator and its votes
+    included, under `authority`.
 
     A signed item's merged entry and corroboration record its key.
     """
@@ -261,6 +277,13 @@ def _merge(store: Store, item: Item, target: Item, *, actor: str) -> WriteResult
         actor=actor,
     )
     store.discard_candidate(item.core.id, actor=actor)
+    merged = store.get(target.core.id, INGEST_READER)
+    if merged is None:
+        raise NotFound(target.core.id)
+    votes = store.list_votes(target.core.id)
+    store.update_state(
+        target.core.id, trust=compute_trust(merged, votes, authority=authority), actor=actor
+    )
     return WriteResult(id=item.core.id, outcome=WriteOutcome.MERGED, target_id=target.core.id)
 
 
@@ -356,7 +379,9 @@ def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext)
             if reason is not None:
                 settled = _reject(store, item, WriteOutcome.REJECTED, reason, actor=actor, now=now)
             else:
-                settled = _settle(store, item, actor=actor, now=now)
+                settled = _settle(
+                    store, item, actor=actor, now=now, authority=context.source_authority
+                )
     if settled is not None:
         return settled
     pairs: list[tuple[Item, ClassifyLabel]] = []
@@ -368,7 +393,9 @@ def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext)
         label = classify_pair(item, neighbour, role=context.classifier)
         if label is ClassifyLabel.DUPLICATE and _same_scope(item, neighbour):
             with store.batch():
-                return _merge(store, item, neighbour, actor=actor)
+                return _merge(
+                    store, item, neighbour, actor=actor, authority=context.source_authority
+                )
         pairs.append((neighbour, label))
     # Only a neighbour in the candidate's own scope or a wider one can supersede it: a wider
     # candidate is never written superseded by a narrower neighbour.
@@ -394,9 +421,12 @@ def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext)
                 valid_to=ends,
                 now=now,
                 trust=trust,
+                authority=context.source_authority,
             )
         else:
-            result = _write_one(store, item, actor=actor, now=now, trust=trust)
+            result = _write_one(
+                store, item, actor=actor, now=now, trust=trust, authority=context.source_authority
+            )
         if result.outcome == WriteOutcome.WRITTEN:
             for neighbour, label in pairs:
                 if _same_scope(item, neighbour):

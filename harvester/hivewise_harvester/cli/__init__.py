@@ -1,5 +1,5 @@
 """The kb command line: init, add, search, status, forget, brief, serve, harvest, review,
-hook, key, disputes and rule."""
+hook, key, disputes, rule, feedback and confirm."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import typer
 from hivewise_core.config import CONFIG_FILENAME, build_classifier, default_config_toml
 from hivewise_core.disputes import reroute_open_disputes
 from hivewise_core.errors import BudgetExhausted
+from hivewise_core.feedback import flagged_notes, unlisted_contested
 from hivewise_core.ingest import WriteOutcome, ingest
 from hivewise_core.ingest_context import tombstoned
 from hivewise_core.privacy.redact import redact_text
@@ -37,7 +38,7 @@ from hivewise_harvester.cli._common import (
     _with_solo,
 )
 from hivewise_harvester.cli.review_cmd import _expire, review_app, write_line
-from hivewise_harvester.cli.team_cmd import disputes, kb_rule, key_app
+from hivewise_harvester.cli.team_cmd import disputes, kb_confirm, kb_feedback, kb_rule, key_app
 from hivewise_harvester.harvest import build_connectors, build_roles, load_status
 from hivewise_harvester.harvest import harvest as run_harvest
 from hivewise_harvester.hook import render_brief, session_start
@@ -55,6 +56,8 @@ app.add_typer(review_app, name="review")
 app.add_typer(key_app, name="key")
 app.command(name="disputes")(disputes)
 app.command(name="rule")(kb_rule)
+app.command(name="feedback")(kb_feedback)
+app.command(name="confirm")(kb_confirm)
 hook_app = typer.Typer(help="Hooks an agent harness runs.", no_args_is_help=True)
 app.add_typer(hook_app, name="hook")
 
@@ -252,7 +255,8 @@ def status(
     directory: DirOption = Path("."),
 ) -> None:
     """Show item counts, source health, spend, the queue, where text leaves this machine, the
-    ingest rejections by reason and the disputes no one is eligible to own."""
+    ingest rejections by reason, the disputes no one is eligible to own, for an admin the
+    contested items no listed expert is eligible for, and the flagged feedback notes."""
 
     def body(solo: Solo) -> int:
         # The audit is read before this run writes anything, so the last activity it reports
@@ -263,6 +267,15 @@ def status(
         # classifies nothing, so it has no spend to keep.
         context = team.ingest_context(solo, build_classifier(solo.config))
         reroute_open_disputes(solo.store, context=context, actor=solo.person_id)
+        # Contested items with no eligible listed expert are an admin's, who can retract
+        # them: a fallback owner from routing can only confirm (spec Data flows > Feedback).
+        unlisted = (
+            unlisted_contested(
+                solo.store, owners=context.owners, graph=context.graph, reader=solo.reader
+            )
+            if context.graph.is_admin(solo.person_id)
+            else []
+        )
         meta = solo.store.get_meta()
         leaves = _text_leaves_machine(solo.config)
         harvested = load_status(solo.directory)
@@ -292,6 +305,8 @@ def status(
             "disputes_without_owner": [
                 dispute.id for dispute in team.readable_disputes(solo) if dispute.owner is None
             ],
+            "contested_unlisted": [item.core.id for item in unlisted],
+            "flagged_notes": len(flagged_notes(solo.store, reader=solo.reader)),
         }
         if as_json:
             typer.echo(json.dumps(report, indent=2))
@@ -327,6 +342,11 @@ def status(
         if report["disputes_without_owner"]:
             unowned = " ".join(report["disputes_without_owner"])
             typer.echo(f"disputes without an eligible owner: {unowned}")
+        if report["contested_unlisted"]:
+            contested = " ".join(report["contested_unlisted"])
+            typer.echo(f"contested without a listed expert: {contested}")
+        if report["flagged_notes"]:
+            typer.echo(f"flagged feedback notes: {report['flagged_notes']}")
         return 0
 
     _with_solo(directory, body)

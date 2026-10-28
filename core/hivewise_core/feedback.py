@@ -1,0 +1,307 @@
+"""Feedback: votes, recomputed trust, contested items and the topic owner's confirmation
+(spec Serving > `kb_feedback`, Status lifecycle, Data flows > Feedback, Privacy pipeline).
+
+One vote per principal per item, and each vote recomputes the item's trust from the record
+(`compute_trust`). Once the distinct people among an item's human "wrong" votes reach the
+configured threshold, an active item becomes contested and its topic owner is notified.
+`set_contested` is the one way any path makes an item contested, each exactly when
+`contested_by_votes` holds. Agent votes move trust and never count toward the threshold.
+The topic owner confirms a contested item back to active, with its votes reset.
+
+A feedback note is text that enters through a tool: it is redacted, cut to `NOTE_MAX`
+characters and screened, and never embedded or classified. A flagged note is stored with
+its vote as `injection_suspect`, shown only in review and `kb status`, and the vote counts.
+
+It imports nothing from `ingest`, `disputes` or `serving`, so `disputes` imports it at
+module top without a cycle.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Literal
+
+from pydantic import BaseModel
+
+from hivewise_core.errors import BudgetExhausted, NotAuthorised, NotFound, StoreError
+from hivewise_core.ingest_context import (
+    INGEST_READER,
+    IngestContext,
+    audit,
+    audit_skipped,
+    dismiss_item_notices,
+    has_open_notice,
+    notice_for_item,
+)
+from hivewise_core.models import Completer, TokenBudget
+from hivewise_core.owners import OwnersFile, Routing, route
+from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
+from hivewise_core.privacy.redact import redact_text
+from hivewise_core.privacy.screen import screen_chunk
+from hivewise_core.records import NoticeKind, Principal, Vote
+from hivewise_core.schema import LIVE_STATUSES, Item, Status
+from hivewise_core.scopes import ScopeGraph
+from hivewise_core.store import SEARCH_MAX, Reader, SearchQuery, Store
+from hivewise_core.trust import compute_trust
+
+NOTE_MAX = 500  # the most characters of a feedback note kept, after redaction
+
+
+class FeedbackResult(BaseModel):
+    """A kb_feedback result: the item's trust and status after the vote, whether it is now
+    contested, and whether the vote's note was flagged as injection_suspect."""
+
+    item_id: str
+    trust: float
+    status: Status
+    contested: bool
+    flagged: bool
+
+
+def _row(store: Store, item_id: str) -> Item:
+    """The item as core reads it, whatever its scope; NotFound when it has no row."""
+    item = store.get(item_id, INGEST_READER)
+    if item is None:
+        raise NotFound(item_id)
+    return item
+
+
+def _routing(store: Store, item: Item, context: IngestContext) -> Routing:
+    """The topic owner `route` finds for the item, over its topics in its own scope."""
+    scope = str(item.core.scope)
+    return route(
+        topics=item.core.topics,
+        scope=scope,
+        item_scopes=[scope],
+        owners=context.owners,
+        graph=context.graph,
+        store=store,
+    )
+
+
+def contested_by_votes(store: Store, item_id: str, *, context: IngestContext) -> bool:
+    """Whether the distinct people among the item's human "wrong" votes reach the context's
+    contested threshold. Agent votes never count."""
+    people = {
+        vote.principal.person_id
+        for vote in store.list_votes(item_id)
+        if vote.value == "wrong"
+        and vote.principal.kind == "human"
+        and vote.principal.person_id is not None
+    }
+    return len(people) >= context.contested_threshold
+
+
+def set_contested(
+    store: Store,
+    item: Item,
+    *,
+    context: IngestContext,
+    actor: str,
+    audit_action: str = "contest",
+    valid_to: Literal["clear"] | None = None,
+    flags: Sequence[str] | None = None,
+) -> None:
+    """Make the item contested, audited `audit_action`, and notify its topic owner.
+
+    The one way an item becomes contested: each caller calls it exactly when
+    `contested_by_votes` holds. `valid_to` and `flags`, when given, are written in the same
+    `update_state`. The owner is the one `route` finds for the item's topics in its scope,
+    always a reader of it, and each expert routing skipped is audited `expert_skipped`. The
+    owner gets a `contested` notice unless an undismissed one about the item waits; with no
+    owner, none is written. It opens no batch: every caller is inside one.
+    """
+    store.update_state(
+        item.core.id,
+        status=Status.CONTESTED,
+        valid_to=valid_to,
+        flags=flags,
+        audit_action=audit_action,
+        actor=actor,
+    )
+    routing = _routing(store, item, context)
+    audit_skipped(store, routing, context=context, actor=actor)
+    if routing.owner is None or has_open_notice(store, item.core.id, NoticeKind.CONTESTED):
+        return
+    notice = notice_for_item(
+        item, kind=NoticeKind.CONTESTED, recipient=routing.owner, now=context.now()
+    )
+    store.put_notice(notice, actor=actor)
+
+
+def _live(item: Item) -> Item:
+    """The item, if it is live; StoreError naming its status otherwise."""
+    if item.status not in LIVE_STATUSES:
+        raise StoreError(f"feedback takes a live item; {item.core.id} is {item.status.value}")
+    return item
+
+
+def _screened(
+    note: str | None,
+    *,
+    completer: Completer,
+    budget: TokenBudget,
+    blocklist: Sequence[str],
+) -> tuple[str | None, bool]:
+    """The note as it is stored, redacted then cut to NOTE_MAX, and whether the screen
+    flagged it; (None, False) for no note. BudgetExhausted, with no call, once the budget
+    is spent."""
+    if note is None:
+        return None, False
+    text = redact_text(note, blocklist=blocklist).text[:NOTE_MAX]
+    if budget.exhausted:
+        raise BudgetExhausted("screen")
+    return text, screen_chunk(text, completer=completer, budget=budget).flagged
+
+
+def kb_feedback(
+    store: Store,
+    *,
+    item_id: str,
+    principal: Principal,
+    value: Literal["helpful", "wrong"],
+    note: str | None = None,
+    reader: Reader,
+    screen_completer: Completer,
+    screen_budget: TokenBudget,
+    blocklist: Sequence[str],
+    context: IngestContext,
+    actor: str,
+) -> FeedbackResult:
+    """Record `principal`'s vote on the item, replacing its earlier one, and recompute the
+    item's trust from the record.
+
+    An item `reader` cannot read raises `NotFound`, as an absent one does, so the refusal
+    reveals nothing; one that exists is audited `refused_feedback` first. A readable item
+    that is not live (superseded, held, retracted, a candidate) raises `StoreError` before
+    any write. A note is redacted, cut to NOTE_MAX and screened before any write and outside
+    any batch, since the screen may be a model call; a flagged note is stored with its vote
+    as injection_suspect, and the vote still counts. The vote, the trust and, for a human's
+    "wrong" vote that brings an active item's distinct human "wrong" votes to the threshold,
+    the contest and its notice are then written in one batch.
+    """
+    item = store.get(item_id, reader)
+    if item is None:
+        if store.get(item_id, Reader(person_id=actor, scopes=None)) is not None:
+            # Before the raise and outside any batch, so the refusal's audit stands.
+            audit(store, action="refused_feedback", item_id=item_id, actor=actor, now=context.now())
+        raise NotFound(item_id)
+    _live(item)
+    stored_note, flagged = _screened(
+        note, completer=screen_completer, budget=screen_budget, blocklist=blocklist
+    )
+    with store.batch():
+        # Read again under the write lock: the item may have changed during the screen call.
+        current = _live(_row(store, item_id))
+        store.record_vote(
+            item_id,
+            principal,
+            value,
+            stored_note,
+            flags=[INJECTION_SUSPECT] if flagged else [],
+            actor=actor,
+        )
+        votes = store.list_votes(item_id)
+        updated = store.update_state(
+            item_id,
+            trust=compute_trust(current, votes, authority=context.source_authority),
+            actor=actor,
+        )
+        if (
+            value == "wrong"
+            and principal.kind == "human"
+            and updated.status is Status.ACTIVE
+            and contested_by_votes(store, item_id, context=context)
+        ):
+            set_contested(store, updated, context=context, actor=actor)
+            updated = _row(store, item_id)
+    return FeedbackResult(
+        item_id=item_id,
+        trust=updated.trust,
+        status=updated.status,
+        contested=updated.status is Status.CONTESTED,
+        flagged=flagged,
+    )
+
+
+_NOT_OWNER = "not the item's topic owner"
+
+
+def confirm(
+    store: Store, item_id: str, *, person_id: str, context: IngestContext, actor: str
+) -> Item:
+    """The topic owner confirms a contested item: it returns to active, its votes reset;
+    the item as written.
+
+    `NotFound` for an absent item. A person who cannot read the item's scope gets
+    `NotAuthorised` before its status is looked at, so they learn nothing of it; a reader
+    who is not the owner `route` finds for its topics in its scope gets it too; each is
+    audited `refused_confirm`, before the raise and outside any batch. An item that is not
+    contested raises `StoreError`. One batch then clears the votes, writes the item active
+    at the trust it has with none (audited `confirm`) and dismisses every undismissed
+    `contested` notice about it, whoever it went to: a failure leaves the item contested
+    with its votes and its notice, and a later contest notifies afresh.
+    """
+    item = _row(store, item_id)
+    scope = str(item.core.scope)
+    now = context.now()
+    if not context.graph.can_read(person_id, scope):
+        audit(store, action="refused_confirm", item_id=item_id, actor=actor, now=now)
+        raise NotAuthorised(_NOT_OWNER)
+    if item.status is not Status.CONTESTED:
+        raise StoreError(f"confirm takes a contested item; {item_id} is {item.status.value}")
+    if person_id != _routing(store, item, context).owner:
+        audit(store, action="refused_confirm", item_id=item_id, actor=actor, now=now)
+        raise NotAuthorised(_NOT_OWNER)
+    with store.batch():
+        store.clear_votes(item_id, actor=actor)
+        confirmed = store.update_state(
+            item_id,
+            status=Status.ACTIVE,
+            trust=compute_trust(item, [], authority=context.source_authority),
+            audit_action="confirm",
+            actor=actor,
+        )
+        dismiss_item_notices(store, item_id, NoticeKind.CONTESTED, now=now, actor=actor)
+    return confirmed
+
+
+def _search_scopes(reader: Reader) -> set[str] | None:
+    return None if reader.scopes is None else set(reader.scopes)
+
+
+def unlisted_contested(
+    store: Store, *, owners: OwnersFile, graph: ScopeGraph, reader: Reader
+) -> list[Item]:
+    """The contested items in the reader's scopes with no eligible listed expert, by id.
+
+    An expert `owners` lists for an item's topics is eligible when they can read its scope
+    (spec Topic owners). A fallback owner from routing can only confirm, so these are the
+    items `kb status` shows an admin, who can retract them (spec Data flows > Feedback).
+    """
+    query = SearchQuery(scopes=_search_scopes(reader), statuses={Status.CONTESTED}, k=SEARCH_MAX)
+    unlisted = [
+        hit.item
+        for hit in store.search(query, reader)
+        if not any(
+            graph.can_read(expert, str(hit.item.core.scope))
+            for expert in owners.experts_for(hit.item.core.topics)
+        )
+    ]
+    return sorted(unlisted, key=lambda item: item.core.id)
+
+
+def flagged_notes(store: Store, *, reader: Reader) -> list[tuple[Item, Vote]]:
+    """Every vote whose note was flagged injection_suspect, on a servable item the reader
+    can read, with its item, by item id and then principal id.
+
+    A flagged note is shown only in review and `kb status` (spec Privacy pipeline).
+    """
+    query = SearchQuery(scopes=_search_scopes(reader), k=SEARCH_MAX)
+    found = [
+        (hit.item, vote)
+        for hit in store.search(query, reader)
+        for vote in store.list_votes(hit.item.core.id)
+        if INJECTION_SUSPECT in vote.flags
+    ]
+    return sorted(found, key=lambda pair: (pair[0].core.id, pair[1].principal.id))
