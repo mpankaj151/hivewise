@@ -98,10 +98,12 @@ def review_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -
         if notices:
             typer.echo("notices:")
         for notice in notices:
-            # The link is source text: it prints as one safe line.
+            # A notice naming an item names its id, which its recipient can read and pass to
+            # kb confirm or kb review reapprove. The link is source text: one safe line.
+            named = "" if notice.item_id is None else f"item {one_line_safe(notice.item_id)}  "
             link = "(no link)" if notice.source_link is None else one_line_safe(notice.source_link)
             captured = "-" if notice.captured_at is None else notice.captured_at.isoformat()
-            typer.echo(f"  {notice.id}  {notice.kind.value}  {link}  {captured}")
+            typer.echo(f"  {notice.id}  {notice.kind.value}  {named}{link}  {captured}")
         return 0
 
     _with_solo(directory, body)

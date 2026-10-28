@@ -2101,6 +2101,8 @@ def test_kb_status_lists_unlisted_contested_items_and_flagged_notes(tmp_path: Pa
         "notices:",
         _notice_line(contested),
     ]
+    # The contested notice names the item, the id kb confirm takes.
+    assert out.splitlines()[-1].startswith(f"  {contested.id}  contested  item {item_id}  ")
 
     code, out = run("confirm", item_id, "--dir", d)
     assert (code, out) == (0, f"confirmed {item_id}\n")
@@ -2165,8 +2167,11 @@ def _solo_notices(directory: Path, recipient: str) -> list[Notice]:
 
 
 def _notice_line(notice: Notice) -> str:
+    # A notice naming an item names it, so its recipient has an id to act on.
+    named = "" if notice.item_id is None else f"item {notice.item_id}  "
     captured = "-" if notice.captured_at is None else notice.captured_at.isoformat()
-    return f"  {notice.id}  {notice.kind.value}  {notice.source_link or '(no link)'}  {captured}"
+    link = notice.source_link or "(no link)"
+    return f"  {notice.id}  {notice.kind.value}  {named}{link}  {captured}"
 
 
 def test_kb_retract_and_forget_print_notices_and_review_list_shows_them(tmp_path: Path) -> None:
