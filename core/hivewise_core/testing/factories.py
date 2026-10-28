@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from hivewise_core.records import Dispute, KeyRecord, Person, Principal
 from hivewise_core.schema import (
     SCHEMA_VERSION,
     Approval,
@@ -27,6 +31,16 @@ SOLO = Reader(person_id="solo", scopes=None)
 
 ALICE = Author(person_id="p1", display_name="Alice", harvester_id="h1")
 BOB = Author(person_id="p2", display_name="Bob", harvester_id="h2")
+
+ALICE_PERSON = Person(person_id="p1", display_name="Alice", teams=["platform"], org="acme")
+BOB_PERSON = Person(person_id="p2", display_name="Bob", teams=["finance"], org="acme")
+
+ALICE_HUMAN = Principal(id="p1", person_id="p1", kind="human")
+BOB_HUMAN = Principal(id="p2", person_id="p2", kind="human")
+
+
+def agent_for(person_id: str) -> Principal:
+    return Principal(id=f"agent:{person_id}", person_id=person_id, kind="agent")
 
 
 class FakeClock:
@@ -68,3 +82,35 @@ def make_item(status: Status = Status.ACTIVE, **core_overrides: Any) -> Item:
     if status == Status.CANDIDATE and "approval" not in core_overrides:
         core_overrides["approval"] = None
     return Item(core=make_core(**core_overrides), status=status)
+
+
+def make_key(person_id: str, **overrides: Any) -> KeyRecord:
+    """A key record for person_id. The default public key is 32 zero bytes, base64url unpadded.
+
+    key_id is derived from the public key in effect the way an enrolled key's is (sha256 of the
+    raw bytes, first 16 hex digits), unless it is overridden.
+    """
+    public_key: str = overrides.get("public_key", "A" * 43)
+    raw = base64.urlsafe_b64decode(public_key + "=")
+    base: dict[str, Any] = dict(
+        key_id=hashlib.sha256(raw).hexdigest()[:16],
+        person_id=person_id,
+        device_label="test",
+        public_key=public_key,
+        enrolled_at=T0,
+    )
+    base.update(overrides)
+    return KeyRecord(**base)
+
+
+def make_dispute(item_ids: Sequence[str] | None = None, **overrides: Any) -> Dispute:
+    """An open team:platform dispute owned by p1 over item_ids (two fresh ids by default)."""
+    base: dict[str, Any] = dict(
+        id=new_item_id(),
+        scope="team:platform",
+        item_ids=list(item_ids) if item_ids is not None else [new_item_id(), new_item_id()],
+        owner="p1",
+        opened_at=T0,
+    )
+    base.update(overrides)
+    return Dispute(**base)

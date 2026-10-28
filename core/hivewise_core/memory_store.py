@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import secrets
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -17,9 +17,15 @@ from hivewise_core.ranking import boost, cosine, reciprocal_rank_fusion
 from hivewise_core.records import (
     AuditEvent,
     ConnectorState,
+    Dispute,
     KBMeta,
+    KeyRecord,
+    Notice,
+    Person,
+    Principal,
     Tombstone,
     TombstoneKind,
+    Vote,
     author_keys,
     keyed_hash,
 )
@@ -52,7 +58,13 @@ from hivewise_core.store import (
     SearchQuery,
     Store,
     refuse_managed_collections,
+    revoked_key,
+    updated_dispute,
 )
+
+# Attributes that configure the store rather than hold its state. batch() snapshots every
+# other attribute, so a container added later is covered without being listed.
+_NOT_STATE = frozenset({"_embedder", "_clock", "_meta", "_in_batch"})
 
 
 @dataclass
@@ -69,6 +81,14 @@ class MemoryStore:
         self._audit: list[AuditEvent] = []
         self._tombstones: dict[str, Tombstone] = {}
         self._cursors: dict[tuple[str, str], ConnectorState] = {}
+        self._persons: dict[str, Person] = {}
+        self._keys: dict[str, KeyRecord] = {}
+        self._disputes: dict[str, Dispute] = {}
+        self._votes: dict[str, dict[str, Vote]] = {}  # item_id -> principal id -> vote
+        self._notices: dict[str, Notice] = {}
+        # Every stored merged-source and corroboration entry id, in the order merge appended
+        # it across all targets: SQLite's rowid order, which per-row lists cannot give.
+        self._merge_order: list[str] = []
         self._meta = KBMeta(
             embedding_model=embedder.model_id,
             embedding_dimension=embedder.dimension,
@@ -81,18 +101,18 @@ class MemoryStore:
     def batch(self) -> Iterator[None]:
         """One transaction for every mutating call inside the block.
 
-        Writes apply as they are made, so reads inside see them. The state is deep-copied on
-        entry and restored when an exception leaves the block. Batches do not nest.
+        Writes apply as they are made, so reads inside see them. Every state attribute (all but
+        _NOT_STATE) is deep-copied on entry and restored when an exception leaves the block.
+        Batches do not nest.
         """
         if self._in_batch:
             raise StoreError("batches do not nest")
-        # Every attribute that holds store state; one added later joins the snapshot.
-        saved = copy.deepcopy((self._rows, self._audit, self._tombstones, self._cursors))
+        saved = copy.deepcopy({k: v for k, v in vars(self).items() if k not in _NOT_STATE})
         self._in_batch = True
         try:
             yield
         except BaseException:
-            self._rows, self._audit, self._tombstones, self._cursors = saved
+            vars(self).update(saved)
             raise
         finally:
             self._in_batch = False
@@ -124,6 +144,31 @@ class MemoryStore:
             return self._rows[item_id]
         except KeyError as exc:
             raise NotFound(item_id) from exc
+
+    def _drop_row(self, item_id: str) -> None:
+        """Remove the row with its merge entries and its votes. Links into it are the caller's."""
+        row = self._rows.pop(item_id)
+        self._votes.pop(item_id, None)
+        self._drop_merge_order(
+            {m.entry_id for m in row.item.merged_sources}
+            | {c.entry_id for c in row.item.corroborated_by}
+        )
+
+    def _drop_merge_order(self, entry_ids: set[str]) -> None:
+        if entry_ids:
+            self._merge_order = [e for e in self._merge_order if e not in entry_ids]
+
+    def _unlink_incoming(self, item_id: str) -> int:
+        """Remove every other row's links to the item; return how many went."""
+        removed = 0
+        for other in self._rows.values():
+            if other.item.core.id == item_id:
+                continue
+            kept = [link for link in other.item.links if link.to_id != item_id]
+            if len(kept) != len(other.item.links):
+                removed += len(other.item.links) - len(kept)
+                other.item = other.item.replace(links=kept)
+        return removed
 
     # --- candidates ----------------------------------------------------------------
 
@@ -167,7 +212,7 @@ class MemoryStore:
         row = self._row(item_id)
         if row.item.status != Status.CANDIDATE:
             raise CandidateError("discard_candidate takes a candidate")
-        del self._rows[item_id]
+        self._drop_row(item_id)
         self._audit_write(actor, "discard_candidate", item_id)
 
     def approve(self, item_id: str, approver: str) -> Item:
@@ -366,15 +411,23 @@ class MemoryStore:
         vector = self._embedder.embed([item.core.claim])[0]
         return self._rank(rows, item.core.claim, vector, k, Reader(person_id="ingest", scopes=None))
 
-    def find_by_content_hash(self, content_hash: str, scope: str) -> list[Item]:
+    def _ingest_view(self, keep: Callable[[Item], bool]) -> list[Item]:
+        """Every item keep accepts, by id, as an unrestricted ingest-internal read."""
         unrestricted = Reader(person_id="ingest", scopes=None)
         return [
             self._visible(r.item, unrestricted)
             for r in sorted(self._rows.values(), key=lambda r: r.item.core.id)
-            if r.item.status in LIVE_STATUSES
-            and str(r.item.core.scope) == scope
-            and r.item.content_hash == content_hash
+            if keep(r.item)
         ]
+
+    def find_by_content_hash(self, content_hash: str, scope: str) -> list[Item]:
+        return self._ingest_view(
+            lambda item: (
+                item.status in LIVE_STATUSES
+                and str(item.core.scope) == scope
+                and item.content_hash == content_hash
+            )
+        )
 
     # --- links and state -----------------------------------------------------------
 
@@ -535,16 +588,22 @@ class MemoryStore:
             merged_sources=[*row.item.merged_sources, *new_sources],
             corroborated_by=[*row.item.corroborated_by, *new_corroborations],
         )
+        entry_ids = [m.entry_id for m in new_sources] + [c.entry_id for c in new_corroborations]
+        self._merge_order.extend(entry_ids)
         self._audit_write(actor, "merge", target_id)
-        return [m.entry_id for m in new_sources] + [c.entry_id for c in new_corroborations]
+        return entry_ids
 
     def unmerge(self, target_id: str, entry_ids: Sequence[str], *, actor: str) -> None:
         row = self._row(target_id)
-        drop = set(entry_ids)
+        present = {m.entry_id for m in row.item.merged_sources} | {
+            c.entry_id for c in row.item.corroborated_by
+        }
+        drop = set(entry_ids) & present
         row.item = row.item.replace(
             merged_sources=[m for m in row.item.merged_sources if m.entry_id not in drop],
             corroborated_by=[c for c in row.item.corroborated_by if c.entry_id not in drop],
         )
+        self._drop_merge_order(drop)
         self._audit_write(actor, "unmerge", target_id)
 
     # --- erasure -------------------------------------------------------------------
@@ -552,16 +611,9 @@ class MemoryStore:
     def forget(self, item_id: str, *, actor: str, everyone: bool = False) -> ErasureReport:
         row = self._row(item_id)
         item = row.item
-        unlinked = len(item.links)
         predecessors = [link.to_id for link in item.links if link.type == LinkType.SUPERSEDES]
-        for other in self._rows.values():
-            if other.item.core.id == item_id:
-                continue
-            kept = [link for link in other.item.links if link.to_id != item_id]
-            if len(kept) != len(other.item.links):
-                unlinked += len(other.item.links) - len(kept)
-                other.item = other.item.replace(links=kept)
-        del self._rows[item_id]
+        unlinked = len(item.links) + self._unlink_incoming(item_id)
+        self._drop_row(item_id)
         restored: list[str] = []
         for predecessor_id in predecessors:
             predecessor = self._rows.get(predecessor_id)
@@ -619,6 +671,242 @@ class MemoryStore:
         return sorted(
             (t for t in self._tombstones.values() if t.time >= since), key=lambda t: t.time
         )
+
+    # --- persons and keys ----------------------------------------------------------------
+
+    def put_person(self, person: Person, *, actor: str) -> None:
+        self._persons[person.person_id] = person
+        self._audit_write(actor, "put_person", None)
+
+    def get_person(self, person_id: str) -> Person | None:
+        return self._persons.get(person_id)
+
+    def list_persons(self) -> list[Person]:
+        return [self._persons[person_id] for person_id in sorted(self._persons)]
+
+    def put_key(self, key: KeyRecord, *, actor: str) -> None:
+        self._keys[key.key_id] = key
+        self._audit_write(actor, "put_key", None)
+
+    def get_key(self, key_id: str) -> KeyRecord | None:
+        return self._keys.get(key_id)
+
+    def list_keys(self, person_id: str) -> list[KeyRecord]:
+        return sorted(
+            (k for k in self._keys.values() if k.person_id == person_id),
+            key=lambda k: (k.enrolled_at, k.key_id),
+        )
+
+    def revoke_key(
+        self,
+        key_id: str,
+        *,
+        revoked_at: datetime,
+        compromised_since: datetime | None = None,
+        reason: str | None = None,
+        actor: str,
+    ) -> KeyRecord:
+        stored = self._keys.get(key_id)
+        if stored is None:
+            raise NotFound(key_id)
+        revoked = revoked_key(
+            stored, revoked_at=revoked_at, compromised_since=compromised_since, reason=reason
+        )
+        self._keys[key_id] = revoked
+        self._audit_write(actor, "revoke_key", None)
+        return revoked
+
+    # --- disputes ------------------------------------------------------------------------
+
+    def _dispute(self, dispute_id: str) -> Dispute:
+        try:
+            return self._disputes[dispute_id]
+        except KeyError as exc:
+            raise NotFound(dispute_id) from exc
+
+    def open_dispute(self, dispute: Dispute, *, actor: str) -> None:
+        if dispute.id in self._disputes:
+            raise StoreError(f"dispute {dispute.id} already exists")
+        self._disputes[dispute.id] = dispute
+        self._audit_write(actor, "open_dispute", None)
+
+    def update_dispute(
+        self,
+        dispute_id: str,
+        *,
+        item_ids: Sequence[str] | None = None,
+        owner: str | None | Literal["clear"] = None,
+        actor: str,
+    ) -> Dispute:
+        updated = updated_dispute(self._dispute(dispute_id), item_ids=item_ids, owner=owner)
+        self._disputes[dispute_id] = updated
+        self._audit_write(actor, "update_dispute", None)
+        return updated
+
+    def close_dispute(
+        self, dispute_id: str, *, closed_at: datetime, ruling_id: str | None, actor: str
+    ) -> Dispute:
+        closed = self._dispute(dispute_id).replace(closed_at=closed_at, ruling_id=ruling_id)
+        self._disputes[dispute_id] = closed
+        self._audit_write(actor, "close_dispute", None)
+        return closed
+
+    def get_dispute(self, dispute_id: str) -> Dispute | None:
+        return self._disputes.get(dispute_id)
+
+    def list_disputes(
+        self,
+        *,
+        scopes: Sequence[str] | None = None,
+        item_id: str | None = None,
+        open_only: bool = True,
+    ) -> list[Dispute]:
+        wanted = None if scopes is None else set(scopes)
+        return sorted(
+            (
+                d
+                for d in self._disputes.values()
+                if (wanted is None or d.scope in wanted)
+                and (item_id is None or item_id in d.item_ids)
+                and (not open_only or d.closed_at is None)
+            ),
+            key=lambda d: (d.opened_at, d.id),
+        )
+
+    # --- votes ---------------------------------------------------------------------------
+
+    def record_vote(
+        self,
+        item_id: str,
+        principal: Principal,
+        value: Literal["helpful", "wrong"],
+        note: str | None = None,
+        *,
+        flags: Sequence[str] = (),
+        actor: str,
+    ) -> Vote:
+        self._row(item_id)
+        vote = Vote(
+            item_id=item_id,
+            principal=principal,
+            value=value,
+            note=note,
+            flags=list(flags),
+            time=self._clock(),
+        )
+        self._votes.setdefault(item_id, {})[principal.id] = vote
+        self._audit_write(actor, "record_vote", item_id)
+        return vote
+
+    def clear_votes(self, item_id: str, *, actor: str) -> None:
+        self._votes.pop(item_id, None)
+        self._audit_write(actor, "clear_votes", item_id)
+
+    def list_votes(self, item_id: str) -> list[Vote]:
+        return sorted(self._votes.get(item_id, {}).values(), key=lambda v: (v.time, v.principal.id))
+
+    # --- notices -------------------------------------------------------------------------
+
+    def put_notice(self, notice: Notice, *, actor: str) -> None:
+        self._notices[notice.id] = notice
+        self._audit_write(actor, "put_notice", notice.item_id)
+
+    def get_notice(self, notice_id: str) -> Notice | None:
+        return self._notices.get(notice_id)
+
+    def list_notices(self, recipient: str, *, include_dismissed: bool = False) -> list[Notice]:
+        return sorted(
+            (
+                n
+                for n in self._notices.values()
+                if n.recipient == recipient and (include_dismissed or n.dismissed_at is None)
+            ),
+            key=lambda n: (n.created_at, n.id),
+        )
+
+    def dismiss_notice(self, notice_id: str, *, dismissed_at: datetime, actor: str) -> Notice:
+        stored = self._notices.get(notice_id)
+        if stored is None:
+            raise NotFound(notice_id)
+        dismissed = stored.replace(dismissed_at=dismissed_at)
+        self._notices[notice_id] = dismissed
+        self._audit_write(actor, "dismiss_notice", stored.item_id)
+        return dismissed
+
+    def delete_notices_for(self, item_id: str, *, actor: str) -> int:
+        doomed = [n.id for n in self._notices.values() if n.item_id == item_id]
+        for notice_id in doomed:
+            del self._notices[notice_id]
+        self._audit_write(actor, "delete_notices_for", item_id)
+        return len(doomed)
+
+    # --- withdrawal ----------------------------------------------------------------------
+
+    def links_to(self, item_id: str) -> list[tuple[str, LinkType]]:
+        return sorted(
+            (r.item.core.id, link.type)
+            for r in self._rows.values()
+            for link in r.item.links
+            if link.to_id == item_id
+        )
+
+    def delete_item(self, item_id: str, *, actor: str) -> None:
+        self._row(item_id)
+        self._unlink_incoming(item_id)
+        self._drop_row(item_id)
+        self._audit_write(actor, "delete_item", item_id)
+
+    def items_signed_by(self, key_id: str, *, ingested_after: datetime | None = None) -> list[Item]:
+        return self._ingest_view(
+            lambda item: (
+                item.signer_key_id == key_id
+                and (
+                    ingested_after is None
+                    or (item.ingested_at is not None and item.ingested_at > ingested_after)
+                )
+            )
+        )
+
+    def live_items_flagged(self, flag: str) -> list[Item]:
+        return self._ingest_view(lambda item: item.status in LIVE_STATUSES and flag in item.flags)
+
+    def merged_entries_by_key(
+        self, key_id: str, *, ingested_after: datetime | None = None
+    ) -> list[tuple[str, str]]:
+        position = {entry_id: n for n, entry_id in enumerate(self._merge_order)}
+
+        def wanted(signer_key_id: str | None, ingested_at: datetime) -> bool:
+            return signer_key_id == key_id and (
+                ingested_after is None or ingested_at > ingested_after
+            )
+
+        rows = self._rows.values()
+        merged = sorted(
+            (position[m.entry_id], r.item.core.id, m.entry_id)
+            for r in rows
+            for m in r.item.merged_sources
+            if wanted(m.signer_key_id, m.ingested_at)
+        )
+        corroborated = sorted(
+            (position[c.entry_id], r.item.core.id, c.entry_id)
+            for r in rows
+            for c in r.item.corroborated_by
+            if wanted(c.signer_key_id, c.ingested_at)
+        )
+        return [(target_id, entry_id) for _, target_id, entry_id in [*merged, *corroborated]]
+
+    def merged_entry(self, item_id: str) -> tuple[str, MergedSource] | None:
+        position = {entry_id: n for n, entry_id in enumerate(self._merge_order)}
+        found = [
+            (position[m.entry_id], r.item.core.id, m)
+            for r in self._rows.values()
+            for m in r.item.merged_sources
+            if m.item_id == item_id
+        ]
+        if not found:
+            return None
+        _, target_id, entry = min(found, key=lambda f: f[0])
+        return target_id, entry
 
 
 if TYPE_CHECKING:

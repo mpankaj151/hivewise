@@ -5,8 +5,10 @@ import pytest
 
 from hivewise_core.errors import EmbedderMismatch, StoreError
 from hivewise_core.models import FakeEmbedder
+from hivewise_core.testing.factories import ALICE_PERSON, SOLO, make_item
 from hivewise_sqlite import connection
 from hivewise_sqlite.connection import apply_migrations, ensure_meta, open_connection
+from hivewise_sqlite.store import SqliteStore
 
 
 def tables(conn: sqlite3.Connection) -> set[str]:
@@ -34,7 +36,7 @@ def test_open_turns_on_secure_delete(tmp_path: Path, where: str) -> None:
 
 def test_migrations_create_tables_and_are_idempotent(tmp_path: Path) -> None:
     conn = open_connection(tmp_path / "kb.sqlite")
-    assert apply_migrations(conn) == 1
+    assert apply_migrations(conn) == 2
     assert {
         "meta",
         "items",
@@ -45,9 +47,46 @@ def test_migrations_create_tables_and_are_idempotent(tmp_path: Path) -> None:
         "tombstones",
         "cursors",
         "items_fts",
+        "persons",
+        "keys",
+        "disputes",
+        "dispute_items",
+        "votes",
+        "notices",
     } <= tables(conn)
-    assert apply_migrations(conn) == 1
-    assert conn.execute("select value from meta where key='db_version'").fetchone()[0] == "1"
+    assert apply_migrations(conn) == 2
+    assert conn.execute("select value from meta where key='db_version'").fetchone()[0] == "2"
+
+
+def test_a_version_1_store_upgrades_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An M2b store: only 0001_init.sql applied, one item written.
+    path = tmp_path / "kb.sqlite"
+    first = [entry for entry in connection._migrations() if entry[0] == 1]
+    assert [file.name for _, file in first] == ["0001_init.sql"]
+    monkeypatch.setattr(connection, "_migrations", lambda: first)
+    old = SqliteStore(path, FakeEmbedder(dimension=16))
+    item = make_item()
+    old.insert([item], actor="ingest")
+    meta = old.get_meta()
+    assert "persons" not in tables(old._conn)
+    old.close()
+    monkeypatch.undo()
+
+    upgraded = SqliteStore(path, FakeEmbedder(dimension=16))
+    kept = upgraded.get(item.core.id, SOLO)
+    assert kept is not None and kept.core == item.core
+    assert [e.action for e in upgraded.query_audit(item_id=item.core.id)] == ["insert"]
+    assert upgraded.get_meta() == meta
+    assert {"persons", "keys", "disputes", "dispute_items", "votes", "notices"} <= tables(
+        upgraded._conn
+    )
+    assert (
+        upgraded._conn.execute("select value from meta where key='db_version'").fetchone()[0] == "2"
+    )
+    upgraded.put_person(ALICE_PERSON, actor="p1")
+    assert upgraded.list_persons() == [ALICE_PERSON]
 
 
 def test_ensure_meta_creates_then_verifies(tmp_path: Path) -> None:

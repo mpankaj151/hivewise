@@ -5,14 +5,23 @@ from __future__ import annotations
 import hashlib
 import hmac
 from enum import StrEnum
+from typing import Any, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
-from hivewise_core.schema import Author, normalise_claim
+from hivewise_core.errors import StoreError
+from hivewise_core.schema import EXCERPT_MAX, Author, normalise_claim
 
 
 class _Record(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+    def replace(self, **update: Any) -> Self:
+        """A revalidated copy with fields changed; StoreError, naming only the type, if invalid."""
+        try:
+            return self.model_validate({**self.model_dump(), **update})
+        except ValidationError as exc:
+            raise StoreError(f"invalid {type(self).__name__}: {type(exc).__name__}") from exc
 
 
 class AuditEvent(_Record):
@@ -50,6 +59,92 @@ class KBMeta(_Record):
     embedding_dimension: int
     schema_version: int
     secret: str = Field(repr=False)
+
+
+# --- team records --------------------------------------------------------------------------
+
+
+class Identities(_Record):
+    """A person's linked identities. Speaker names are linked only once confirmed."""
+
+    oidc_subject: str | None = None
+    slack_user_id: str | None = None
+    git_email: str | None = None
+    speaker_names: list[str] = Field(default_factory=list)
+
+
+class Person(_Record):
+    person_id: str = Field(min_length=1)
+    display_name: str = Field(min_length=1)
+    identities: Identities = Field(default_factory=Identities)
+    teams: list[str] = Field(default_factory=list)
+    org: str | None = None
+    admin: bool = False
+
+
+class KeyRecord(_Record):
+    """An enrolled device key. public_key is base64url, no padding, of the 32 raw bytes."""
+
+    key_id: str
+    person_id: str
+    device_label: str
+    public_key: str
+    enrolled_at: AwareDatetime
+    revoked_at: AwareDatetime | None = None
+    compromised_since: AwareDatetime | None = None
+    reason: str | None = None
+
+
+class Dispute(_Record):
+    id: str = Field(min_length=26, max_length=26)
+    scope: str
+    item_ids: list[str] = Field(min_length=1)
+    owner: str | None
+    opened_at: AwareDatetime
+    closed_at: AwareDatetime | None = None
+    ruling_id: str | None = None
+
+
+class Principal(_Record):
+    """Who acts: a person, or an agent acting for one."""
+
+    id: str
+    person_id: str | None
+    kind: Literal["human", "agent"]
+
+
+class Vote(_Record):
+    item_id: str
+    principal: Principal
+    value: Literal["helpful", "wrong"]
+    note: str | None
+    flags: list[str] = Field(default_factory=list)
+    time: AwareDatetime
+
+
+class NoticeKind(StrEnum):
+    WIDER_CONFLICT = "wider_conflict"
+    CO_CONTRIBUTOR = "co_contributor"
+    HELD = "held"
+    CONTESTED = "contested"
+
+
+class Notice(_Record):
+    """A message for one person's review queue.
+
+    A CO_CONTRIBUTOR notice carries item_id=None and only the recipient's own merged entry's
+    source link, excerpt and captured_at, never the removed item's claim.
+    """
+
+    id: str = Field(min_length=26, max_length=26)
+    recipient: str
+    kind: NoticeKind
+    item_id: str | None
+    source_link: str | None
+    excerpt: str | None = Field(default=None, max_length=EXCERPT_MAX)
+    captured_at: AwareDatetime | None
+    created_at: AwareDatetime
+    dismissed_at: AwareDatetime | None = None
 
 
 def author_keys(author: Author) -> list[str]:

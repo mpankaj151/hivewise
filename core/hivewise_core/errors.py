@@ -32,6 +32,14 @@ class EmbedderMismatch(StoreError):
     """The embedder's model id or dimension differs from the store's KBMeta."""
 
 
+class NotAuthorised(HivewiseError):
+    """The principal may not perform this action; the refusal is audit-logged."""
+
+
+class RulingBlocked(HivewiseError):
+    """A ruling cannot be written, and the message says why."""
+
+
 class ConfigError(HivewiseError):
     """kb.toml is missing, malformed, or names an unknown provider."""
 

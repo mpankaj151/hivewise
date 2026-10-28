@@ -4,12 +4,22 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import timedelta
+from typing import Any
 
 import pytest
 
 from hivewise_core.errors import CandidateError, NotFound, StoreError
 from hivewise_core.models import FakeEmbedder
-from hivewise_core.records import TombstoneKind, author_keys, keyed_hash
+from hivewise_core.records import (
+    Identities,
+    Notice,
+    NoticeKind,
+    Person,
+    TombstoneKind,
+    Vote,
+    author_keys,
+    keyed_hash,
+)
 from hivewise_core.schema import (
     Approval,
     Author,
@@ -26,14 +36,36 @@ from hivewise_core.schema import (
 )
 from hivewise_core.store import InsertOutcome, Reader, SearchQuery, Store
 from hivewise_core.testing.factories import (
+    ALICE_HUMAN,
+    ALICE_PERSON,
     BOB,
+    BOB_HUMAN,
+    BOB_PERSON,
     FINANCE,
     PLATFORM,
     SOLO,
     T0,
     FakeClock,
+    agent_for,
+    make_dispute,
     make_item,
+    make_key,
 )
+
+
+def _notice(recipient: str, kind: NoticeKind, item_id: str | None, **overrides: Any) -> Notice:
+    base: dict[str, Any] = dict(
+        id=new_item_id(),
+        recipient=recipient,
+        kind=kind,
+        item_id=item_id,
+        source_link="session://1",
+        excerpt="deploys on tuesday",
+        captured_at=T0,
+        created_at=T0,
+    )
+    base.update(overrides)
+    return Notice(**base)
 
 
 class StoreContract:
@@ -977,3 +1009,512 @@ class StoreContract:
     def test_capabilities_are_reported(self, store: Store) -> None:
         caps = store.capabilities
         assert isinstance(caps.vector_search, bool)
+
+    # --- persons and keys ------------------------------------------------------------------
+
+    def test_persons_round_trip_and_upsert(self, store: Store) -> None:
+        assert store.get_person("p1") is None and store.list_persons() == []
+        store.put_person(BOB_PERSON, actor="admin")
+        store.put_person(ALICE_PERSON, actor="admin")
+        assert store.get_person("p1") == ALICE_PERSON and store.get_person("p2") == BOB_PERSON
+        assert store.list_persons() == [ALICE_PERSON, BOB_PERSON]
+        linked = Person(
+            person_id="p1",
+            display_name="Alice Smith",
+            identities=Identities(git_email="alice@example.com", speaker_names=["Alice S"]),
+            teams=["platform", "data"],
+            org="acme",
+            admin=True,
+        )
+        store.put_person(linked, actor="admin")
+        assert store.get_person("p1") == linked
+        assert store.list_persons() == [linked, BOB_PERSON]
+        assert store.get_person("p3") is None
+
+    def test_keys_enrol_list_and_revoke_once(self, store: Store, clock: FakeClock) -> None:
+        key = make_key("p1")
+        store.put_key(key, actor="p1")
+        assert store.get_key(key.key_id) == key and store.get_key("nope") is None
+        # One person's keys, by enrolled_at and then key_id.
+        newer = make_key("p1", key_id="k-newer", enrolled_at=T0 + timedelta(days=2))
+        tie_low, tie_high = (
+            make_key("p1", key_id=f"k-tie-{n}", enrolled_at=T0 + timedelta(days=1)) for n in (1, 2)
+        )
+        for each in (newer, tie_high, make_key("p2", key_id="k-bob"), tie_low):
+            store.put_key(each, actor="p1")
+        assert store.list_keys("p1") == [key, tie_low, tie_high, newer]
+        assert [k.key_id for k in store.list_keys("p2")] == ["k-bob"]
+        assert store.list_keys("p3") == []
+        relabelled = newer.model_copy(update={"device_label": "laptop"})
+        store.put_key(relabelled, actor="p1")
+        assert store.get_key("k-newer") == relabelled and len(store.list_keys("p1")) == 4
+
+        first = store.revoke_key(key.key_id, revoked_at=clock.now, reason="lost", actor="p1")
+        assert (first.revoked_at, first.compromised_since, first.reason) == (
+            clock.now,
+            None,
+            "lost",
+        )
+        assert store.get_key(key.key_id) == first
+        clock.tick(days=1)
+        again = store.revoke_key(
+            key.key_id, revoked_at=clock.now, compromised_since=T0, actor="admin"
+        )
+        assert again.revoked_at == first.revoked_at and again.compromised_since == T0
+        assert again.reason == "lost"
+        later = store.revoke_key(
+            key.key_id,
+            revoked_at=clock.now,
+            compromised_since=T0 + timedelta(hours=1),
+            actor="admin",
+        )
+        stored = store.get_key(key.key_id)
+        assert later.compromised_since == T0
+        assert stored is not None and stored.compromised_since == T0
+        earlier = store.revoke_key(
+            key.key_id,
+            revoked_at=clock.now,
+            compromised_since=T0 - timedelta(hours=1),
+            reason="stolen",
+            actor="admin",
+        )
+        assert earlier.compromised_since == T0 - timedelta(hours=1)
+        assert earlier.revoked_at == first.revoked_at and earlier.reason == "stolen"
+        # None clears neither the compromise time nor the reason.
+        kept = store.revoke_key(key.key_id, revoked_at=clock.now, actor="p1")
+        assert kept.compromised_since == T0 - timedelta(hours=1) and kept.reason == "stolen"
+        assert store.get_key(key.key_id) == kept and store.list_keys("p1")[0] == kept
+        # A first revoke that names a compromise time stores it.
+        fresh = store.revoke_key(
+            tie_low.key_id, revoked_at=clock.now, compromised_since=T0, actor="admin"
+        )
+        assert (fresh.revoked_at, fresh.compromised_since, fresh.reason) == (clock.now, T0, None)
+        with pytest.raises(NotFound):
+            store.revoke_key("nope", revoked_at=clock.now, actor="p1")
+
+    # --- disputes ----------------------------------------------------------------------------
+
+    def test_disputes_open_update_close_and_list_by_scope_and_item(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        a, b, c = (new_item_id() for _ in range(3))
+        low, high, last = sorted(new_item_id() for _ in range(3))
+        platform = make_dispute([a, b], id=high, scope="team:platform", owner="p1", opened_at=T0)
+        org = make_dispute([b, c], id=low, scope="org:acme", owner=None, opened_at=T0)
+        finance = make_dispute(
+            [c, a], id=last, scope="team:finance", owner="p2", opened_at=T0 - timedelta(hours=1)
+        )
+        for each in (platform, org, finance):
+            store.open_dispute(each, actor="ingest")
+        assert store.get_dispute(platform.id) == platform
+        assert store.get_dispute(new_item_id()) is None
+        # By opened_at, then id.
+        assert store.list_disputes() == [finance, org, platform]
+        assert store.list_disputes(scopes=["team:platform", "org:acme"]) == [org, platform]
+        assert store.list_disputes(scopes=["team:finance"]) == [finance]
+        assert store.list_disputes(scopes=["person:p1"]) == []
+        # An empty scope list is a reader who can read nothing, never every scope.
+        assert store.list_disputes(scopes=[]) == []
+        assert store.list_disputes(scopes=[], item_id=a, open_only=False) == []
+        assert store.list_disputes(item_id=a) == [finance, platform]
+        assert store.list_disputes(item_id=a, scopes=["team:platform"]) == [platform]
+        assert store.list_disputes(item_id=new_item_id()) == []
+        with pytest.raises(StoreError):
+            store.open_dispute(platform, actor="ingest")
+
+        joined = store.update_dispute(platform.id, item_ids=[a, b, c], actor="ingest")
+        assert joined.item_ids == [a, b, c] and joined.owner == "p1"
+        assert store.get_dispute(platform.id) == joined
+        assert store.list_disputes(item_id=c) == [finance, org, joined]
+        rerouted = store.update_dispute(platform.id, owner="p3", actor="ingest")
+        assert rerouted.owner == "p3" and rerouted.item_ids == [a, b, c]
+        cleared = store.update_dispute(platform.id, owner="clear", actor="ingest")
+        assert cleared.owner is None and cleared.item_ids == [a, b, c]
+        left = store.update_dispute(platform.id, item_ids=[b, c], actor="withdrawal")
+        assert left.item_ids == [b, c] and left.owner is None
+        assert store.list_disputes(item_id=a) == [finance]
+        with pytest.raises(StoreError):
+            store.update_dispute(platform.id, item_ids=[], actor="withdrawal")
+        assert store.get_dispute(platform.id) == left
+        with pytest.raises(NotFound):
+            store.update_dispute(new_item_id(), owner="p1", actor="ingest")
+
+        ruling = new_item_id()
+        clock.tick(hours=2)
+        closed = store.close_dispute(org.id, closed_at=clock.now, ruling_id=ruling, actor="p1")
+        assert (closed.closed_at, closed.ruling_id) == (clock.now, ruling)
+        assert closed.model_copy(update={"closed_at": None, "ruling_id": None}) == org
+        assert store.get_dispute(org.id) == closed
+        assert store.list_disputes() == [finance, left]
+        assert store.list_disputes(open_only=False) == [finance, closed, left]
+        assert store.list_disputes(item_id=b) == [left]
+        assert store.list_disputes(item_id=b, open_only=False) == [closed, left]
+        unruled = store.close_dispute(
+            finance.id, closed_at=clock.now, ruling_id=None, actor="withdrawal"
+        )
+        assert unruled.ruling_id is None and unruled.closed_at == clock.now
+        assert store.list_disputes(scopes=["team:finance"]) == []
+        with pytest.raises(NotFound):
+            store.close_dispute(new_item_id(), closed_at=clock.now, ruling_id=None, actor="p1")
+
+    # --- votes -------------------------------------------------------------------------------
+
+    def test_votes_replace_per_principal_and_clear(self, store: Store, clock: FakeClock) -> None:
+        item, other = make_item(), make_item(claim="Retention is 30 days.")
+        store.insert([item, other], actor="ingest")
+        assert store.list_votes(item.core.id) == []
+        first = store.record_vote(item.core.id, ALICE_HUMAN, "wrong", "stale", actor="p1")
+        assert first == Vote(
+            item_id=item.core.id, principal=ALICE_HUMAN, value="wrong", note="stale", time=T0
+        )
+        agent = store.record_vote(
+            item.core.id, agent_for("p1"), "wrong", flags=["injection_suspect"], actor="agent:p1"
+        )
+        assert agent.flags == ["injection_suspect"] and agent.note is None
+        bob = store.record_vote(item.core.id, BOB_HUMAN, "helpful", actor="p2")
+        store.record_vote(other.core.id, BOB_HUMAN, "wrong", actor="p2")
+        assert store.list_votes(item.core.id) == [agent, first, bob]
+        clock.tick(minutes=5)
+        replaced = store.record_vote(item.core.id, ALICE_HUMAN, "helpful", actor="p1")
+        assert (replaced.value, replaced.note, replaced.time) == ("helpful", None, clock.now)
+        # One vote per principal id, by time and then principal id: Alice's second vote
+        # replaces her first, and her agent's vote is its own.
+        assert store.list_votes(item.core.id) == [agent, bob, replaced]
+        store.clear_votes(item.core.id, actor="p1")
+        assert store.list_votes(item.core.id) == []
+        assert [v.principal for v in store.list_votes(other.core.id)] == [BOB_HUMAN]
+        with pytest.raises(NotFound):
+            store.record_vote(new_item_id(), ALICE_HUMAN, "wrong", actor="p1")
+
+    # --- notices ------------------------------------------------------------------------------
+
+    def test_notices_list_per_recipient_and_dismiss(self, store: Store, clock: FakeClock) -> None:
+        a, b = new_item_id(), new_item_id()
+        low, high = sorted(new_item_id() for _ in range(2))
+        held = _notice("p1", NoticeKind.HELD, a, id=high)
+        wider = _notice("p1", NoticeKind.WIDER_CONFLICT, b, id=low)
+        merged = _notice("p1", NoticeKind.CO_CONTRIBUTOR, None, created_at=T0 + timedelta(hours=1))
+        bobs = _notice("p2", NoticeKind.CONTESTED, a)
+        for each in (merged, held, bobs, wider):
+            store.put_notice(each, actor="ingest")
+        # One recipient's notices, by created_at and then id.
+        assert store.list_notices("p1") == [wider, held, merged]
+        assert store.list_notices("p2") == [bobs] and store.list_notices("p3") == []
+        assert store.get_notice(held.id) == held and store.get_notice(merged.id) == merged
+        assert store.get_notice("01NOSUCHNOTICE0000000000AA") is None
+        clock.tick(hours=2)
+        dismissed = store.dismiss_notice(held.id, dismissed_at=clock.now, actor="p1")
+        assert dismissed == held.model_copy(update={"dismissed_at": clock.now})
+        assert store.get_notice(held.id) == dismissed
+        assert store.list_notices("p1") == [wider, merged]
+        assert store.list_notices("p1", include_dismissed=True) == [wider, dismissed, merged]
+        assert store.list_notices("p2") == [bobs]
+        moved = bobs.model_copy(update={"excerpt": "deploys moved"})
+        store.put_notice(moved, actor="ingest")
+        assert store.list_notices("p2") == [moved]
+        with pytest.raises(NotFound):
+            store.dismiss_notice("01NOSUCHNOTICE0000000000AA", dismissed_at=clock.now, actor="p1")
+
+    def test_delete_notices_for_removes_only_that_items_notices(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        a, b = new_item_id(), new_item_id()
+        named = _notice("p1", NoticeKind.WIDER_CONFLICT, a)
+        named_dismissed = _notice("p1", NoticeKind.HELD, a)
+        other = _notice("p1", NoticeKind.CONTESTED, b)
+        merged = _notice("p1", NoticeKind.CO_CONTRIBUTOR, None, created_at=T0 + timedelta(hours=1))
+        for each in (named, named_dismissed, other, merged):
+            store.put_notice(each, actor="ingest")
+        store.dismiss_notice(named_dismissed.id, dismissed_at=clock.now, actor="p1")
+        assert store.delete_notices_for(a, actor="t") == 2
+        assert store.list_notices("p1", include_dismissed=True) == [other, merged]
+        assert store.get_notice(named.id) is None and store.get_notice(named_dismissed.id) is None
+        assert store.delete_notices_for(a, actor="t") == 0
+        # Every recipient's notices naming the item go; a co-contributor notice never does.
+        bobs = _notice("p2", NoticeKind.CONTESTED, b)
+        store.put_notice(bobs, actor="ingest")
+        assert store.delete_notices_for(b, actor="t") == 2
+        assert store.list_notices("p1", include_dismissed=True) == [merged]
+        assert store.list_notices("p2", include_dismissed=True) == []
+
+    # --- withdrawal lookups -------------------------------------------------------------------
+
+    def test_links_to_delete_item_and_lookups_by_key(
+        self, store: Store, clock: FakeClock, embedder: FakeEmbedder
+    ) -> None:
+        a = make_item(claim="Deploys happen on Friday.").replace(signer_key_id="k1")
+        b = make_item(claim="Deploys happen on Tuesday.")
+        c = make_item(claim="Retention is 30 days.")
+        d = make_item(claim="Backups run nightly.")
+        store.insert([a, b, c, d], actor="ingest")
+        store.link(b.core.id, LinkType.SUPERSEDES, a.core.id, actor="ingest")
+        store.link(c.core.id, LinkType.RELATED, a.core.id, actor="ingest")
+        store.link(c.core.id, LinkType.DISPUTES, a.core.id, actor="ingest")
+        store.link(a.core.id, LinkType.RELATED, d.core.id, actor="ingest")
+        # Every link into the item, by from_id and then type.
+        assert store.links_to(a.core.id) == sorted(
+            [
+                (b.core.id, LinkType.SUPERSEDES),
+                (c.core.id, LinkType.RELATED),
+                (c.core.id, LinkType.DISPUTES),
+            ]
+        )
+        assert store.links_to(d.core.id) == [(a.core.id, LinkType.RELATED)]
+        assert store.links_to(b.core.id) == [] and store.links_to(new_item_id()) == []
+
+        cand = make_item(author=BOB, claim="Deploys happen on Friday.")
+        merged_id, corroboration_id = store.merge(
+            a.core.id,
+            cand.core.id,
+            cand.core.sources,
+            "p2",
+            author=BOB,
+            content_hash=cand.content_hash,
+            signer_key_id="k2",
+            actor="ingest",
+        )
+        target = store.get(a.core.id, SOLO)
+        assert target is not None and target.merged_sources[0].entry_id == merged_id
+        assert store.merged_entry(cand.core.id) == (a.core.id, target.merged_sources[0])
+        assert store.merged_entry(a.core.id) is None
+        assert merged_id != cand.core.id
+        assert store.merged_entries_by_key("k2") == [
+            (a.core.id, merged_id),
+            (a.core.id, corroboration_id),
+        ]
+        store.record_vote(a.core.id, ALICE_HUMAN, "helpful", actor="p1")
+
+        # items_signed_by: any status, by id, ingested strictly after the given time.
+        clock.tick(hours=1)
+        held = make_item(Status.HELD, claim="Invoices go out monthly.").replace(signer_key_id="k1")
+        elsewhere = make_item(claim="Alerts page the on-call engineer.").replace(signer_key_id="k2")
+        store.insert([held, elsewhere], actor="ingest")
+        assert [i.core.id for i in store.items_signed_by("k1")] == sorted([a.core.id, held.core.id])
+        assert store.items_signed_by("k1", ingested_after=T0) == [store.get(held.core.id, SOLO)]
+        assert store.items_signed_by("k1", ingested_after=clock.now) == []
+        assert store.items_signed_by("k9") == []
+
+        # live_items_flagged: live statuses only, by id.
+        flagged = [
+            make_item(status, claim=f"Flagged while {status}.").replace(flags=flags)
+            for status, flags in (
+                (Status.ACTIVE, ["low_confidence", "disagreement"]),
+                (Status.CONTESTED, ["disagreement"]),
+                (Status.DISPUTED, ["disagreement"]),
+                (Status.SUPERSEDED, ["disagreement"]),
+                (Status.HELD, ["disagreement"]),
+            )
+        ]
+        store.insert(flagged, actor="ingest")
+        assert [i.core.id for i in store.live_items_flagged("disagreement")] == sorted(
+            i.core.id for i in flagged[:3]
+        )
+        assert [i.core.id for i in store.live_items_flagged("low_confidence")] == [
+            flagged[0].core.id
+        ]
+        assert store.live_items_flagged("wider_conflict") == []
+
+        # delete_item: no row, no links either way, no merged entries, no votes, no tombstone.
+        clock.tick(minutes=1)
+        store.delete_item(a.core.id, actor="withdrawal")
+        assert store.get(a.core.id, SOLO) is None
+        assert store.links_to(a.core.id) == [] and store.links_to(d.core.id) == []
+        for kept in (b, c):
+            got = store.get(kept.core.id, SOLO)
+            assert got is not None and got.links == []
+        assert store.merged_entry(cand.core.id) is None
+        assert store.merged_entries_by_key("k2") == []
+        assert store.list_votes(a.core.id) == []
+        assert [i.core.id for i in store.items_signed_by("k1")] == [held.core.id]
+        assert all(
+            h.item.core.id != a.core.id
+            for h in store.search(SearchQuery(text=a.core.claim, k=50), SOLO)
+        )
+        [vec] = embedder.embed([a.core.claim])
+        assert all(
+            h.item.core.id != a.core.id for h in store.search(SearchQuery(vector=vec, k=50), SOLO)
+        )
+        secret = store.get_meta().secret
+        for author_key in [*author_keys(a.core.author), None]:
+            assert store.has_tombstone(keyed_hash(secret, a.content_hash, author_key)) is None
+        assert store.tombstones_since(T0 - timedelta(days=1)) == []
+        assert [e.action for e in store.query_audit(item_id=a.core.id)][-1] == "delete_item"
+        with pytest.raises(NotFound):
+            store.delete_item(a.core.id, actor="withdrawal")
+        # A reinserted id starts with no votes, and forget drops votes with the row too.
+        store.insert([a], actor="ingest")
+        assert store.get(a.core.id, SOLO) is not None and store.list_votes(a.core.id) == []
+        store.record_vote(b.core.id, BOB_HUMAN, "wrong", actor="p2")
+        store.forget(b.core.id, actor="p1")
+        assert store.list_votes(b.core.id) == []
+
+    def test_merged_entries_by_key_and_merged_entry_follow_merge_order(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        first, second = make_item(), make_item(claim="Retention is 30 days.")
+        store.insert([first, second], actor="ingest")
+
+        def merge_copy(target: Item, key: str | None, corroborator: str | None) -> list[str]:
+            dup = make_item(author=BOB, claim=target.core.claim)
+            return store.merge(
+                target.core.id,
+                dup.core.id,
+                dup.core.sources,
+                corroborator,
+                author=BOB,
+                content_hash=dup.content_hash,
+                signer_key_id=key,
+                actor="ingest",
+            )
+
+        # In one tick, into the later row first: merge order is not row order.
+        m_second, c_second = merge_copy(second, "k1", "p2")
+        m_first, c_first = merge_copy(first, "k1", "p2")
+        [unsigned] = merge_copy(first, None, None)
+        [other_key] = merge_copy(first, "k2", None)
+        clock.tick(minutes=1)
+        m_late, c_late = merge_copy(second, "k1", "p3")
+        # Merged sources first, then corroborations, each in the order merge appended them.
+        assert store.merged_entries_by_key("k1") == [
+            (second.core.id, m_second),
+            (first.core.id, m_first),
+            (second.core.id, m_late),
+            (second.core.id, c_second),
+            (first.core.id, c_first),
+            (second.core.id, c_late),
+        ]
+        assert store.merged_entries_by_key("k1", ingested_after=T0) == [
+            (second.core.id, m_late),
+            (second.core.id, c_late),
+        ]
+        assert store.merged_entries_by_key("k1", ingested_after=clock.now) == []
+        assert store.merged_entries_by_key("k2") == [(first.core.id, other_key)]
+        assert unsigned not in {entry for _, entry in store.merged_entries_by_key("k1")}
+        store.unmerge(second.core.id, [m_second, c_second], actor="withdrawal")
+        assert store.merged_entries_by_key("k1") == [
+            (first.core.id, m_first),
+            (second.core.id, m_late),
+            (first.core.id, c_first),
+            (second.core.id, c_late),
+        ]
+
+        # A many-source item has one entry per source; merged_entry is its first.
+        two = make_item(
+            author=BOB,
+            claim=first.core.claim,
+            sources=[
+                Source(type="slack", link="slack://m/1", excerpt="one", captured_at=T0),
+                Source(type="slack", link="slack://m/2", excerpt="two", captured_at=T0),
+            ],
+        )
+        entries = store.merge(
+            first.core.id,
+            two.core.id,
+            two.core.sources,
+            "p2",
+            author=BOB,
+            content_hash=two.content_hash,
+            actor="ingest",
+        )
+        assert len(entries) == 3
+        found = store.merged_entry(two.core.id)
+        assert found is not None
+        target_id, entry = found
+        assert (target_id, entry.entry_id, entry.item_id) == (
+            first.core.id,
+            entries[0],
+            two.core.id,
+        )
+        assert entry.source == two.core.sources[0] and entry.author == BOB
+        assert store.merged_entry(new_item_id()) is None
+
+    # --- team records: audit and batches ------------------------------------------------------
+
+    def test_every_new_mutator_is_audited(self, store: Store, clock: FakeClock) -> None:
+        item = make_item()
+        store.insert([item], actor="ingest")
+        i = item.core.id
+        key = make_key("p1")
+        dispute = make_dispute([i])
+        notice = _notice("p1", NoticeKind.HELD, i)
+        merged = _notice("p2", NoticeKind.CO_CONTRIBUTOR, None)
+        before = len(store.query_audit())
+        clock.tick(minutes=1)
+        store.put_person(ALICE_PERSON, actor="admin")
+        store.put_key(key, actor="p1")
+        store.revoke_key(key.key_id, revoked_at=clock.now, actor="p1")
+        store.open_dispute(dispute, actor="ingest")
+        store.update_dispute(dispute.id, owner="clear", actor="ingest")
+        store.close_dispute(dispute.id, closed_at=clock.now, ruling_id=None, actor="p1")
+        store.record_vote(i, ALICE_HUMAN, "wrong", actor="p1")
+        store.clear_votes(i, actor="p1")
+        store.put_notice(notice, actor="ingest")
+        store.put_notice(merged, actor="erasure")
+        store.dismiss_notice(notice.id, dismissed_at=clock.now, actor="p1")
+        store.delete_notices_for(i, actor="withdrawal")
+        store.delete_item(i, actor="withdrawal")
+        events = store.query_audit()[before:]
+        assert [(e.actor, e.action, e.item_id) for e in events] == [
+            ("admin", "put_person", None),
+            ("p1", "put_key", None),
+            ("p1", "revoke_key", None),
+            ("ingest", "open_dispute", None),
+            ("ingest", "update_dispute", None),
+            ("p1", "close_dispute", None),
+            ("p1", "record_vote", i),
+            ("p1", "clear_votes", i),
+            ("ingest", "put_notice", i),
+            ("erasure", "put_notice", None),
+            ("p1", "dismiss_notice", i),
+            ("withdrawal", "delete_notices_for", i),
+            ("withdrawal", "delete_item", i),
+        ]
+        assert all(e.time == clock.now and e.related_id is None for e in events)
+
+    def test_batch_rollback_undoes_every_team_record_write(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        item, other = make_item(), make_item(claim="Retention is 30 days.")
+        store.insert([item, other], actor="ingest")
+        store.link(other.core.id, LinkType.RELATED, item.core.id, actor="ingest")
+        store.put_person(ALICE_PERSON, actor="admin")
+        key = make_key("p1")
+        store.put_key(key, actor="p1")
+        dispute = make_dispute([item.core.id])
+        store.open_dispute(dispute, actor="ingest")
+        vote = store.record_vote(item.core.id, ALICE_HUMAN, "helpful", actor="p1")
+        notice = _notice("p1", NoticeKind.HELD, item.core.id)
+        store.put_notice(notice, actor="ingest")
+        audit = store.query_audit()
+        clock.tick(hours=1)
+        with pytest.raises(RuntimeError), store.batch():
+            store.put_person(BOB_PERSON, actor="admin")
+            store.put_person(ALICE_PERSON.model_copy(update={"admin": True}), actor="admin")
+            store.put_key(make_key("p2", key_id="k-bob"), actor="p2")
+            store.revoke_key(key.key_id, revoked_at=clock.now, compromised_since=T0, actor="p1")
+            store.open_dispute(make_dispute([other.core.id]), actor="ingest")
+            store.update_dispute(
+                dispute.id, item_ids=[item.core.id, other.core.id], owner="clear", actor="ingest"
+            )
+            store.close_dispute(dispute.id, closed_at=clock.now, ruling_id=None, actor="p1")
+            store.record_vote(item.core.id, ALICE_HUMAN, "wrong", actor="p1")
+            store.record_vote(item.core.id, BOB_HUMAN, "wrong", actor="p2")
+            store.put_notice(_notice("p2", NoticeKind.CO_CONTRIBUTOR, None), actor="erasure")
+            store.dismiss_notice(notice.id, dismissed_at=clock.now, actor="p1")
+            store.delete_notices_for(item.core.id, actor="withdrawal")
+            store.clear_votes(item.core.id, actor="p1")
+            store.delete_item(item.core.id, actor="withdrawal")
+            raise RuntimeError("roll back")
+        assert store.list_persons() == [ALICE_PERSON]
+        assert store.list_keys("p1") == [key] and store.list_keys("p2") == []
+        assert store.list_disputes(open_only=False) == [dispute]
+        assert store.list_disputes(item_id=other.core.id, open_only=False) == []
+        assert store.list_votes(item.core.id) == [vote]
+        assert store.list_notices("p1", include_dismissed=True) == [notice]
+        assert store.list_notices("p2", include_dismissed=True) == []
+        restored = store.get(item.core.id, SOLO)
+        assert restored is not None and restored.core == item.core
+        assert store.links_to(item.core.id) == [(other.core.id, LinkType.RELATED)]
+        hits = store.search(SearchQuery(text=item.core.claim), SOLO)
+        assert hits and hits[0].item.core.id == item.core.id
+        assert store.query_audit() == audit
