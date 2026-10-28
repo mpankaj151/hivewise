@@ -20,6 +20,7 @@ from hivewise_core.schema import (
     Status,
     new_item_id,
 )
+from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Reader
 
 T0 = datetime(2026, 10, 1, 9, 0, tzinfo=UTC)
@@ -36,6 +37,21 @@ BOB_PERSON = Person(person_id="p2", display_name="Bob", teams=["finance"], org="
 
 ALICE_HUMAN = Principal(id="p1", person_id="p1", kind="human")
 BOB_HUMAN = Principal(id="p2", person_id="p2", kind="human")
+
+# The team the scope-leak contract runs over: alice and carol in team:platform, bob in
+# team:finance, all three in org:acme; dave in no team and no org; root, the admin, in none.
+TEAM_PERSONS: tuple[Person, ...] = (
+    ALICE_PERSON,
+    BOB_PERSON,
+    Person(person_id="p3", display_name="Carol", teams=["platform"], org="acme"),
+    Person(person_id="p4", display_name="Dave"),
+    Person(person_id="p0", display_name="Root", admin=True),
+)
+
+
+def team_graph() -> ScopeGraph:
+    """The scope graph of TEAM_PERSONS."""
+    return ScopeGraph.from_persons(TEAM_PERSONS)
 
 
 def agent_for(person_id: str) -> Principal:

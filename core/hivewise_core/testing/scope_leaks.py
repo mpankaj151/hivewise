@@ -1,0 +1,765 @@
+"""The scope-leak contract. Subclass, provide a `store` fixture, and every test runs against it.
+
+Every way an item, a dispute or a notice could cross a scope boundary, written once over the
+`Store` protocol and the core functions (spec Evaluation and testing: zero scope leaks; the
+note on dispute threads), so every adapter, Postgres in M3b too, passes the same pins.
+
+Each test reads as a person of `team_graph()`, over the team the `seeded` fixture writes. A
+leak test that passed on an empty result would prove nothing, so each first shows that a
+reader who should see the item does. A member push is built as review leaves it,
+`put_candidate`, `approve` and `sign_items`, so a step-1 rejection has a candidate row to
+discard. A failure here is a leak: it is fixed in the module that owns the rule, never here.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from hivewise_core.classify import ClassifyLabel, ClassifyRole
+from hivewise_core.disputes import RulingOutcome, dispute_participants, rule, sides_for
+from hivewise_core.errors import NotAuthorised, NotFound
+from hivewise_core.feedback import kb_feedback
+from hivewise_core.ingest import WIDER_CONFLICT, WriteOutcome, WriteResult, ingest
+from hivewise_core.ingest_context import IngestContext, notice_for_item, notice_for_source
+from hivewise_core.keys import generate_private_key, public_key_text, sign_items
+from hivewise_core.models import (
+    Completion,
+    FakeEmbedder,
+    OfflineCompleter,
+    TokenBudget,
+    Usage,
+    data_payload,
+)
+from hivewise_core.owners import OwnersFile
+from hivewise_core.records import Dispute, KeyRecord, Notice, NoticeKind, Principal
+from hivewise_core.schema import Approval, Author, Item, Kind, Link, LinkType, Scope, Source, Status
+from hivewise_core.serving import ANSWER_K_MAX, kb_answer, kb_brief, kb_search
+from hivewise_core.store import SEARCH_MAX, Reader, SearchHit, SearchQuery, Store
+from hivewise_core.testing.factories import (
+    ALICE,
+    BOB,
+    SOLO,
+    T0,
+    TEAM_PERSONS,
+    FakeClock,
+    make_dispute,
+    make_item,
+    make_key,
+    team_graph,
+)
+from hivewise_core.withdrawal import compromise_key, retract
+
+CAROL = Author(person_id="p3", display_name="Carol", harvester_id="h3")
+DAVE = Author(person_id="p4", display_name="Dave", harvester_id="h4")  # in no team, no org
+
+PLATFORM = Scope(kind="team", id="platform")
+FINANCE = Scope(kind="team", id="finance")
+ACME = Scope(kind="org", id="acme")
+
+
+@dataclass
+class Seeded:
+    """What the `seeded` fixture wrote, each item as the store holds it.
+
+    `items` is one item per scope, by scope string; `members` each dispute's two members in
+    its `item_ids` order (`members["platform"][1]` is dave's item); `keys` each person's
+    enrolled key and its record, by person id; `notices` the one notice each of p1 and p2
+    holds, by recipient.
+    """
+
+    items: dict[str, Item]
+    disputes: dict[str, Dispute]
+    members: dict[str, list[Item]]
+    keys: dict[str, tuple[Ed25519PrivateKey, KeyRecord]]
+    notices: dict[str, Notice]
+
+
+class _Labels:
+    """A classify completer that labels each pair by the existing item's claim, and
+    `default` for a claim it was not given."""
+
+    model_id = "scope-leak-labels"
+
+    def __init__(
+        self,
+        labels: Mapping[str, ClassifyLabel] | None = None,
+        default: ClassifyLabel = ClassifyLabel.UNRELATED,
+    ) -> None:
+        self._labels = dict(labels or {})
+        self._default = default
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        existing = json.loads(data_payload(prompt))["existing"]["claim"]
+        label = self._labels.get(existing, self._default)
+        return Completion(data={"label": label.value}, usage=Usage())
+
+
+def _context(clock: FakeClock, labels: _Labels | None = None) -> IngestContext:
+    """A member-push context over the team graph, on the store's clock, with no listed
+    experts; it labels every pair unrelated unless `labels` says otherwise."""
+    return IngestContext(
+        classifier=ClassifyRole(
+            _Labels() if labels is None else labels, TokenBudget("classify", None)
+        ),
+        shortlist_k=10,
+        graph=team_graph(),
+        owners=OwnersFile.empty(),
+        now=clock,
+    )
+
+
+def _push(
+    store: Store, seeded: Seeded, context: IngestContext, *, approver: str, **core: Any
+) -> WriteResult:
+    """A member push as review leaves it: the candidate put, approved by `approver`, signed
+    with `approver`'s seeded key, then ingested in `context`."""
+    candidate = make_item(Status.CANDIDATE, **core)
+    store.put_candidate(candidate)
+    approved = store.approve(candidate.core.id, approver)
+    [signed] = sign_items([approved], *seeded.keys[approver])
+    [result] = ingest(store, [signed], actor=approver, context=context)
+    return result
+
+
+def _stored(store: Store, item_id: str) -> Item:
+    """The item as the store holds it, read unrestricted."""
+    item = store.get(item_id, SOLO)
+    assert item is not None
+    return item
+
+
+def _ids(items: Iterable[Item]) -> list[str]:
+    return [item.core.id for item in items]
+
+
+def _hit_ids(hits: Iterable[SearchHit]) -> set[str]:
+    return {hit.item.core.id for hit in hits}
+
+
+def _vote(store: Store, context: IngestContext, item_id: str, principal: Principal) -> None:
+    """A human "wrong" vote, reading as the principal's person, as the CLI casts it."""
+    assert principal.person_id is not None
+    kb_feedback(
+        store,
+        item_id=item_id,
+        principal=principal,
+        value="wrong",
+        reader=context.graph.reader(principal.person_id),
+        screen_completer=OfflineCompleter(),
+        screen_budget=TokenBudget("screen", None),
+        blocklist=(),
+        context=context,
+        actor=principal.id,
+    )
+
+
+def _served(store: Store, reader: Reader, question: str, *, now: datetime) -> set[str]:
+    """Every id a serving call or a default search gives `reader` for `question`: kb_search,
+    kb_answer's citations, the brief's decisions and disputes, and the store's own search."""
+    searched = kb_search(store, reader=reader, query=question, k=SEARCH_MAX)
+    answer = kb_answer(
+        store,
+        reader=reader,
+        question=question,
+        answer_completer=OfflineCompleter(),
+        k=ANSWER_K_MAX,
+    )
+    brief = kb_brief(store, reader=reader, now=now)
+    hits = store.search(SearchQuery(text=question, k=SEARCH_MAX), reader)
+    cited = [*searched, *answer.citations, *brief.decisions, *brief.disputes]
+    return {citation.id for citation in cited} | _hit_ids(hits)
+
+
+class ScopeLeakContract:
+    @pytest.fixture
+    def embedder(self) -> FakeEmbedder:
+        return FakeEmbedder(dimension=64)
+
+    @pytest.fixture
+    def clock(self) -> FakeClock:
+        return FakeClock()
+
+    @pytest.fixture
+    def store(
+        self, embedder: FakeEmbedder, clock: FakeClock
+    ) -> Store:  # pragma: no cover - overridden
+        raise NotImplementedError("adapter test module must override the store fixture")
+
+    @pytest.fixture
+    def seeded(self, store: Store, clock: FakeClock) -> Seeded:
+        """One decision per scope, a second in each team scope, a dispute over each team's
+        two (all four members disputed), a notice each for p1 and p2, and a key per person.
+
+        The platform dispute's members are alice's item and one dave wrote and alice
+        approved: a linked author who reads no team. The finance dispute's are bob's two.
+        """
+
+        def kept(scope: Scope, claim: str, author: Author, approver: str, status: Status) -> Item:
+            approval = Approval(approver=approver, approved_at=clock.now)
+            item = make_item(
+                status,
+                kind=Kind.DECISION,
+                claim=claim,
+                scope=scope,
+                author=author,
+                approval=approval,
+            )
+            store.insert([item], actor="seed")
+            return _stored(store, item.core.id)
+
+        active, disputed = Status.ACTIVE, Status.DISPUTED
+        mine = kept(
+            Scope(kind="person", id="p1"),
+            "Alice deploys from the release branch.",
+            ALICE,
+            "p1",
+            active,
+        )
+        members = {
+            "platform": [
+                kept(PLATFORM, "Platform deploys happen on Tuesday.", ALICE, "p1", disputed),
+                kept(PLATFORM, "Platform deploys happen on Thursday.", DAVE, "p1", disputed),
+            ],
+            "finance": [
+                kept(FINANCE, "Finance deploys happen on Monday.", BOB, "p2", disputed),
+                kept(FINANCE, "Finance deploys happen on Friday.", BOB, "p2", disputed),
+            ],
+        }
+        org = kept(ACME, "Acme deploys need a change ticket.", CAROL, "p3", active)
+        disputes = {
+            "platform": make_dispute(
+                _ids(members["platform"]), scope=str(PLATFORM), owner="p1", opened_at=clock.now
+            ),
+            "finance": make_dispute(
+                _ids(members["finance"]), scope=str(FINANCE), owner="p2", opened_at=clock.now
+            ),
+        }
+        for dispute in disputes.values():
+            store.open_dispute(dispute, actor="seed")
+        bobs_entry = Source(
+            type="session", link="session://bob", excerpt="finance deploys", captured_at=clock.now
+        )
+        notices = {
+            "p1": notice_for_item(
+                mine, kind=NoticeKind.WIDER_CONFLICT, recipient="p1", now=clock.now
+            ),
+            "p2": notice_for_source(
+                bobs_entry,
+                kind=NoticeKind.CO_CONTRIBUTOR,
+                recipient="p2",
+                item_id=None,
+                now=clock.now,
+            ),
+        }
+        for notice in notices.values():
+            store.put_notice(notice, actor="seed")
+        keys: dict[str, tuple[Ed25519PrivateKey, KeyRecord]] = {}
+        for person in TEAM_PERSONS:
+            key = generate_private_key()
+            record = make_key(person.person_id, public_key=public_key_text(key))
+            store.put_key(record, actor="seed")
+            keys[person.person_id] = (key, record)
+        return Seeded(
+            items={
+                str(mine.core.scope): mine,
+                str(PLATFORM): members["platform"][0],
+                str(FINANCE): members["finance"][0],
+                str(ACME): org,
+            },
+            disputes=disputes,
+            members=members,
+            keys=keys,
+            notices=notices,
+        )
+
+    # --- reads ---------------------------------------------------------------------------
+
+    def test_search_get_history_and_neighbours_never_cross_scopes(
+        self, store: Store, seeded: Seeded
+    ) -> None:
+        graph = team_graph()
+        alice = graph.reader("p1")
+        mine, platform = seeded.items["person:p1"], seeded.items["team:platform"]
+        daves = seeded.members["platform"][1]
+        hidden = [mine, *seeded.members["platform"]]
+        hidden_ids = set(_ids(hidden))
+        org, finance = seeded.items["org:acme"], seeded.items["team:finance"]
+        # Every hidden item is a link end of an item bob reads, and two are on the org
+        # item's supersede chain.
+        store.link(org.core.id, LinkType.RELATED, platform.core.id, actor="test")
+        store.link(org.core.id, LinkType.SUPERSEDES, mine.core.id, actor="test")
+        store.link(daves.core.id, LinkType.SUPERSEDED_BY, org.core.id, actor="test")
+        store.link(finance.core.id, LinkType.RELATED, daves.core.id, actor="test")
+
+        # A reader of each hidden item finds it by claim, by id and as a neighbour, and sees
+        # it as a link end and on the org item's history.
+        for item in hidden:
+            assert store.get(item.core.id, alice) is not None
+            assert item.core.id in _hit_ids(store.search(SearchQuery(text=item.core.claim), alice))
+            assert store.history(item.core.id, alice) != []
+            probe = make_item(claim=item.core.claim, scope=item.core.scope)
+            near = store.neighbours(probe, SEARCH_MAX, graph.related(str(item.core.scope)))
+            assert item.core.id in _hit_ids(near)
+        org_for_alice = store.get(org.core.id, alice)
+        assert org_for_alice is not None
+        assert {link.to_id for link in org_for_alice.links} == {platform.core.id, mine.core.id}
+        chain = [e for e in store.history(org.core.id, alice) if e.kind != "audit"]
+        assert {e.item_id for e in chain} == {mine.core.id, daves.core.id}
+        unrestricted = _stored(store, finance.core.id)
+        assert [link.to_id for link in unrestricted.links] == [daves.core.id]
+
+        # Bob reads finance and the org; dave, who wrote a platform item, reads neither team.
+        for person_id in ("p2", "p4"):
+            reader = graph.reader(person_id)
+            for item in hidden:
+                assert store.get(item.core.id, reader) is None
+                for query in (
+                    SearchQuery(text=item.core.claim, k=SEARCH_MAX),
+                    SearchQuery(text=item.core.claim, scopes={str(item.core.scope)}),
+                    SearchQuery(text=item.core.claim, statuses=set(Status), k=SEARCH_MAX),
+                ):
+                    assert hidden_ids.isdisjoint(_hit_ids(store.search(query, reader)))
+                with pytest.raises(NotFound):
+                    store.history(item.core.id, reader)
+
+        bob = graph.reader("p2")
+        for holder in (org, finance):
+            got = store.get(holder.core.id, bob)
+            assert got is not None
+            assert hidden_ids.isdisjoint(link.to_id for link in got.links)
+            hits = store.search(SearchQuery(text=holder.core.claim, k=SEARCH_MAX), bob)
+            [hit] = [h for h in hits if h.item.core.id == holder.core.id]
+            assert hidden_ids.isdisjoint(link.to_id for link in hit.item.links)
+            history = store.history(holder.core.id, bob)
+            # Only the holder's own audit entries: no chain entry, no link event, names an
+            # end bob cannot read.
+            assert history != [] and {e.item_id for e in history} == {holder.core.id}
+            assert not [e for e in history if (e.action or "").startswith("link:")]
+
+        # Ingest's shortlist over the finance scopes never reaches a hidden item, even for a
+        # probe stating its exact claim.
+        finance_scopes = graph.related(str(FINANCE))
+        for item in hidden:
+            probe = make_item(claim=item.core.claim, scope=FINANCE, author=BOB)
+            shortlist = _hit_ids(store.neighbours(probe, SEARCH_MAX, finance_scopes))
+            assert set(_ids(seeded.members["finance"])) | {org.core.id} <= shortlist
+            assert hidden_ids.isdisjoint(shortlist)
+
+    def test_serving_tools_respect_the_reader(
+        self, store: Store, seeded: Seeded, clock: FakeClock
+    ) -> None:
+        graph = team_graph()
+        hidden = [seeded.items["person:p1"], *seeded.members["platform"]]
+        hidden_ids = set(_ids(hidden))
+        platform = seeded.items["team:platform"]
+        platform_ids = sorted(_ids(seeded.members["platform"]))
+
+        alice = graph.reader("p1")
+        question = platform.core.claim
+        assert platform.core.id in {c.id for c in kb_search(store, reader=alice, query=question)}
+        answer = kb_answer(
+            store, reader=alice, question=question, answer_completer=OfflineCompleter()
+        )
+        assert answer.status == "disputed"
+        assert sorted(c.id for c in answer.citations) == platform_ids
+        brief = kb_brief(store, reader=alice, now=clock.now)
+        assert platform.core.id in {c.id for c in brief.decisions}
+        assert sorted(c.id for c in brief.disputes) == platform_ids
+
+        # Bob reads another team; dave wrote a platform item but reads no team. Neither is
+        # served a hidden item, even asking for its exact claim.
+        for person_id in ("p2", "p4"):
+            reader = graph.reader(person_id)
+            for item in hidden:
+                assert hidden_ids.isdisjoint(_served(store, reader, item.core.claim, now=clock.now))
+        bobs = kb_brief(store, reader=graph.reader("p2"), now=clock.now)
+        assert seeded.items["team:finance"].core.id in {c.id for c in bobs.decisions}
+        assert sorted(c.id for c in bobs.disputes) == sorted(_ids(seeded.members["finance"]))
+        assert kb_brief(store, reader=graph.reader("p4"), now=clock.now).disputes == []
+
+    # --- disputes and notices ------------------------------------------------------------
+
+    def test_dispute_members_and_notices_go_only_to_readers(  # Review Focus 1
+        self, store: Store, seeded: Seeded, clock: FakeClock
+    ) -> None:
+        graph = team_graph()
+        platform = seeded.disputes["platform"]
+        first, daves = seeded.members["platform"]
+        assert daves.core.author.person_id == "p4"
+        # A dispute's thread is its readers: dave wrote a member and is left out.
+        assert dispute_participants(platform, store=store, graph=graph) == ["p1"]
+        finance = seeded.disputes["finance"]
+        assert dispute_participants(finance, store=store, graph=graph) == ["p2"]
+        # A side goes only to a reader of it.
+        assert _ids(sides_for(store, first, reader=graph.reader("p1"))) == [daves.core.id]
+        for person_id in ("p2", "p4"):
+            reader = graph.reader(person_id)
+            assert sides_for(store, first, reader=reader) == []
+            assert sides_for(store, daves, reader=reader) == []
+        assert store.list_notices("p1") == [seeded.notices["p1"]]
+        assert store.list_notices("p2") == [seeded.notices["p2"]]
+
+        # A newer org item contradicting both platform members flags each of them; only the
+        # author who reads the scope is asked for a wider-scoped copy.
+        clock.tick(hours=1)
+        labels = _Labels({m.core.claim: ClassifyLabel.CONTRADICTS for m in (first, daves)})
+        pushed = _push(
+            store,
+            seeded,
+            _context(clock, labels),
+            approver="p3",
+            claim="Acme deploys happen on Saturday.",
+            scope=ACME,
+            author=CAROL,
+            valid_from=T0 + timedelta(days=1),
+        )
+        assert pushed.outcome is WriteOutcome.WRITTEN
+        for member in (first, daves):
+            stored = _stored(store, member.core.id)
+            assert WIDER_CONFLICT in stored.flags and stored.status is Status.DISPUTED
+        assert store.list_notices("p4", include_dismissed=True) == []
+        assert store.notices_for(daves.core.id) == []
+        alices = [(n.kind, n.item_id) for n in store.list_notices("p1")]
+        wider = NoticeKind.WIDER_CONFLICT
+        assert alices == [(wider, seeded.items["person:p1"].core.id), (wider, first.core.id)]
+        # No dispute crosses scopes: the org item is in none, and the platform one stands.
+        assert store.list_disputes(item_id=pushed.id, open_only=False) == []
+        assert store.get_dispute(platform.id) == platform
+        # Every notice the store holds is addressed to a reader of the item it names.
+        for person in TEAM_PERSONS:
+            for notice in store.list_notices(person.person_id, include_dismissed=True):
+                if notice.item_id is not None:
+                    scope = str(_stored(store, notice.item_id).core.scope)
+                    assert graph.can_read(person.person_id, scope)
+
+    def test_kb_brief_never_lists_disputes_with_scopes_none_for_a_restricted_reader(
+        self,
+        store: Store,
+        seeded: Seeded,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        asked: list[Sequence[str] | None] = []
+        real = store.list_disputes
+
+        def recorded(**kwargs: Any) -> list[Dispute]:
+            asked.append(kwargs.get("scopes"))
+            return real(**kwargs)
+
+        monkeypatch.setattr(store, "list_disputes", recorded)
+        graph = team_graph()
+        bob = graph.reader("p2")
+        assert bob.scopes is not None
+        brief = kb_brief(store, reader=bob, now=clock.now)
+        assert sorted(c.id for c in brief.disputes) == sorted(_ids(seeded.members["finance"]))
+        assert asked == [sorted(bob.scopes)]
+        # The store answers bob's scopes with his team's dispute alone.
+        assert [d.id for d in real(scopes=sorted(bob.scopes))] == [seeded.disputes["finance"].id]
+        # Every person, with no scope and with each seeded scope asked for by name.
+        for person in TEAM_PERSONS:
+            reader = graph.reader(person.person_id)
+            assert reader.scopes is not None
+            for scope in (None, *seeded.items):
+                asked.clear()
+                kb_brief(store, reader=reader, scope=scope, now=clock.now)
+                assert asked != [] and None not in asked
+                assert all(set(scopes or ()) <= reader.scopes for scopes in asked)
+
+    # --- ingest --------------------------------------------------------------------------
+
+    def test_cross_scope_acts_change_only_the_narrower_item(
+        self, store: Store, seeded: Seeded, clock: FakeClock
+    ) -> None:
+        org = seeded.items["org:acme"]
+        org_before = _stored(store, org.core.id)
+        org_audit = store.query_audit(item_id=org.core.id)
+        clock.tick(hours=1)
+
+        # A narrower push, newer than the org item and contradicting it, is flagged, and its
+        # author, a reader, is asked for a wider-scoped copy.
+        contradicts = _Labels({org.core.claim: ClassifyLabel.CONTRADICTS})
+        newer = _push(
+            store,
+            seeded,
+            _context(clock, contradicts),
+            approver="p1",
+            claim="Platform deploys need no change ticket.",
+            scope=PLATFORM,
+            valid_from=T0 + timedelta(days=1),
+        )
+        assert newer.outcome is WriteOutcome.WRITTEN
+        flagged = _stored(store, newer.id)
+        assert (flagged.status, flagged.flags, flagged.links) == (
+            Status.ACTIVE,
+            [WIDER_CONFLICT],
+            [],
+        )
+        asked = [n.item_id for n in store.list_notices("p1") if n.kind is NoticeKind.WIDER_CONFLICT]
+        assert asked == [seeded.items["person:p1"].core.id, newer.id]
+
+        # An older narrower push the org item supersedes is written superseded, linked to it.
+        supersedes = _Labels({org.core.claim: ClassifyLabel.SUPERSEDES})
+        older = _push(
+            store,
+            seeded,
+            _context(clock, supersedes),
+            approver="p1",
+            claim="Platform deploys needed a change ticket from March.",
+            scope=PLATFORM,
+            valid_from=T0 - timedelta(days=1),
+        )
+        assert older.outcome is WriteOutcome.WRITTEN
+        superseded = _stored(store, older.id)
+        assert (superseded.status, superseded.valid_to) == (Status.SUPERSEDED, org.core.valid_from)
+        assert superseded.links == [Link(type=LinkType.SUPERSEDED_BY, to_id=org.core.id)]
+
+        # A wider push that a newer narrower item would supersede is written as pushed; the
+        # narrower item is flagged and its author, a reader, asked.
+        fridays = seeded.members["finance"][1]
+        wider = _push(
+            store,
+            seeded,
+            _context(clock, _Labels({fridays.core.claim: ClassifyLabel.SUPERSEDES})),
+            approver="p3",
+            claim="Acme deploys happen on any weekday.",
+            scope=ACME,
+            author=CAROL,
+            valid_from=T0 - timedelta(days=2),
+        )
+        assert wider.outcome is WriteOutcome.WRITTEN
+        written = _stored(store, wider.id)
+        assert (written.status, written.flags, written.links, written.valid_to) == (
+            Status.ACTIVE,
+            [],
+            [],
+            None,
+        )
+        narrower = _stored(store, fridays.core.id)
+        assert (narrower.status, narrower.flags) == (Status.DISPUTED, [WIDER_CONFLICT])
+        bobs = [n.item_id for n in store.list_notices("p2") if n.kind is NoticeKind.WIDER_CONFLICT]
+        assert bobs == [fridays.core.id]
+
+        # The org item, the wider end of the first two pairs, is as it was, with no new audit.
+        assert _stored(store, org.core.id) == org_before
+        assert store.query_audit(item_id=org.core.id) == org_audit
+
+    def test_a_vote_a_ruling_and_a_retraction_from_a_non_reader_are_refused(
+        self, store: Store, seeded: Seeded, clock: FakeClock
+    ) -> None:
+        graph = team_graph()
+        context = _context(clock)
+        dispute = seeded.disputes["platform"]
+        item_id = seeded.members["platform"][0].core.id
+        # A reader of the scope reads the item, and her vote counts.
+        assert store.get(item_id, graph.reader("p3")) is not None
+        _vote(store, context, item_id, Principal(id="p3", person_id="p3", kind="human"))
+        voted = _stored(store, item_id)
+        assert [vote.principal.id for vote in store.list_votes(item_id)] == ["p3"]
+
+        # Bob reads another team; dave wrote the dispute's other member but reads no team.
+        for person_id in ("p2", "p4"):
+            human = Principal(id=person_id, person_id=person_id, kind="human")
+            with pytest.raises(NotFound):
+                _vote(store, context, item_id, human)
+            with pytest.raises(NotAuthorised):
+                retract(store, item_id, person_id=person_id, context=context, actor=person_id)
+            with pytest.raises(NotAuthorised):
+                rule(
+                    store,
+                    dispute.id,
+                    outcome=RulingOutcome.KEEP,
+                    owner=person_id,
+                    keep_id=item_id,
+                    context=context,
+                    blocklist=(),
+                    actor=person_id,
+                )
+        # An owner who cannot read the scope may not rule either.
+        store.update_dispute(dispute.id, owner="p4", actor="test")
+        with pytest.raises(NotAuthorised):
+            rule(
+                store,
+                dispute.id,
+                outcome=RulingOutcome.KEEP,
+                owner="p4",
+                keep_id=item_id,
+                context=context,
+                blocklist=(),
+                actor="p4",
+            )
+        store.update_dispute(dispute.id, owner="p1", actor="test")
+
+        refused = [
+            (event.action, event.actor)
+            for event in store.query_audit(item_id=item_id)
+            if event.action.startswith("refused_")
+        ]
+        per_person = ["refused_feedback", "refused_retract", "refused_rule"]
+        assert refused == [
+            *((action, "p2") for action in per_person),
+            *((action, "p4") for action in per_person),
+            ("refused_rule", "p4"),
+        ]
+        # Nothing was written: one vote, the item as it was, no tombstone, the dispute open.
+        assert [vote.principal.id for vote in store.list_votes(item_id)] == ["p3"]
+        assert _stored(store, item_id) == voted
+        assert store.tombstones_since(T0 - timedelta(days=1)) == []
+        assert store.get_dispute(dispute.id) == dispute
+        # The owner, a reader, rules on the same dispute.
+        ruled = rule(
+            store,
+            dispute.id,
+            outcome=RulingOutcome.KEEP,
+            owner="p1",
+            keep_id=item_id,
+            context=context,
+            blocklist=(),
+            actor="p1",
+        )
+        assert ruled.superseded == list(dispute.item_ids)
+
+    def test_a_revoked_keys_push_is_rejected(
+        self, store: Store, seeded: Seeded, clock: FakeClock
+    ) -> None:
+        context = _context(clock)
+        alice = team_graph().reader("p1")
+        clock.tick(hours=1)
+        before = "Platform deploys pause during the freeze."
+        accepted = _push(store, seeded, context, approver="p1", claim=before, scope=PLATFORM)
+        assert accepted.outcome is WriteOutcome.WRITTEN
+        assert accepted.id in {c.id for c in kb_search(store, reader=alice, query=before)}
+
+        _, record = seeded.keys["p1"]
+        store.revoke_key(record.key_id, revoked_at=clock.tick(hours=1), actor="p1")
+        after = "Platform deploys resume after the freeze."
+        rejected = _push(store, seeded, context, approver="p1", claim=after, scope=PLATFORM)
+        assert (rejected.outcome, rejected.reason) == (WriteOutcome.REJECTED, "revoked_key")
+        assert store.get(rejected.id, SOLO) is None  # its candidate row is discarded
+        assert "reject_revoked_key" in [e.action for e in store.query_audit(item_id=rejected.id)]
+        assert rejected.id not in {c.id for c in kb_search(store, reader=alice, query=after)}
+
+    def test_unrelated_teams_are_never_shortlisted_or_disputed_together(
+        self,
+        store: Store,
+        seeded: Seeded,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        shortlisted: list[str] = []
+        real = store.neighbours
+
+        def recorded(item: Item, k: int, scopes: Sequence[str]) -> list[SearchHit]:
+            hits = real(item, k, scopes)
+            shortlisted.extend(hit.item.core.id for hit in hits)
+            return hits
+
+        monkeypatch.setattr(store, "neighbours", recorded)
+        team_of = {"platform": PLATFORM, "finance": FINANCE}
+        hidden = {
+            "platform": {seeded.items["person:p1"].core.id, *_ids(seeded.members["platform"])},
+            "finance": set(_ids(seeded.members["finance"])),
+        }
+        # Each team pushes the other team's claim verbatim, labelled a contradiction of
+        # everything it is asked about.
+        for team, other, approver, author in (
+            ("finance", "platform", "p2", BOB),
+            ("platform", "finance", "p1", ALICE),
+        ):
+            before = {name: store.get_dispute(d.id) for name, d in seeded.disputes.items()}
+            shortlisted.clear()
+            clock.tick(hours=1)
+            pushed = _push(
+                store,
+                seeded,
+                _context(clock, _Labels(default=ClassifyLabel.CONTRADICTS)),
+                approver=approver,
+                claim=seeded.members[other][0].core.claim,
+                scope=team_of[team],
+                author=author,
+            )
+            assert pushed.outcome is WriteOutcome.WRITTEN
+            assert set(_ids(seeded.members[team])) <= set(shortlisted)
+            assert hidden[other].isdisjoint(shortlisted)
+            # It joined its own team's dispute; the other team's is as it was.
+            joined = store.get_dispute(seeded.disputes[team].id)
+            own = before[team]
+            assert joined is not None and own is not None
+            assert joined.item_ids == [*own.item_ids, pushed.id]
+            assert store.get_dispute(seeded.disputes[other].id) == before[other]
+            assert [d.id for d in store.list_disputes(item_id=pushed.id, open_only=False)] == [
+                seeded.disputes[team].id
+            ]
+            hidden[team].add(pushed.id)
+        # No dispute, open or closed, names items of two scopes.
+        for dispute in store.list_disputes(open_only=False):
+            scopes = {str(_stored(store, member).core.scope) for member in dispute.item_ids}
+            assert scopes == {dispute.scope}
+
+    # --- withdrawal ----------------------------------------------------------------------
+
+    def test_a_held_or_retracted_item_is_served_to_no_one(
+        self, store: Store, seeded: Seeded, clock: FakeClock
+    ) -> None:
+        graph = team_graph()
+        first, daves = seeded.members["platform"]
+        org = seeded.items["org:acme"]
+        # Carol pushes a decision that joins the platform dispute.
+        clock.tick(hours=1)
+        labels = _Labels({m.core.claim: ClassifyLabel.CONTRADICTS for m in (first, daves)})
+        claim = "Platform deploys happen on Wednesday."
+        pushed = _push(
+            store,
+            seeded,
+            _context(clock, labels),
+            approver="p3",
+            kind=Kind.DECISION,
+            claim=claim,
+            scope=PLATFORM,
+            author=CAROL,
+        )
+        assert pushed.outcome is WriteOutcome.WRITTEN
+        held = pushed.id
+        joined = store.get_dispute(seeded.disputes["platform"].id)
+        assert joined is not None and joined.item_ids == [first.core.id, daves.core.id, held]
+        # Its readers are served it, and the org decision's readers are served that.
+        for person_id in ("p1", "p3"):
+            reader = graph.reader(person_id)
+            assert held in _served(store, reader, claim, now=clock.now)
+            assert held in _ids(sides_for(store, first, reader=reader))
+        for person_id in ("p1", "p2", "p3"):
+            served = _served(store, graph.reader(person_id), org.core.claim, now=clock.now)
+            assert org.core.id in served
+
+        # Carol's key is revoked as compromised before her push, and she retracts the org item.
+        context = _context(clock)
+        clock.tick(hours=1)
+        _, record = seeded.keys["p3"]
+        report = compromise_key(
+            store,
+            record.key_id,
+            compromised_since=T0,
+            reason=None,
+            person_id="p3",
+            context=context,
+            actor="p3",
+        )
+        assert report.held == [held]
+        retract(store, org.core.id, person_id="p3", context=context, actor="p3")
+        statuses = (_stored(store, held).status, _stored(store, org.core.id).status)
+        assert statuses == (Status.HELD, Status.RETRACTED)
+
+        gone = {held, org.core.id}
+        for reader in [*(graph.reader(p.person_id) for p in TEAM_PERSONS), SOLO]:
+            for question in (claim, org.core.claim):
+                assert gone.isdisjoint(_served(store, reader, question, now=clock.now))
+            assert gone.isdisjoint(_ids(sides_for(store, first, reader=reader)))
+        # The dispute the held item left still lists its two members, and only those.
+        brief = kb_brief(store, reader=graph.reader("p1"), now=clock.now)
+        assert sorted(c.id for c in brief.disputes) == sorted([first.core.id, daves.core.id])
