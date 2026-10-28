@@ -404,3 +404,127 @@ def test_pair_actions_apply_only_to_a_fresh_write(store: Store) -> None:
     assert results == [WriteResult(id=cand.core.id, outcome=WriteOutcome.NOOP)]
     assert _got(store, older.core.id).status is Status.ACTIVE
     assert _got(store, cand.core.id).links == []
+
+
+def _fails_once(real: Any, before: Any = None) -> Any:
+    """`real`, except that its first call raises StoreError (after calling `before`, if given)."""
+    calls = 0
+
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            if before is not None:
+                before()
+            raise StoreError("the store went away")
+        return real(*args, **kwargs)
+
+    return wrapped
+
+
+def test_a_failing_pair_act_leaves_no_half_written_candidate(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    older = _write_active(store, claim="Deploys on Tuesday.", valid_from=JUNE1)
+    cand = _approved_candidate(store, claim="Deploys on Friday.", valid_from=JUNE8)
+    seen: list[Status] = []
+    # The candidate supersedes the neighbour: update_state(SUPERSEDED), then link. The link
+    # fails, by when the neighbour's state change is already written inside the batch.
+    monkeypatch.setattr(
+        store,
+        "link",
+        _fails_once(store.link, before=lambda: seen.append(_got(store, older.core.id).status)),
+    )
+    with pytest.raises(StoreError, match="went away"):
+        ingest(store, [cand], actor="a", classifier=_scripted("supersedes"), shortlist_k=10)
+    assert seen == [Status.SUPERSEDED]
+
+    # The whole decision rolled back: the candidate still pending write, the neighbour as it was.
+    [pending] = store.list_candidates("p1")
+    assert pending.core.id == cand.core.id and pending.core.approval is not None
+    assert pending.status is Status.CANDIDATE and pending.links == []
+    o = _got(store, older.core.id)
+    assert (o.status, o.valid_to, o.links) == (Status.ACTIVE, None, [])
+    assert [e.action for e in store.query_audit(item_id=older.core.id)] == ["insert"]
+    assert [e.action for e in store.query_audit(item_id=cand.core.id)] == [
+        "put_candidate",
+        "approve",
+    ]
+
+    # A retry once the failure clears lands the whole decision.
+    results = ingest(store, [cand], actor="a", classifier=_scripted("supersedes"), shortlist_k=10)
+    assert results == [WriteResult(id=cand.core.id, outcome=WriteOutcome.WRITTEN)]
+    c, o = _got(store, cand.core.id), _got(store, older.core.id)
+    assert (c.status, c.links) == (
+        Status.ACTIVE,
+        [Link(type=LinkType.SUPERSEDES, to_id=older.core.id)],
+    )
+    assert (o.status, o.valid_to) == (Status.SUPERSEDED, JUNE8)
+
+
+@pytest.mark.parametrize(
+    ("claim", "label"),
+    [("deploys happen on TUESDAY", "unrelated"), ("Deploys happen every Tuesday.", "duplicate")],
+    ids=["exact-duplicate", "classified-duplicate"],
+)
+def test_a_failing_discard_after_a_merge_leaves_no_merged_entry(
+    store: Store, monkeypatch: pytest.MonkeyPatch, claim: str, label: str
+) -> None:
+    # The exact duplicate merges in the first settle; the classified one mid-loop.
+    target = _write_active(store, claim="Deploys happen on Tuesday.")
+    cand = approved(store, claim=claim, author=BOB)
+    assert (cand.content_hash == target.content_hash) is (label == "unrelated")
+    monkeypatch.setattr(store, "discard_candidate", _fails_once(store.discard_candidate))
+    with pytest.raises(StoreError, match="went away"):
+        ingest(store, [cand], actor="p2", classifier=_scripted(label), shortlist_k=10)
+
+    t = _got(store, target.core.id)
+    assert (t.merged_sources, t.corroborated_by) == ([], [])
+    assert [e.action for e in store.query_audit(item_id=target.core.id)] == ["insert"]
+    [pending] = store.list_candidates("p2")
+    assert pending.core.id == cand.core.id and pending.core.approval is not None
+    assert pending.status is Status.CANDIDATE
+
+    # A retry once the failure clears merges it exactly once.
+    assert ingest(store, [cand], actor="p2", classifier=_scripted(label), shortlist_k=10) == [
+        WriteResult(id=cand.core.id, outcome=WriteOutcome.MERGED, target_id=target.core.id)
+    ]
+    t = _got(store, target.core.id)
+    assert [m.item_id for m in t.merged_sources] == [cand.core.id]
+    assert [c.person_id for c in t.corroborated_by] == ["p2"]
+    assert store.list_candidates("p2") == []
+
+
+class _BatchProbe:
+    """A classify completer that records, on each call, whether a store batch is open.
+
+    Batches do not nest, so opening one succeeds exactly when none is open.
+    """
+
+    model_id = "batch-probe"
+
+    def __init__(self, store: Store, label: str) -> None:
+        self._store, self._label = store, label
+        self.inside: list[bool] = []
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        try:
+            with self._store.batch():
+                pass
+        except StoreError:
+            self.inside.append(True)
+        else:
+            self.inside.append(False)
+        return Completion(data={"label": self._label}, usage=CALL)
+
+
+@pytest.mark.parametrize("label", ["supersedes", "duplicate"])
+def test_no_classify_call_runs_inside_a_batch(store: Store, label: str) -> None:
+    _write_active(store, claim="Deploys on Tuesday.", valid_from=JUNE1)
+    _write_active(store, claim="Deploys need a green build.", valid_from=JUNE1)
+    first = _approved_candidate(store, claim="Deploys on Friday.", valid_from=JUNE8)
+    second = _approved_candidate(store, claim="Deploys on Monday.", valid_from=JUNE15)
+    probe = _BatchProbe(store, label)
+    role = ClassifyRole(probe, TokenBudget("classify", None))
+    ingest(store, [first, second], actor="a", classifier=role, shortlist_k=10)
+    assert probe.inside and not any(probe.inside)

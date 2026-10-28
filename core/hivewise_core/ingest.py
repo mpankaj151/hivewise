@@ -104,7 +104,7 @@ def write_approved(
     discarded, and so is one that insert rejects: a rejection is final, so the candidate never
     shows as pending write. A created item gets `status` and `valid_to`. A failure while
     writing one item propagates and leaves it, and every item after it, approved but
-    unwritten, to be retried.
+    unwritten, to be retried. It opens no batch (only tests call it since M2b).
     """
     _require_approved(items, "write_approved")
     return [
@@ -123,9 +123,12 @@ def ingest(
     """Ingest approved candidates in order; see the module docstring.
 
     Every item is checked before the store is touched, and a blocked or exact-duplicate
-    candidate is settled before any pair is classified. `BudgetExhausted` from the classify
-    role propagates, as does any other failure, and leaves the candidate in flight, and every
-    one after it, approved but unwritten, to be retried.
+    candidate is settled before any pair is classified. Each write group is one store batch:
+    the settle (a tombstone block or an exact-duplicate merge, with its discard), a
+    classified duplicate's merge and discard, and the write with every pair's act. A failure
+    inside one rolls the whole group back. `BudgetExhausted` from the classify role
+    propagates, as does any other failure, and leaves the candidate in flight, and every one
+    after it, approved but unwritten, to be retried.
     """
     _require_approved(items, "ingest")
     return [
@@ -161,7 +164,10 @@ def _write_one(
 
 
 def _settle(store: Store, item: Item, *, actor: str) -> WriteResult | None:
-    """Block a tombstoned claim or merge an exact duplicate; None when neither applies."""
+    """Block a tombstoned claim or merge an exact duplicate; None when neither applies.
+
+    It opens no batch, and neither does `_merge`: the caller decides the transaction.
+    """
     if tombstoned(store, item):
         store.discard_candidate(item.core.id, actor=actor)
         return WriteResult(id=item.core.id, outcome=WriteOutcome.BLOCKED, reason="tombstone")
@@ -195,7 +201,10 @@ def _merge(store: Store, item: Item, target: Item, *, actor: str) -> WriteResult
 def _ingest_one(
     store: Store, item: Item, *, actor: str, classifier: ClassifyRole, shortlist_k: int
 ) -> WriteResult:
-    settled = _settle(store, item, actor=actor)
+    # Each write group is one batch. The shortlist and classify calls run between them, outside
+    # any batch, so a model call never runs under the write lock.
+    with store.batch():
+        settled = _settle(store, item, actor=actor)
     if settled is not None:
         return settled
     pairs: list[tuple[Item, ClassifyLabel]] = []
@@ -205,23 +214,25 @@ def _ingest_one(
             continue
         label = classify_pair(item, neighbour, role=classifier)
         if label is ClassifyLabel.DUPLICATE:
-            return _merge(store, item, neighbour, actor=actor)
+            with store.batch():
+                return _merge(store, item, neighbour, actor=actor)
         pairs.append((neighbour, label))
     newer = [
         neighbour
         for neighbour, label in pairs
         if label is ClassifyLabel.SUPERSEDES and _newer(neighbour, item)
     ]
-    # _write_one settles again, so a claim forgotten or written elsewhere while the pairs were
-    # classified is still caught.
-    if newer:
-        ends = min(neighbour.core.valid_from for neighbour in newer)
-        result = _write_one(store, item, actor=actor, status=Status.SUPERSEDED, valid_to=ends)
-    else:
-        result = _write_one(store, item, actor=actor)
-    if result.outcome == WriteOutcome.WRITTEN:
-        for neighbour, label in pairs:
-            _act(store, item, neighbour, label, actor=actor)
+    with store.batch():
+        # _write_one settles again, so a claim forgotten or written elsewhere while the pairs
+        # were classified is still caught.
+        if newer:
+            ends = min(neighbour.core.valid_from for neighbour in newer)
+            result = _write_one(store, item, actor=actor, status=Status.SUPERSEDED, valid_to=ends)
+        else:
+            result = _write_one(store, item, actor=actor)
+        if result.outcome == WriteOutcome.WRITTEN:
+            for neighbour, label in pairs:
+                _act(store, item, neighbour, label, actor=actor)
     return result
 
 

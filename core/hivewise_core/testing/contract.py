@@ -921,6 +921,32 @@ class StoreContract:
         kept = store.get(a.core.id, SOLO)
         assert kept is not None and kept.status == Status.SUPERSEDED
 
+    # --- batches -------------------------------------------------------------------------
+
+    def test_batch_commits_together_and_rolls_back_together(self, store: Store) -> None:
+        a, b = make_item(), make_item(claim="Retention is 30 days.")
+        with store.batch():
+            store.insert([a], actor="t")
+            store.insert([b], actor="t")
+            # Reads inside the batch see its uncommitted writes.
+            assert store.get(a.core.id, SOLO) is not None
+            store.link(a.core.id, LinkType.RELATED, b.core.id, actor="t")
+        assert store.get(a.core.id, SOLO) is not None and store.get(b.core.id, SOLO) is not None
+        linked = store.get(a.core.id, SOLO)
+        assert linked is not None and linked.links == [Link(type=LinkType.RELATED, to_id=b.core.id)]
+        c = make_item(claim="Backups run nightly.")
+        with pytest.raises(StoreError), store.batch():
+            store.insert([c], actor="t")
+            # NotFound is a StoreError.
+            store.link(c.core.id, LinkType.RELATED, "01ARZ3NDEKTSV4RRFFQ69G5FAV", actor="t")
+        assert store.get(c.core.id, SOLO) is None and store.query_audit(item_id=c.core.id) == []
+        with pytest.raises(StoreError, match="nest"), store.batch(), store.batch():
+            pass
+        # The refused nested batch left none open, so the next batch commits.
+        with store.batch():
+            store.insert([c], actor="t")
+        assert store.get(c.core.id, SOLO) is not None
+
     # --- supporting records ------------------------------------------------------------
 
     def test_cursors_round_trip(self, store: Store, clock: FakeClock) -> None:

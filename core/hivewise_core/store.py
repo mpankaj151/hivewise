@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
 from datetime import datetime
 from enum import StrEnum
 from typing import Literal, Protocol
@@ -96,6 +97,12 @@ class Store(Protocol):
 
     M3 extends it with keys, tokens, disputes, votes and questions.
     """
+
+    # Transactions. Inside `with store.batch():` every mutating call joins one transaction:
+    # a clean exit commits all of them, an exception that leaves the block rolls all of them
+    # back, and reads inside see the uncommitted writes. Outside a batch each mutating call is
+    # its own transaction. Batches do not nest: batch() inside a batch raises StoreError.
+    def batch(self) -> AbstractContextManager[None]: ...
 
     # Items and candidates. put_candidate, and insert for a row it would create, refuse an
     # item carrying links, merged_sources or corroborated_by: those arrive only through link()

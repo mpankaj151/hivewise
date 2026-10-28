@@ -10,13 +10,19 @@ BEGIN fails and `_tx()` raises StoreError naming only the exception type. Every 
 through a helper (`_write`, `_delete_rows`, `_audit_row`, `_put_tombstone_row`) that never
 commits on its own.
 
+Batches: `batch()` holds one real `_tx()` for its whole block and sets `_in_batch`, and while
+it is set `_tx()` yields without BEGIN or COMMIT, so every mutator called inside the block
+joins the batch's transaction. A failure inside a nested `_tx()` propagates untouched, and the
+batch's own `_tx()` rolls back every write of the batch. `batch()` inside a batch raises
+StoreError.
+
 The connection keeps sqlite3's legacy transaction control (isolation_level DEFERRED), under
 which the module opens a transaction implicitly only before an INSERT, UPDATE, DELETE or
 REPLACE that runs while none is open. Inside `_tx()` one is always open, so the module adds
 no BEGIN of its own, and `commit()` and `rollback()` end the transaction `_tx()` began.
-`_tx()` blocks do not nest, and a write outside one would leave an implicit transaction open,
-so the next `_tx()`'s BEGIN fails (sqlite3's "cannot start a transaction within a
-transaction", chained under the StoreError) rather than let the write go unnoticed.
+Outside a batch `_tx()` blocks do not nest, and a write outside one would leave an implicit
+transaction open, so the next `_tx()`'s BEGIN fails (sqlite3's "cannot start a transaction
+within a transaction", chained under the StoreError) rather than let the write go unnoticed.
 
 The embedder never runs while the write lock is held on the common path. `put_candidate` and
 `edit_candidate` embed before `_tx()`, since the vector depends only on the arguments.
@@ -24,6 +30,9 @@ The embedder never runs while the write lock is held on the common path. `put_ca
 plans again inside to decide; only an item created by the second pass and not the first
 (another writer removed its row in between) is embedded under the lock. A promoted row is
 never re-embedded: its canonical bytes equal the stored ones, so its vector still fits.
+The one exception is a batch, which holds the lock for its whole block: `insert`'s planning
+pass then runs inside it, so a claim it creates is embedded under the lock. Ingest's batches
+embed nothing else; its shortlist (`neighbours`) and classify calls run outside any batch.
 """
 
 from __future__ import annotations
@@ -127,9 +136,22 @@ class SqliteStore:
         self._meta = ensure_meta(self._conn, embedder)
         self._embedder = embedder
         self._clock: Clock = clock or (lambda: datetime.now(UTC))
+        self._in_batch = False
 
     def close(self) -> None:
         self._conn.close()
+
+    @contextmanager
+    def batch(self) -> Iterator[None]:
+        """One transaction for every mutating call inside the block; see the module docstring."""
+        if self._in_batch:
+            raise StoreError("batches do not nest")
+        with self._tx():
+            self._in_batch = True
+            try:
+                yield
+            finally:
+                self._in_batch = False
 
     # --- helpers -------------------------------------------------------------------
 
@@ -138,7 +160,14 @@ class SqliteStore:
 
     @contextmanager
     def _tx(self) -> Iterator[None]:
-        """One write transaction: BEGIN IMMEDIATE, commit on exit, roll back on any error."""
+        """One write transaction: BEGIN IMMEDIATE, commit on exit, roll back on any error.
+
+        Inside a batch it joins the batch's transaction: no BEGIN, no COMMIT, and an error
+        propagates for the batch to roll back.
+        """
+        if self._in_batch:
+            yield
+            return
         try:
             self._conn.execute("BEGIN IMMEDIATE")
         except sqlite3.OperationalError as exc:

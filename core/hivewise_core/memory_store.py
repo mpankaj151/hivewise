@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import secrets
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
@@ -73,6 +75,27 @@ class MemoryStore:
             schema_version=SCHEMA_VERSION,
             secret=secrets.token_hex(32),
         )
+        self._in_batch = False
+
+    @contextmanager
+    def batch(self) -> Iterator[None]:
+        """One transaction for every mutating call inside the block.
+
+        Writes apply as they are made, so reads inside see them. The state is deep-copied on
+        entry and restored when an exception leaves the block. Batches do not nest.
+        """
+        if self._in_batch:
+            raise StoreError("batches do not nest")
+        # Every attribute that holds store state; one added later joins the snapshot.
+        saved = copy.deepcopy((self._rows, self._audit, self._tombstones, self._cursors))
+        self._in_batch = True
+        try:
+            yield
+        except BaseException:
+            self._rows, self._audit, self._tombstones, self._cursors = saved
+            raise
+        finally:
+            self._in_batch = False
 
     # --- helpers -------------------------------------------------------------------
 
