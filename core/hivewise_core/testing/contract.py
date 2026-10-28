@@ -1400,6 +1400,27 @@ class StoreContract:
         assert store.list_notices("p1", include_dismissed=True) == [merged]
         assert store.list_notices("p2", include_dismissed=True) == []
 
+    def test_notices_for_lists_one_items_notices_to_every_recipient(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        a, b = new_item_id(), new_item_id()
+        alices = _notice("p1", NoticeKind.WIDER_CONFLICT, a, created_at=T0 + timedelta(hours=2))
+        bobs = _notice("p2", NoticeKind.CONTESTED, a, created_at=T0 + timedelta(hours=1))
+        held = _notice("p2", NoticeKind.HELD, a, created_at=T0 + timedelta(hours=3))
+        other = _notice("p1", NoticeKind.CONTESTED, b)
+        merged = _notice("p1", NoticeKind.CO_CONTRIBUTOR, None)
+        for each in (alices, bobs, held, other, merged):
+            store.put_notice(each, actor="ingest")
+        dismissed = store.dismiss_notice(held.id, dismissed_at=clock.now, actor="p2")
+        audited = len(store.query_audit())
+
+        # Every recipient's, dismissed or not, by created_at as list_notices orders them; a
+        # co-contributor notice (item_id None) never matches.
+        assert store.notices_for(a) == [bobs, alices, dismissed]
+        assert store.notices_for(b) == [other]
+        assert store.notices_for(new_item_id()) == []
+        assert len(store.query_audit()) == audited  # a read: nothing is audited
+
     # --- withdrawal lookups -------------------------------------------------------------------
 
     def test_links_to_delete_item_and_lookups_by_key(

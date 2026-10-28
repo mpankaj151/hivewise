@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -128,8 +128,21 @@ ON CONFLICT(id) DO UPDATE SET
 """
 
 
+# The notices naming one item, for notices_for and delete_notices_for alike. item_id is not a
+# column; a co-contributor notice's is JSON null and never matches.
+_NOTICE_NAMES_ITEM = "json_extract(record_json, '$.item_id') = ?"
+
+
 def _marks(count: int) -> str:
     return ",".join("?" * count)
+
+
+def _in_notice_order(rows: Iterable[sqlite3.Row]) -> list[Notice]:
+    """The rows' notices by created_at, then id: the order every notice listing returns."""
+    return sorted(
+        (Notice.model_validate_json(r["record_json"]) for r in rows),
+        key=lambda n: (n.created_at, n.id),
+    )
 
 
 @dataclass
@@ -1205,11 +1218,13 @@ class SqliteStore:
         sql = "SELECT record_json FROM notices WHERE recipient = ?"
         if not include_dismissed:
             sql += " AND dismissed_at IS NULL"
-        rows = self._conn.execute(sql, (recipient,))
-        return sorted(
-            (Notice.model_validate_json(r["record_json"]) for r in rows),
-            key=lambda n: (n.created_at, n.id),
+        return _in_notice_order(self._conn.execute(sql, (recipient,)))
+
+    def notices_for(self, item_id: str) -> list[Notice]:
+        rows = self._conn.execute(
+            f"SELECT record_json FROM notices WHERE {_NOTICE_NAMES_ITEM}", (item_id,)
         )
+        return _in_notice_order(rows)
 
     def dismiss_notice(self, notice_id: str, *, dismissed_at: datetime, actor: str) -> Notice:
         with self._tx():
@@ -1223,10 +1238,8 @@ class SqliteStore:
 
     def delete_notices_for(self, item_id: str, *, actor: str) -> int:
         with self._tx():
-            # item_id is not a column; a co-contributor notice's is JSON null and never matches.
             cursor = self._conn.execute(
-                "DELETE FROM notices WHERE json_extract(record_json, '$.item_id') = ?",
-                (item_id,),
+                f"DELETE FROM notices WHERE {_NOTICE_NAMES_ITEM}", (item_id,)
             )
             self._audit_write(actor, "delete_notices_for", item_id)
         return cursor.rowcount

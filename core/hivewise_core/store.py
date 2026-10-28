@@ -294,6 +294,15 @@ class Store(Protocol):
         ...
 
     def dismiss_notice(self, notice_id: str, *, dismissed_at: datetime, actor: str) -> Notice: ...
+    def notices_for(self, item_id: str) -> list[Notice]:
+        """Every notice naming item_id, dismissed or not and to any recipient, ordered as
+        list_notices orders them (created_at, then id).
+
+        A notice with item_id None (a co-contributor notice) never matches. It takes no
+        reader: it is for core checks only, as get_notice is.
+        """
+        ...
+
     def delete_notices_for(self, item_id: str, *, actor: str) -> int:
         """Delete every notice, dismissed or not, naming item_id; return how many.
 

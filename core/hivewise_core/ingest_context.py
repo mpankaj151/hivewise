@@ -122,14 +122,7 @@ def notice_for_item(item: Item, *, kind: NoticeKind, recipient: str, now: dateti
 
 
 def has_open_notice(store: Store, item_id: str, kind: NoticeKind) -> bool:
-    """Whether an undismissed `kind` notice about the item waits for anyone.
-
-    Notices are listed by recipient, so it reads every stored person's: a notice goes only
-    to a reader of the item it names, and the scope graph knows its readers from the stored
-    persons.
-    """
+    """Whether an undismissed `kind` notice about the item waits for anyone."""
     return any(
-        notice.item_id == item_id and notice.kind is kind
-        for person in store.list_persons()
-        for notice in store.list_notices(person.person_id)
+        notice.kind is kind and notice.dismissed_at is None for notice in store.notices_for(item_id)
     )

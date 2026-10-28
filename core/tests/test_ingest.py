@@ -1047,9 +1047,6 @@ def test_cross_scope_never_changes_the_wider_item(
 def test_narrower_newer_contradiction_flags_wider_conflict_and_notifies_its_author(
     store: Store, clock: FakeClock
 ) -> None:
-    # has_open_notice reads the stored persons' notices: graph_for builds the graph from them.
-    for person in (ALICE_PERSON, BOB_PERSON):
-        store.put_person(person, actor="t")
     org = _write_active(store, scope=ORG, author=BOB, claim="Retention is 90 days.")
     cand = _signed(
         store, approved(store, claim="Retention is 30 days.", valid_from=T0 + timedelta(days=1))

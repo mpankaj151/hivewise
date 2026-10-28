@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import secrets
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -69,6 +69,11 @@ from hivewise_core.store import (
 # Attributes that configure the store rather than hold its state. batch() snapshots every
 # other attribute, so a container added later is covered without being listed.
 _NOT_STATE = frozenset({"_embedder", "_clock", "_meta", "_in_batch"})
+
+
+def _in_notice_order(notices: Iterable[Notice]) -> list[Notice]:
+    """By created_at, then id: the order every notice listing returns."""
+    return sorted(notices, key=lambda n: (n.created_at, n.id))
 
 
 @dataclass
@@ -822,14 +827,14 @@ class MemoryStore:
         return self._notices.get(notice_id)
 
     def list_notices(self, recipient: str, *, include_dismissed: bool = False) -> list[Notice]:
-        return sorted(
-            (
-                n
-                for n in self._notices.values()
-                if n.recipient == recipient and (include_dismissed or n.dismissed_at is None)
-            ),
-            key=lambda n: (n.created_at, n.id),
+        return _in_notice_order(
+            n
+            for n in self._notices.values()
+            if n.recipient == recipient and (include_dismissed or n.dismissed_at is None)
         )
+
+    def notices_for(self, item_id: str) -> list[Notice]:
+        return _in_notice_order(n for n in self._notices.values() if n.item_id == item_id)
 
     def dismiss_notice(self, notice_id: str, *, dismissed_at: datetime, actor: str) -> Notice:
         stored = self._notices.get(notice_id)
@@ -841,7 +846,7 @@ class MemoryStore:
         return dismissed
 
     def delete_notices_for(self, item_id: str, *, actor: str) -> int:
-        doomed = [n.id for n in self._notices.values() if n.item_id == item_id]
+        doomed = [n.id for n in self.notices_for(item_id)]
         for notice_id in doomed:
             del self._notices[notice_id]
         self._audit_write(actor, "delete_notices_for", item_id)
