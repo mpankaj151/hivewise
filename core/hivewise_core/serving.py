@@ -38,6 +38,7 @@ from hivewise_core.models import DATA_CLOSE, DATA_OPEN, Completer, TokenBudget, 
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, KEY_COMPROMISED
 from hivewise_core.privacy.redact import MASK_PATTERN, redact_text
 from hivewise_core.privacy.screen import screen_chunk
+from hivewise_core.project import normalise_project
 from hivewise_core.ranking import boost, reciprocal_rank_fusion
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import (
@@ -512,7 +513,8 @@ def kb_add(
     costs no screen call. A tombstoned claim is blocked before any write and before the
     screen sees it. The source link and `project` are stored deterministically redacted
     too, masks and all (R42), and as one safe line, since a reviewer's terminal prints
-    them; a project that cleans to nothing is stored as none. A flagged claim waits as
+    them; a project given as a git remote is normalised first (`normalise_project`), and
+    one that cleans to nothing is stored as none. A flagged claim waits as
     `injection_suspect`, for explicit review. Raises `ValueError` for an open_question, an
     empty claim or a link that cleans to nothing, and `BudgetExhausted`, making no screen
     call, once `screen_budget` is spent; a call that starts within it finishes (R40). A
@@ -526,9 +528,12 @@ def kb_add(
     link = one_line_safe(redact_text(source_link, blocklist=blocklist).text)
     if not link:
         raise ValueError("source_link must not be empty")
-    # The project reaches the classify prompt and the brief, so it is cleaned the same way.
+    # The project reaches the classify prompt and the brief, so it is cleaned the same way,
+    # after a remote is normalised: it is an identifier, and its user part is dropped there.
     about = (
-        None if project is None else one_line_safe(redact_text(project, blocklist=blocklist).text)
+        None
+        if project is None
+        else one_line_safe(redact_text(normalise_project(project), blocklist=blocklist).text)
     )
     source = Source(type="manual", link=link, excerpt=redacted[:EXCERPT_MAX], captured_at=now)
     core = SignedCore(

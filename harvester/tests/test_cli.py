@@ -104,7 +104,7 @@ def test_add_accepts_kind_project_and_explicit_valid_from(tmp_path: Path) -> Non
         "--kind",
         "decision",
         "--project",
-        "github.com/acme/ledger",
+        "git@github.com:acme/ledger",
         "--valid-from",
         "2026-09-01",
         "--dir",
@@ -113,6 +113,7 @@ def test_add_accepts_kind_project_and_explicit_valid_from(tmp_path: Path) -> Non
     assert code == 0
     code, out = run("search", "ledger postgres", "--json", "--dir", d)
     [hit] = json.loads(out)
+    # A remote is normalised before it is redacted, so its user part is not masked.
     assert hit["kind"] == "decision" and hit["project"] == "github.com/acme/ledger"
     assert hit["valid_from"].startswith("2026-09-01") and hit["valid_from_explicit"] is True
 

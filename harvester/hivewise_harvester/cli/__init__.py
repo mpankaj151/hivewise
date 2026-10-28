@@ -17,7 +17,7 @@ from hivewise_core.config import CONFIG_FILENAME, default_config_toml
 from hivewise_core.errors import BudgetExhausted, RedactionError
 from hivewise_core.ingest import WriteOutcome, ingest, tombstoned
 from hivewise_core.privacy.redact import redact_text
-from hivewise_core.project import project_for_cwd
+from hivewise_core.project import normalise_project, project_for_cwd
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import EXCERPT_MAX, Item, Kind, SignedCore, Source, Status, new_item_id
 from hivewise_core.serving import kb_brief
@@ -107,11 +107,14 @@ def add(
             typer.echo("source-link must not be empty", err=True)
             return 1
         # The current directory's project by default, as `kb brief` reads it, so a claim
-        # added in a checkout shows in that checkout's brief; --project "" stores none.
+        # added in a checkout shows in that checkout's brief; --project "" stores none. A
+        # project given as a git remote is an identifier, normalised as the default is
+        # before it is redacted, so its user part is dropped rather than masked.
         if project is None:
             about = project_for_cwd(os.getcwd())
         else:
-            about = one_line_safe(redact_text(project, blocklist=blocklist).text) or None
+            given = redact_text(normalise_project(project), blocklist=blocklist).text
+            about = one_line_safe(given) or None
         now = datetime.now(UTC)
         explicit = valid_from is not None
         starts = (

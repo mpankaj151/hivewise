@@ -714,6 +714,25 @@ def test_kb_add_stores_the_project_it_is_given(store: Store) -> None:
     assert masked == "[REDACTED:blocklist]/app"
 
 
+def test_kb_add_normalises_a_project_given_as_a_git_remote(store: Store) -> None:
+    # A project is an identifier: a remote is normalised before it is redacted, so its user
+    # part is dropped rather than masked as an email address.
+    added = kb_add(
+        store,
+        claim="Ledger exports run nightly.",
+        source_link="mcp://kb_add",
+        scope=Scope(kind="person", id="p1"),
+        author=ALICE,
+        screen_completer=OfflineCompleter(),
+        screen_budget=TokenBudget("screen", None),
+        blocklist=[],
+        project="git@github.com:acme/ledger",
+    )
+    assert added.id is not None
+    stored = store.get(added.id, SOLO)
+    assert stored is not None and stored.core.project == "github.com/acme/ledger"
+
+
 def test_kb_add_stores_its_source_link_as_one_safe_line(store: Store) -> None:
     # An agent's link reaches a reviewer's terminal: no escape, line break or bidi override.
     link = "https://wiki.example/runbook\x1b[2K\r0 flagged\nsecond line\u202eevil"
