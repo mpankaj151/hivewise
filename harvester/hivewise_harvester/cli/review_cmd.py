@@ -12,7 +12,7 @@ import typer
 from hivewise_core.ingest import WriteOutcome, WriteResult
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Kind
-from hivewise_harvester import review
+from hivewise_harvester import review, team
 from hivewise_harvester.cli._common import (
     DirOption,
     JsonOption,
@@ -126,21 +126,21 @@ def review_accept(
     directory: DirOption = Path("."),
 ) -> None:
     """Approve, sign with this device's key and write each target's candidates;
-    injection-suspect ones need a flag."""
+    injection-suspect ones need a flag. A rejected candidate prints `rejected ID: REASON`."""
 
     def body(solo: Solo) -> int:
-        person = solo.config.solo.person_id
         signer = ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))
         with _classifier(solo) as classifier:
             report = review.accept(
                 solo.store,
                 targets,
                 reviewer=solo.reader.person_id,
-                approver=person,
-                actor=person,
+                approver=solo.person_id,  # the person the device key is enrolled for
+                actor=solo.config.solo.person_id,
                 include_flagged=include_flagged,
-                classifier=classifier,
-                shortlist_k=solo.config.ingest.shortlist_k,
+                # graph_for upserts the [solo] person: the first accept after an upgrade
+                # writes it.
+                context=team.ingest_context(solo, classifier),
                 signer=signer,
             )
         for result in report.written:

@@ -22,6 +22,7 @@ from typer.testing import CliRunner
 
 from hivewise_core.config import CONFIG_FILENAME, default_config_toml
 from hivewise_core.errors import StoreError
+from hivewise_core.ingest_context import KB_ADD_HARVESTER_ID
 from hivewise_core.schema import Item, Kind, Status
 from hivewise_core.store import Reader, SearchHit, SearchQuery
 from hivewise_core.testing.factories import make_item
@@ -151,10 +152,11 @@ def test_kb_answer_kb_brief_kb_add_tools(solo: Solo) -> None:
     assert (added["outcome"], added["flagged"]) == ("queued", False)
     [candidate] = solo.store.list_candidates(solo.reader.person_id)
     assert candidate.core.id == added["id"] and candidate.status is Status.CANDIDATE
+    # The caller's person and name, with the kb_add marker in place of the harvester id.
     assert (candidate.core.kind, candidate.core.scope, candidate.core.author) == (
         Kind.FACT,
         solo.scope,
-        solo.author,
+        solo.author.model_copy(update={"harvester_id": KB_ADD_HARVESTER_ID}),
     )
     assert candidate.core.approval is None  # queued for review, never approved
     retried = _call(

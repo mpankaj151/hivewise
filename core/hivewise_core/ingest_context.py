@@ -1,0 +1,91 @@
+"""What ingest needs to know about the team, and the helpers every ingest-side module shares.
+
+A leaf module: `ingest`, `serving`, the harvester and the CLI import these names from here,
+and it imports nothing from `ingest` or `serving`, so later modules that `ingest` imports can
+use them without a cycle.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+
+from hivewise_core.classify import ClassifyRole
+from hivewise_core.owners import OwnersFile
+from hivewise_core.records import AuditEvent, Tombstone, TombstoneKind, author_keys, keyed_hash
+from hivewise_core.schema import Item
+from hivewise_core.scopes import ScopeGraph
+from hivewise_core.store import Reader, Store
+
+# Ingest reads back the items it acts on, whatever their scope: its checks are its own.
+INGEST_READER = Reader(person_id="ingest", scopes=None)
+
+# The author harvester_id that marks a candidate the MCP kb_add tool queued. Ingest verifies
+# such a candidate by its approval rather than a signature.
+KB_ADD_HARVESTER_ID = "kb-add"
+# The author harvester_id that marks a ruling's item.
+KB_RULE_HARVESTER_ID = "kb-rule"
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+@dataclass
+class IngestContext:
+    """The classify role, the team's scope graph and owners file, and the clock ingest runs on.
+
+    `server_side` marks an approval made on the server (a ruling, a held re-approval): it
+    needs no signature. `now` stamps every audit event core appends itself.
+    """
+
+    classifier: ClassifyRole
+    shortlist_k: int
+    graph: ScopeGraph
+    owners: OwnersFile
+    server_side: bool = False
+    contested_threshold: int = 3
+    source_authority: Mapping[str, float] = field(default_factory=dict)
+    now: Callable[[], datetime] = _utc_now
+
+
+def audit(
+    store: Store,
+    *,
+    action: str,
+    item_id: str | None,
+    actor: str,
+    now: datetime,
+    related_id: str | None = None,
+) -> None:
+    """Append one audit event that a core function writes itself (ids only, never text)."""
+    store.append_audit(
+        AuditEvent(
+            time=now,
+            actor=actor,
+            on_behalf_of=None,
+            action=action,
+            item_id=item_id,
+            related_id=related_id,
+        )
+    )
+
+
+def _blocks(stone: Tombstone, item: Item) -> bool:
+    """A forget tombstone blocks the claim; a retraction blocks only a copy whose every source
+    was captured before it, so a source captured since (a fresh ruling's) passes."""
+    if stone.kind is TombstoneKind.FORGET:
+        return True
+    return all(source.captured_at < stone.time for source in item.core.sources)
+
+
+def tombstoned(store: Store, item: Item) -> bool:
+    """Whether a tombstone blocks this claim for this author, or for every author."""
+    secret = store.get_meta().secret
+    keys: list[str | None] = [*author_keys(item.core.author), None]
+    for key in keys:
+        stone = store.has_tombstone(keyed_hash(secret, item.content_hash, key))
+        if stone is not None and _blocks(stone, item):
+            return True
+    return False

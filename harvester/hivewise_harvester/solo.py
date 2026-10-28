@@ -9,9 +9,14 @@ from pydantic import ValidationError
 
 from hivewise_core.config import CONFIG_FILENAME, Config, build_embedder, load_config
 from hivewise_core.errors import ConfigError
+from hivewise_core.ingest_context import KB_ADD_HARVESTER_ID, KB_RULE_HARVESTER_ID
 from hivewise_core.schema import Author, Scope
 from hivewise_core.store import Reader
 from hivewise_sqlite.store import SqliteStore
+
+# Marker harvester ids: a device using one would pass its items off as kb_add candidates or
+# rulings.
+_RESERVED_HARVESTER_IDS = frozenset({KB_ADD_HARVESTER_ID, KB_RULE_HARVESTER_ID})
 
 
 @dataclass
@@ -22,6 +27,16 @@ class Solo:
     author: Author
     scope: Scope
     directory: Path  # holds kb.toml, the harvest status and the needs-review records
+
+    @property
+    def person_id(self) -> str:
+        """The `[solo]` person: `[solo] person_id`, or the harvester id when that is empty.
+
+        The one identity for the approver `kb add` and `kb review accept` write, the person
+        the device key is enrolled for and the person record, so ingest's step 1 finds the
+        key's person to be the approver.
+        """
+        return self.author.person_id or self.author.harvester_id
 
 
 def open_solo(directory: Path) -> Solo:
@@ -43,6 +58,8 @@ def open_solo(directory: Path) -> Solo:
             for error in exc.errors(include_input=False)
         )
         raise ConfigError(f"{path}: {problems}") from exc
+    if author.harvester_id in _RESERVED_HARVESTER_IDS:
+        raise ConfigError(f"{path}: [solo].harvester_id is reserved")
     embedder = build_embedder(config.models.embed)
     store = SqliteStore(directory / config.store.path, embedder)
     return Solo(

@@ -18,7 +18,9 @@ cites every side and gives no answer. It never opens a question (D25).
 
 `kb_brief` never lists an item flagged `injection_suspect` or `key_compromised`. `kb_add`
 queues a candidate for review and never approves or ingests it; a claim already kept or
-queued is reported `present` and never queued twice.
+queued is reported `present` and never queued twice. Its candidate carries the
+`KB_ADD_HARVESTER_ID` marker as its author's harvester id, so ingest verifies it by its
+approval rather than a signature.
 """
 
 from __future__ import annotations
@@ -33,7 +35,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationError
 
 from hivewise_core.errors import BudgetExhausted, CompletionInvalid, HivewiseError, RedactionError
-from hivewise_core.ingest import DISAGREEMENT, check_person_input, tombstoned
+from hivewise_core.ingest import DISAGREEMENT, check_person_input
+from hivewise_core.ingest_context import KB_ADD_HARVESTER_ID, tombstoned
 from hivewise_core.models import DATA_CLOSE, DATA_OPEN, Completer, TokenBudget, data_block
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, KEY_COMPROMISED
 from hivewise_core.privacy.redact import MASK_PATTERN, redact_text
@@ -506,6 +509,8 @@ def kb_add(
 ) -> AddResult:
     """Queue `claim` as a candidate in `author`'s review queue; never approve or ingest it.
 
+    The candidate's author is `author` with the `KB_ADD_HARVESTER_ID` marker as its
+    harvester id; its person and display name, and so its tombstone keys, stay the caller's.
     Spec steps 3 and 4 for text that enters through a tool: only the deterministically
     redacted claim is checked against the kept items and the tombstones, screened and
     stored. A claim a live item in `scope`, or a candidate in `author`'s queue, already
@@ -542,7 +547,7 @@ def kb_add(
         claim=redacted,
         project=about or None,
         scope=scope,
-        author=author,
+        author=author.model_copy(update={"harvester_id": KB_ADD_HARVESTER_ID}),
         valid_from=now,
         valid_from_explicit=False,
         sources=[source],

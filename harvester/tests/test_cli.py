@@ -16,9 +16,9 @@ from typer.testing import CliRunner
 from ulid import ULID
 
 from hivewise_core.classify import ClassifyRole
-from hivewise_core.config import Config, default_config_toml
+from hivewise_core.config import Config, build_classifier, default_config_toml
 from hivewise_core.errors import HivewiseError, RedactionError
-from hivewise_core.ingest import WriteOutcome, WriteResult
+from hivewise_core.ingest import WriteOutcome, WriteResult, ingest
 from hivewise_core.keys import load_private_key_pem, public_key_text, verify_core
 from hivewise_core.models import Completion, OfflineCompleter, TokenBudget
 from hivewise_core.owners import OwnersFile
@@ -1430,3 +1430,131 @@ def test_owners_toml_is_read_beside_kb_toml(tmp_path: Path) -> None:
         assert team.load_owners(solo).experts_for(["deploys"]) == ["solo", "p2"]
     finally:
         solo.store.close()
+
+
+# --- ingest step 1 through the CLI -------------------------------------------------------
+
+
+@pytest.mark.parametrize("command", ["add", "accept"])
+def test_the_first_add_or_accept_on_an_upgraded_store_upserts_the_solo_person(
+    tmp_path: Path, command: str
+) -> None:
+    d = str(tmp_path)
+    _m2b_store(tmp_path)
+    solo = open_solo(tmp_path)
+    try:
+        assert solo.store.get_person("solo") is None
+    finally:
+        solo.store.close()
+    if command == "add":
+        code, out = run("add", "Deploys happen on Tuesday.", "--dir", d)
+        assert code == 0 and out.startswith("added "), out
+    else:
+        item_id = _put(tmp_path, "Deploys run on Tuesday.", link="file:///notes/deploys.md")
+        code, lines, _ = _review("accept", item_id, "--dir", d)
+        assert (code, lines) == (0, [f"written {item_id}"])
+    solo = open_solo(tmp_path)
+    try:
+        assert solo.store.get_person("solo") == Person(
+            person_id="solo", display_name="Me", admin=True
+        )
+        assert _put_person_events(solo) == 1
+    finally:
+        solo.store.close()
+
+
+def test_an_empty_solo_person_id_names_one_person_for_approval_key_and_record(
+    tmp_path: Path,
+) -> None:
+    # With [solo] person_id empty the person is the harvester id: the approver kb add and
+    # kb review accept write, the enrolled key's person and the person record all agree, so
+    # step 1 accepts the solo user's own pushes.
+    d = str(tmp_path)
+    config = default_config_toml()
+    assert 'person_id = "solo"' in config
+    (tmp_path / "kb.toml").write_text(config.replace('person_id = "solo"', 'person_id = ""'))
+    result = runner.invoke(app, ["add", "Deploys happen on Tuesday.", "--dir", d])
+    assert result.exit_code == 0 and result.stdout.startswith("added "), result.output
+    added = result.stdout.split()[1]
+    accepted = _put(tmp_path, "Releases ship from main.", link="file:///notes/releases.md")
+    code, lines, _ = _review("accept", accepted, "--dir", d)
+    assert (code, lines) == (0, [f"written {accepted}"])
+    solo = open_solo(tmp_path)
+    try:
+        assert solo.author.person_id == "" and solo.author.harvester_id == "kb-cli"
+        [record] = solo.store.list_keys("kb-cli")
+        assert solo.store.get_person("kb-cli") == Person(
+            person_id="kb-cli", display_name="Me", admin=True
+        )
+        for item_id in (added, accepted):
+            item = solo.store.get(item_id, solo.reader)
+            assert item is not None and item.status == Status.ACTIVE
+            assert item.core.approval is not None and item.core.approval.approver == "kb-cli"
+            assert item.signer_key_id == record.key_id
+    finally:
+        solo.store.close()
+
+
+def test_upgraded_solo_scope_with_a_different_person_id_still_ingests(tmp_path: Path) -> None:
+    # An M2b kb.toml may set person_id = "solo" with scope = "person:alice". graph_for grants
+    # the solo person that scope through `extra`, so step 1's scope check passes.
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, 'scope = "person:solo"', 'scope = "person:alice"')
+    code, out = run("add", "Deploys happen on Tuesday.", "--dir", d)
+    assert code == 0 and out.startswith("added "), out
+    item_id = out.split()[1]
+    code, out = run("search", "tuesday deploys", "--json", "--dir", d)
+    [hit] = json.loads(out)
+    assert (hit["id"], hit["scope"], hit["status"]) == (item_id, "person:alice", "active")
+
+
+@pytest.mark.parametrize("reserved", ["kb-add", "kb-rule"])
+def test_a_reserved_harvester_id_is_refused(tmp_path: Path, reserved: str) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, 'harvester_id = "kb-cli"', f'harvester_id = "{reserved}"')
+    result = runner.invoke(app, ["status", "--dir", d])
+    assert result.exit_code == 1
+    assert result.stderr.strip() == f"{tmp_path / 'kb.toml'}: [solo].harvester_id is reserved"
+    assert reserved not in result.output
+    # Refused before the store opens: a directory holding only such a kb.toml gets no store.
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    (fresh / "kb.toml").write_text((tmp_path / "kb.toml").read_text())
+    result = runner.invoke(app, ["status", "--dir", str(fresh)])
+    assert result.exit_code == 1 and "[solo].harvester_id is reserved" in result.stderr
+    assert sorted(path.name for path in fresh.iterdir()) == ["kb.toml"]
+
+
+def test_kb_status_counts_rejections_by_reason(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    code, out = run("status", "--dir", d)
+    assert code == 0 and "rejections:" not in out
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["rejections"] == {}
+
+    solo = open_solo(tmp_path)
+    try:
+        item = make_item(Status.CANDIDATE, scope=solo.scope, author=solo.author)
+        solo.store.put_candidate(item)
+        unsigned = solo.store.approve(item.core.id, "solo")
+        context = team.ingest_context(solo, build_classifier(solo.config))
+        [result] = ingest(solo.store, [unsigned], actor="solo", context=context)
+        assert (result.outcome, result.reason) == (WriteOutcome.REJECTED, "unsigned")
+    finally:
+        solo.store.close()
+    # A tombstone match counts beside the step-1 reasons.
+    _, out = run("add", "The old wiki is gone.", "--dir", d)
+    run("forget", out.split()[1], "--dir", d)
+    forgotten = _put(tmp_path, "The old wiki is gone.", link="file:///notes/old.md")
+    code, lines, _ = _review("accept", forgotten, "--dir", d)
+    assert (code, lines) == (0, [f"blocked {forgotten}"])
+
+    code, out = run("status", "--dir", d)
+    lines = out.splitlines()
+    at = lines.index("text leaves this machine: no")
+    assert code == 0 and lines[at + 1 :] == ["rejections:", "  tombstone: 1", "  unsigned: 1"]
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["rejections"] == {"tombstone": 1, "unsigned": 1}

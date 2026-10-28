@@ -19,6 +19,7 @@ from hivewise_core.errors import (
     StoreError,
 )
 from hivewise_core.ingest import DISAGREEMENT, ingest
+from hivewise_core.ingest_context import KB_ADD_HARVESTER_ID, IngestContext
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import (
     DATA_CLOSE,
@@ -31,6 +32,7 @@ from hivewise_core.models import (
     Usage,
     data_payload,
 )
+from hivewise_core.owners import OwnersFile
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, KEY_COMPROMISED
 from hivewise_core.records import TombstoneKind, keyed_hash
 from hivewise_core.schema import (
@@ -44,6 +46,7 @@ from hivewise_core.schema import (
     content_hash,
     new_item_id,
 )
+from hivewise_core.scopes import ScopeGraph
 from hivewise_core.serving import (
     ANSWER_K_MAX,
     AddResult,
@@ -59,10 +62,24 @@ from hivewise_core.serving import (
     model_answer_json_schema,
 )
 from hivewise_core.store import SEARCH_MAX, Reader, SearchHit, SearchQuery, Store
-from hivewise_core.testing.factories import ALICE, SOLO, T0, FakeClock, make_item
+from hivewise_core.testing.factories import ALICE, ALICE_PERSON, SOLO, T0, FakeClock, make_item
 from hivewise_sqlite.store import SqliteStore
 
 DEPLOYS = "When do deploys happen?"
+
+
+def _server_side(role: ClassifyRole) -> IngestContext:
+    """A server-side context classifying with `role`: these tests pin serving, not step 1.
+
+    The approver p1 reads the default team:platform scope through Alice's person record.
+    """
+    return IngestContext(
+        classifier=role,
+        shortlist_k=5,
+        graph=ScopeGraph.from_persons([ALICE_PERSON]),
+        owners=OwnersFile.empty(),
+        server_side=True,
+    )
 
 
 @pytest.fixture
@@ -462,7 +479,7 @@ def _contradicting(store: Store, older_claim: str, newer_claim: str) -> tuple[It
     store.put_candidate(candidate)
     approved = store.approve(candidate.core.id, "p1")
     role = ClassifyRole(FakeCompleter([{"label": "contradicts"}]), TokenBudget("classify", None))
-    ingest(store, [approved], actor="test", classifier=role, shortlist_k=5)
+    ingest(store, [approved], actor="test", context=_server_side(role))
     return older, candidate.core.id
 
 
@@ -501,7 +518,7 @@ def test_kb_brief_lists_a_dispute_only_while_another_side_is_servable(
         store.put_candidate(later)
         approved = store.approve(later.core.id, "p1")
         role = ClassifyRole(_LabelsPairsNaming(ttl, "supersedes"), TokenBudget("classify", None))
-        ingest(store, [approved], actor="test", classifier=role, shortlist_k=5)
+        ingest(store, [approved], actor="test", context=_server_side(role))
         gone = store.get(older.core.id, SOLO)
         assert gone is not None and gone.status is Status.SUPERSEDED
     else:
@@ -810,3 +827,15 @@ def test_kb_add_reports_a_claim_already_queued_or_kept_as_present(store: Store) 
     assert present == AddResult(id=kept.core.id, outcome="present", flagged=False)
     assert silent.prompts == []
     assert [c.core.id for c in store.list_candidates("p1")] == [first.id]
+
+
+def test_kb_add_marks_its_candidate(store: Store) -> None:
+    added = _add_as_alice(store, "Billing exports run nightly.")
+    [candidate] = store.list_candidates("p1")
+    assert candidate.core.id == added.id
+    # The marker names a kb_add candidate; the person and the name stay the caller's, so its
+    # tombstone keys (author_keys never read harvester_id) are the caller's too.
+    author = candidate.core.author
+    assert author.harvester_id == KB_ADD_HARVESTER_ID != ALICE.harvester_id
+    assert (author.person_id, author.display_name) == (ALICE.person_id, ALICE.display_name)
+    assert author == ALICE.model_copy(update={"harvester_id": KB_ADD_HARVESTER_ID})

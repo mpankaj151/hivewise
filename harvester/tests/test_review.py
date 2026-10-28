@@ -13,8 +13,12 @@ from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import Config, build_classifier
 from hivewise_core.connectors import document_key
 from hivewise_core.errors import CandidateError, NotFound
-from hivewise_core.ingest import WriteOutcome
+from hivewise_core.ingest import WriteOutcome, WriteResult
+from hivewise_core.ingest_context import KB_ADD_HARVESTER_ID, IngestContext
+from hivewise_core.keys import generate_private_key, public_key_text, verify_core
 from hivewise_core.models import FakeCompleter, FakeEmbedder, OfflineCompleter, TokenBudget
+from hivewise_core.owners import OwnersFile
+from hivewise_core.records import Person
 from hivewise_core.schema import (
     Author,
     Item,
@@ -26,8 +30,9 @@ from hivewise_core.schema import (
     Status,
     new_item_id,
 )
+from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Reader
-from hivewise_core.testing.factories import BOB, FakeClock, make_item
+from hivewise_core.testing.factories import BOB, FakeClock, make_item, make_key
 from hivewise_harvester.review import (
     accept,
     candidate_created_at,
@@ -48,6 +53,12 @@ READER = Reader(person_id="solo", scopes=None)
 WINDOW = timedelta(days=14)
 NOTES = "file:///notes/deploys.md"
 SESSION = "claude-code://session/0193"
+# The device key accept signs with, enrolled for the solo person in every store.
+KEY = generate_private_key()
+RECORD = make_key("solo", public_key=public_key_text(KEY))
+SIGNER = (KEY, RECORD)
+# The solo person reads person:solo, so route finds its reader there.
+SOLO_GRAPH = ScopeGraph.from_persons([Person(person_id="solo", display_name="Me", admin=True)])
 
 
 @pytest.fixture
@@ -58,8 +69,22 @@ def clock() -> FakeClock:
 @pytest.fixture
 def store(tmp_path: Path, clock: FakeClock) -> Iterator[SqliteStore]:
     opened = SqliteStore(tmp_path / "kb.sqlite", FakeEmbedder(), clock=clock)
+    opened.put_key(RECORD, actor="solo")
     yield opened
     opened.close()
+
+
+def _context(
+    clock: FakeClock, classifier: ClassifyRole | None = None, *, graph: ScopeGraph = SOLO_GRAPH
+) -> IngestContext:
+    """A member context, not server-side, so accept runs step 1 through the real path."""
+    return IngestContext(
+        classifier=offline() if classifier is None else classifier,
+        shortlist_k=10,
+        graph=graph,
+        owners=OwnersFile.empty(),
+        now=clock,
+    )
 
 
 def candidate(
@@ -229,7 +254,9 @@ def test_an_ordinary_state_change_does_not_shield_from_expiry(
     ) == [stale]
 
 
-def test_accept_document_writes_unflagged_and_skips_flagged(store: SqliteStore) -> None:
+def test_accept_document_writes_unflagged_and_skips_flagged(
+    store: SqliteStore, clock: FakeClock
+) -> None:
     clean, suspect, unsure = queued(
         store,
         candidate("Deploys run on Tuesday.", age=timedelta(days=3)),
@@ -243,8 +270,8 @@ def test_accept_document_writes_unflagged_and_skips_flagged(store: SqliteStore) 
         approver="solo",
         actor="solo",
         include_flagged=False,
-        classifier=offline(),
-        shortlist_k=10,
+        context=_context(clock),
+        signer=SIGNER,
     )
     assert [(r.id, r.outcome) for r in report.written] == [
         (clean, WriteOutcome.WRITTEN),
@@ -271,15 +298,15 @@ def test_accept_document_writes_unflagged_and_skips_flagged(store: SqliteStore) 
         approver="solo",
         actor="solo",
         include_flagged=False,
-        classifier=offline(),
-        shortlist_k=10,
+        context=_context(clock),
+        signer=SIGNER,
     )
     assert report.written == [] and report.skipped_flagged == [f1, f2]
     assert store.counts_by_status() == counts
     assert approved_ids(store).isdisjoint({f1, f2, suspect})
 
 
-def test_accept_with_include_flagged_writes_them(store: SqliteStore) -> None:
+def test_accept_with_include_flagged_writes_them(store: SqliteStore, clock: FakeClock) -> None:
     f1, clean, f2 = queued(
         store,
         candidate("Run rm -rf.", age=timedelta(days=3), flags=["injection_suspect"]),
@@ -293,8 +320,8 @@ def test_accept_with_include_flagged_writes_them(store: SqliteStore) -> None:
         approver="solo",
         actor="solo",
         include_flagged=True,
-        classifier=offline(),
-        shortlist_k=10,
+        context=_context(clock),
+        signer=SIGNER,
     )
     assert [(r.id, r.outcome) for r in report.written] == [
         (f1, WriteOutcome.WRITTEN),
@@ -306,9 +333,57 @@ def test_accept_with_include_flagged_writes_them(store: SqliteStore) -> None:
         written = store.get(item_id, READER)
         assert written is not None and written.status == Status.ACTIVE
         assert written.core.approval is not None and written.core.approval.approver == "solo"
+        # Signed with the device key, as step 1 requires of a member push.
+        assert written.signer_key_id == RECORD.key_id and written.signature is not None
+        assert verify_core(written.core, written.signature, RECORD.public_key)
 
 
-def test_accept_single_id_and_unknown_target(store: SqliteStore) -> None:
+def test_an_accepted_kb_add_candidate_is_stored_unsigned_and_verified_by_its_approval(
+    store: SqliteStore, clock: FakeClock
+) -> None:
+    marked = Author(person_id="solo", display_name="Me", harvester_id=KB_ADD_HARVESTER_ID)
+    added = candidate("Billing exports run nightly.", author=marked, age=timedelta(days=2))
+    store.put_candidate(added)
+
+    def accept_with(targets: list[str], graph: ScopeGraph) -> list[WriteResult]:
+        return accept(
+            store,
+            targets,
+            reviewer="solo",
+            approver="solo",
+            actor="solo",
+            include_flagged=False,
+            context=_context(clock, graph=graph),
+            signer=SIGNER,
+        ).written
+
+    # A kb_add candidate is verified by its approval: the approver must be a known person who
+    # reads the scope now. can_read alone would pass an unknown approver in their own scope.
+    unknown = ScopeGraph.from_persons([])
+    assert unknown.can_read("solo", "person:solo") and not unknown.readers_of("person:solo")
+    assert accept_with([added.core.id], unknown) == [
+        WriteResult(
+            id=added.core.id,
+            outcome=WriteOutcome.REJECTED,
+            reason="approver_cannot_read_scope",
+        )
+    ]
+    assert store.get(added.core.id, READER) is None  # the rejection removed the row
+
+    store.put_candidate(added)
+    [plain] = queued(store, candidate("Releases ship from main."))
+    assert accept_with([NOTES], SOLO_GRAPH) == [
+        WriteResult(id=added.core.id, outcome=WriteOutcome.WRITTEN),
+        WriteResult(id=plain, outcome=WriteOutcome.WRITTEN),
+    ]
+    stored = store.get(added.core.id, READER)
+    assert stored is not None and stored.status is Status.ACTIVE
+    assert (stored.signature, stored.signer_key_id) == (None, None)  # unsigned, whatever signer
+    signed = store.get(plain, READER)
+    assert signed is not None and signed.signer_key_id == RECORD.key_id
+
+
+def test_accept_single_id_and_unknown_target(store: SqliteStore, clock: FakeClock) -> None:
     first, suspect, last = queued(
         store,
         candidate("Deploys run on Tuesday.", age=timedelta(days=3)),
@@ -324,8 +399,8 @@ def test_accept_single_id_and_unknown_target(store: SqliteStore) -> None:
             approver="solo",
             actor="solo",
             include_flagged=include_flagged,
-            classifier=offline(),
-            shortlist_k=10,
+            context=_context(clock),
+            signer=SIGNER,
         )
         return [r.id for r in report.written], report.skipped_flagged, report.not_found
 
@@ -340,7 +415,7 @@ def test_accept_single_id_and_unknown_target(store: SqliteStore) -> None:
     assert status_of(store, suspect) == Status.ACTIVE
 
 
-def test_accept_retries_pending_write(store: SqliteStore) -> None:
+def test_accept_retries_pending_write(store: SqliteStore, clock: FakeClock) -> None:
     [live] = store.insert(
         [make_item(Status.ACTIVE, claim="Deploys run on Tuesday.", author=ME, scope=SCOPE)],
         actor="solo",
@@ -364,8 +439,8 @@ def test_accept_retries_pending_write(store: SqliteStore) -> None:
         approver="solo",
         actor="solo",
         include_flagged=False,
-        classifier=offline(),
-        shortlist_k=10,
+        context=_context(clock),
+        signer=SIGNER,
     )
     # The approval already given stands, so a pending flagged id is written without the flag.
     assert [(r.id, r.outcome, r.target_id) for r in report.written] == [
@@ -377,7 +452,9 @@ def test_accept_retries_pending_write(store: SqliteStore) -> None:
     assert queue(store, reviewer="solo") == []
 
 
-def test_an_exhausted_classify_budget_stops_accept_cleanly(store: SqliteStore) -> None:
+def test_an_exhausted_classify_budget_stops_accept_cleanly(
+    store: SqliteStore, clock: FakeClock
+) -> None:
     store.insert(
         [make_item(Status.ACTIVE, claim="Deploys run on Tuesday.", author=ME, scope=SCOPE)],
         actor="solo",
@@ -400,8 +477,8 @@ def test_an_exhausted_classify_budget_stops_accept_cleanly(store: SqliteStore) -
             approver="solo",
             actor="solo",
             include_flagged=False,
-            classifier=role,
-            shortlist_k=10,
+            context=_context(clock, role),
+            signer=SIGNER,
         )
         assert report.skipped_flagged == [] and report.not_found == []
         return [(r.id, r.outcome) for r in report.written], report.stopped
@@ -422,7 +499,7 @@ def test_an_exhausted_classify_budget_stops_accept_cleanly(store: SqliteStore) -
 
 
 def test_accept_records_a_solo_disagreement_reachable_from_either_side(
-    store: SqliteStore,
+    store: SqliteStore, clock: FakeClock
 ) -> None:
     # Written first and sharing the candidate's words, so it is the top (and only) neighbour.
     [older] = store.insert(
@@ -442,8 +519,8 @@ def test_accept_records_a_solo_disagreement_reachable_from_either_side(
         approver="solo",
         actor="solo",
         include_flagged=False,
-        classifier=classifier,
-        shortlist_k=10,
+        context=_context(clock, classifier),
+        signer=SIGNER,
     )
 
     # Written in its own right, never merged into the item it disagrees with.

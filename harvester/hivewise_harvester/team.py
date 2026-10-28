@@ -1,12 +1,18 @@
-"""The solo install's team records: its one person, its scope graph and its owners file.
+"""The solo install's team records: its one person, its scope graph, its owners file and the
+ingest context built from them.
 
 In solo mode the single person is the admin.
 """
 
 from __future__ import annotations
 
+import dataclasses
+from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
+from hivewise_core.classify import ClassifyRole
+from hivewise_core.ingest_context import IngestContext
 from hivewise_core.owners import OwnersFile
 from hivewise_core.records import Person
 from hivewise_core.scopes import ScopeGraph
@@ -23,7 +29,7 @@ def ensure_person(solo: Solo) -> Person:
     the scope's team or org: the display name is taken, the team added to the teams it keeps
     and the org set. Otherwise nothing is written.
     """
-    person_id = solo.author.person_id or solo.author.harvester_id
+    person_id = solo.person_id
     display_name = solo.config.solo.display_name
     scope = solo.scope
     stored = solo.store.get_person(person_id)
@@ -68,3 +74,23 @@ def owners_path(solo: Solo) -> Path:
 def load_owners(solo: Solo) -> OwnersFile:
     """The owners file; an absent one lists no experts."""
     return OwnersFile.load(owners_path(solo))
+
+
+def ingest_context(
+    solo: Solo,
+    classifier: ClassifyRole,
+    *,
+    server_side: bool = False,
+    now: Callable[[], datetime] | None = None,
+) -> IngestContext:
+    """The context the solo install ingests with: `graph_for` (which upserts the `[solo]`
+    person), the owners file and `[ingest]`. `now` is the store's clock when given; the
+    current time otherwise."""
+    context = IngestContext(
+        classifier=classifier,
+        shortlist_k=solo.config.ingest.shortlist_k,
+        graph=graph_for(solo),
+        owners=load_owners(solo),
+        server_side=server_side,
+    )
+    return context if now is None else dataclasses.replace(context, now=now)

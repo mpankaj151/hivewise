@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import sys
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
@@ -15,14 +16,15 @@ import typer
 
 from hivewise_core.config import CONFIG_FILENAME, default_config_toml
 from hivewise_core.errors import BudgetExhausted
-from hivewise_core.ingest import WriteOutcome, ingest, tombstoned
+from hivewise_core.ingest import WriteOutcome, ingest
+from hivewise_core.ingest_context import tombstoned
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.project import normalise_project, project_for_cwd
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import EXCERPT_MAX, Item, Kind, SignedCore, Source, Status, new_item_id
 from hivewise_core.serving import kb_brief
 from hivewise_core.store import SearchQuery
-from hivewise_harvester import review
+from hivewise_harvester import review, team
 from hivewise_harvester.cli._common import (
     _BLOCKED,
     DirOption,
@@ -159,17 +161,17 @@ def add(
             return 2
         key, record = ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))
         with _classifier(solo) as classifier:
+            # graph_for upserts the [solo] person: the first add after an upgrade writes it.
+            context = team.ingest_context(solo, classifier)
             solo.store.put_candidate(item)
-            approver = solo.author.person_id or solo.author.harvester_id
-            approved = solo.store.approve(core.id, approver)
+            approved = solo.store.approve(core.id, solo.person_id)
             [signed] = sign_items([approved], key, record)
             try:
                 [result] = ingest(
                     solo.store,
                     [signed],
                     actor=solo.author.person_id or "solo",
-                    classifier=classifier,
-                    shortlist_k=solo.config.ingest.shortlist_k,
+                    context=context,
                 )
             except BudgetExhausted as exc:
                 typer.echo(f"stopped: budget:{exc.role}")
@@ -230,12 +232,23 @@ def search(
     _with_solo(directory, body)
 
 
+_REJECT = "reject_"
+
+
+def _rejections(actions: list[str]) -> dict[str, int]:
+    """How many ingest rejections each reason has, from the `reject_<reason>` audit actions,
+    by reason."""
+    counts = Counter(a.removeprefix(_REJECT) for a in actions if a.startswith(_REJECT))
+    return dict(sorted(counts.items()))
+
+
 @app.command()
 def status(
     as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Show item counts, source health, spend, the queue and where text leaves this machine."""
+    """Show item counts, source health, spend, the queue, where text leaves this machine and
+    the ingest rejections by reason."""
 
     def body(solo: Solo) -> int:
         meta = solo.store.get_meta()
@@ -263,6 +276,8 @@ def status(
             "needs_review": harvested.needs_review,
             "queue": queue,
             "text_leaves_machine": leaves,
+            # The M3a sections start here, in their fixed order; each is always present.
+            "rejections": _rejections([event.action for event in audit]),
         }
         if as_json:
             typer.echo(json.dumps(report, indent=2))
@@ -290,6 +305,11 @@ def status(
             f"{queue['expired']} expired"
         )
         typer.echo("text leaves this machine: " + ("; ".join(leaves) if leaves else "no"))
+        # The M3a sections follow, in their fixed order, each omitted when it is empty.
+        if report["rejections"]:
+            typer.echo("rejections:")
+            for reason, count in report["rejections"].items():
+                typer.echo(f"  {reason}: {count}")
         return 0
 
     _with_solo(directory, body)

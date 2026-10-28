@@ -43,7 +43,7 @@ def ensure_device_key(
     and the error type, and is never replaced.
     """
     path = solo.directory / DEVICE_KEY_FILENAME
-    person_id = solo.author.person_id or solo.author.harvester_id
+    person_id = solo.person_id
     key = _load(path)
     if key is None:
         return _enrol(solo, _create(path), person_id)

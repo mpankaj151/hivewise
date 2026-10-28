@@ -38,7 +38,7 @@ from hivewise_connectors.sessions import SessionsConnector
 from hivewise_core.config import Config, build_completer
 from hivewise_core.connectors import Connector, Document, document_key
 from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError, StoreError
-from hivewise_core.ingest import tombstoned
+from hivewise_core.ingest_context import tombstoned
 from hivewise_core.models import TokenBudget
 from hivewise_core.privacy.extract import ExtractionFailure
 from hivewise_core.privacy.pipeline import DocumentResult, PipelineConfig, Roles, run_document

@@ -37,7 +37,9 @@ from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.schema import LIVE_STATUSES, Item, LinkType, Status, normalise_claim
 from hivewise_core.serving import kb_brief, kb_search
 from hivewise_core.store import SEARCH_MAX, SearchQuery
+from hivewise_harvester import team
 from hivewise_harvester.harvest import build_connectors, build_roles, harvest
+from hivewise_harvester.keys import ensure_device_key
 from hivewise_harvester.review import AcceptReport, accept, queue
 from hivewise_harvester.solo import Solo, open_solo
 
@@ -203,25 +205,25 @@ def _accept_all(harvested: HarvestedCorpus, corpus: Corpus) -> AcceptReport:
     """Accept every queued document in expectations order, through the scripted classifier.
 
     `include_flagged=False`, so an injection-suspect candidate is skipped, never accepted.
+    Each item is signed with the device key `ensure_device_key` enrols for the solo person,
+    as `kb review accept` signs it, so ingest's step 1 verifies it.
     """
     solo = harvested.solo
-    person = solo.reader.person_id
     targets = [
         harvested.links[row.document]
         for row in corpus.expectations
         if harvested.queued[row.document]
     ]
+    classifier = ClassifyRole(ScriptedClassifier(corpus.conflicts), TokenBudget("classify", None))
     return accept(
         solo.store,
         targets,
-        reviewer=person,
-        approver=person,
+        reviewer=solo.reader.person_id,
+        approver=solo.person_id,
         actor=_ACTOR,
         include_flagged=False,
-        classifier=ClassifyRole(
-            ScriptedClassifier(corpus.conflicts), TokenBudget("classify", None)
-        ),
-        shortlist_k=solo.config.ingest.shortlist_k,
+        context=team.ingest_context(solo, classifier),
+        signer=ensure_device_key(solo),
     )
 
 

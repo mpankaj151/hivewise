@@ -11,7 +11,10 @@ happened (`pending_write`): their approval was the human's decision, so they are
 without `include_flagged`. An unapproved candidate is never written.
 
 With a signer, every item `accept` writes, freshly approved and pending write alike, is
-signed with the device key first, so the signature covers the core as approved.
+signed with the device key first, so the signature covers the core as approved. A candidate
+the MCP `kb_add` tool queued (its author's harvester id is `KB_ADD_HARVESTER_ID`) is written
+unsigned whatever the signer: ingest verifies it by its approval. Ingest's step 1 rejects
+anything else unsigned, unless the context is server-side.
 
 When the classify budget runs out, `accept` stops writing and says so in `stopped`. It
 still approves what later targets name, so the candidate in flight and every one after it
@@ -32,10 +35,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import AwareDatetime, BaseModel, Field
 from ulid import ULID
 
-from hivewise_core.classify import ClassifyRole
 from hivewise_core.connectors import document_key
 from hivewise_core.errors import BudgetExhausted, CandidateError, NotFound
 from hivewise_core.ingest import WriteResult, check_person_input, ingest
+from hivewise_core.ingest_context import KB_ADD_HARVESTER_ID, IngestContext
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.records import KeyRecord
@@ -169,16 +172,17 @@ def accept(
     approver: str,
     actor: str,
     include_flagged: bool,
-    classifier: ClassifyRole,
-    shortlist_k: int,
+    context: IngestContext,
     signer: tuple[Ed25519PrivateKey, KeyRecord] | None = None,
 ) -> AcceptReport:
-    """Approve and write what each target names; see the module docstring.
+    """Approve and write what each target names through `ingest` with `context`; see the
+    module docstring.
 
     A target that names nothing in the queue is listed in `not_found`. An item named twice,
-    by a document and by its id, is handled once. A spent classify budget sets `stopped`;
-    any other failure while writing raises. Either way the approved candidates not yet
-    written stay pending write, to be retried by the next accept.
+    by a document and by its id, is handled once. A spent classify budget
+    (`context.classifier.budget`) sets `stopped`; any other failure while writing raises.
+    Either way the approved candidates not yet written stay pending write, to be retried by
+    the next accept. An ingest rejection is reported in `written`.
     """
     documents = queue(store, reviewer=reviewer)
     report = AcceptReport()
@@ -200,15 +204,22 @@ def accept(
             else:
                 approved.append(store.approve(item.core.id, approver))
         if report.stopped is None:
-            _write(
-                store,
-                approved if signer is None else sign_items(approved, *signer),
-                report,
-                actor=actor,
-                classifier=classifier,
-                shortlist_k=shortlist_k,
-            )
+            _write(store, _signed(approved, signer), report, actor=actor, context=context)
     return report
+
+
+def _signed(
+    items: Sequence[Item], signer: tuple[Ed25519PrivateKey, KeyRecord] | None
+) -> list[Item]:
+    """`items`, each signed by `signer` when there is one, except a kb_add candidate."""
+    if signer is None:
+        return list(items)
+    return [
+        sign_items([item], *signer)[0]
+        if item.core.author.harvester_id != KB_ADD_HARVESTER_ID
+        else item
+        for item in items
+    ]
 
 
 def _write(
@@ -217,8 +228,7 @@ def _write(
     report: AcceptReport,
     *,
     actor: str,
-    classifier: ClassifyRole,
-    shortlist_k: int,
+    context: IngestContext,
 ) -> None:
     """Ingest each item in turn into `report` until the classify budget runs out.
 
@@ -226,9 +236,7 @@ def _write(
     """
     for item in items:
         try:
-            report.written.extend(
-                ingest(store, [item], actor=actor, classifier=classifier, shortlist_k=shortlist_k)
-            )
+            report.written.extend(ingest(store, [item], actor=actor, context=context))
         except BudgetExhausted as exc:
             report.stopped = f"budget:{exc.role}"
             return
