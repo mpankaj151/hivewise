@@ -490,13 +490,16 @@ def compromise_key(
 
     `NotFound` for an unknown key; the runner must be the key's person or an admin, else
     `NotAuthorised`, audited `refused_revoke` with the key id. The revocation is written
-    first, on its own, so it stands whatever follows; with no compromise time that is all.
-    Otherwise one batch holds every item the key signed that was ingested after the time,
-    is live or superseded and was never re-approved (a re-approval is the item's new
-    provenance, so a rerun or a corrected earlier time never holds it again), each through
-    `_withdraw_writes`, and removes each of the key's merged entries ingested after the
-    time, recomputing its target's trust. After that batch commits, everything the holds
-    unlinked is re-checked once; the holds stand whatever the re-checks do.
+    first, on its own, so it is durable even when the holds fail, and a rerun completes
+    them; with no compromise time that is all. Otherwise the time that selects is the one
+    the key record now stores, the earliest ever given (`revoked_key`), never the argument:
+    so a rerun after a failed hold batch, even with a later time, still holds everything
+    signed since the earliest compromise. One batch holds every item the key signed that
+    was ingested after it, is live or superseded and was never re-approved (a re-approval
+    is the item's new provenance, so a rerun or a corrected earlier time never holds it
+    again), each through `_withdraw_writes`, and removes each of the key's merged entries
+    ingested after it, recomputing its target's trust. After that batch commits, everything
+    the holds unlinked is re-checked once; the holds stand whatever the re-checks do.
     """
     key = store.get_key(key_id)
     if key is None:
@@ -510,7 +513,7 @@ def compromise_key(
             context=context,
             actor=actor,
         )
-    store.revoke_key(
+    revoked = store.revoke_key(
         key_id,
         revoked_at=context.now(),
         compromised_since=compromised_since,
@@ -521,11 +524,13 @@ def compromise_key(
         return CompromiseReport(
             key_id=key_id, held=[], unmerged=[], rechecked=[], deferred=[], notified=[]
         )
+    # The earliest compromise time ever given; revoked_key never stores a later one or None.
+    since = compromised_since if revoked.compromised_since is None else revoked.compromised_since
     held: list[str] = []
     notified: list[str] = []
     to_recheck: set[str] = set()
     with store.batch():
-        for signed in store.items_signed_by(key_id, ingested_after=compromised_since):
+        for signed in store.items_signed_by(key_id, ingested_after=since):
             # Read again: an earlier hold in this batch may have restored or settled it.
             item = _row(store, signed.core.id)
             if item.status not in _HOLDABLE or _reapproved(store, item.core.id):
@@ -535,7 +540,7 @@ def compromise_key(
             to_recheck.update(ids)
             if recipient is not None:
                 notified.append(recipient)
-        unmerged = store.merged_entries_by_key(key_id, ingested_after=compromised_since)
+        unmerged = store.merged_entries_by_key(key_id, ingested_after=since)
         _unmerge(store, unmerged, context=context, actor=actor)
     rechecked, deferred = recheck_all(store, sorted(to_recheck), context=context, actor=actor)
     return CompromiseReport(

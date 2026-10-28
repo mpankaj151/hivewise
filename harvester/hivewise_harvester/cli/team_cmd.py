@@ -102,9 +102,10 @@ def key_revoke(
 ) -> None:
     """Revoke a key of yours (an admin may revoke anyone's): ingest refuses what it signs
     from now on. With --compromised-since, every item it signed that was ingested after that
-    time is held, out of serving until you re-approve or decline it in kb review, and its
-    merged entries since then are removed. A reason is stored as the deterministic redaction
-    rules and kb.toml's privacy blocklist leave it, as one line."""
+    time, or after an earlier one given before, is held, out of serving until you re-approve
+    or decline it in kb review, and its merged entries since then are removed. A rerun
+    completes holds an earlier run left undone. A reason is stored as the deterministic
+    redaction rules and kb.toml's privacy blocklist leave it, as one line."""
     since: datetime | None = None
     if compromised_since is not None:
         since = _compromise_time(compromised_since)

@@ -1029,6 +1029,48 @@ def test_a_second_compromise_never_re_holds_a_reapproved_item(
     assert stored is not None and stored.compromised_since == T0 - timedelta(hours=1)
 
 
+def test_a_rerun_after_a_failed_hold_holds_from_the_earliest_compromise_time(
+    store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A compromised key's items must never stay live: once the revocation has stored the
+    # earliest compromise time, a rerun holds from it, even when given a later one.
+    context = _context(clock)
+    key = _enrolled(store)
+    clock.tick(hours=12)
+    between = _signed(store, "Deploys freeze on Fridays.", key)  # after T0, before T0 + 1d
+    clock.tick(days=1)
+    later = _signed(store, "Deploys never freeze.", key)
+    clock.tick(hours=1)
+    real = store.update_state
+    failed: list[bool] = []
+
+    def fails_once(*args: Any, **kwargs: Any) -> Item:
+        if not failed:
+            failed.append(True)
+            raise StoreError("update_state failed: OperationalError")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "update_state", fails_once)
+    with pytest.raises(StoreError):
+        _compromise(store, key, T0, context)
+    # The revocation stands; the hold batch rolled back whole.
+    revoked = store.get_key(key.key_id)
+    assert revoked is not None and (revoked.revoked_at, revoked.compromised_since) == (
+        clock.now,
+        T0,
+    )
+    assert {_got(store, i.core.id).status for i in (between, later)} == {Status.ACTIVE}
+    assert store.list_notices("p1") == []
+
+    report = _compromise(store, key, T0 + timedelta(days=1), context)
+
+    assert report.held == sorted([between.core.id, later.core.id])
+    for item in (between, later):
+        assert _got(store, item.core.id).status is Status.HELD
+    stored = store.get_key(key.key_id)
+    assert stored is not None and stored.compromised_since == T0
+
+
 def test_reapprove_needs_the_keys_person_clears_the_flag_and_rechecks(
     store: Store, clock: FakeClock
 ) -> None:
