@@ -891,16 +891,6 @@ def test_a_resent_merged_id_is_a_noop_naming_its_target(store: Store, clock: Fak
     assert not any(a.startswith("reject_") for a in _actions(store, candidate.core.id))
 
 
-def _in_batch(store: Store) -> bool:
-    """Whether a store batch is open: batches do not nest, so opening one fails inside one."""
-    try:
-        with store.batch():
-            pass
-    except StoreError:
-        return True
-    return False
-
-
 class _ForgetsWhileClassifying:
     """A classify completer that tombstones the candidate's claim before it answers, as a
     `kb forget` running in another process would, while the pairs are classified."""
@@ -917,16 +907,13 @@ class _ForgetsWhileClassifying:
         return Completion(data={"label": "unrelated"}, usage=CALL)
 
 
-@pytest.mark.parametrize(
-    "case", ["unsigned", "tombstone", "tombstone-while-classifying", "id-conflict"]
-)
-def test_a_rejection_is_written_after_its_batch_closes(
+@pytest.mark.parametrize("case", ["unsigned", "tombstone", "tombstone-while-classifying"])
+def test_a_rejections_audit_and_discard_land_together_or_not_at_all(
     store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    # A batch rolls back its audit rows, so a rejection's audit and its discard are written
-    # outside any batch, where no rollback can take them back.
+    # The audit and the discard share the batch that decided the rejection: step 1 and the
+    # first settle's, or the write batch's second settle.
     context = _context(store, clock)
-    expected = [("discard_candidate", False)]
     if case == "unsigned":
         item, reason = approved(store), "unsigned"
     elif case == "tombstone":
@@ -934,31 +921,28 @@ def test_a_rejection_is_written_after_its_batch_closes(
         secret = store.get_meta().secret
         stone = keyed_hash(secret, item.content_hash, "person:p1")
         store.put_tombstone(new_item_id(), stone, TombstoneKind.FORGET)
-    elif case == "tombstone-while-classifying":
-        # Caught when the write batch settles again, after the classify loop.
+    else:
+        # Forgotten while the pairs are classified: the write batch's second settle sees it.
         _write_active(store, claim="Deploys need a green build.")
         item, reason = _signed(store, approved(store)), "tombstone"
         role = ClassifyRole(_ForgetsWhileClassifying(store, item), TokenBudget("classify", None))
         context = _context(store, clock, classifier=role)
-    else:
-        written = _signed(store, approved(store))
-        ingest(store, [written], actor="t", context=context)
-        core = written.core.model_copy(update={"topics": ["changed"]})
-        item, reason = written.model_copy(update={"core": core}), "id_conflict"
-        expected = []  # the live row is no candidate: nothing to discard
-    seen: list[tuple[str, bool]] = []
-    append_audit, discard_candidate = store.append_audit, store.discard_candidate
+    action = f"reject_{reason}"
 
-    def audited(event: Any) -> None:
-        seen.append((event.action, _in_batch(store)))
-        append_audit(event)
+    # The discard fails, so its batch rolls back the audit with it: neither lands.
+    monkeypatch.setattr(store, "discard_candidate", _fails_once(store.discard_candidate))
+    with pytest.raises(StoreError, match="went away"):
+        ingest(store, [item], actor="t", context=context)
+    assert action not in _actions(store, item.core.id)
+    [pending] = store.list_candidates("p1")
+    assert pending.core.id == item.core.id and pending.core.approval is not None
 
-    def discarded(item_id: str, *, actor: str) -> None:
-        seen.append(("discard_candidate", _in_batch(store)))
-        discard_candidate(item_id, actor=actor)
-
-    monkeypatch.setattr(store, "append_audit", audited)
-    monkeypatch.setattr(store, "discard_candidate", discarded)
+    # A retry once the failure clears lands both, the audit exactly once.
     [r] = ingest(store, [item], actor="t", context=context)
-    assert r.reason == reason
-    assert seen == [(f"reject_{reason}", False), *expected]
+    assert (r.outcome, r.reason) == (
+        WriteOutcome.BLOCKED if reason == "tombstone" else WriteOutcome.REJECTED,
+        reason,
+    )
+    assert _actions(store, item.core.id).count(action) == 1
+    assert _actions(store, item.core.id)[-2:] == [action, "discard_candidate"]
+    assert store.get(item.core.id, SOLO) is None

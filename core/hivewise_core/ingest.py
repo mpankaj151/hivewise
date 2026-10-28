@@ -45,7 +45,6 @@ the golden corpus, so M2b classifies up to `shortlist_k` pairs.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 
@@ -97,14 +96,6 @@ _INSERT_OUTCOMES = {
 }
 
 
-@dataclass(frozen=True)
-class _Rejection:
-    """A rejection decided but not yet written. `_finish` writes it, outside any batch."""
-
-    outcome: WriteOutcome  # REJECTED, or BLOCKED for a tombstone match
-    reason: str
-
-
 def check_person_input(*, claim: str | None, kind: Kind | None) -> None:
     """Refuse a claim or kind a person may not give, before anything is written.
 
@@ -137,15 +128,8 @@ def write_approved(
     since M2b).
     """
     _require_approved(items, "write_approved")
-    when = datetime.now(UTC) if now is None else now
     return [
-        _finish(
-            store,
-            item,
-            _write_one(store, item, actor=actor, status=status, valid_to=valid_to),
-            actor=actor,
-            now=when,
-        )
+        _write_one(store, item, actor=actor, status=status, valid_to=valid_to, now=now)
         for item in items
     ]
 
@@ -161,14 +145,14 @@ def ingest(
 
     Every item is checked before the store is touched, and a rejected, blocked or
     exact-duplicate candidate is settled before any pair is classified. Each write group is
-    one store batch: the pre-step, step 1 and the settle (an exact-duplicate merge, with its
-    discard), a classified duplicate's merge and discard, and the write with every pair's
-    act. A failure inside one rolls the whole group back. A rejection is decided inside its
-    group's batch and written after the batch closes, since a batch rolls back its audit rows:
-    outside any batch no rollback takes back a rejection's audit or its discard.
-    `BudgetExhausted` from the classify role propagates, as does any other failure, and
-    leaves the candidate in flight, and every one after it, approved but unwritten, to be
-    retried. Every audit event core appends is stamped `context.now()`.
+    one store batch: the pre-step, step 1 and the settle (a rejection with its audit and
+    discard, or an exact-duplicate merge with its discard), a classified duplicate's merge
+    and discard, and the write with every pair's act (or, should the claim be tombstoned
+    meanwhile, the rejection). A failure inside one rolls the whole group back, so a
+    rejection's audit and its discard land together or not at all. `BudgetExhausted` from
+    the classify role propagates, as does any other failure, and leaves the candidate in
+    flight, and every one after it, approved but unwritten, to be retried. Every audit event
+    core appends is stamped `context.now()`.
     """
     _require_approved(items, "ingest")
     return [_ingest_one(store, item, actor=actor, context=context) for item in items]
@@ -187,13 +171,13 @@ def _write_one(
     actor: str,
     status: Status = Status.ACTIVE,
     valid_to: datetime | None = None,
-) -> WriteResult | _Rejection:
+    now: datetime | None = None,
+) -> WriteResult:
     """Settle the candidate, else insert it with `status` and `valid_to`.
 
-    A tombstone block comes back as a `_Rejection` for the caller to write with `_finish`. An
-    insert rejection is final here: insert audits it, and the candidate is discarded.
+    An insert rejection is final: insert audits it, and the candidate is discarded.
     """
-    settled = _settle(store, item, actor=actor)
+    settled = _settle(store, item, actor=actor, now=now)
     if settled is not None:
         return settled
     written = item.model_copy(update={"status": status, "valid_to": valid_to})
@@ -205,15 +189,17 @@ def _write_one(
     return WriteResult(id=item.core.id, outcome=outcome)
 
 
-def _settle(store: Store, item: Item, *, actor: str) -> WriteResult | _Rejection | None:
-    """Find a tombstone block or merge an exact duplicate; None when neither applies.
+def _settle(
+    store: Store, item: Item, *, actor: str, now: datetime | None = None
+) -> WriteResult | None:
+    """Block a tombstoned claim or merge an exact duplicate; None when neither applies.
 
-    A block is returned undone, as a `_Rejection`, so its audit and discard are written
-    outside the caller's batch. It opens no batch, and neither does `_merge`: the caller
-    decides the transaction.
+    A tombstone match is an ingest rejection: audited `reject_tombstone` at `now`, then the
+    candidate is discarded. It opens no batch, and neither does `_merge`: the caller decides
+    the transaction.
     """
     if tombstoned(store, item):
-        return _Rejection(WriteOutcome.BLOCKED, "tombstone")
+        return _reject(store, item, WriteOutcome.BLOCKED, "tombstone", actor=actor, now=now)
     duplicates = [
         found
         for found in store.find_by_content_hash(item.content_hash, str(item.core.scope))
@@ -245,7 +231,7 @@ def _merge(store: Store, item: Item, target: Item, *, actor: str) -> WriteResult
     return WriteResult(id=item.core.id, outcome=WriteOutcome.MERGED, target_id=target.core.id)
 
 
-def _known(store: Store, item: Item, *, actor: str) -> WriteResult | _Rejection | None:
+def _known(store: Store, item: Item, *, actor: str, now: datetime) -> WriteResult | None:
     """The spec's id pre-step; None when the id is new and every step runs.
 
     An id a non-candidate row holds is a no-op when the signed fields match, else an
@@ -257,7 +243,7 @@ def _known(store: Store, item: Item, *, actor: str) -> WriteResult | _Rejection 
     if row is not None and row.status is not Status.CANDIDATE:
         if canonical_signed_json(row.core) == canonical_signed_json(item.core):
             return WriteResult(id=item.core.id, outcome=WriteOutcome.NOOP)
-        return _Rejection(WriteOutcome.REJECTED, "id_conflict")
+        return _reject(store, item, WriteOutcome.REJECTED, "id_conflict", actor=actor, now=now)
     merged = store.merged_entry(item.core.id)
     if merged is None:
         return None
@@ -302,39 +288,44 @@ def _signature_problem(store: Store, item: Item, approver: str) -> str | None:
     return None
 
 
-def _finish(
-    store: Store, item: Item, result: WriteResult | _Rejection, *, actor: str, now: datetime
+def _reject(
+    store: Store,
+    item: Item,
+    outcome: WriteOutcome,
+    reason: str,
+    *,
+    actor: str,
+    now: datetime | None,
 ) -> WriteResult:
-    """The item's result, after writing a decided rejection; called outside any batch.
+    """Reject the item: audit `reject_<reason>` at `now` (the current time when None), then
+    discard its candidate row, when there is one.
 
-    A rejection is audited `reject_<reason>` at `now`, then its candidate row, when there is
-    one, is discarded: an item pushed without `put_candidate` has none, and an id conflict's
-    row is no candidate. Any other result is returned as it is.
+    An item pushed without `put_candidate` has no row, and an id conflict's row is no
+    candidate. It opens no batch: inside the caller's, the audit and the discard land
+    together or not at all.
     """
-    if isinstance(result, WriteResult):
-        return result
-    audit(store, action=f"reject_{result.reason}", item_id=item.core.id, actor=actor, now=now)
+    when = datetime.now(UTC) if now is None else now
+    audit(store, action=f"reject_{reason}", item_id=item.core.id, actor=actor, now=when)
     row = store.get(item.core.id, INGEST_READER)
     if row is not None and row.status is Status.CANDIDATE:
         store.discard_candidate(item.core.id, actor=actor)
-    return WriteResult(id=item.core.id, outcome=result.outcome, reason=result.reason)
+    return WriteResult(id=item.core.id, outcome=outcome, reason=reason)
 
 
 def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext) -> WriteResult:
     # Each write group is one batch. The shortlist and classify calls run between them, outside
-    # any batch, so a model call never runs under the write lock. A rejection is decided in a
-    # batch and written by _finish after it closes, so no rollback takes it back.
+    # any batch, so a model call never runs under the write lock.
     with store.batch():
-        settled = _known(store, item, actor=actor)
+        now = context.now()
+        settled = _known(store, item, actor=actor, now=now)
         if settled is None:
             reason = _verify_and_authorise(store, item, context)
-            settled = (
-                _settle(store, item, actor=actor)
-                if reason is None
-                else _Rejection(WriteOutcome.REJECTED, reason)
-            )
+            if reason is not None:
+                settled = _reject(store, item, WriteOutcome.REJECTED, reason, actor=actor, now=now)
+            else:
+                settled = _settle(store, item, actor=actor, now=now)
     if settled is not None:
-        return _finish(store, item, settled, actor=actor, now=context.now())
+        return settled
     pairs: list[tuple[Item, ClassifyLabel]] = []
     for hit in store.neighbours(item, context.shortlist_k, [str(item.core.scope)]):
         neighbour = hit.item
@@ -353,15 +344,18 @@ def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext)
     with store.batch():
         # _write_one settles again, so a claim forgotten or written elsewhere while the pairs
         # were classified is still caught.
+        now = context.now()
         if newer:
             ends = min(neighbour.core.valid_from for neighbour in newer)
-            result = _write_one(store, item, actor=actor, status=Status.SUPERSEDED, valid_to=ends)
+            result = _write_one(
+                store, item, actor=actor, status=Status.SUPERSEDED, valid_to=ends, now=now
+            )
         else:
-            result = _write_one(store, item, actor=actor)
+            result = _write_one(store, item, actor=actor, now=now)
         if result.outcome == WriteOutcome.WRITTEN:
             for neighbour, label in pairs:
                 _act(store, item, neighbour, label, actor=actor)
-    return _finish(store, item, result, actor=actor, now=context.now())
+    return result
 
 
 def _newer(neighbour: Item, candidate: Item) -> bool:
