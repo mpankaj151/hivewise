@@ -76,6 +76,7 @@ from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY, base_trust
 ANSWER_K_MAX = 50  # the most items kb_answer retrieves, and so puts in the answer prompt
 BRIEF_SINCE = timedelta(days=14)
 _BRIEF_DECISIONS = 10  # the newest decisions a brief searches for, before flagged ones drop
+_BRIEF_DISPUTES = 10  # the newest open disputes a brief lists, before flagged members drop
 _UNBRIEFED = frozenset({INJECTION_SUSPECT, KEY_COMPROMISED})
 
 ASK = (
@@ -543,24 +544,31 @@ def _recorded_disputes(
     scope: str | None,
     authority: Mapping[str, float],
 ) -> list[Item]:
-    """The members of each open dispute in the brief's scopes, newest dispute first.
+    """The members of each open dispute in the brief's scopes, newest dispute first, from
+    at most the _BRIEF_DISPUTES newest disputes that list any.
 
     A dispute counts only while two or more of its members are readable and servable, as
     `sides_for` judges a side: a dispute left with one member is closed. Its members are
-    then kept when they are about `project`.
+    then kept when they are about `project`, and a dispute with none kept takes no place.
     """
     members: list[Item] = []
+    listed = 0
     disputes = store.list_disputes(scopes=_dispute_scopes(reader, scope), open_only=True)
     for dispute in reversed(disputes):
+        if listed == _BRIEF_DISPUTES:
+            break
         found = (store.get(member_id, reader) for member_id in dispute.item_ids)
         sides = [m for m in found if m is not None and servable(m, scope=scope, as_of=None)]
         if len(sides) < 2:
             continue
-        members.extend(
+        kept = [
             member
             for member in _ranked(sides, owner=dispute.owner, authority=authority)
             if project is None or member.core.project == project
-        )
+        ]
+        if kept:
+            listed += 1
+            members.extend(kept)
     return members
 
 
@@ -578,13 +586,14 @@ def kb_brief(
 
     Decisions are the newest decision items ingested since `since`, by default 14 days
     before `now`, itself the current time by default. Disputes are, first, the members of
-    every open dispute in the scopes `reader` can read (`scope` only, when given) that still
-    has two readable, servable members, newest dispute first and each dispute's
-    better-supported member first by `source_authority` (as `kb_answer` cites them); then
-    the legacy pairs: servable items flagged `disagreement`, not disputed, that still have
-    another side `kb_answer` would cite. No search filters on flags, so those are sought
-    among up to SEARCH_MAX items. Items flagged injection_suspect or key_compromised are
-    dropped after the search's k, so a brief can list fewer than k.
+    the newest open disputes, at most _BRIEF_DISPUTES, in the scopes `reader` can read
+    (`scope` only, when given) that still have two readable, servable members, newest
+    dispute first and each dispute's better-supported member first by `source_authority`
+    (as `kb_answer` cites them); then the legacy pairs: servable items flagged
+    `disagreement`, not disputed, that still have another side `kb_answer` would cite. No
+    search filters on flags, so those are sought among up to SEARCH_MAX items. Items
+    flagged injection_suspect or key_compromised are dropped after the search's k or the
+    dispute cap, so a brief can list fewer than either.
     """
     now = datetime.now(UTC) if now is None else now
     since = now - BRIEF_SINCE if since is None else since

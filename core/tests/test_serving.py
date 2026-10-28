@@ -768,6 +768,30 @@ def test_kb_brief_disputes_honour_scope_and_project(
     assert asked == [["team:platform"], sorted(PLATFORM.scopes or ()), []]
 
 
+def test_kb_brief_lists_the_members_of_the_newest_brief_disputes_only(
+    store: Store, clock: FakeClock
+) -> None:
+    # The session-start hook puts the whole brief in every session, so its disputes are
+    # capped as its decisions are: the newest disputes it lists, each with its members.
+    disputed = Status.DISPUTED
+    cap = serving._BRIEF_DISPUTES
+    pairs: list[list[Item]] = []
+    for n in range(cap + 1):
+        pair = [_kept(store, f"Service {n} runs {m} replicas.", status=disputed) for m in (2, 3)]
+        _in_dispute(store, *pair, opened_at=T0 + timedelta(hours=n))
+        pairs.append(pair)
+    # The newest dispute has one side served, so it is not listed and takes no place.
+    lone = _kept(store, "Service X runs 2 replicas.", status=disputed)
+    gone = _kept(store, "Service X runs 3 replicas.", status=Status.RETRACTED)
+    _in_dispute(store, lone, gone, opened_at=T0 + timedelta(hours=cap + 1))
+
+    brief = kb_brief(store, reader=SOLO, now=clock.now)
+    newest = [item.core.id for pair in pairs[1:] for item in pair]
+    assert len(brief.disputes) == 2 * cap
+    assert sorted(c.id for c in brief.disputes) == sorted(newest)
+    assert {c.id for c in brief.disputes}.isdisjoint(i.core.id for i in (*pairs[0], lone))
+
+
 def test_kb_search_returns_only_servable_statuses(store: Store) -> None:
     week = timedelta(days=7)
     live = [
