@@ -2,13 +2,16 @@
 restores and re-checks what it superseded; only someone on the erasure authority list may do
 either, never the routing fallback; co-contributors are notified from their own merged entries
 only, and only when they read the item; a re-check that fails is deferred, never undoing the
-erasure; and a notice is dismissed only by its recipient or the solo person."""
+erasure; and a notice is dismissed only by its recipient or the solo person.
+
+A compromised key's later items are held and withdrawn and its later merged entries removed;
+the key's person re-approves or declines each held item, and no one else may do either."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -20,7 +23,9 @@ from hivewise_core.ingest_context import IngestContext, notice_for_item
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Completion, FakeEmbedder, TokenBudget, Usage, data_payload
 from hivewise_core.owners import OwnersEntry, OwnersFile, route
+from hivewise_core.privacy.pipeline import KEY_COMPROMISED
 from hivewise_core.records import (
+    KeyRecord,
     Notice,
     NoticeKind,
     Person,
@@ -29,23 +34,41 @@ from hivewise_core.records import (
     author_keys,
     keyed_hash,
 )
-from hivewise_core.schema import Author, Item, Link, LinkType, Scope, Source, Status, new_item_id
+from hivewise_core.schema import (
+    Approval,
+    Author,
+    Item,
+    Link,
+    LinkType,
+    Scope,
+    Source,
+    Status,
+    new_item_id,
+)
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import (
     ALICE,
     ALICE_PERSON,
+    BOB,
     BOB_PERSON,
     SOLO,
     T0,
     FakeClock,
     make_item,
+    make_key,
 )
+from hivewise_core.trust import compute_trust
 from hivewise_core.withdrawal import (
+    CompromiseReport,
+    ReapproveResult,
     WithdrawalReport,
     can_erase,
+    compromise_key,
+    decline,
     dismiss,
     forget_item,
+    reapprove,
     retract,
 )
 from hivewise_sqlite.store import SqliteStore
@@ -685,3 +708,544 @@ def test_only_the_recipient_or_the_solo_person_may_dismiss_a_notice(
     assert dismiss(store, other.id, person_id="solo", context=ctx, actor="solo").dismissed_at == now
     with pytest.raises(NotFound):
         dismiss(store, "01NOSUCHNOTICE0000000000AA", person_id="p2", context=ctx, actor="p2")
+
+
+# --- key compromise, held items, re-approval and decline ------------------------------------
+
+DAVE = Author(person_id="p4", display_name="Dave", harvester_id="h4")
+DAVE_PERSON = Person(person_id="p4", display_name="Dave", teams=["platform"], org="acme")
+
+
+def _enrolled(store: Store, person_id: str = "p1", **overrides: Any) -> KeyRecord:
+    """A key enrolled for the person, Alice unless told otherwise."""
+    key = make_key(person_id, **overrides)
+    store.put_key(key, actor="t")
+    return key
+
+
+def _signed(
+    store: Store,
+    claim: str,
+    key: KeyRecord,
+    *,
+    status: Status = Status.ACTIVE,
+    valid_to: datetime | None = None,
+    **core: Any,
+) -> Item:
+    """An item already kept, ingested now on the store's clock, signed by `key` and approved
+    by its person; by Alice in team:platform unless `core` says otherwise."""
+    core.setdefault("approval", Approval(approver=key.person_id, approved_at=T0))
+    item = make_item(status, claim=claim, **core).replace(
+        signer_key_id=key.key_id, valid_to=valid_to
+    )
+    store.insert([item], actor="ingest")
+    return _got(store, item.core.id)
+
+
+def _compromise(
+    store: Store,
+    key: KeyRecord,
+    since: datetime | None,
+    context: IngestContext,
+    *,
+    by: str = "p1",
+) -> CompromiseReport:
+    return compromise_key(
+        store,
+        key.key_id,
+        compromised_since=since,
+        reason=None,
+        person_id=by,
+        context=context,
+        actor=by,
+    )
+
+
+def _held(
+    store: Store, clock: FakeClock, context: IngestContext, claim: str, key: KeyRecord, **core: Any
+) -> Item:
+    """An item signed by `key` and ingested now, then held by compromising the key from a
+    second before; the item as stored."""
+    item = _signed(store, claim, key, **core)
+    _compromise(store, key, clock.now - timedelta(seconds=1), context, by=key.person_id)
+    held = _got(store, item.core.id)
+    assert held.status is Status.HELD
+    return held
+
+
+def _stones(store: Store, item: Item) -> list[Any]:
+    """The tombstone, or None, under each of the item's author keys and the author-free one."""
+    secret = store.get_meta().secret
+    keys: list[str | None] = [*author_keys(item.core.author), None]
+    return [store.has_tombstone(keyed_hash(secret, item.content_hash, k)) for k in keys]
+
+
+def _rejections(store: Store, item_id: str) -> list[str]:
+    return [action for action in _actions(store, item_id) if action.startswith("reject_")]
+
+
+def test_compromise_holds_only_items_ingested_after_the_time(
+    store: Store, clock: FakeClock
+) -> None:  # Review Focus 2
+    context = _context(clock)
+    key = _enrolled(store)
+    since = T0 + timedelta(days=1)
+    # ingested_at decides, never the signed approved_at, which could be backdated: a was
+    # ingested before the compromise though its approval claims a later time, and b after it
+    # though its approval claims an earlier one.
+    a = _signed(
+        store,
+        "Deploys freeze on Fridays.",
+        key,
+        approval=Approval(approver="p1", approved_at=T0 + timedelta(days=3)),
+    )
+    clock.tick(days=2)
+    b = _signed(store, "Deploys never freeze.", key)
+    old = _signed(
+        store,
+        "Deploys are on Mondays.",
+        key,
+        status=Status.SUPERSEDED,
+        valid_to=JUNE8,
+        valid_from=JUNE1,
+    )
+    gone = _signed(store, "Deploys skip holidays.", key, status=Status.RETRACTED)
+    c = _kept(store, "Deploys freeze on holidays.")  # unsigned
+    d = _kept(store, "Deploys need two approvals.")
+    dispute = open_or_join(store, b, c, context=context, actor="t")
+    store.link(b.core.id, LinkType.RELATED, d.core.id, actor="t")
+    clock.tick(hours=1)
+
+    report = compromise_key(
+        store,
+        key.key_id,
+        compromised_since=since,
+        reason="laptop stolen",
+        person_id="p1",
+        context=context,
+        actor="p1",
+    )
+
+    held_ids = sorted([b.core.id, old.core.id])
+    assert report == CompromiseReport(
+        key_id=key.key_id,
+        held=held_ids,
+        unmerged=[],
+        rechecked=[d.core.id],  # b's one other end: c, in its dispute, lost no link
+        deferred=[],
+        notified=["p1", "p1"],
+    )
+    for item_id in held_ids:
+        held = _got(store, item_id)
+        assert (held.status, held.flags, held.links) == (Status.HELD, [KEY_COMPROMISED], [])
+        assert _actions(store, item_id).count("hold") == 1
+    kept = _got(store, a.core.id)
+    assert (kept.status, kept.flags) == (Status.ACTIVE, [])
+    assert "hold" not in _actions(store, a.core.id)
+    assert _got(store, gone.core.id).status is Status.RETRACTED  # retracted stays retracted
+    # b is withdrawn from its dispute, which closes, and c returns to active.
+    closed = store.get_dispute(dispute.id)
+    assert closed is not None and (closed.closed_at, closed.ruling_id) == (clock.now, None)
+    assert _got(store, c.core.id).status is Status.ACTIVE
+    # The key's person gets one notice per held item, carrying its first source, never its
+    # claim.
+    notices = store.list_notices("p1")
+    assert {n.item_id for n in notices} == set(held_ids) and len(notices) == 2
+    [to_b] = [n for n in notices if n.item_id == b.core.id]
+    source = b.core.sources[0]
+    assert to_b == Notice(
+        id=to_b.id,
+        recipient="p1",
+        kind=NoticeKind.HELD,
+        item_id=b.core.id,
+        source_link=source.link,
+        excerpt=source.excerpt,
+        captured_at=source.captured_at,
+        created_at=clock.now,
+    )
+    revoked = store.get_key(key.key_id)
+    assert revoked is not None
+    assert (revoked.revoked_at, revoked.compromised_since, revoked.reason) == (
+        clock.now,
+        since,
+        "laptop stolen",
+    )
+
+
+def test_a_held_item_its_keys_person_cannot_read_is_held_without_a_notice(
+    store: Store, clock: FakeClock
+) -> None:
+    # Alice's key signed an item in team:finance, which she cannot read: a notice names only
+    # items its recipient reads, so the item is held and only counted.
+    context = _context(clock)
+    key = _enrolled(store)
+    item = _signed(store, "Invoices close on the 5th.", key, scope=Scope(kind="team", id="finance"))
+    clock.tick(hours=1)
+
+    report = _compromise(store, key, T0 - timedelta(days=1), context)
+
+    assert (report.held, report.notified) == ([item.core.id], [])
+    assert _got(store, item.core.id).status is Status.HELD
+    assert store.notices_for(item.core.id) == []
+
+
+def test_holding_a_contested_item_dismisses_its_contested_notice(
+    store: Store, clock: FakeClock
+) -> None:
+    # A held item is no longer contested: its owner has nothing left to confirm.
+    context = _context(clock)
+    key = _enrolled(store)
+    item = _signed(store, "Deploys freeze on Fridays.", key, status=Status.CONTESTED)
+    contested = notice_for_item(item, kind=NoticeKind.CONTESTED, recipient="p3", now=T0)
+    store.put_notice(contested, actor="t")
+    clock.tick(hours=1)
+
+    report = _compromise(store, key, T0 - timedelta(days=1), context)
+
+    assert report.held == [item.core.id]
+    assert _got(store, item.core.id).status is Status.HELD
+    assert store.list_notices("p3") == []
+    assert store.get_notice(contested.id) == contested.replace(dismissed_at=clock.now)
+
+
+def test_compromise_key_needs_the_keys_person_or_an_admin(store: Store, clock: FakeClock) -> None:
+    context = _context(clock, persons=(*PERSONS, EVE_PERSON))
+    key = _enrolled(store)
+    item = _signed(store, "Deploys freeze on Fridays.", key)
+    clock.tick(hours=1)
+
+    with pytest.raises(NotAuthorised, match="^not the key's person or an admin$"):
+        _compromise(store, key, T0 - timedelta(days=1), context, by="p3")  # Carol, no admin
+    assert [e.action for e in store.query_audit(item_id=key.key_id)] == ["refused_revoke"]
+    assert store.get_key(key.key_id) == key
+    assert _got(store, item.core.id).status is Status.ACTIVE
+    with pytest.raises(NotFound):
+        _compromise(store, make_key("p1", key_id="k-unknown"), None, context)
+
+    # An admin may revoke it; without a compromise time it is only revoked.
+    report = _compromise(store, key, None, context, by="p5")
+
+    assert report == CompromiseReport(
+        key_id=key.key_id, held=[], unmerged=[], rechecked=[], deferred=[], notified=[]
+    )
+    revoked = store.get_key(key.key_id)
+    assert revoked is not None and (revoked.revoked_at, revoked.compromised_since) == (
+        clock.now,
+        None,
+    )
+    assert _got(store, item.core.id).status is Status.ACTIVE
+
+
+def test_compromise_unmerges_the_keys_later_entries_and_recomputes_trust(
+    store: Store, clock: FakeClock
+) -> None:
+    context = _context(clock)
+    key = _enrolled(store)
+    bobs = _enrolled(store, "p2", key_id="k-bob")
+    early = _kept(store, "Deploys need two approvals.", author=CAROL)
+    later = _kept(store, "Deploys freeze on Fridays.", author=CAROL)
+
+    def merged(target: Item, author: Author, corroborator: str, signer: KeyRecord) -> list[str]:
+        source = Source(
+            type="session",
+            link=f"https://example.test/{corroborator}",
+            excerpt=f"{author.display_name} said so",
+            captured_at=clock.now,
+        )
+        entries = store.merge(
+            target.core.id,
+            new_item_id(),
+            [source],
+            corroborator,
+            author=author,
+            content_hash=target.content_hash,
+            signer_key_id=signer.key_id,
+            actor="t",
+        )
+        current = _got(store, target.core.id)  # as ingest's merge, the trust is recomputed
+        trust = compute_trust(current, [], authority=context.source_authority)
+        store.update_state(target.core.id, trust=trust, actor="t")
+        return entries
+
+    kept_entries = merged(early, ALICE, "p1", key)  # before the compromise
+    clock.tick(days=2)
+    removed = merged(later, ALICE, "p1", key)
+    bob_entries = merged(later, BOB, "p2", bobs)
+    assert _got(store, later.core.id).trust == 0.7  # 0.5 and two corroborating people
+    clock.tick(hours=1)
+
+    report = _compromise(store, key, T0 + timedelta(days=1), context)
+
+    # Merged sources first, then corroborations, each in merge order.
+    assert report == CompromiseReport(
+        key_id=key.key_id,
+        held=[],
+        unmerged=[(later.core.id, removed[0]), (later.core.id, removed[1])],
+        rechecked=[],
+        deferred=[],
+        notified=[],
+    )
+    after = _got(store, later.core.id)
+    assert [m.entry_id for m in after.merged_sources] == [bob_entries[0]]
+    assert [c.entry_id for c in after.corroborated_by] == [bob_entries[1]]
+    assert (after.status, after.trust) == (Status.ACTIVE, 0.6)
+    assert "unmerge" in _actions(store, later.core.id)
+    untouched = _got(store, early.core.id)
+    assert [m.entry_id for m in untouched.merged_sources] == [kept_entries[0]]
+    assert [c.entry_id for c in untouched.corroborated_by] == [kept_entries[1]]
+    assert untouched.trust == 0.6
+    assert "unmerge" not in _actions(store, early.core.id)
+
+
+def test_a_second_compromise_never_re_holds_a_reapproved_item(
+    store: Store, clock: FakeClock
+) -> None:
+    context = _context(clock)
+    key = _enrolled(store)
+    a = _signed(store, "Deploys freeze on Fridays.", key)
+    clock.tick(days=2)
+    b = _signed(store, "Deploys never freeze.", key)
+    clock.tick(hours=1)
+    first = _compromise(store, key, T0 + timedelta(days=1), context)
+    assert first.held == [b.core.id]
+    result = reapprove(store, b.core.id, person_id="p1", context=context, actor="p1")
+    assert isinstance(result, ReapproveResult) and result.item.status is Status.ACTIVE
+    clock.tick(hours=1)
+
+    # A corrected, earlier compromise time reaches a, never b: b's re-approval is its new
+    # provenance.
+    second = _compromise(store, key, T0 - timedelta(hours=1), context)
+
+    assert second.held == [a.core.id]
+    assert _got(store, a.core.id).status is Status.HELD
+    again = _got(store, b.core.id)
+    assert (again.status, again.flags) == (Status.ACTIVE, [])
+    assert _actions(store, b.core.id).count("hold") == 1
+    stored = store.get_key(key.key_id)
+    assert stored is not None and stored.compromised_since == T0 - timedelta(hours=1)
+    # A later time given afterwards never moves the stored one, and holds nothing new.
+    assert _compromise(store, key, T0 + timedelta(days=1), context).held == []
+    stored = store.get_key(key.key_id)
+    assert stored is not None and stored.compromised_since == T0 - timedelta(hours=1)
+
+
+def test_reapprove_needs_the_keys_person_clears_the_flag_and_rechecks(
+    store: Store, clock: FakeClock
+) -> None:
+    context = _context(clock)
+    key = _enrolled(store)
+    held = _held(store, clock, context, "Deploys freeze on Fridays.", key)
+    clock.tick(hours=1)
+
+    # Carol reads the scope but signed nothing: she may neither re-approve nor decline it.
+    with pytest.raises(NotAuthorised):
+        reapprove(store, held.core.id, person_id="p3", context=context, actor="p3")
+    with pytest.raises(NotAuthorised):
+        decline(store, held.core.id, person_id="p3", context=context, actor="p3")
+    actions = _actions(store, held.core.id)
+    assert (actions.count("refused_reapprove"), actions.count("refused_decline")) == (1, 1)
+    assert _got(store, held.core.id) == held
+
+    result = reapprove(store, held.core.id, person_id="p1", context=context, actor="p1")
+
+    assert isinstance(result, ReapproveResult)
+    assert (result.rechecked, result.deferred) == ([held.core.id], [])
+    assert result.item == _got(store, held.core.id)
+    assert (result.item.status, result.item.flags, result.item.valid_to) == (
+        Status.ACTIVE,
+        [],
+        None,
+    )
+    assert _actions(store, held.core.id).count("reapprove") == 1
+    # The HELD notice was dismissed in the re-approval's batch, and is kept, dismissed.
+    assert [n for n in store.list_notices("p1") if n.kind is NoticeKind.HELD] == []
+    [notice] = store.notices_for(held.core.id)
+    assert (notice.kind, notice.dismissed_at) == (NoticeKind.HELD, clock.now)
+    with pytest.raises(StoreError, match=f"^not held: {held.core.id}$"):
+        reapprove(store, held.core.id, person_id="p1", context=context, actor="p1")
+
+    # The status is the one after the re-check: a newer live neighbour supersedes this one.
+    older = _held(store, clock, context, "Deploys are on Mondays.", key, valid_from=JUNE1)
+    newer = _kept(store, "Deploys moved to Tuesdays.", valid_from=JUNE8)
+    superseding = _context(clock, completer=_Classifier("supersedes"))
+
+    after = reapprove(store, older.core.id, person_id="p1", context=superseding, actor="p1")
+
+    assert isinstance(after, ReapproveResult)
+    assert (after.rechecked, after.deferred) == ([older.core.id], [])
+    assert (after.item.status, after.item.valid_to) == (Status.SUPERSEDED, JUNE8)
+    assert after.item == _got(store, older.core.id)
+    assert Link(type=LinkType.SUPERSEDES, to_id=older.core.id) in _got(store, newer.core.id).links
+
+
+def test_reapprove_by_the_keys_person_who_lost_the_scope_declines(
+    store: Store, clock: FakeClock
+) -> None:
+    context = _context(clock)
+    key = _enrolled(store)
+    held = _held(store, clock, context, "Deploys freeze on Fridays.", key)
+    clock.tick(hours=1)
+    # Alice has left team:platform since her item was held.
+    moved = _context(
+        clock, persons=(ALICE_PERSON.replace(teams=["finance"]), BOB_PERSON, CAROL_PERSON)
+    )
+
+    report = reapprove(store, held.core.id, person_id="p1", context=moved, actor="p1")
+
+    assert isinstance(report, WithdrawalReport)
+    assert report.reject_reason == "approver_cannot_read_scope"
+    assert store.get(held.core.id, SOLO) is None
+    assert _no_tombstone(store, held)
+    assert store.notices_for(held.core.id) == []  # its HELD notice went with the row
+    actions = _actions(store, held.core.id)
+    assert "delete_item" in actions
+    assert "refused_reapprove" not in actions and "reapprove" not in actions
+    assert _rejections(store, held.core.id) == ["reject_approver_cannot_read_scope"]
+
+
+def test_a_tombstoned_held_item_is_declined_on_reapprove_and_leaves_no_tombstone(
+    store: Store, clock: FakeClock
+) -> None:
+    context = _context(clock)
+    key = _enrolled(store)
+    held = _held(store, clock, context, "Deploys freeze on Fridays.", key)
+    secret = store.get_meta().secret
+    name_key = keyed_hash(secret, held.content_hash, "name:alice")
+    store.put_tombstone(new_item_id(), name_key, TombstoneKind.FORGET)
+    before = _stones(store, held)
+    clock.tick(hours=1)
+
+    report = reapprove(store, held.core.id, person_id="p1", context=context, actor="p1")
+
+    assert isinstance(report, WithdrawalReport) and report.reject_reason == "tombstone"
+    assert store.get(held.core.id, SOLO) is None
+    # No new stone: the forget stone stands as it was, and no other key has one.
+    assert _stones(store, held) == before
+    assert sum(stone is not None for stone in before) == 1
+    assert _rejections(store, held.core.id) == ["reject_tombstone"]
+    assert "reapprove" not in _actions(store, held.core.id)
+
+
+def test_decline_removes_the_row_without_a_tombstone_and_notifies_co_contributors(
+    store: Store, clock: FakeClock
+) -> None:
+    context = _context(clock, persons=(*PERSONS, DAVE_PERSON))
+    key = _enrolled(store)
+    # Carol wrote it, Alice approved and signed it; Dave and Bob merged copies of their own,
+    # and Bob reads only team:finance.
+    item = _signed(store, "Deploys freeze on Fridays.", key, author=CAROL)
+    sources: dict[str, Source] = {}
+    for author, corroborator in ((DAVE, "p4"), (BOB, "p2")):
+        name = author.display_name.lower()
+        sources[name] = Source(
+            type="session",
+            link=f"https://example.test/{name}",
+            excerpt=f"{name} said so",
+            captured_at=T0,
+        )
+        store.merge(
+            item.core.id,
+            new_item_id(),
+            [sources[name]],
+            corroborator,
+            author=author,
+            content_hash=item.content_hash,
+            actor="t",
+        )
+    _compromise(store, key, clock.now - timedelta(seconds=1), context)
+    [held_notice] = store.list_notices("p1")
+    clock.tick(hours=1)
+
+    report = decline(store, item.core.id, person_id="p1", context=context, actor="p1")
+
+    # Its hold already unlinked it, so the decline has nothing left to unlink or re-check.
+    assert report == WithdrawalReport(
+        item_id=item.core.id,
+        unlinked=0,
+        disputes_left=[],
+        disputes_closed=[],
+        restored=[],
+        rechecked=[],
+        deferred=[],
+        notified=["p4"],
+    )
+    assert report.reject_reason is None
+    assert store.get(item.core.id, SOLO) is None
+    assert _no_tombstone(store, item)
+    assert "delete_item" in _actions(store, item.core.id)
+    [to_dave] = store.list_notices("p4")
+    assert to_dave == Notice(
+        id=to_dave.id,
+        recipient="p4",
+        kind=NoticeKind.CO_CONTRIBUTOR,
+        item_id=None,
+        source_link=sources["dave"].link,
+        excerpt=sources["dave"].excerpt,
+        captured_at=sources["dave"].captured_at,
+        created_at=clock.now,
+    )
+    # Bob cannot read the item, Carol wrote it, and Alice declined it herself.
+    for person_id in ("p1", "p2", "p3"):
+        assert store.list_notices(person_id) == []
+    # The HELD notice went with the row.
+    assert store.get_notice(held_notice.id) is None
+    assert store.list_notices("p1", include_dismissed=True) == []
+
+
+def test_a_non_reader_is_refused_before_the_held_check(
+    store: Store, clock: FakeClock
+) -> None:  # Scope split: no status oracle
+    context = _context(clock)
+    key = _enrolled(store)
+    item = _signed(store, "Deploys freeze on Fridays.", key)  # active, in team:platform
+    before = _got(store, item.core.id)
+
+    # Bob cannot read team:platform: each refusal is NotAuthorised, never the StoreError
+    # that would tell him the item is not held.
+    with pytest.raises(NotAuthorised) as on_reapprove:
+        reapprove(store, item.core.id, person_id="p2", context=context, actor="p2")
+    with pytest.raises(NotAuthorised) as on_decline:
+        decline(store, item.core.id, person_id="p2", context=context, actor="p2")
+
+    actions = _actions(store, item.core.id)
+    assert (actions.count("refused_reapprove"), actions.count("refused_decline")) == (1, 1)
+    assert _got(store, item.core.id) == before
+    # A held item gets the same answer, so the refusal says nothing of its status.
+    held = _held(store, clock, context, "Deploys never freeze.", key)
+    with pytest.raises(NotAuthorised) as on_held:
+        reapprove(store, held.core.id, person_id="p2", context=context, actor="p2")
+    assert str(on_reapprove.value) == str(on_decline.value) == str(on_held.value)
+    assert _got(store, held.core.id) == held
+
+
+def test_decline_refuses_an_item_that_is_not_held(store: Store, clock: FakeClock) -> None:
+    context = _context(clock)
+    key = _enrolled(store)
+    item = _signed(store, "Deploys freeze on Fridays.", key)
+    other = _kept(store, "Deploys need two approvals.")
+    store.link(item.core.id, LinkType.RELATED, other.core.id, actor="t")
+    store.record_vote(item.core.id, VOTERS[0], "wrong", actor="t")
+    notice = notice_for_item(item, kind=NoticeKind.WIDER_CONFLICT, recipient="p1", now=T0)
+    store.put_notice(notice, actor="t")
+
+    def snapshot() -> tuple[Any, ...]:
+        return (
+            _got(store, item.core.id),
+            store.links_to(other.core.id),
+            store.list_votes(item.core.id),
+            store.notices_for(item.core.id),
+            store.query_audit(item_id=item.core.id),
+        )
+
+    before = snapshot()
+    clock.tick(hours=1)
+
+    with pytest.raises(StoreError, match=f"^not held: {item.core.id}$"):
+        decline(store, item.core.id, person_id="p1", context=context, actor="p1")
+
+    assert snapshot() == before  # no write and no audit event
+    assert not {"delete_item", "refused_decline"} & set(_actions(store, item.core.id))
+    with pytest.raises(NotFound):
+        reapprove(store, new_item_id(), person_id="p1", context=context, actor="p1")
+    with pytest.raises(NotFound):
+        decline(store, new_item_id(), person_id="p1", context=context, actor="p1")

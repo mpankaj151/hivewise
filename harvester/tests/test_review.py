@@ -1,4 +1,5 @@
-"""The per-document review queue: grouping, expiry, requeue, accept, reject and edit."""
+"""The per-document review queue: grouping, expiry, requeue, accept, reject and edit; and the
+held items a person's keys signed."""
 
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ from hivewise_core.ingest_context import KB_ADD_HARVESTER_ID, IngestContext
 from hivewise_core.keys import generate_private_key, public_key_text, verify_core
 from hivewise_core.models import FakeCompleter, FakeEmbedder, OfflineCompleter, TokenBudget
 from hivewise_core.owners import OwnersFile
-from hivewise_core.records import Person
+from hivewise_core.records import KeyRecord, Person
 from hivewise_core.schema import (
     Author,
     Item,
@@ -38,6 +39,7 @@ from hivewise_harvester.review import (
     expire_candidates,
     expired_documents,
     find_document,
+    held,
     queue,
     reject,
     requeue,
@@ -607,3 +609,34 @@ def test_reject_discards_and_edit_revalidates(store: SqliteStore) -> None:
         edit(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", claim="x", kind=None, topics=None)
     with pytest.raises(CandidateError):
         edit(store, pending, claim="Releases ship from a tag.", kind=None, topics=None)
+
+
+def test_held_lists_the_held_items_signed_by_the_persons_keys(store: SqliteStore) -> None:
+    second = make_key("solo", key_id="k-second")  # another device of the solo person
+    bobs = make_key("p2", key_id="k-bob")
+    for key in (second, bobs):
+        store.put_key(key, actor="t")
+    ids = sorted(new_item_id() for _ in range(5))
+
+    def kept(item_id: str, status: Status, key: KeyRecord | None) -> Item:
+        item = make_item(status, id=item_id, claim=f"Claim {item_id}.", scope=SCOPE, author=ME)
+        if key is not None:
+            item = item.replace(signer_key_id=key.key_id)
+        store.insert([item], actor="t")
+        stored = store.get(item_id, READER)
+        assert stored is not None
+        return stored
+
+    # Written out of id order: held lists by id.
+    last = kept(ids[4], Status.HELD, RECORD)
+    kept(ids[3], Status.ACTIVE, RECORD)  # signed by the person, but not held
+    bobs_item = kept(ids[2], Status.HELD, bobs)
+    kept(ids[1], Status.HELD, None)  # held, but signed by no key
+    first = kept(ids[0], Status.HELD, second)
+
+    assert held(store, person_id="solo", reader=READER) == [first, last]
+    assert held(store, person_id="p2", reader=READER) == [bobs_item]
+    assert held(store, person_id="p9", reader=READER) == []  # a person with no key
+    # Only items the reader can read: a reader without the scope sees none of them.
+    elsewhere = Reader(person_id="solo", scopes=frozenset({"team:platform"}))
+    assert held(store, person_id="solo", reader=elsewhere) == []

@@ -1,4 +1,4 @@
-"""The kb team commands: key list, disputes, rule, feedback, confirm and retract."""
+"""The kb team commands: key list and revoke, disputes, rule, feedback, confirm and retract."""
 
 from __future__ import annotations
 
@@ -15,10 +15,11 @@ from hivewise_core.disputes import RulingOutcome, reroute_open_disputes, rule
 from hivewise_core.errors import RulingBlocked
 from hivewise_core.feedback import confirm
 from hivewise_core.models import TokenBudget
+from hivewise_core.privacy.redact import redact_text
 from hivewise_core.records import Dispute, KeyRecord, Principal
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Item
-from hivewise_core.withdrawal import retract
+from hivewise_core.withdrawal import compromise_key, retract
 from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
     DirOption,
@@ -30,6 +31,8 @@ from hivewise_harvester.keys import ensure_device_key
 from hivewise_harvester.solo import Solo
 
 key_app = typer.Typer(help="Your device signing keys.", no_args_is_help=True)
+
+_NEEDS_OFFSET = "--compromised-since needs a time with a UTC offset, e.g. 2026-10-27T09:00:00+00:00"
 
 
 def _when(moment: datetime | None) -> str | None:
@@ -66,6 +69,71 @@ def key_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -> N
                 f"revoked {_when(key.revoked_at) or '-'}  "
                 f"compromised-since {_when(key.compromised_since) or '-'}"
             )
+        return 0
+
+    _with_solo(directory, body)
+
+
+def _compromise_time(text: str) -> datetime | None:
+    """The time `text` gives in ISO 8601 with a UTC offset; None for any other text, since a
+    key-compromise time is never given an assumed zone."""
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return None if moment.utcoffset() is None else moment
+
+
+@key_app.command(name="revoke")
+def key_revoke(
+    key_id: str,
+    compromised_since: Annotated[
+        str | None,
+        typer.Option(
+            "--compromised-since",
+            metavar="TIME",
+            help="When the key was compromised, with a UTC offset, e.g. 2026-10-27T09:00:00+00:00",
+        ),
+    ] = None,
+    reason: Annotated[
+        str | None, typer.Option("--reason", metavar="TEXT", help="Why, stored redacted")
+    ] = None,
+    directory: DirOption = Path("."),
+) -> None:
+    """Revoke a key of yours (an admin may revoke anyone's): ingest refuses what it signs
+    from now on. With --compromised-since, every item it signed that was ingested after that
+    time is held, out of serving until you re-approve or decline it in kb review, and its
+    merged entries since then are removed. A reason is stored as the deterministic redaction
+    rules and kb.toml's privacy blocklist leave it, as one line."""
+    since: datetime | None = None
+    if compromised_since is not None:
+        since = _compromise_time(compromised_since)
+        if since is None:  # refused before the store is opened, so nothing is written
+            typer.echo(_NEEDS_OFFSET, err=True)
+            raise typer.Exit(2)
+
+    def body(solo: Solo) -> int:
+        cleaned = None
+        if reason is not None:
+            redacted = redact_text(reason, blocklist=solo.config.privacy.blocklist).text
+            cleaned = one_line_safe(redacted) or None
+        with _withdrawal_classifier(solo) as classifier:
+            context = team.ingest_context(solo, classifier)
+            report = compromise_key(
+                solo.store,
+                key_id,
+                compromised_since=since,
+                reason=cleaned,
+                person_id=solo.person_id,
+                context=context,
+                actor=solo.person_id,
+            )
+        typer.echo(
+            f"revoked {key_id}; held {len(report.held)} items, "
+            f"removed {len(report.unmerged)} merged entries"
+        )
+        if report.deferred:
+            typer.echo(f"deferred re-checks: {len(report.deferred)}")
         return 0
 
     _with_solo(directory, body)

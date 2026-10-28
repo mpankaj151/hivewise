@@ -1,5 +1,6 @@
-"""Withdrawal, retraction, forget authority, co-contributor notices and dismissing a notice
-(spec Withdrawal, Erasure, Status lifecycle).
+"""Withdrawal, retraction, forget authority, co-contributor notices, dismissing a notice, and
+a compromised key's held items with their re-approval or decline (spec Withdrawal, Erasure,
+Status lifecycle, Identity and scopes > Harvester keys).
 
 An item is withdrawn when it is forgotten, retracted or held. One mechanism undoes its effects,
 in two phases with a hard boundary between them:
@@ -16,14 +17,22 @@ in two phases with a hard boundary between them:
 
 `withdraw` runs both, opening the one batch itself, for `retract` and `forget_item`; callers
 that need more in the write batch call `_withdraw_writes` inside their own and `recheck_all`
-after it. Who may forget or retract is `can_erase`'s, never routing's. Co-contributors are
-notified by notices built only from their own merged entries, and only those who read the
-item. A notice is dismissed by its recipient, or by the solo person.
+after it, as `compromise_key`, `reapprove` and `decline` do. Who may forget or retract is
+`can_erase`'s, never routing's. Co-contributors are notified by notices built only from their
+own merged entries, and only those who read the item. A notice is dismissed by its recipient,
+or by the solo person.
+
+A key revoked with a compromise time holds every item it signed that was ingested after
+then, and removes its later merged entries; ingested_at decides, never the signed
+approved_at, which could be backdated. A held item goes back to its key's person alone, who
+re-approves it, as a server-side approval whose failed check or tombstone match counts as a
+decline, or declines it: its row is removed, with no tombstone.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from datetime import datetime
 
 from pydantic import BaseModel
 
@@ -36,19 +45,35 @@ from hivewise_core.ingest_context import (
     IngestContext,
     audit,
     dismiss_item_notices,
+    notice_for_item,
     notice_for_source,
+    tombstoned,
 )
 from hivewise_core.owners import OwnersFile
-from hivewise_core.records import Notice, NoticeKind, TombstoneKind, author_keys, keyed_hash
+from hivewise_core.privacy.pipeline import KEY_COMPROMISED
+from hivewise_core.records import (
+    KeyRecord,
+    Notice,
+    NoticeKind,
+    TombstoneKind,
+    author_keys,
+    keyed_hash,
+)
 from hivewise_core.schema import LIVE_STATUSES, Item, Source, Status
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import ErasureReport, Store, still_superseded, superseded_predecessors
+from hivewise_core.trust import compute_trust
 
 _NOT_ON_THE_LIST = (
     "not the item's author, an eligible listed expert, the person in its person scope or an admin"
 )
 _NOT_FOR_EVERYONE = "only an eligible listed expert or an admin may forget for everyone"
 _NOT_THE_RECIPIENT = "not the notice's recipient"
+_NOT_THE_KEYS_PERSON = "not the key's person or an admin"
+_NOT_THE_SIGNER = "not the person whose key signed the item"
+
+# What a compromised key's item may be held from; a retracted item stays retracted.
+_HOLDABLE = LIVE_STATUSES | {Status.SUPERSEDED}
 
 
 class WithdrawalReport(BaseModel):
@@ -57,7 +82,8 @@ class WithdrawalReport(BaseModel):
     `unlinked` counts the links the write phase removed (none after a forget, whose store
     call drops them itself); `restored` the other ends that were superseded and are active or
     contested again; `rechecked` and `deferred` the re-checks that ran and those that raised;
-    `notified` the co-contributors sent a notice, in write order.
+    `notified` the co-contributors sent a notice, in write order. `reject_reason` is set only
+    when a re-approval failed its checks and declined the held item instead.
     """
 
     item_id: str
@@ -68,6 +94,32 @@ class WithdrawalReport(BaseModel):
     rechecked: list[str]
     deferred: list[str] = []
     notified: list[str]
+    reject_reason: str | None = None
+
+
+class CompromiseReport(BaseModel):
+    """What one `kb key revoke` did.
+
+    `held` the items held, by id; `unmerged` the (target id, entry id) pairs removed, in the
+    order `merged_entries_by_key` gives them; `rechecked` and `deferred` the re-checks that
+    ran and those that raised; `notified` the recipients of the held notices, in write order.
+    """
+
+    key_id: str
+    held: list[str]
+    unmerged: list[tuple[str, str]]
+    rechecked: list[str]
+    deferred: list[str]
+    notified: list[str]
+
+
+class ReapproveResult(BaseModel):
+    """A held item re-approved: the item as it stands after its re-check, which may have
+    superseded or disputed it, and that re-check's (rechecked, deferred)."""
+
+    item: Item
+    rechecked: list[str]
+    deferred: list[str]
 
 
 def _row(store: Store, item_id: str) -> Item:
@@ -361,7 +413,7 @@ def _retraction_tombstones(store: Store, item: Item) -> None:
 
 
 def _co_contributor_notices(
-    store: Store, item: Item, *, runner: str, context: IngestContext, actor: str
+    store: Store, item: Item, *, runner: str | None, context: IngestContext, actor: str
 ) -> list[str]:
     """Notify the item's co-contributors; the recipients, in write order.
 
@@ -418,3 +470,268 @@ def dismiss(
             actor=actor,
         )
     return store.dismiss_notice(notice_id, dismissed_at=context.now(), actor=actor)
+
+
+# --- key compromise, held items, re-approval and decline ------------------------------------
+
+
+def compromise_key(
+    store: Store,
+    key_id: str,
+    *,
+    compromised_since: datetime | None,
+    reason: str | None,
+    person_id: str,
+    context: IngestContext,
+    actor: str,
+) -> CompromiseReport:
+    """Revoke the key (`kb key revoke`) and, given the time it was compromised since, hold
+    and withdraw what it signed after then; what was done.
+
+    `NotFound` for an unknown key; the runner must be the key's person or an admin, else
+    `NotAuthorised`, audited `refused_revoke` with the key id. The revocation is written
+    first, on its own, so it stands whatever follows; with no compromise time that is all.
+    Otherwise one batch holds every item the key signed that was ingested after the time,
+    is live or superseded and was never re-approved (a re-approval is the item's new
+    provenance, so a rerun or a corrected earlier time never holds it again), each through
+    `_withdraw_writes`, and removes each of the key's merged entries ingested after the
+    time, recomputing its target's trust. After that batch commits, everything the holds
+    unlinked is re-checked once; the holds stand whatever the re-checks do.
+    """
+    key = store.get_key(key_id)
+    if key is None:
+        raise NotFound(key_id)
+    if person_id != key.person_id and not context.graph.is_admin(person_id):
+        raise _refuse(
+            store,
+            key_id,
+            action="revoke",
+            reason=_NOT_THE_KEYS_PERSON,
+            context=context,
+            actor=actor,
+        )
+    store.revoke_key(
+        key_id,
+        revoked_at=context.now(),
+        compromised_since=compromised_since,
+        reason=reason,
+        actor=actor,
+    )
+    if compromised_since is None:
+        return CompromiseReport(
+            key_id=key_id, held=[], unmerged=[], rechecked=[], deferred=[], notified=[]
+        )
+    held: list[str] = []
+    notified: list[str] = []
+    to_recheck: set[str] = set()
+    with store.batch():
+        for signed in store.items_signed_by(key_id, ingested_after=compromised_since):
+            # Read again: an earlier hold in this batch may have restored or settled it.
+            item = _row(store, signed.core.id)
+            if item.status not in _HOLDABLE or _reapproved(store, item.core.id):
+                continue
+            recipient, ids = _hold_writes(store, item, key=key, context=context, actor=actor)
+            held.append(item.core.id)
+            to_recheck.update(ids)
+            if recipient is not None:
+                notified.append(recipient)
+        unmerged = store.merged_entries_by_key(key_id, ingested_after=compromised_since)
+        _unmerge(store, unmerged, context=context, actor=actor)
+    rechecked, deferred = recheck_all(store, sorted(to_recheck), context=context, actor=actor)
+    return CompromiseReport(
+        key_id=key_id,
+        held=held,
+        unmerged=unmerged,
+        rechecked=rechecked,
+        deferred=deferred,
+        notified=notified,
+    )
+
+
+def _reapproved(store: Store, item_id: str) -> bool:
+    """Whether the item's audit holds a re-approval."""
+    return any(event.action == "reapprove" for event in store.query_audit(item_id=item_id))
+
+
+def _hold_writes(
+    store: Store, item: Item, *, key: KeyRecord, context: IngestContext, actor: str
+) -> tuple[str | None, list[str]]:
+    """Hold the item and withdraw it: the recipient of its held notice, or None, and the
+    ids to re-check. Called only inside a batch.
+
+    The item becomes held, flagged key_compromised and audited `hold`; held, it is no
+    longer contested, so its open `contested` notices are dismissed. Its key's person gets a
+    `held` notice only when they can read its scope, since a notice names only items its
+    recipient reads; otherwise it stays held and is only counted.
+    """
+    item_id = item.core.id
+
+    def _remove() -> str | None:
+        flags = item.flags if KEY_COMPROMISED in item.flags else [*item.flags, KEY_COMPROMISED]
+        store.update_state(
+            item_id, status=Status.HELD, flags=flags, audit_action="hold", actor=actor
+        )
+        dismiss_item_notices(store, item_id, NoticeKind.CONTESTED, now=context.now(), actor=actor)
+        if not context.graph.can_read(key.person_id, str(item.core.scope)):
+            return None
+        notice = notice_for_item(
+            item, kind=NoticeKind.HELD, recipient=key.person_id, now=context.now()
+        )
+        store.put_notice(notice, actor=actor)
+        return key.person_id
+
+    recipient, _, ids = _withdraw_writes(
+        store, item_id, context=context, actor=actor, remove=_remove
+    )
+    return recipient, ids
+
+
+def _unmerge(
+    store: Store, entries: Sequence[tuple[str, str]], *, context: IngestContext, actor: str
+) -> None:
+    """Remove each (target id, entry id) entry, a target's at once, and recompute each
+    target's trust from the record. Called only inside a batch."""
+    by_target: dict[str, list[str]] = {}
+    for target_id, entry_id in entries:
+        by_target.setdefault(target_id, []).append(entry_id)
+    for target_id, entry_ids in by_target.items():
+        store.unmerge(target_id, entry_ids, actor=actor)
+        target = _row(store, target_id)
+        votes = store.list_votes(target_id)
+        trust = compute_trust(target, votes, authority=context.source_authority)
+        store.update_state(target_id, trust=trust, actor=actor)
+
+
+def _key_person(store: Store, item: Item) -> str | None:
+    """The person whose key signed the item; None when it is unsigned or its key is gone."""
+    key = None if item.signer_key_id is None else store.get_key(item.signer_key_id)
+    return None if key is None else key.person_id
+
+
+def _check_signer(
+    store: Store, item: Item, *, person_id: str, action: str, context: IngestContext, actor: str
+) -> None:
+    """Pass only the held item's key's person, in an order that reveals nothing.
+
+    One who cannot read the item's scope is refused before its status is looked at, so the
+    refusal says nothing of it; except the key's person of a held item, whose failed check
+    spec Withdrawal counts as a decline. Then the item must be held (`StoreError`, before
+    any audit or write), and the runner its key's person. Each refusal is `NotAuthorised`,
+    audited `refused_<action>`.
+    """
+    item_id = item.core.id
+    signer = _key_person(store, item) if item.status is Status.HELD else None
+    reads = context.graph.can_read(person_id, str(item.core.scope))
+    if not reads and person_id != signer:
+        raise _refuse(
+            store, item_id, action=action, reason=_NOT_THE_SIGNER, context=context, actor=actor
+        )
+    if item.status is not Status.HELD:
+        raise StoreError(f"not held: {item_id}")
+    if person_id != signer:
+        raise _refuse(
+            store, item_id, action=action, reason=_NOT_THE_SIGNER, context=context, actor=actor
+        )
+
+
+def reapprove(
+    store: Store, item_id: str, *, person_id: str, context: IngestContext, actor: str
+) -> ReapproveResult | WithdrawalReport:
+    """The held item's key's person re-approves it (`kb review reapprove`).
+
+    `NotFound` for an absent item; `_check_signer` refuses anyone else, audited
+    `refused_reapprove`. Ingest step 1 then runs as a server-side approval, the revoked
+    key's signature not re-checked: the re-approver must read the scope now. Then step 2,
+    the tombstone check. A failure of either counts as a decline: it is audited
+    `reject_approver_cannot_read_scope` or `reject_tombstone`, outside the batch so it
+    stands, and the item is declined as `decline` declines it; the report carries the
+    reason. Otherwise one batch makes the item active, or contested when its votes meet the
+    threshold, with valid_to cleared and key_compromised removed, audited `reapprove` (its
+    new provenance), and dismisses its held notices. After it commits the item is
+    re-checked, and the result carries it as it then stands.
+    """
+    item = _row(store, item_id)
+    _check_signer(
+        store, item, person_id=person_id, action="reapprove", context=context, actor=actor
+    )
+    problem: str | None = None
+    if not context.graph.can_read(person_id, str(item.core.scope)):
+        problem = "approver_cannot_read_scope"
+    elif tombstoned(store, item):
+        problem = "tombstone"
+    if problem is not None:
+        audit(store, action=f"reject_{problem}", item_id=item_id, actor=actor, now=context.now())
+        declined = _decline(store, item_id, context=context, actor=actor)
+        return declined.model_copy(update={"reject_reason": problem})
+    flags = [flag for flag in item.flags if flag != KEY_COMPROMISED]
+    with store.batch():
+        if contested_by_votes(store, item_id, context=context):
+            set_contested(
+                store,
+                item,
+                context=context,
+                actor=actor,
+                audit_action="reapprove",
+                valid_to="clear",
+                flags=flags,
+            )
+        else:
+            store.update_state(
+                item_id,
+                status=Status.ACTIVE,
+                valid_to="clear",
+                flags=flags,
+                audit_action="reapprove",
+                actor=actor,
+            )
+        dismiss_item_notices(store, item_id, NoticeKind.HELD, now=context.now(), actor=actor)
+    rechecked, deferred = recheck_all(store, [item_id], context=context, actor=actor)
+    return ReapproveResult(item=_row(store, item_id), rechecked=rechecked, deferred=deferred)
+
+
+def decline(
+    store: Store, item_id: str, *, person_id: str, context: IngestContext, actor: str
+) -> WithdrawalReport:
+    """The held item's key's person declines it (`kb review decline`): it is withdrawn and
+    its row removed, with no tombstone, since the key's person is its approver and not
+    always its author.
+
+    `NotFound` for an absent item; `_check_signer` refuses anyone else, audited
+    `refused_decline`, and an item that is not held is a `StoreError`: the only way from
+    held to removed is this, and every other erasure goes through `can_erase`.
+    """
+    item = _row(store, item_id)
+    _check_signer(store, item, person_id=person_id, action="decline", context=context, actor=actor)
+    return _decline(store, item_id, context=context, actor=actor)
+
+
+def _decline(store: Store, item_id: str, *, context: IngestContext, actor: str) -> WithdrawalReport:
+    """Decline the held item: its write phase in one batch, then its re-checks."""
+    with store.batch():
+        report, ids = _decline_writes(store, item_id, context=context, actor=actor)
+    rechecked, deferred = recheck_all(store, ids, context=context, actor=actor)
+    return report.model_copy(update={"rechecked": rechecked, "deferred": deferred})
+
+
+def _decline_writes(
+    store: Store, item_id: str, *, context: IngestContext, actor: str
+) -> tuple[WithdrawalReport, list[str]]:
+    """The decline's write phase: the report, its co-contributors notified, and the ids to
+    re-check. Called only inside a batch.
+
+    The item's row goes with its links, merged entries and votes (`delete_item`), and with
+    every notice naming it, its held notice included; then each co-contributor who reads it
+    is notified from their own merged entry, the key's person, who declined it, aside.
+    """
+    item = _row(store, item_id)  # read before the deletion: its merged entries go with it
+    runner = _key_person(store, item)
+
+    def _remove() -> list[str]:
+        store.delete_item(item_id, actor=actor)
+        store.delete_notices_for(item_id, actor=actor)
+        return _co_contributor_notices(store, item, runner=runner, context=context, actor=actor)
+
+    notified, report, ids = _withdraw_writes(
+        store, item_id, context=context, actor=actor, remove=_remove
+    )
+    return report.model_copy(update={"notified": notified}), ids

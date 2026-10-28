@@ -24,6 +24,9 @@ A candidate that waits longer than the expiry window without approval moves to E
 It waits from when it was made, the time in its ULID id, or from its latest requeue when
 that is later, so a requeued candidate is not expired again on the next run. No other
 state change restarts the wait.
+
+`held` lists the items a person's compromised key signed and `kb key revoke` held, for that
+person to re-approve or decline.
 """
 
 from __future__ import annotations
@@ -135,6 +138,15 @@ def expired_documents(store: Store, *, reader: Reader) -> list[QueueDocument]:
     """The expired items `reader` can read, grouped like the queue."""
     hits = store.search(SearchQuery(statuses={Status.EXPIRED}, k=SEARCH_MAX), reader)
     return _documents(hit.item for hit in hits)
+
+
+def held(store: Store, *, person_id: str, reader: Reader) -> list[Item]:
+    """The held items `reader` can read that one of the person's keys signed, by id: those
+    a compromised key signed, waiting for that key's person to re-approve or decline."""
+    keys = {key.key_id for key in store.list_keys(person_id)}
+    hits = store.search(SearchQuery(statuses={Status.HELD}, k=SEARCH_MAX), reader)
+    signed = [hit.item for hit in hits if hit.item.signer_key_id in keys]
+    return sorted(signed, key=lambda item: item.core.id)
 
 
 def find_document(store: Store, target: str, *, reviewer: str, reader: Reader) -> QueueDocument:

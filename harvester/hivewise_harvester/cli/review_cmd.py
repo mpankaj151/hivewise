@@ -1,4 +1,5 @@
-"""The kb review sub-app: list, show, accept, reject, edit, requeue and dismiss."""
+"""The kb review sub-app: list, show, accept, reject, edit, requeue and dismiss; and held,
+reapprove and decline for the items a compromised key signed."""
 
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ from hivewise_core.feedback import flagged_notes
 from hivewise_core.ingest import WriteOutcome, WriteResult
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Kind
-from hivewise_core.withdrawal import dismiss
+from hivewise_core.withdrawal import WithdrawalReport, decline, dismiss, reapprove
 from hivewise_harvester import review, team
 from hivewise_harvester.cli._common import (
     DirOption,
@@ -22,6 +23,7 @@ from hivewise_harvester.cli._common import (
     _check_person_input,
     _classifier,
     _with_solo,
+    _withdrawal_classifier,
 )
 from hivewise_harvester.keys import ensure_device_key
 from hivewise_harvester.solo import Solo
@@ -116,6 +118,63 @@ def review_dismiss(notice_id: str, directory: DirOption = Path(".")) -> None:
             solo.store, notice_id, person_id=solo.person_id, context=context, actor=solo.person_id
         )
         typer.echo(f"dismissed {notice_id}")
+        return 0
+
+    _with_solo(directory, body)
+
+
+@review_app.command(name="held")
+def review_held(directory: DirOption = Path(".")) -> None:
+    """List the held items your keys signed: a key revoked with --compromised-since holds
+    what it signed after that time, until you re-approve or decline each."""
+
+    def body(solo: Solo) -> int:
+        for item in review.held(solo.store, person_id=solo.person_id, reader=solo.reader):
+            typer.echo(f"{item.core.id}  {one_line_safe(item.core.claim)}")
+        return 0
+
+    _with_solo(directory, body)
+
+
+@review_app.command(name="reapprove")
+def review_reapprove(item_id: str, directory: DirOption = Path(".")) -> None:
+    """Re-approve a held item your key signed: it is live again, re-checked against its
+    neighbours, and the line shows its status after that. If you can no longer read its
+    scope, or its claim was forgotten since, it is declined instead and the line says why."""
+
+    def body(solo: Solo) -> int:
+        with _withdrawal_classifier(solo) as classifier:
+            context = team.ingest_context(solo, classifier)
+            result = reapprove(
+                solo.store, item_id, person_id=solo.person_id, context=context, actor=solo.person_id
+            )
+        if isinstance(result, WithdrawalReport):
+            typer.echo(
+                f"declined {item_id} ({result.reject_reason}): notified {len(result.notified)}"
+            )
+        else:
+            typer.echo(f"reapproved {item_id}: {result.item.status.value}")
+        if result.deferred:
+            typer.echo(f"deferred re-checks: {len(result.deferred)}")
+        return 0
+
+    _with_solo(directory, body)
+
+
+@review_app.command(name="decline")
+def review_decline(item_id: str, directory: DirOption = Path(".")) -> None:
+    """Decline a held item your key signed: it is removed, with no tombstone, and
+    co-contributors who read it are notified."""
+
+    def body(solo: Solo) -> int:
+        with _withdrawal_classifier(solo) as classifier:
+            context = team.ingest_context(solo, classifier)
+            report = decline(
+                solo.store, item_id, person_id=solo.person_id, context=context, actor=solo.person_id
+            )
+        typer.echo(f"declined {item_id}: notified {len(report.notified)}")
+        if report.deferred:
+            typer.echo(f"deferred re-checks: {len(report.deferred)}")
         return 0
 
     _with_solo(directory, body)

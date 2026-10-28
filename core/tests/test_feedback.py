@@ -39,7 +39,7 @@ from hivewise_core.models import (
     data_payload,
 )
 from hivewise_core.owners import OwnersEntry, OwnersFile
-from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
+from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, KEY_COMPROMISED
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.records import Notice, NoticeKind, Person, Principal
 from hivewise_core.schema import Item, LinkType, Scope, Status, new_item_id
@@ -56,8 +56,9 @@ from hivewise_core.testing.factories import (
     FakeClock,
     agent_for,
     make_item,
+    make_key,
 )
-from hivewise_core.withdrawal import retract
+from hivewise_core.withdrawal import ReapproveResult, reapprove, retract
 from hivewise_sqlite.store import SqliteStore
 
 CAROL_PERSON = Person(person_id="p3", display_name="Carol", teams=["platform"], org="acme")
@@ -270,17 +271,37 @@ def test_three_distinct_human_wrong_votes_contest_and_notify_the_owner(
         "dispute_closure",
         "contexts_ruling",
         "withdrawal_restore",
+        "reapprove",
     ],
-)  # Task 12 adds "reapprove"
+)
 def test_every_path_to_contested_notifies_the_owner_once(
     store: Store, clock: FakeClock, path: str
 ) -> None:
     # Bob (p2) reads only team:finance, so as the first listed expert he is skipped.
     experts = ("p2", "p1") if path == "feedback_past_an_ineligible_expert" else ("p1",)
     context = _context(clock, owners=_owners(*experts))
-    a = _kept(store, "Deploys freeze on Fridays.", topics=["deploy"])
+    if path == "reapprove":
+        # a was held when p1's key, which signed it, was compromised.
+        key = make_key("p1")
+        store.put_key(key, actor="t")
+        a = make_item(Status.HELD, claim="Deploys freeze on Fridays.", topics=["deploy"]).replace(
+            signer_key_id=key.key_id, flags=[KEY_COMPROMISED]
+        )
+        store.insert([a], actor="ingest")
+    else:
+        a = _kept(store, "Deploys freeze on Fridays.", topics=["deploy"])
     if path.startswith("feedback"):
         _contest(store, context, a)
+    elif path == "reapprove":
+        # a carries the votes; its key's person re-approves it, and it returns contested.
+        for voter in VOTERS:
+            store.record_vote(a.core.id, voter, "wrong", actor="t")
+        assert _contested_notices(store, "p1", a) == []
+        result = reapprove(store, a.core.id, person_id="p1", context=context, actor="p1")
+        assert isinstance(result, ReapproveResult) and result.rechecked == [a.core.id]
+        reapproved = _got(store, a.core.id)
+        assert (reapproved.flags, reapproved.valid_to) == ([], None)
+        assert _actions(store, a.core.id).count("reapprove") == 1
     elif path == "withdrawal_restore":
         # a is superseded by b and carries the votes; retracting b restores it, contested.
         b = _kept(store, "Deploys freeze on Thursdays now.", topics=["deploy"])

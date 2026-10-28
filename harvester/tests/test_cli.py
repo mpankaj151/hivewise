@@ -24,10 +24,18 @@ from hivewise_core.keys import load_private_key_pem, public_key_text, verify_cor
 from hivewise_core.models import Completion, OfflineCompleter, TokenBudget, Usage
 from hivewise_core.owners import OwnersFile
 from hivewise_core.privacy.pipeline import Roles
-from hivewise_core.records import Dispute, KeyRecord, Notice, NoticeKind, Person
+from hivewise_core.records import (
+    Dispute,
+    KeyRecord,
+    Notice,
+    NoticeKind,
+    Person,
+    TombstoneKind,
+    keyed_hash,
+)
 from hivewise_core.schema import Author, Item, Kind, LinkType, Scope, Source, Status, new_item_id
 from hivewise_core.store import Reader, SearchHit, SearchQuery
-from hivewise_core.testing.factories import make_item
+from hivewise_core.testing.factories import make_item, make_key
 from hivewise_harvester import cli, review, team
 from hivewise_harvester.cli import _common, app
 from hivewise_harvester.cli.review_cmd import _header
@@ -2358,4 +2366,194 @@ def test_kb_forget_reports_deferred_rechecks_and_still_exits_0(
             "deferred re-checks: 1",
         ],
     )
+    assert _stored(tmp_path, second).status is Status.ACTIVE
+
+
+# --- kb key revoke and the held review ------------------------------------------------------
+
+_NEEDS_OFFSET = (
+    "--compromised-since needs a time with a UTC offset, e.g. 2026-10-27T09:00:00+00:00\n"
+)
+
+
+def _revoke(*args: str) -> Any:
+    return runner.invoke(app, ["key", "revoke", *args])
+
+
+def test_kb_key_revoke_with_compromise_time_then_review_held_and_reapprove(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    # Written by kb add, so ingested at the real clock: later than the past time below.
+    item_id = _added("Deploys are Tuesday.", "--dir", d)
+    [key] = _solo_keys(tmp_path)
+
+    # A time without a UTC offset, or no time at all, is refused before anything is written.
+    for refused in ("2026-10-27", "last tuesday"):
+        result = _revoke(key.key_id, "--compromised-since", refused, "--dir", d)
+        assert (result.exit_code, result.stdout, result.stderr) == (2, "", _NEEDS_OFFSET)
+    code, lines, _ = _key_list("--dir", d)
+    assert (code, lines) == (0, [_key_line(key)])  # still unrevoked
+
+    result = _revoke(
+        key.key_id,
+        "--compromised-since",
+        "2026-01-01T00:00:00+00:00",
+        "--reason",
+        "lost with alice@example.com",
+        "--dir",
+        d,
+    )
+
+    assert (result.exit_code, result.stdout) == (
+        0,
+        f"revoked {key.key_id}; held 1 items, removed 0 merged entries\n",
+    )
+    [revoked] = _solo_keys(tmp_path)
+    assert revoked.revoked_at is not None
+    assert revoked.compromised_since == datetime(2026, 1, 1, tzinfo=UTC)
+    assert revoked.reason is not None and "[REDACTED:" in revoked.reason
+    assert "alice@example.com" not in revoked.reason
+    stored = _stored(tmp_path, item_id)
+    assert (stored.status, stored.flags) == (Status.HELD, ["key_compromised"])
+    code, out = run("search", "tuesday deploys", "--dir", d)
+    assert code == 0 and item_id not in out  # a held item is never served
+
+    code, out = run("review", "held", "--dir", d)
+    assert (code, out) == (0, f"{item_id}  Deploys are Tuesday.\n")
+    code, out = run("status", "--dir", d)
+    assert code == 0 and out.splitlines()[-1] == "held: 1"
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["held"] == 1
+
+    code, out = run("review", "reapprove", item_id, "--dir", d)
+
+    assert (code, out) == (0, f"reapproved {item_id}: active\n")
+    stored = _stored(tmp_path, item_id)
+    assert (stored.status, stored.flags) == (Status.ACTIVE, [])
+    code, out = run("status", "--dir", d)
+    assert code == 0 and not [line for line in out.splitlines() if line.startswith("held:")]
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["held"] == 0
+    assert run("review", "held", "--dir", d) == (0, "")
+
+
+def test_kb_review_decline_and_a_reapproval_that_declines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    kept = _added("Deploys are Tuesday.", "--dir", d)
+    blocked = _added("Releases are Friday.", "--dir", d)
+    declined = _added("Hotfixes skip review.", "--dir", d)
+    [key] = _solo_keys(tmp_path)
+    result = _revoke(key.key_id, "--compromised-since", "2026-01-01T00:00:00+00:00", "--dir", d)
+    assert result.stdout == f"revoked {key.key_id}; held 3 items, removed 0 merged entries\n"
+    # Added under the key enrolled in place of the revoked one: live, never held.
+    result = runner.invoke(app, ["add", "Deploys freeze on Fridays.", "--dir", d])
+    assert result.exit_code == 0 and result.stdout.startswith("added "), result.output
+    live = result.stdout.split()[1]
+    # A forget-for-everyone tombstone now blocks one held item's claim.
+    solo = open_solo(tmp_path)
+    try:
+        item = solo.store.get(blocked, solo.reader)
+        assert item is not None
+        stone = keyed_hash(solo.store.get_meta().secret, item.content_hash, None)
+        solo.store.put_tombstone(new_item_id(), stone, TombstoneKind.FORGET)
+    finally:
+        solo.store.close()
+
+    assert run("review", "decline", declined, "--dir", d) == (
+        0,
+        f"declined {declined}: notified 0\n",
+    )
+    assert run("review", "reapprove", blocked, "--dir", d) == (
+        0,
+        f"declined {blocked} (tombstone): notified 0\n",
+    )
+    for gone in (declined, blocked):
+        code, out = run("review", "decline", gone, "--dir", d)
+        assert code == 1 and out.startswith("not found: ")
+    for command in ("decline", "reapprove"):
+        assert run("review", command, live, "--dir", d) == (1, f"not held: {live}\n")
+
+    # A spent classify budget: the re-approved item's re-check against its live neighbour is
+    # deferred, and the re-approval stands.
+    monkeypatch.setattr(
+        _common,
+        "build_classifier",
+        lambda config: ClassifyRole(_Labels("unrelated"), TokenBudget("classify", 0)),
+    )
+    code, out = run("review", "reapprove", kept, "--dir", d)
+    assert (code, out.splitlines()) == (0, [f"reapproved {kept}: active", "deferred re-checks: 1"])
+    assert _stored(tmp_path, kept).status is Status.ACTIVE
+
+
+def test_kb_key_revoke_refuses_another_persons_key_and_revokes_without_a_time(
+    tmp_path: Path,
+) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    item_id = _added("Deploys are Tuesday.", "--dir", d)
+    run("status", "--dir", d)  # upserts the [solo] person, the admin
+    _set_admin(tmp_path, admin=False)
+    solo = open_solo(tmp_path)
+    try:
+        solo.store.put_key(make_key("p2", key_id="k-bob"), actor="t")
+    finally:
+        solo.store.close()
+
+    result = _revoke("k-bob", "--dir", d)
+    assert (result.exit_code, result.stderr) == (
+        1,
+        "not allowed: not the key's person or an admin\n",
+    )
+    result = _revoke("k-nobody", "--dir", d)
+    assert result.exit_code == 1 and result.stderr.startswith("not found: ")
+
+    # Your own key with no compromise time is only revoked; a reason that cleans to nothing
+    # is stored as none.
+    [key] = _solo_keys(tmp_path)
+    result = _revoke(key.key_id, "--reason", " \t\n", "--dir", d)
+    assert (result.exit_code, result.stdout) == (
+        0,
+        f"revoked {key.key_id}; held 0 items, removed 0 merged entries\n",
+    )
+    [revoked] = _solo_keys(tmp_path)
+    assert revoked.revoked_at is not None
+    assert (revoked.compromised_since, revoked.reason) == (None, None)
+    assert _stored(tmp_path, item_id).status is Status.ACTIVE
+
+
+def test_kb_key_revoke_reports_deferred_rechecks_and_still_exits_0(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    second = _added("Releases are Friday.", "--dir", d)
+    _added("Releases freeze on Friday.", "--dir", d)  # a live neighbour of second
+    cut = datetime.now(UTC)
+    first = _added("Deploys are Tuesday.", "--dir", d)  # ingested after the compromise
+    solo = open_solo(tmp_path)
+    try:
+        solo.store.link(first, LinkType.RELATED, second, actor="t")
+    finally:
+        solo.store.close()
+    [key] = _solo_keys(tmp_path)
+    # A spent classify budget: second's re-check against its live neighbour is deferred.
+    monkeypatch.setattr(
+        _common,
+        "build_classifier",
+        lambda config: ClassifyRole(_Labels("unrelated"), TokenBudget("classify", 0)),
+    )
+
+    result = _revoke(key.key_id, "--compromised-since", cut.isoformat(), "--dir", d)
+
+    assert (result.exit_code, result.stdout.splitlines()) == (
+        0,
+        [
+            f"revoked {key.key_id}; held 1 items, removed 0 merged entries",
+            "deferred re-checks: 1",
+        ],
+    )
+    assert _stored(tmp_path, first).status is Status.HELD  # the hold stands
     assert _stored(tmp_path, second).status is Status.ACTIVE
