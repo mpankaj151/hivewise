@@ -25,6 +25,13 @@ from hivewise_server.oidc import OidcClient
 from hivewise_server.testing import SESSION_SECRET, s256_challenge, token_form
 
 
+@pytest.fixture(autouse=True)
+def _empty_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """HOME is an empty directory, so the `~` paths of a default kb.toml (kb status reads
+    ~/.session-browser) never reach this machine's own."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+
+
 @pytest.fixture
 def issuer() -> FakeIssuer:
     return FakeIssuer()

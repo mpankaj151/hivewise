@@ -366,6 +366,7 @@ dependencies = [
     { name = "hivewise-connectors" },
     { name = "hivewise-core" },
     { name = "hivewise-sqlite" },
+    { name = "httpx" },
     { name = "typer" },
 ]
 
@@ -387,6 +388,7 @@ requires-dist = [
     { name = "hivewise-postgres", marker = "extra == 'postgres'", editable = "adapters/postgres" },
     { name = "hivewise-server", marker = "extra == 'server'", editable = "server" },
     { name = "hivewise-sqlite", editable = "adapters/sqlite" },
+    { name = "httpx", specifier = ">=0.27,<1" },
     { name = "mcp", marker = "extra == 'serve'", specifier = ">=2.3,<3" },
     { name = "typer", specifier = ">=0.15,<1" },
 ]
@@ -417,6 +419,7 @@ dependencies = [
     { name = "hivewise-core" },
     { name = "hivewise-postgres" },
     { name = "httpx" },
+    { name = "httpx2" },
     { name = "mcp" },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "starlette" },
@@ -428,6 +431,7 @@ requires-dist = [
     { name = "hivewise-core", editable = "core" },
     { name = "hivewise-postgres", editable = "adapters/postgres" },
     { name = "httpx", specifier = ">=0.27,<1" },
+    { name = "httpx2", specifier = ">=2.16,<3" },
     { name = "mcp", specifier = ">=2.3,<3" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15,<3" },
     { name = "starlette", specifier = ">=1.10,<2" },
