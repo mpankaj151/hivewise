@@ -8,6 +8,7 @@ the dev group installs it (through hivewise-server) for the tests that use this 
 from __future__ import annotations
 
 import secrets
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qsl
@@ -72,13 +73,15 @@ class FakeIssuer:
         kid: str | None = None,
         algorithm: str = "RS256",
         extra: dict[str, Any] | None = None,
+        without: Sequence[str] = (),
     ) -> str:
         """An id token for `sub`, signed with the current key.
 
         `email_verified` is a claim only beside an email, and only when not None. `now` is
         the wall clock by default, never a FakeClock, because PyJWT checks `exp` and `iat`
         against real time. The `issuer`, `audience`, `kid` and `algorithm` overrides forge
-        tokens the client must refuse; `algorithm="none"` leaves the token unsigned.
+        tokens the client must refuse; `algorithm="none"` leaves the token unsigned, and
+        `without` names claims to leave out.
         """
         import jwt
 
@@ -99,6 +102,8 @@ class FakeIssuer:
         if nonce is not None:
             claims["nonce"] = nonce
         claims |= extra or {}
+        for name in without:
+            claims.pop(name, None)
         headers = {"kid": kid if kid is not None else self.kid}
         if algorithm == "none":
             # PyJWT's "none" algorithm takes no key; its annotation leaves None out.

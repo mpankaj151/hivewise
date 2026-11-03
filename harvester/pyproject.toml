@@ -14,6 +14,7 @@ dependencies = [
 [project.optional-dependencies]
 serve = ["mcp>=2.3,<3"]
 postgres = ["hivewise-postgres"]
+server = ["hivewise-server"]
 
 [project.scripts]
 kb = "hivewise_harvester.cli:app"

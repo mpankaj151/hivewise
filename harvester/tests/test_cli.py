@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import pytest
 from typer.testing import CliRunner
 from ulid import ULID
 
+import hivewise_server.main
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import (
     Config,
@@ -2850,3 +2852,42 @@ def test_review_reject_and_edit_find_candidates_under_an_empty_solo_person_id(
     finally:
         solo.store.close()
     assert (kept.core.id, kept.core.claim) == (first, "Deploys run on Wednesday.")
+
+
+# --- kb server ----------------------------------------------------------------------------
+
+_NO_SERVER_EXTRA = "kb server needs the server extra: uv pip install 'hivewise-harvester[server]'"
+
+
+def test_kb_server_without_the_extra_names_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_find_spec = importlib.util.find_spec
+
+    def find_spec(name: str, *args: Any, **kwargs: Any) -> Any:
+        return None if name == "hivewise_server" else real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    result = runner.invoke(app, ["server", "--dir", str(tmp_path)])
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", f"{_NO_SERVER_EXTRA}\n")
+
+
+def test_kb_server_runs_the_server_entry_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The real entry point refuses a kb.toml without [server] and [oidc], naming them only.
+    (tmp_path / "kb.toml").write_text(default_config_toml())
+    result = runner.invoke(app, ["server", "--dir", str(tmp_path)])
+    message = f"{tmp_path / 'kb.toml'}: [server] and [oidc] are required by kb server\n"
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", message)
+
+    calls: list[tuple[Path, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        hivewise_server.main, "run", lambda directory, **kw: calls.append((directory, kw))
+    )
+    result = runner.invoke(app, ["server", "--dir", str(tmp_path), "--port", "9"])
+    assert result.exit_code == 0, result.output
+    assert calls == [(tmp_path, {"host": None, "port": 9})]
+    result = runner.invoke(app, ["server", "--dir", str(tmp_path), "--host", "0.0.0.0"])
+    assert result.exit_code == 0, result.output
+    assert calls[-1] == (tmp_path, {"host": "0.0.0.0", "port": None})

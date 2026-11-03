@@ -1,0 +1,206 @@
+"""What every request handler shares: the config, the team store, the OIDC client, the session
+secret, the serving roles, and the owners file as last loaded."""
+
+from __future__ import annotations
+
+import logging
+import os
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+
+from hivewise_core.config import (
+    CONFIG_FILENAME,
+    Config,
+    ServerConfig,
+    build_answerer,
+    build_classifier,
+    build_completer,
+    load_config,
+)
+from hivewise_core.disputes import reroute_open_disputes
+from hivewise_core.errors import ConfigError, NotFound
+from hivewise_core.ingest_context import IngestContext
+from hivewise_core.models import Completer, TokenBudget
+from hivewise_core.owners import OwnersFile
+from hivewise_core.records import Person
+from hivewise_core.scopes import ScopeGraph
+from hivewise_core.store import Store
+from hivewise_postgres import open_pg_store
+from hivewise_server.oidc import OidcClient
+
+OWNERS_FILENAME = "owners.toml"
+# Every session and grant is an HMAC-SHA256 under the session secret.
+SESSION_SECRET_MIN_BYTES = 32
+# How long each phase of a call to the issuer may take: shorter than httpx's 5-second default,
+# because a failed discovery or first JWKS load is neither cached nor rate-limited, and the
+# server's one event-loop thread waits on each.
+ISSUER_TIMEOUT = httpx.Timeout(3.0)
+
+logger = logging.getLogger("hivewise_server")
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _mtime(path: Path) -> int | None:
+    """The file's modification time in nanoseconds; None when it is absent."""
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+@dataclass
+class ServerContext:
+    """One server's shared state. Open it with `ServerContext.open`."""
+
+    directory: Path
+    config: Config
+    store: Store
+    clock: Callable[[], datetime]
+    http: httpx.Client
+    oidc: OidcClient
+    # Never in a repr: a pytest assertion or a log line may print the context.
+    session_secret: bytes = field(repr=False)
+    answerer: Completer
+    screener: Completer
+    screen_budget: TokenBudget
+    _owners: OwnersFile = field(default_factory=OwnersFile.empty, init=False, repr=False)
+    _owners_mtime: int | None = field(default=None, init=False, repr=False)
+
+    @classmethod
+    def open(
+        cls,
+        directory: Path,
+        *,
+        http: httpx.Client | None = None,
+        clock: Callable[[], datetime] | None = None,
+        store: Store | None = None,
+    ) -> ServerContext:
+        """The context of the server whose kb.toml is in `directory`.
+
+        `[server]` and `[oidc]` are required, and, unless a store is injected, `[store]
+        adapter = "postgres"`: SQLite serves a single user, and only Postgres enforces the
+        scope filter a second time. That is checked before the session secret is read and
+        before any store opens. The secret must hold at least 32 bytes. Each error names a
+        section or a variable, never a value. The owners file is loaded once, without a
+        reroute; at startup a malformed one is a ConfigError naming its path and error type.
+        """
+        config = load_config(directory)
+        path = directory / CONFIG_FILENAME
+        server, oidc = config.server, config.oidc
+        if server is None or oidc is None:
+            raise ConfigError(f"{path}: [server] and [oidc] are required by kb server")
+        if store is None and config.store.adapter == "sqlite":
+            raise ConfigError(
+                f'{path}: kb server needs [store] adapter = "postgres"; SQLite serves a single user'
+            )
+        name = server.session_secret_env
+        secret = os.environ.get(name)
+        if not secret:
+            raise ConfigError(f"{name} is not set")
+        session_secret = secret.encode("utf-8")
+        if len(session_secret) < SESSION_SECRET_MIN_BYTES:
+            raise ConfigError(f"{name} must hold at least {SESSION_SECRET_MIN_BYTES} bytes")
+        client_secret = os.environ.get(oidc.client_secret_env) or None
+        owners_path = directory / OWNERS_FILENAME
+        owners_mtime = _mtime(owners_path)
+        owners = OwnersFile.load(owners_path)
+        clock = clock or _utc_now
+        if store is None:
+            store = open_pg_store(config)
+        http = http or httpx.Client(timeout=ISSUER_TIMEOUT)
+        screen = config.models.screen
+        # One screen budget for the server's life, by kb serve's rule: unlimited when fake.
+        limit = None if screen.provider == "fake" else config.harvest.budget_tokens.screen
+        context = cls(
+            directory=directory,
+            config=config,
+            store=store,
+            clock=clock,
+            http=http,
+            oidc=OidcClient(oidc, http=http, client_secret=client_secret, now=clock),
+            session_secret=session_secret,
+            answerer=build_answerer(config),
+            screener=build_completer(screen),
+            screen_budget=TokenBudget("screen", limit),
+        )
+        context._owners, context._owners_mtime = owners, owners_mtime
+        return context
+
+    @property
+    def server(self) -> ServerConfig:
+        """`[server]`, which `open` requires."""
+        if self.config.server is None:
+            raise ConfigError("[server] is required by kb server")
+        return self.config.server
+
+    @property
+    def public_url(self) -> str:
+        """`[server] public_url` without a trailing "/"."""
+        return self.server.public_url.rstrip("/")
+
+    def graph(self) -> ScopeGraph:
+        """The scope graph of the stored persons, read fresh."""
+        return ScopeGraph.from_persons(self.store.list_persons())
+
+    def owners(self) -> OwnersFile:
+        """The owners file as last loaded; this never reads the disk."""
+        return self._owners
+
+    def refresh_owners(self) -> None:
+        """Load owners.toml again when its mtime, or its absence, changed since the last load,
+        then route again every open dispute without an eligible owner.
+
+        The mtime is recorded only once the reroute returns, so a reroute that raises runs
+        again on the next refresh. A malformed file keeps the last good one, runs no reroute,
+        and is logged by type once: it is not read again until it changes. Called before any
+        acting block, never inside a batch.
+        """
+        path = self.directory / OWNERS_FILENAME
+        mtime = _mtime(path)
+        if mtime == self._owners_mtime:
+            return
+        try:
+            owners = OwnersFile.load(path)
+        except ConfigError as exc:
+            logger.warning("owners.toml not reloaded: %s", type(exc).__name__)
+            self._owners_mtime = mtime
+            return
+        self._owners = owners
+        reroute_open_disputes(self.store, context=self.ingest_context(), actor="server")
+        self._owners_mtime = mtime
+
+    def ingest_context(self, *, server_side: bool = False) -> IngestContext:
+        """What ingest needs: a classify role with a fresh budget, the graph read now, the
+        owners file as last loaded, `[ingest]`, and the server's clock."""
+        settings = self.config.ingest
+        return IngestContext(
+            classifier=build_classifier(self.config),
+            shortlist_k=settings.shortlist_k,
+            graph=self.graph(),
+            owners=self.owners(),
+            server_side=server_side,
+            contested_threshold=settings.contested_threshold,
+            source_authority=settings.source_authority,
+            now=self.clock,
+        )
+
+    def person(self, person_id: str) -> Person:
+        """The stored person; NotFound when absent."""
+        person = self.store.get_person(person_id)
+        if person is None:
+            raise NotFound(person_id)
+        return person
+
+    def close(self) -> None:
+        """Close the store and the issuer client."""
+        try:
+            self.store.close()
+        finally:
+            self.http.close()

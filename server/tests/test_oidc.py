@@ -62,6 +62,9 @@ def _forged(issuer: FakeIssuer, bad: str) -> str:
         case "expired":
             # Past the 30-second leeway.
             return issuer.token("sub-1", expires_in=-120)
+        case "no_exp":
+            # Signed with the issuer's own key, but it would never expire.
+            return issuer.token("sub-1", without=["exp"])
         case "kid":
             return issuer.token("sub-1", kid="k9")
         case "none":
@@ -91,10 +94,13 @@ def test_verify_accepts_the_issuers_token_and_reads_its_claims(
     # A claim the issuer leaves out is None, never a default that grants anything.
     bare = oidc.verify(issuer.token("sub-2", email="b@example.test", email_verified=None))
     assert (bare.email, bare.email_verified, bare.name) == ("b@example.test", None, None)
+    # Ten seconds past its exp is within the 30-second leeway.
+    assert oidc.verify(issuer.token("sub-3", expires_in=-10)).sub == "sub-3"
 
 
 @pytest.mark.parametrize(
-    "bad", ["issuer", "audience", "expired", "kid", "none", "hs256", "alg_mismatch", "garbage"]
+    "bad",
+    ["issuer", "audience", "expired", "no_exp", "kid", "none", "hs256", "alg_mismatch", "garbage"],
 )
 def test_verify_refuses_foreign_expired_and_unsigned_tokens(
     oidc: OidcClient, issuer: FakeIssuer, bad: str

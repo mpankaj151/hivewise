@@ -376,17 +376,21 @@ postgres = [
 serve = [
     { name = "mcp" },
 ]
+server = [
+    { name = "hivewise-server" },
+]
 
 [package.metadata]
 requires-dist = [
     { name = "hivewise-connectors", editable = "connectors" },
     { name = "hivewise-core", editable = "core" },
     { name = "hivewise-postgres", marker = "extra == 'postgres'", editable = "adapters/postgres" },
+    { name = "hivewise-server", marker = "extra == 'server'", editable = "server" },
     { name = "hivewise-sqlite", editable = "adapters/sqlite" },
     { name = "mcp", marker = "extra == 'serve'", specifier = ">=2.3,<3" },
     { name = "typer", specifier = ">=0.15,<1" },
 ]
-provides-extras = ["serve", "postgres"]
+provides-extras = ["serve", "postgres", "server"]
 
 [[package]]
 name = "hivewise-postgres"

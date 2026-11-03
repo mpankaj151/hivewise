@@ -1,5 +1,5 @@
-"""The kb command line: init, add, search, status, forget, brief, serve, harvest, review,
-hook, key, disputes, rule, feedback, confirm and retract."""
+"""The kb command line: init, add, search, status, forget, brief, serve, server, harvest,
+review, hook, key, disputes, rule, feedback, confirm and retract."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import typer
 
 from hivewise_core.config import CONFIG_FILENAME, build_classifier, default_config_toml
 from hivewise_core.disputes import reroute_open_disputes
-from hivewise_core.errors import BudgetExhausted
+from hivewise_core.errors import BudgetExhausted, ConfigError
 from hivewise_core.feedback import flagged_notes, unlisted_contested
 from hivewise_core.ingest import WriteOutcome, ingest
 from hivewise_core.ingest_context import tombstoned
@@ -486,6 +486,34 @@ def serve(directory: DirOption = Path(".")) -> None:
         return 0
 
     _with_solo(directory, body)
+
+
+_NO_SERVER_EXTRA = "kb server needs the server extra: uv pip install 'hivewise-harvester[server]'"
+
+
+@app.command(name="server")
+def server_command(
+    directory: DirOption = Path("."),
+    host: Annotated[
+        str | None, typer.Option(help="Address to listen on; [server] host by default")
+    ] = None,
+    port: Annotated[
+        int | None,
+        typer.Option(min=1, max=65535, help="Port to listen on; [server] port by default"),
+    ] = None,
+) -> None:
+    """Run the team server: browser sign-in, the HTTP API and MCP at /mcp, over the team
+    store."""
+    if importlib.util.find_spec("hivewise_server") is None:
+        typer.echo(_NO_SERVER_EXTRA, err=True)
+        raise typer.Exit(1)
+    from hivewise_server.main import run
+
+    try:
+        run(directory, host=host, port=port)
+    except ConfigError as exc:  # it names sections and variables, never a value
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
 
 
 @app.command(name="harvest")
