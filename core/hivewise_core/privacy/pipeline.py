@@ -47,6 +47,9 @@ from hivewise_core.schema import Author, Item, Scope, SignedCore, Source, Status
 INJECTION_SUSPECT = "injection_suspect"
 LOW_CONFIDENCE = "low_confidence"
 REDACTION_UNVERIFIED = "redaction_unverified"
+# The flags run_document sets on a candidate before review, the one managed field a member's
+# own pipeline fills: a member push may carry these and no other (spec Item schema).
+PIPELINE_FLAGS = frozenset({INJECTION_SUSPECT, LOW_CONFIDENCE, REDACTION_UNVERIFIED})
 # M3 sets it on items ingested from a key after its reported compromise time. Nothing writes
 # it yet; kb_brief excludes it.
 KEY_COMPROMISED = "key_compromised"

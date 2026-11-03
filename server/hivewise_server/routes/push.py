@@ -7,9 +7,15 @@ pydantic would write a UTC time as `...Z` where the member wrote `+00:00`, and a
 adds `content_hash`. Then every item is an Item, or the request is a bad body, before any is
 handled. Each item is then bound to the key's person and refused, audited
 `reject_<reason>` and never ingested, when it carries U+0000, the kb-add or kb-rule marker,
-a ruling source, the open_question kind or a field only the store fills, or names another
-approver, author or author name than the key's person, or an id the server holds as a
-candidate. Every other item goes through ingest, whose step 1 verifies its own signature.
+a ruling source, the open_question kind or a server-managed field other than as the member's
+accept path leaves it, or names another approver, author or author name than the key's
+person, or an id the server holds as a candidate. Every other item goes through ingest,
+whose step 1 verifies its own signature.
+
+Every field outside the signed core is the server's (spec Item schema), so a pushed item
+carries the core, its signature and signer key id, and only the flags the member's own
+privacy pipeline sets (`PIPELINE_FLAGS`); every other managed field must be as an approved
+candidate has it on the member's machine: status candidate and the rest their defaults.
 
 Every store call runs as the key's person under `acting_for(None)`: no on-behalf-of. A
 transient store failure answers 409 for the whole request, never a per-item rejection: the
@@ -37,6 +43,7 @@ from hivewise_core.ingest_context import (
     is_kb_rule,
 )
 from hivewise_core.keys import KEY_ID_PATTERN, verify_payload
+from hivewise_core.privacy.pipeline import PIPELINE_FLAGS
 from hivewise_core.records import KeyRecord, Person
 from hivewise_core.schema import Item, Kind, Status, normalise_claim
 from hivewise_core.scopes import ScopeGraph
@@ -47,6 +54,25 @@ from hivewise_server.routes import RouteSpec, ctx_of, json_body
 
 # How far a batch's sent_at may be from the server's clock, either way.
 PUSH_WINDOW = timedelta(hours=1)
+# The fields a member sets: the signed core, its signature, and its pipeline's flags.
+_MEMBER_FIELDS = frozenset({"core", "signature", "signer_key_id", "flags"})
+
+
+def _as_accepted(item: Item) -> bool:
+    """Whether every server-managed field is as the member's accept path leaves an approved
+    candidate: only pipeline flags, status candidate, and every other field (each one Item
+    has, so a field added later is checked too) its default."""
+    if not set(item.flags) <= PIPELINE_FLAGS:
+        return False
+    for name, field in Item.model_fields.items():
+        if name in _MEMBER_FIELDS:
+            continue
+        accepted = (
+            Status.CANDIDATE if name == "status" else field.get_default(call_default_factory=True)
+        )
+        if getattr(item, name) != accepted:
+            return False
+    return True
 
 
 class PushBody(BaseModel):
@@ -133,8 +159,8 @@ class _Binding:
             return "ruling_source"  # only kb rule writes one, at the ruling authority
         if core.kind is Kind.OPEN_QUESTION:
             return "open_question"  # only kb_ask opens a question
-        if item.links or item.merged_sources or item.corroborated_by:
-            return "managed_fields"  # only the store fills them
+        if not _as_accepted(item):
+            return "managed_fields"  # only the server fills them, the pipeline flags aside
         if core.approval is not None and core.approval.approver != self.person_id:
             return "approver_not_key_person"
         if core.author.person_id != self.person_id:

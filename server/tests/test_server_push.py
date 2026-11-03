@@ -8,13 +8,17 @@ does.
 """
 
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from starlette.testclient import TestClient
+from typer.testing import CliRunner
 
+from hivewise_core.config import CONFIG_FILENAME, default_config_toml
 from hivewise_core.ingest_context import INGEST_READER, KB_ADD_HARVESTER_ID, KB_RULE_HARVESTER_ID
 from hivewise_core.keys import (
     generate_private_key,
@@ -25,6 +29,7 @@ from hivewise_core.keys import (
 )
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import FakeEmbedder
+from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, PIPELINE_FLAGS
 from hivewise_core.records import Person
 from hivewise_core.schema import (
     Author,
@@ -35,6 +40,7 @@ from hivewise_core.schema import (
     LinkType,
     MergedSource,
     QuestionCore,
+    QuestionState,
     Scope,
     Source,
     Status,
@@ -42,7 +48,10 @@ from hivewise_core.schema import (
 )
 from hivewise_core.testing.factories import T0, FakeClock, make_item, make_key
 from hivewise_core.testing.oidc import FakeIssuer
+from hivewise_harvester.cli import app as cli_app
+from hivewise_harvester.keys import ensure_device_key, record_enrolment
 from hivewise_harvester.push import PushBatch, payload
+from hivewise_harvester.solo import open_solo
 from hivewise_server.testing import bearer, persons
 
 PLATFORM = Scope(kind="team", id="platform")
@@ -419,6 +428,121 @@ def test_push_refuses_the_kb_add_marker(  # Review Focus 3
         assert _rows(store, since) == []
         assert _absent(store, ahead, broken)
     assert store.counts_by_status() == {"active": 1}
+
+
+def test_push_refuses_every_managed_field_but_the_member_pipeline_flags(
+    client: TestClient, store: MemoryStore, clock: FakeClock
+) -> None:
+    persons(store)
+    alice = _Member(store, clock, "p1", "Alice")
+    now = clock.now
+
+    def carrying(claim: str, **managed: Any) -> Item:
+        return alice.signed(claim).model_copy(update=managed)
+
+    # Outside the signed core a member sets only what its own pipeline flags: every other
+    # field must be as its accept path leaves an approved candidate, whatever ingest would
+    # then set.
+    refused = [
+        carrying("Deploys happen on Monday.", flags=["wider_conflict"]),
+        carrying("Deploys happen on Wednesday.", flags=["key_compromised"]),
+        carrying("Deploys happen on Thursday.", flags=["disagreement"]),
+        carrying("Deploys happen on Friday.", flags=[INJECTION_SUSPECT, "contested"]),
+        carrying("Deploys happen on Saturday.", question_state=QuestionState()),
+        carrying("Deploys happen on Sunday.", status=Status.ACTIVE),
+        carrying("Builds run nightly.", trust=0.9),
+        carrying("Builds run hourly.", valid_to=T0 + timedelta(days=1)),
+        carrying("Builds run daily.", ingested_at=T0),
+    ]
+    flagged = carrying("Deploys happen on Tuesday.", flags=sorted(PIPELINE_FLAGS))
+    plain = alice.signed("Releases are tagged.")
+    since = len(store.query_audit())
+    results = _results(alice.push(client, [*refused, flagged, plain], sent_at=now))
+    assert results == [
+        *[(item.core.id, "rejected", "managed_fields") for item in refused],
+        (flagged.core.id, "written", None),
+        (plain.core.id, "written", None),
+    ]
+    assert _rows(store, since)[: len(refused)] == [
+        ("reject_managed_fields", "p1", item.core.id, None) for item in refused
+    ]
+    assert _absent(store, *refused)
+    stored = store.get(flagged.core.id, INGEST_READER)
+    assert stored is not None and stored.flags == sorted(PIPELINE_FLAGS)
+    assert store.counts_by_status() == {"active": 2}
+
+
+def test_a_member_push_from_kb_review_accept_lands(
+    client: TestClient,
+    store: MemoryStore,
+    clock: FakeClock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The member's own path, end to end: kb review accept on its SQLite store queues and
+    pushes, through the CLI's httpx client, to this server's route."""
+    persons(store)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))  # no real ~ path is read
+    member = tmp_path / "member"
+    member.mkdir()
+    text = default_config_toml()
+    for old, new in (
+        ('person_id = "solo"', 'person_id = "p1"'),
+        ('display_name = "Me"', 'display_name = "Alice"'),
+        ('scope = "person:solo"', 'scope = "team:platform"'),
+        ('# server_url = "https://kb.example.com"', 'server_url = "http://testserver" #'),
+    ):
+        assert old in text
+        text = text.replace(old, new)
+    (member / CONFIG_FILENAME).write_text(text)
+    link = "session://member/deploys"
+    solo = open_solo(member)
+    try:
+        _, record = ensure_device_key(solo)
+        record_enrolment(solo, server_url="http://testserver", key_id=record.key_id)
+        ids = []
+        for claim, flags in (
+            ("Deploys happen on Tuesday.", []),
+            ("Builds run nightly.", [INJECTION_SUSPECT]),
+        ):
+            source = Source(type="session", link=link, excerpt=claim, captured_at=T0)
+            candidate = make_item(
+                Status.CANDIDATE,
+                claim=claim,
+                author=solo.author,
+                scope=solo.scope,
+                sources=[source],
+            )
+            solo.store.put_candidate(candidate.model_copy(update={"flags": flags}))
+            ids.append(candidate.core.id)
+    finally:
+        solo.store.close()
+    store.put_key(record, actor="p1")  # the server enrolled the same public key for p1
+    clock.now = datetime.now(UTC)  # the member signs its sent_at by the wall clock
+
+    def forward(request: httpx.Request) -> httpx.Response:
+        answer = client.post(
+            request.url.path,
+            content=request.content,
+            headers={"Content-Type": request.headers["content-type"]},
+        )
+        return httpx.Response(answer.status_code, content=answer.content)
+
+    real_client = httpx.Client
+    transport = httpx.MockTransport(forward)
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=transport, **kw))
+    result = CliRunner().invoke(
+        cli_app, ["review", "accept", link, "--include-flagged", "--dir", str(member)]
+    )
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [
+        *(f"queued {item_id}" for item_id in sorted(ids)),
+        "pushed 1 batches: written 2, merged 0, noop 0, rejected 0, blocked 0; 0 left",
+    ]
+    for item_id, flags in zip(ids, ([], [INJECTION_SUSPECT]), strict=True):
+        stored = store.get(item_id, INGEST_READER)
+        assert stored is not None and stored.status is Status.ACTIVE and stored.flags == flags
+        assert stored.signer_key_id == record.key_id
 
 
 def test_push_needs_no_bearer_and_an_unapproved_item_is_rejected_not_fatal(
