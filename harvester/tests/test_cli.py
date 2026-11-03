@@ -3026,9 +3026,12 @@ def test_kb_enrol_without_a_server_url_or_with_an_unreachable_one(
         "server unreachable (ConnectError)",
     )
     assert not (tmp_path / ENROLMENT_FILE).exists()
+    # Team mode began before the server was asked, so kb add refuses until it answers.
+    assert load_config(tmp_path).team.server_url == "http://kb.test"
 
-    # [team] server_url when no SERVER_URL is given; --wait 0 asks once and never sleeps.
-    _rewrite_config(tmp_path, _TEAM_LINE, 'server_url = "http://kb.test/"')
+    # [team] server_url when no SERVER_URL is given, a trailing "/" kept as written; --wait 0
+    # asks once and never sleeps.
+    _rewrite_config(tmp_path, 'server_url = "http://kb.test"', 'server_url = "http://kb.test/"')
     requests = _server(monkeypatch, lambda request: httpx.Response(200, json=_NOT_ENROLLED))
     sleeps = _sleeps(monkeypatch)
     result = runner.invoke(app, ["enrol", "--wait", "0", "--dir", d])
@@ -3039,6 +3042,58 @@ def test_kb_enrol_without_a_server_url_or_with_an_unreachable_one(
         f"http://kb.test/v1/keys/{key_id}/status?person_id={_PERSON}"
     ]
     assert sleeps == [] and not (tmp_path / ENROLMENT_FILE).exists()
+    assert load_config(tmp_path).team.server_url == "http://kb.test/"
+
+
+def test_kb_enrol_sets_team_mode_before_the_link_so_kb_add_refuses_until_enrolled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    assert run("init", "--dir", d)[0] == 0
+    enrolled = {"enrolled": False, "revoked": False}
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/push":
+            return httpx.Response(503)
+        return httpx.Response(200, json=enrolled)
+
+    requests = _server(monkeypatch, answer)
+    enrol = ["enrol", "http://kb.test", "--person-id", _PERSON, "--display-name", "Alice"]
+    result = runner.invoke(app, [*enrol, "--wait", "0", "--dir", d])
+    assert result.exit_code == 0, result.output
+    _, key_id = _device_key_id(tmp_path)
+    assert result.stdout.splitlines()[0] == (
+        f"open this link signed in to enrol key {key_id} (kb-cli):"
+    )
+    # Team mode from the link on, though the server has not reported the key enrolled:
+    # [team] server_url is set in place, in the one [team] table.
+    lines = (tmp_path / "kb.toml").read_text().splitlines()
+    assert lines.count("[team]") == 1 and _TEAM_LINE not in lines
+    assert 'server_url = "http://kb.test"' in lines
+    assert load_config(tmp_path).team.server_url == "http://kb.test"
+    assert not (tmp_path / ENROLMENT_FILE).exists()
+    # So kb add refuses, writing and sending nothing, rather than writing a signed item into
+    # the local store as the server person.
+    before = _snapshot(tmp_path)
+    result = runner.invoke(app, ["add", "Deploys are Tuesday.", "--project", "", "--dir", d])
+    refusal = (
+        f"this device's key {key_id} is not enrolled on http://kb.test for {_PERSON}; "
+        "run kb enrol\n"
+    )
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", refusal)
+    assert _snapshot(tmp_path) == before and len(requests) == 1
+    assert not (tmp_path / PUSH_QUEUE_DIR).exists()
+    # The positive control: once the server reports the key enrolled, kb enrol records it
+    # and kb add queues the claim for the server; the push fails, and that is all.
+    enrolled["enrolled"] = True
+    result = runner.invoke(app, [*enrol, "--wait", "0", "--dir", d])
+    assert (result.exit_code, result.stdout) == (0, f"enrolled {key_id}\n"), result.output
+    result = runner.invoke(app, ["add", "Deploys are Tuesday.", "--project", "", "--dir", d])
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[0].startswith("queued ")
+    assert result.stderr == "push failed: HTTP 503; run kb push\n"
+    assert _snapshot(tmp_path)[0] == {}
+    assert len(list((tmp_path / PUSH_QUEUE_DIR).glob("*.json"))) == 1
 
 
 def test_kb_enrol_refuses_a_solo_person_the_server_never_minted(
@@ -3113,6 +3168,8 @@ def test_kb_enrol_person_id_rewrites_the_solo_identity_first(
         (b'person_id = "solo"', f'person_id = "{_PERSON}"'.encode()),
         (b'display_name = "Me"', b'display_name = "Alice \\"A\\" W"'),
         (b'scope = "person:solo"', f'scope = "person:{_PERSON}"'.encode()),
+        # Then team mode, before the link is printed.
+        (_TEAM_LINE.encode(), b'server_url = "http://kb.test"'),
     ]
     public, key_id = _device_key_id(tmp_path)
     heading, url = result.stdout.splitlines()

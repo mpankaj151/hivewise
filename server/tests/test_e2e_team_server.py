@@ -18,6 +18,7 @@ import html
 import re
 import socket
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from starlette.types import ASGIApp, Message, Receive, Send
 from starlette.types import Scope as AsgiScope
 from typer.testing import CliRunner
 
+from hivewise_core.config import load_config
 from hivewise_core.ingest_context import INGEST_READER
 from hivewise_core.keys import KEY_ID_PATTERN, key_id_for, load_private_key_pem, verify_core
 from hivewise_core.memory_store import MemoryStore
@@ -42,7 +44,7 @@ from hivewise_core.store import Store
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_harvester.cli import app as cli_app
 from hivewise_harvester.keys import DEVICE_KEY_FILENAME
-from hivewise_harvester.solo import PUSH_QUEUE_DIR, open_solo, set_team_server_url
+from hivewise_harvester.solo import PUSH_QUEUE_DIR, open_solo
 from hivewise_postgres.store import PgStore
 from hivewise_server.app import build_app
 from hivewise_server.context import ServerContext
@@ -67,22 +69,33 @@ def _no_network(*args: object, **kwargs: object) -> None:
     raise AssertionError("the offline team-server loop opened a network connection")
 
 
-class _RecordBodies:
-    """ASGI middleware keeping every response body the app sends, whoever asked: the test's
-    own requests, the member CLI's through the TestClient, and mcp_call's."""
+@dataclass
+class _Recorded:
+    """What the app saw, whoever asked: each request's path and header names, and each
+    response body it sent."""
 
-    def __init__(self, app: ASGIApp, *, bodies: list[bytes]) -> None:
+    requests: list[tuple[str, frozenset[str]]] = field(default_factory=list)
+    bodies: list[bytes] = field(default_factory=list)
+
+
+class _Recording:
+    """ASGI middleware filling `_Recorded` for every HTTP request: the test's own, the member
+    CLI's through the TestClient, and mcp_call's."""
+
+    def __init__(self, app: ASGIApp, *, recorded: _Recorded) -> None:
         self.app = app
-        self.bodies = bodies
+        self.recorded = recorded
 
     async def __call__(self, scope: AsgiScope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        names = frozenset(name.decode("latin-1").lower() for name, _ in scope["headers"])
+        self.recorded.requests.append((scope["path"], names))
 
         async def recording(message: Message) -> None:
             if message["type"] == "http.response.body":
-                self.bodies.append(message.get("body", b""))
+                self.recorded.bodies.append(message.get("body", b""))
             await send(message)
 
         await self.app(scope, receive, recording)
@@ -111,15 +124,32 @@ class _Unclosed:
 
 
 class _Kb:
-    """The kb CLI over the member directory, keeping every line it prints."""
+    """The kb CLI over the member directory, its httpx.Client the browser's TestClient,
+    keeping every line it prints and every request it sends."""
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, client: TestClient, recorded: _Recorded) -> None:
         self.directory = directory
+        self.client = client
+        self.recorded = recorded
         self.printed: list[str] = []
+        self.requests: list[tuple[str, frozenset[str]]] = []
 
     def __call__(self, *args: str, code: int = 0) -> Result:
-        """Run `kb ARGS --dir DIR`, which must exit `code`."""
-        result = runner.invoke(cli_app, [*args, "--dir", str(self.directory)])
+        """Run `kb ARGS --dir DIR`, which must exit `code`.
+
+        The member's CLI is not the browser: its requests carry neither the browser's
+        session cookie nor its Origin, so no route it calls can lean on either. The cookie
+        jar is emptied (a later browser step signs in again) and the Origin header is put
+        back afterwards."""
+        self.client.cookies.clear()
+        origin = self.client.headers.pop("origin", None)
+        start = len(self.recorded.requests)
+        try:
+            result = runner.invoke(cli_app, [*args, "--dir", str(self.directory)])
+        finally:
+            if origin is not None:
+                self.client.headers["origin"] = origin
+        self.requests += self.recorded.requests[start:]
         self.printed += [result.stdout, result.stderr]
         assert result.exit_code == code, result.output
         return result
@@ -137,16 +167,16 @@ def ctx(
 
 
 @pytest.fixture
-def bodies() -> list[bytes]:
-    """Every response body the app has sent, in order."""
-    return []
+def recorded() -> _Recorded:
+    """Every request the app has seen and every response body it has sent, in order."""
+    return _Recorded()
 
 
 @pytest.fixture
-def app(ctx: ServerContext, bodies: list[bytes]) -> Starlette:
-    """The server's app, recording every response body into `bodies`."""
+def app(ctx: ServerContext, recorded: _Recorded) -> Starlette:
+    """The server's app, recording what it sees and sends into `recorded`."""
     built = build_app(ctx)
-    built.add_middleware(_RecordBodies, bodies=bodies)
+    built.add_middleware(_Recording, recorded=recorded)
     return built
 
 
@@ -232,7 +262,7 @@ def test_a_member_enrols_pushes_and_an_agent_reads_it_over_mcp_as_its_person_onl
     store: Store,
     issuer: FakeIssuer,
     signed_in: Callable[..., Person],
-    bodies: list[bytes],
+    recorded: _Recorded,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -263,23 +293,18 @@ def test_a_member_enrols_pushes_and_an_agent_reads_it_over_mcp_as_its_person_onl
         assert moved.status_code == 200, moved.text
         assert (moved.json()["data"]["teams"], moved.json()["data"]["org"]) == ([team], "acme")
 
-    # 3. Alice's machine: kb init, team mode, and kb enrol, whose link alice opens signed in
-    # and confirms with the last 4 characters of the key id her terminal printed.
+    # 3. Alice's machine: a bare kb init, then kb enrol SERVER_URL, which puts it in team mode
+    # and prints the link alice opens signed in and confirms with the last 4 characters of
+    # the key id her terminal printed.
     monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: _Unclosed(client))
     member = tmp_path / "member"
-    kb = _Kb(member)
+    kb = _Kb(member, client, recorded)
     kb("init")
-    set_team_server_url(member, SERVER_URL)
-    enrol = (
-        "enrol",
-        "--person-id",
-        alice.person_id,
-        "--display-name",
-        alice.display_name,
-        "--wait",
-        "0",
-    )
-    key_id, link = _link(kb(*enrol).stdout.splitlines())
+    assert load_config(member).team.server_url is None
+    who = ("--person-id", alice.person_id, "--display-name", alice.display_name, "--wait", "0")
+    key_id, link = _link(kb("enrol", SERVER_URL, *who).stdout.splitlines())
+    assert load_config(member).team.server_url == SERVER_URL
+    enrol = ("enrol", *who)  # the server [team] server_url now names
     query = parse_qs(urlsplit(link).query)
     assert query["person_id"] == [alice.person_id] and key_id_for(query["key"][0]) == key_id
     signed_in("sub-alice")  # the cookie jar holds alice's session for the browser step
@@ -290,8 +315,11 @@ def test_a_member_enrols_pushes_and_an_agent_reads_it_over_mcp_as_its_person_onl
     assert f"enrolled {key_id} for Alice" in confirmed.text
     status = client.get(f"/v1/keys/{key_id}/status", params={"person_id": alice.person_id})
     assert status.json() == {"enrolled": True, "revoked": False}
-    # kb add refuses, writing nothing, until kb enrol has seen the key enrolled.
-    refused = kb("add", PUSHED, code=1)
+    # Every kb add here files its claim under no project: the default is the current
+    # directory's git remote, which would make the items depend on where pytest runs.
+    # In team mode since the first kb enrol, kb add refuses, writing nothing, until a kb
+    # enrol has seen the key enrolled.
+    refused = kb("add", PUSHED, "--project", "", code=1)
     assert refused.stderr.splitlines() == [
         f"this device's key {key_id} is not enrolled on {SERVER_URL} for {alice.person_id}; "
         "run kb enrol"
@@ -300,7 +328,7 @@ def test_a_member_enrols_pushes_and_an_agent_reads_it_over_mcp_as_its_person_onl
     assert kb(*enrol).stdout.splitlines() == [f"enrolled {key_id}"]
 
     # 4. kb add queues the claim, signed, and pushes it: the server holds it, the member not.
-    added = kb("add", PUSHED)
+    added = kb("add", PUSHED, "--project", "")
     [queued_line, push_line] = added.stdout.splitlines()
     pushed_id = queued_line.removeprefix("queued ")
     assert queued_line == f"queued {pushed_id}" and re.fullmatch(ITEM_ID_PATTERN, pushed_id)
@@ -310,7 +338,7 @@ def test_a_member_enrols_pushes_and_an_agent_reads_it_over_mcp_as_its_person_onl
     assert added.stderr == ""
     item = store.get(pushed_id, INGEST_READER)
     assert item is not None and item.status is Status.ACTIVE
-    assert str(item.core.scope) == f"person:{alice.person_id}"
+    assert str(item.core.scope) == f"person:{alice.person_id}" and item.core.project is None
     key = store.get_key(key_id)
     assert key is not None and key.person_id == alice.person_id
     assert item.signer_key_id == key_id and item.signature is not None
@@ -374,7 +402,7 @@ def test_a_member_enrols_pushes_and_an_agent_reads_it_over_mcp_as_its_person_onl
     over_http = client.post("/v1/search", json={"query": "cache TTL"}, headers=as_alice)
     assert [citation["id"] for citation in over_http.json()["data"]] == [bot_item]
     # The member's next add is queued, and its push refused: run kb enrol.
-    later = kb("add", LATER)
+    later = kb("add", LATER, "--project", "")
     later_id = later.stdout.splitlines()[0].removeprefix("queued ")
     assert later.stdout.splitlines() == [
         f"queued {later_id}",
@@ -404,6 +432,15 @@ def test_a_member_enrols_pushes_and_an_agent_reads_it_over_mcp_as_its_person_onl
         assert old is not None and old.revoked_at is not None
     finally:
         solo.store.close()
+    # Every request the member's CLI sent, three key-status asks and two pushes, carried
+    # neither the browser's session cookie nor its Origin, which the browser's own enrol
+    # post did carry: the key status and the push stand on no session.
+    asked = f"/v1/keys/{key_id}/status"
+    assert [path for path, _ in kb.requests] == [asked, asked, "/v1/push", "/v1/push", asked]
+    assert [names & {"cookie", "origin"} for _, names in kb.requests] == [frozenset()] * 5
+    assert any(
+        path == "/enrol" and {"cookie", "origin"} <= names for path, names in recorded.requests
+    )
 
     # 8. No device key, the one in device.key or any set aside, is in any response body, any
     # line the CLI printed, or any row of the server store.
@@ -413,7 +450,7 @@ def test_a_member_enrols_pushes_and_an_agent_reads_it_over_mcp_as_its_person_onl
     # The positive control: the public key, which the enrol page and the keys table hold,
     # is found where the private one is looked for.
     public = {"public key": key.public_key.encode()}
-    captured = b"\n".join(bodies)
+    captured = b"\n".join(recorded.bodies)
     assert _leaked(public, captured) == ["public key"]
     assert _leaked(forms, captured) == []
     assert _leaked(forms, "".join(kb.printed).encode()) == []

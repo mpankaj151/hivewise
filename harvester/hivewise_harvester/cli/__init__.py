@@ -701,10 +701,8 @@ def _enrol_device_key(
 
 
 def _enrolled(solo: Solo, server_url: str, record: KeyRecord) -> int:
-    """Record the enrolment, and make the server it is on the one kb.toml pushes to, so
-    `is_enrolled` holds for a member who named the server only on the command line."""
-    if (solo.config.team.server_url or "").rstrip("/") != server_url:
-        set_team_server_url(solo.directory, server_url)
+    """Record the enrolment on `server_url`, which `kb enrol` already made kb.toml's `[team]
+    server_url`, so `is_enrolled` holds and team-mode kb add and kb review accept sign."""
     record_enrolment(solo, server_url=server_url, key_id=record.key_id)
     typer.echo(f"enrolled {record.key_id}")
     return 0
@@ -747,7 +745,10 @@ def enrol(
     key id it shows against the one printed here, and type its last 4 characters; this waits
     until the server reports the key enrolled. With --person-id and --display-name (the line
     the server's /me and enrol page show), [solo] is first rewritten to name that person, so
-    your approvals and pushed items name them. Only the public key is sent."""
+    your approvals and pushed items name them. Before the link is printed, [team] server_url
+    is set to the server's URL: from then on kb add and kb review accept queue for the
+    server, and refuse until it has reported this key enrolled. Only the public key is
+    sent."""
     if person_id is not None and display_name is None:
         _usage("--person-id needs --display-name")
     if display_name is not None and person_id is None:
@@ -774,6 +775,15 @@ def enrol(
     # and recording it would sign approvals for a person the server never bound the key to.
     if re.fullmatch(ITEM_ID_PATTERN, config.solo.person_id) is None:
         _usage(_NOT_A_SERVER_PERSON)
+    # Team mode from here on, before the link is printed and whatever the server answers:
+    # until it reports the key enrolled, kb add and kb review accept refuse rather than
+    # write signed items into the local store as the server person.
+    if (config.team.server_url or "").rstrip("/") != url:
+        try:
+            set_team_server_url(directory, url)
+        except HivewiseError as exc:  # it names the table and key, never a value
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from exc
 
     def body(solo: Solo) -> int:
         try:
