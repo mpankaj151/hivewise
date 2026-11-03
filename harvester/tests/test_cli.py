@@ -2676,19 +2676,21 @@ def test_a_postgres_kb_toml_opens_the_team_store(
         assert code == 0 and [hit["id"] for hit in json.loads(out)] == [item_id]
 
         text = runner.invoke(app, ["status", "--dir", d])
+        machine = runner.invoke(app, ["status", "--json", "--dir", d])
+        # The variable is named, never the DSN it holds. Checked first, by name only, so no
+        # failure below prints an output that holds a DSN, and none here prints a DSN.
+        secrets = {"HIVEWISE_PG_DSN": os.environ["HIVEWISE_PG_DSN"], "the base DSN": dsn}
+        for label, output in (("kb status", text.output), ("kb status --json", machine.output)):
+            assert [name for name, value in secrets.items() if value in output] == [], label
         assert text.exit_code == 0, text.output
         lines = text.stdout.splitlines()
         assert lines[0] == "store: postgres (HIVEWISE_PG_DSN)"
         [leaves] = [line for line in lines if line.startswith("text leaves this machine: ")]
         assert leaves == f"text leaves this machine: {STORED_IN_POSTGRES}"
-        machine = runner.invoke(app, ["status", "--json", "--dir", d])
         assert machine.exit_code == 0, machine.output
         report = json.loads(machine.stdout)
         assert report["store"] == "postgres"
         assert report["text_leaves_machine"] == [STORED_IN_POSTGRES]
-        # The variable is named, never the DSN it holds.
-        for output in (text.output, machine.output):
-            assert os.environ["HIVEWISE_PG_DSN"] not in output and dsn not in output
 
         # The SQLite file kb init created holds nothing: the add went to the team store.
         _rewrite_config(tmp_path, 'adapter = "postgres"', 'adapter = "sqlite"')
