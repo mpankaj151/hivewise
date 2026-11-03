@@ -47,7 +47,17 @@ from hivewise_server.handlers import AddArgs, AnswerArgs, BriefArgs, FeedbackArg
 from hivewise_server.identity import sign_in
 from hivewise_server.oidc import OidcError
 from hivewise_server.principals import Caller, Unauthenticated, resolve_caller
-from hivewise_server.routes import Handler, auth, enrol, keys, push, review, serving, tokens
+from hivewise_server.routes import (
+    Handler,
+    auth,
+    enrol,
+    keys,
+    persons,
+    push,
+    review,
+    serving,
+    tokens,
+)
 from hivewise_server.tokens import TOKEN_PREFIX, authenticate_token, parse_token
 
 logger = logging.getLogger("hivewise_server")
@@ -330,6 +340,7 @@ def build_app(ctx: ServerContext, *, host: str | None = None, port: int | None =
         *enrol.ROUTES,
         *keys.ROUTES,
         *push.ROUTES,
+        *persons.ROUTES,
     ]
     for path, methods, handler in routes:
         mcp.custom_route(path, methods=methods)(_answering_errors(handler))
