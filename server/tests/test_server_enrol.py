@@ -12,38 +12,21 @@ import httpx
 from starlette.testclient import TestClient
 
 from hivewise_core.keys import generate_private_key, key_id_for, public_key_text
-from hivewise_core.memory_store import MemoryStore
 from hivewise_core.records import KeyRecord, Person
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Scope
+from hivewise_core.store import Store
 from hivewise_core.testing.factories import T0, FakeClock, make_item, make_key
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_harvester.keys import enrolment_url
 from hivewise_server.context import ServerContext
 from hivewise_server.principals import OBO_HEADER
 from hivewise_server.session import seal
-from hivewise_server.testing import bearer, bot_token, obo_grant, persons
+from hivewise_server.testing import audit_rows, bearer, bot_token, obo_grant, person_bearer, persons
 
 # A person id of the shape sign_in mints, which no one here signed in as.
 OTHER = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 _HIDDEN = re.compile(r'<input type="hidden" name="(\w+)" value="([^"]*)">')
-
-Row = tuple[str, str, str | None, str | None]
-
-
-def _events(store: MemoryStore, since: int) -> list[Row]:
-    """(action, actor, item_id, related_id) of every audit row from `since` on, less the
-    sign_in row each OIDC bearer request appends."""
-    return [
-        (e.action, e.actor, e.item_id, e.related_id)
-        for e in store.query_audit()[since:]
-        if e.action != "sign_in"
-    ]
-
-
-def _as(issuer: FakeIssuer, person_id: str) -> dict[str, str]:
-    """The OIDC bearer of a person `persons` stored."""
-    return bearer(issuer.token(f"sub-{person_id}"))
 
 
 def _hidden(page: str) -> dict[str, str]:
@@ -79,7 +62,7 @@ def _other_four(key_id: str) -> str:
 
 def test_enrol_needs_a_session_then_confirms_the_key_for_the_signed_in_person(
     client: TestClient,
-    store: MemoryStore,
+    store: Store,
     clock: FakeClock,
     signed_in: Callable[..., Person],
 ) -> None:
@@ -96,7 +79,7 @@ def test_enrol_needs_a_session_then_confirms_the_key_for_the_signed_in_person(
     refused = client.get(other)  # a session of another person than the link names
     assert (refused.status_code, refused.json()) == (400, {"error": "person_mismatch"})
     assert "<form" not in refused.text
-    assert _events(store, seen) == [("refused_enrol", person.person_id, None, key_id)]
+    assert audit_rows(store, seen) == [("refused_enrol", person.person_id, None, key_id)]
 
     url = enrolment_url("http://testserver", key, label="laptop", person_id=person.person_id)
     page = client.get(url)
@@ -135,7 +118,7 @@ def test_enrol_needs_a_session_then_confirms_the_key_for_the_signed_in_person(
         enrolled_at=clock.now,
     )
     assert store.get_key(key_id) == enrolled
-    assert _events(store, seen) == [("put_key", person.person_id, None, None)]
+    assert audit_rows(store, seen) == [("put_key", person.person_id, None, None)]
     # The same person posting again is a no-op upsert.
     again = client.post("/enrol", data={**form, "confirm": key_id[-4:]})
     assert again.status_code == 200 and store.list_keys(person.person_id) == [enrolled]
@@ -155,7 +138,7 @@ def test_enrol_needs_a_session_then_confirms_the_key_for_the_signed_in_person(
 
 def test_enrol_refuses_a_forged_csrf_another_persons_key_and_a_malformed_key(
     client: TestClient,
-    store: MemoryStore,
+    store: Store,
     ctx: ServerContext,
     signed_in: Callable[..., Person],
 ) -> None:
@@ -180,14 +163,14 @@ def test_enrol_refuses_a_forged_csrf_another_persons_key_and_a_malformed_key(
         seen = len(store.query_audit())
         refused = client.post("/enrol", data=fields)
         assert (refused.status_code, refused.json()) == (400, {"error": error}), error
-        assert _events(store, seen) == [("refused_enrol", pid, None, key_id)], error
+        assert audit_rows(store, seen) == [("refused_enrol", pid, None, key_id)], error
     assert store.get_key(key_id) is None
 
     # A GET naming another person is refused alike, before any form is offered.
     seen = len(store.query_audit())
     url = enrolment_url("http://testserver", key, label="laptop", person_id=OTHER)
     assert client.get(url).json() == {"error": "person_mismatch"}
-    assert _events(store, seen) == [("refused_enrol", pid, None, key_id)]
+    assert audit_rows(store, seen) == [("refused_enrol", pid, None, key_id)]
 
     # A key id already enrolled for another person: 409, and the record stays theirs.
     taken = generate_private_key()
@@ -200,7 +183,7 @@ def test_enrol_refuses_a_forged_csrf_another_persons_key_and_a_malformed_key(
     seen = len(store.query_audit())
     conflict = client.post("/enrol", data={**taken_form, "confirm": taken_id[-4:]})
     assert (conflict.status_code, conflict.json()) == (409, {"error": "StoreError"})
-    assert _events(store, seen) == [("refused_enrol", pid, None, taken_id)]
+    assert audit_rows(store, seen) == [("refused_enrol", pid, None, taken_id)]
     assert store.get_key(taken_id) == theirs
 
     # A key that is not an Ed25519 public key, base64url text or 3 bytes, is refused on both
@@ -213,7 +196,7 @@ def test_enrol_refuses_a_forged_csrf_another_persons_key_and_a_malformed_key(
         sealed = _sealed(ctx, pid, bad)
         posted = client.post("/enrol", data={**query, "csrf": sealed, "confirm": "AAAA"})
         assert (posted.status_code, posted.json()) == (400, {"error": "ValueError"}), bad
-        assert _events(store, seen) == [("refused_enrol", pid, None, None)] * 2, bad
+        assert audit_rows(store, seen) == [("refused_enrol", pid, None, None)] * 2, bad
     assert store.list_keys(pid) == []
 
     # The positive control: the same form with the right characters enrols the key.
@@ -222,7 +205,7 @@ def test_enrol_refuses_a_forged_csrf_another_persons_key_and_a_malformed_key(
 
 
 def test_enrol_label_is_one_safe_escaped_line(
-    client: TestClient, store: MemoryStore, signed_in: Callable[..., Person]
+    client: TestClient, store: Store, signed_in: Callable[..., Person]
 ) -> None:
     person = signed_in("sub-1", name="<i>Al</i>")
     key = generate_private_key()
@@ -248,7 +231,7 @@ def test_enrol_label_is_one_safe_escaped_line(
 
 def test_enrol_refuses_a_label_that_shows_the_key_ids_last_characters(
     client: TestClient,
-    store: MemoryStore,
+    store: Store,
     ctx: ServerContext,
     signed_in: Callable[..., Person],
 ) -> None:
@@ -279,7 +262,7 @@ def test_enrol_refuses_a_label_that_shows_the_key_ids_last_characters(
         form = {**query, "csrf": _sealed(ctx, pid, text), "confirm": last}
         posted = client.post("/enrol", data=form)
         assert (posted.status_code, posted.json()) == (400, {"error": "label_shows_key_id"})
-        assert _events(store, seen) == [("refused_enrol", pid, None, key_id)] * 2, label
+        assert audit_rows(store, seen) == [("refused_enrol", pid, None, key_id)] * 2, label
     assert store.get_key(key_id) is None
     # The positive control: three of the four characters are shown, and the key enrols.
     form = _hidden(_page(client, key, pid, label=f"laptop {last[:3]}"))
@@ -290,7 +273,7 @@ def test_enrol_refuses_a_label_that_shows_the_key_ids_last_characters(
 
 def test_the_enrol_routes_refuse_a_request_carrying_an_authorization_header(
     client: TestClient,
-    store: MemoryStore,
+    store: Store,
     issuer: FakeIssuer,
     signed_in: Callable[..., Person],
 ) -> None:
@@ -309,7 +292,7 @@ def test_the_enrol_routes_refuse_a_request_carrying_an_authorization_header(
         assert (page.status_code, page.json()) == (401, {"error": "unauthenticated"})
         posted = client.post("/enrol", data={**form, "confirm": key_id[-4:]}, headers=headers)
         assert (posted.status_code, posted.json()) == (401, {"error": "unauthenticated"})
-        refused = [row for row in _events(store, seen) if row[0] == "refused_enrol"]
+        refused = [row for row in audit_rows(store, seen) if row[0] == "refused_enrol"]
         assert refused == [("refused_enrol", "anonymous", None, key_id)] * 2
     assert store.get_key(key_id) is None
     rows = [event.model_dump_json() for event in store.query_audit()]
@@ -321,7 +304,7 @@ def test_the_enrol_routes_refuse_a_request_carrying_an_authorization_header(
 
 
 def test_a_cross_origin_enrol_post_is_refused_by_the_session_rule(
-    client: TestClient, store: MemoryStore, signed_in: Callable[..., Person]
+    client: TestClient, store: Store, signed_in: Callable[..., Person]
 ) -> None:
     person = signed_in("sub-1")
     key = generate_private_key()
@@ -330,7 +313,7 @@ def test_a_cross_origin_enrol_post_is_refused_by_the_session_rule(
     seen = len(store.query_audit())
     cross = client.post("/enrol", data=form, headers={"Origin": "https://evil.test"})
     assert (cross.status_code, cross.json()) == (403, {"error": "csrf"})
-    assert _events(store, seen) == [("refused_csrf", person.person_id, None, None)]
+    assert audit_rows(store, seen) == [("refused_csrf", person.person_id, None, None)]
     assert store.get_key(key_id) is None
     unsigned = TestClient(client.app, headers={"Origin": "http://testserver"})
     alone = unsigned.post("/enrol", data=form)
@@ -340,7 +323,7 @@ def test_a_cross_origin_enrol_post_is_refused_by_the_session_rule(
 
 def test_enrol_and_key_inputs_refuse_text_holding_nul(
     client: TestClient,
-    store: MemoryStore,
+    store: Store,
     issuer: FakeIssuer,
     ctx: ServerContext,
     signed_in: Callable[..., Person],
@@ -357,18 +340,18 @@ def test_enrol_and_key_inputs_refuse_text_holding_nul(
         refused = client.post("/enrol", data={**form, field: f"{form[field]}\x00"})
         assert (refused.status_code, refused.json()) == (400, {"error": "ValueError"}), field
         related = None if field == "key" else key_id
-        assert _events(store, seen) == [("refused_enrol", pid, None, related)], field
+        assert audit_rows(store, seen) == [("refused_enrol", pid, None, related)], field
     seen = len(store.query_audit())
     query = {"key": text, "label": "lap\x00top", "person_id": pid}
     page = client.get("/enrol", params=query)
     assert (page.status_code, page.json()) == (400, {"error": "ValueError"})
-    assert _events(store, seen) == [("refused_enrol", pid, None, key_id)]
+    assert audit_rows(store, seen) == [("refused_enrol", pid, None, key_id)]
     assert store.get_key(key_id) is None
 
     persons(store)
     store.put_key(make_key("p1"), actor="test")
     p1_key = make_key("p1").key_id
-    p0, p1 = _as(issuer, "p0"), _as(issuer, "p1")
+    p0, p1 = person_bearer(issuer, "p0"), person_bearer(issuer, "p1")
     nul = {"error": "ValueError", "detail": "keys API text must not contain U+0000"}
     client.cookies.clear()
     seen = len(store.query_audit())
@@ -379,7 +362,7 @@ def test_enrol_and_key_inputs_refuse_text_holding_nul(
         client.get("/v1/keys", params={"person_id": "p1\x00"}, headers=p0),
     ]
     assert [(r.status_code, r.json()) for r in answers] == [(400, nul)] * 4
-    assert _events(store, seen) == []
+    assert audit_rows(store, seen) == []
     stored = store.get_key(p1_key)
     assert stored is not None and stored.revoked_at is None
     # The positive control: the same revocation without U+0000 is made.
@@ -393,7 +376,9 @@ def test_enrol_and_key_inputs_refuse_text_holding_nul(
 def _agent(client: TestClient, issuer: FakeIssuer, person_id: str) -> tuple[dict[str, str], str]:
     """A token bound to the person, minted with their OIDC bearer: its header and its id."""
     response = client.post(
-        "/v1/tokens", json={"label": "agent", "kind": "person"}, headers=_as(issuer, person_id)
+        "/v1/tokens",
+        json={"label": "agent", "kind": "person"},
+        headers=person_bearer(issuer, person_id),
     )
     assert response.status_code == 201, response.text
     return bearer(response.json()["token"]), response.json()["record"]["token_id"]
@@ -406,10 +391,14 @@ def _key(person_id: str, minutes: int = 0) -> KeyRecord:
 
 
 def test_keys_api_lists_mine_and_revokes_through_compromise_key(
-    client: TestClient, store: MemoryStore, issuer: FakeIssuer
+    client: TestClient, store: Store, issuer: FakeIssuer
 ) -> None:
     persons(store)
-    p1, p2, root = _as(issuer, "p1"), _as(issuer, "p2"), _as(issuer, "p0")
+    p1, p2, root = (
+        person_bearer(issuer, "p1"),
+        person_bearer(issuer, "p2"),
+        person_bearer(issuer, "p0"),
+    )
     first, second, bobs = _key("p1"), _key("p1", minutes=1), _key("p2")
     for record in (first, second, bobs):
         store.put_key(record, actor="test")
@@ -427,7 +416,7 @@ def test_keys_api_lists_mine_and_revokes_through_compromise_key(
     for named in ("p2", OTHER):
         refused = listed(p1, person_id=named)
         assert (refused.status_code, refused.json()) == (404, {"error": "not found"}), named
-    assert _events(store, seen) == []  # a read: nothing is audited
+    assert audit_rows(store, seen) == []  # a read: nothing is audited
     assert listed(root, person_id="p2").json() == dumps(bobs)
     assert listed(root, person_id=OTHER).json() == dumps()
     bot_text, _ = bot_token(client, issuer, "sub-p0", scopes=["team:platform"], owner="p1")
@@ -446,7 +435,7 @@ def test_keys_api_lists_mine_and_revokes_through_compromise_key(
     seen = len(store.query_audit())
     refused = revoke(first.key_id, p2)
     assert (refused.status_code, refused.json()) == (404, {"error": "not found"})
-    assert _events(store, seen) == [("refused_revoke", "p2", first.key_id, None)]
+    assert audit_rows(store, seen) == [("refused_revoke", "p2", first.key_id, None)]
     # A compromise time with no UTC offset is never read as UTC.
     naive = revoke(first.key_id, p1, compromised_since="2026-01-01")
     assert naive.status_code == 400 and naive.json()["error"] == "ValueError"
@@ -495,12 +484,12 @@ def test_keys_api_lists_mine_and_revokes_through_compromise_key(
 
 
 def test_revoking_an_unknown_key_is_audited_and_answered_as_an_unreadable_one(
-    client: TestClient, store: MemoryStore, issuer: FakeIssuer
+    client: TestClient, store: Store, issuer: FakeIssuer
 ) -> None:
     persons(store)
     theirs = _key("p1")
     store.put_key(theirs, actor="test")
-    p2 = _as(issuer, "p2")
+    p2 = person_bearer(issuer, "p2")
     answers = []
     for key_id, audited in (
         (theirs.key_id, ("refused_revoke", "p2", theirs.key_id, None)),  # core's own row
@@ -510,6 +499,6 @@ def test_revoking_an_unknown_key_is_audited_and_answered_as_an_unreadable_one(
         seen = len(store.query_audit())
         response = client.post(f"/v1/keys/{key_id}/revoke", json={}, headers=p2)
         answers.append((response.status_code, response.headers["content-type"], response.text))
-        assert _events(store, seen) == [audited], key_id
+        assert audit_rows(store, seen) == [audited], key_id
     assert answers == [(404, "application/json", '{"error":"not found"}')] * 3
     assert store.get_key(theirs.key_id) == theirs

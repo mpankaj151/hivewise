@@ -10,15 +10,23 @@ import pytest
 from starlette.testclient import TestClient
 
 from hivewise_core.ingest_context import INGEST_READER
-from hivewise_core.memory_store import MemoryStore
 from hivewise_core.records import Person
 from hivewise_core.schema import Author, Item, Kind, Scope
 from hivewise_core.scopes import ScopeGraph
+from hivewise_core.store import Store
 from hivewise_core.testing.factories import make_dispute, make_item
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_server.principals import OBO_HEADER
 from hivewise_server.routes.persons import SPEAKER_NAMES_MAX, TEXT_LIMIT
-from hivewise_server.testing import bearer, bot_token, obo_grant, persons
+from hivewise_server.testing import (
+    audit_rows,
+    bearer,
+    bot_token,
+    obo_grant,
+    person_bearer,
+    persons,
+    queued_ids,
+)
 
 PLATFORM = Scope(kind="team", id="platform")
 PUBLIC_FIELDS = {"person_id", "display_name", "teams", "org", "admin"}
@@ -26,51 +34,36 @@ NUL_REFUSED = {"error": "ValueError", "detail": "persons API text must not conta
 # The email the server's [server] admin_emails lists (conftest's server_config).
 LISTED = "root@example.test"
 
-Row = tuple[str, str, str | None, str | None]
-
-
-def _as(issuer: FakeIssuer, person_id: str) -> dict[str, str]:
-    """The OIDC bearer of a person `persons` stored."""
-    return bearer(issuer.token(f"sub-{person_id}"))
-
 
 def _agent(client: TestClient, issuer: FakeIssuer, person_id: str) -> tuple[dict[str, str], str]:
     """A token bound to the person, minted with their OIDC bearer: its header and its id."""
     response = client.post(
-        "/v1/tokens", json={"label": "agent", "kind": "person"}, headers=_as(issuer, person_id)
+        "/v1/tokens",
+        json={"label": "agent", "kind": "person"},
+        headers=person_bearer(issuer, person_id),
     )
     assert response.status_code == 201, response.text
     return bearer(response.json()["token"]), response.json()["record"]["token_id"]
 
 
-def _rows(store: MemoryStore, since: int) -> list[Row]:
-    """(action, actor, item_id, related_id) of every audit row from `since` on, less the
-    sign_in row each OIDC bearer request appends."""
-    return [
-        (e.action, e.actor, e.item_id, e.related_id)
-        for e in store.query_audit()[since:]
-        if e.action != "sign_in"
-    ]
-
-
-def _stored(store: MemoryStore, person_id: str) -> Person:
+def _stored(store: Store, person_id: str) -> Person:
     person = store.get_person(person_id)
     assert person is not None
     return person
 
 
-def _full(store: MemoryStore, person_id: str) -> dict[str, Any]:
+def _full(store: Store, person_id: str) -> dict[str, Any]:
     """The stored record as its person or an admin sees it."""
     dumped: dict[str, Any] = _stored(store, person_id).model_dump(mode="json")
     return dumped
 
 
-def _public(store: MemoryStore, person_id: str) -> dict[str, Any]:
+def _public(store: Store, person_id: str) -> dict[str, Any]:
     """The stored record as a co-member sees it: no identities."""
     return {k: v for k, v in _full(store, person_id).items() if k in PUBLIC_FIELDS}
 
 
-def _seed(store: MemoryStore, claim: str, scope: Scope, **core: Any) -> Item:
+def _seed(store: Store, claim: str, scope: Scope, **core: Any) -> Item:
     """An active item, already in the store."""
     item = make_item(claim=claim, scope=scope, **core)
     store.insert([item], actor="test")
@@ -86,24 +79,15 @@ def _speak(
     )
 
 
-def _queued(client: TestClient, headers: dict[str, str]) -> list[str]:
-    """The item ids GET /v1/review lists for `headers`."""
-    response = client.get("/v1/review", headers=headers)
-    assert response.status_code == 200, response.text
-    return [
-        item["core"]["id"] for document in response.json()["data"] for item in document["items"]
-    ]
-
-
 def _ids(citations: list[dict[str, Any]]) -> list[str]:
     return [citation["id"] for citation in citations]
 
 
 def test_persons_are_listed_only_to_co_members_and_admins(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    p1, p2, p4, root = (_as(issuer, pid) for pid in ("p1", "p2", "p4", "p0"))
+    p1, p2, p4, root = (person_bearer(issuer, pid) for pid in ("p1", "p2", "p4", "p0"))
     seen = len(store.query_audit())
 
     # Bob (finance, acme) sees Alice, himself and Carol, who share org:acme; not Dave (no
@@ -130,14 +114,18 @@ def test_persons_are_listed_only_to_co_members_and_admins(
     assert client.get("/v1/persons/p1", headers=p2).json() == {"data": _public(store, "p1")}
     own = client.get("/v1/persons/p1", headers=p1).json()
     assert own == {"data": _full(store, "p1")} and "identities" in own["data"]
-    assert _rows(store, seen) == []  # a read is not audited
+    assert audit_rows(store, seen) == []  # a read is not audited
 
 
 def test_admins_set_teams_org_and_admin_and_memberships_reroute_open_disputes(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    root, p2, p4 = _as(issuer, "p0"), _as(issuer, "p2"), _as(issuer, "p4")
+    root, p2, p4 = (
+        person_bearer(issuer, "p0"),
+        person_bearer(issuer, "p2"),
+        person_bearer(issuer, "p4"),
+    )
     members = [
         _seed(store, f"Deploys run at {hour}.", PLATFORM, topics=["deploy"]) for hour in (9, 5)
     ]
@@ -153,7 +141,7 @@ def test_admins_set_teams_org_and_admin_and_memberships_reroute_open_disputes(
         400,
         {"error": "ValueError", "detail": "a team belongs to one org"},
     )
-    assert _stored(store, "p1") == alice and _rows(store, seen) == []
+    assert _stored(store, "p1") == alice and audit_rows(store, seen) == []
 
     # Root takes Carol off team:platform: her open dispute is routed again at once.
     seen = len(store.query_audit())
@@ -164,7 +152,7 @@ def test_admins_set_teams_org_and_admin_and_memberships_reroute_open_disputes(
     assert moved.json() == {"data": _full(store, "p3")}
     rerouted = store.get_dispute(dispute.id)
     assert rerouted is not None and rerouted.owner != "p3"
-    rows = _rows(store, seen)
+    rows = audit_rows(store, seen)
     assert ("update_person", "p0", None, "p3") in rows
     assert ("update_dispute", "p0") in [(action, actor) for action, actor, _, _ in rows]
 
@@ -175,7 +163,7 @@ def test_admins_set_teams_org_and_admin_and_memberships_reroute_open_disputes(
     assert (refused.status_code, refused.json()) == (404, {"error": "not found"})
     unknown = client.patch("/v1/persons/nobody", json={"teams": ["finance"]}, headers=root)
     assert (unknown.status_code, unknown.json()) == (404, {"error": "not found"})
-    assert _rows(store, seen) == [
+    assert audit_rows(store, seen) == [
         ("refused_update_person", "p2", None, "p3"),
         ("refused_update_person", "p0", None, None),
     ]
@@ -210,7 +198,7 @@ def test_admins_set_teams_org_and_admin_and_memberships_reroute_open_disputes(
 
 def test_a_persons_checks_read_the_store_under_the_writer_lock(
     client: TestClient,
-    store: MemoryStore,
+    store: Store,
     signed_in: Callable[..., Person],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -241,10 +229,10 @@ def test_a_persons_checks_read_the_store_under_the_writer_lock(
 
 
 def test_a_person_links_their_own_slack_and_git_identities_but_not_their_teams(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    p1 = _as(issuer, "p1")
+    p1 = person_bearer(issuer, "p1")
     linked = client.patch(
         "/v1/persons/p1",
         json={"slack_user_id": "U1", "git_email": "alice@example.test"},
@@ -269,7 +257,7 @@ def test_a_person_links_their_own_slack_and_git_identities_but_not_their_teams(
     assert (teams.status_code, teams.json()) == (404, {"error": "not found"})
     other = client.patch("/v1/persons/p2", json={"slack_user_id": "U1"}, headers=p1)
     assert (other.status_code, other.json()) == (404, {"error": "not found"})
-    assert _rows(store, seen) == [
+    assert audit_rows(store, seen) == [
         ("refused_update_person", "p1", None, "p1"),
         ("refused_update_person", "p1", None, "p2"),
     ]
@@ -287,7 +275,7 @@ def test_a_person_links_their_own_slack_and_git_identities_but_not_their_teams(
         seen = len(store.query_audit())
         by_bot = client.request(method, path, json=body, headers=bearer(text))
         assert (by_bot.status_code, by_bot.json()) == (403, {"error": "humans_only"}), path
-        assert _rows(store, seen) == [
+        assert audit_rows(store, seen) == [
             (f"refused_{action}", f"token:{record.token_id}", None, related)
         ], path
 
@@ -298,7 +286,7 @@ def test_a_person_links_their_own_slack_and_git_identities_but_not_their_teams(
     seen = len(store.query_audit())
     by_agent = client.patch("/v1/persons/p1", json={"slack_user_id": "U2"}, headers=own)
     assert (by_agent.status_code, by_agent.json()) == (404, {"error": "not found"})
-    assert _rows(store, seen) == [("refused_update_person", f"token:{own_id}", None, "p1")]
+    assert audit_rows(store, seen) == [("refused_update_person", f"token:{own_id}", None, "p1")]
     bobs, bobs_id = _agent(client, issuer, "p2")
     acting = {**bobs, OBO_HEADER: obo_grant(client, bobs_id, headers=p1)}
     assert client.get("/v1/persons/p1", headers=acting).json() == {"data": _full(store, "p1")}
@@ -318,10 +306,14 @@ def test_a_person_links_their_own_slack_and_git_identities_but_not_their_teams(
 
 
 def test_speaker_names_are_confirmed_explicitly_and_never_matched(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    p1, p2, root = _as(issuer, "p1"), _as(issuer, "p2"), _as(issuer, "p0")
+    p1, p2, root = (
+        person_bearer(issuer, "p1"),
+        person_bearer(issuer, "p2"),
+        person_bearer(issuer, "p0"),
+    )
     author = Author(person_id=None, display_name="Alice W", harvester_id="h1")
     spoken = _seed(store, "Deploys happen on Tuesday.", PLATFORM, author=author)
 
@@ -330,7 +322,7 @@ def test_speaker_names_are_confirmed_explicitly_and_never_matched(
     assert confirmed.status_code == 200, confirmed.text
     assert _stored(store, "p1").identities.speaker_names == ["Alice W"]
     assert confirmed.json() == {"data": _full(store, "p1")}
-    assert _rows(store, seen) == [
+    assert audit_rows(store, seen) == [
         ("put_person", "p1", None, None),
         ("confirm_speaker_name", "p1", None, "p1"),
     ]
@@ -342,7 +334,7 @@ def test_speaker_names_are_confirmed_explicitly_and_never_matched(
     again = _speak(client, "POST", "p1", "Alice W", p1)
     assert again.status_code == 200, again.text
     assert _stored(store, "p1").identities.speaker_names == ["Alice W"]
-    assert _rows(store, seen) == []
+    assert audit_rows(store, seen) == []
 
     # Bob confirms no name for Alice, nor unlinks one; an admin does both.
     seen = len(store.query_audit())
@@ -350,7 +342,7 @@ def test_speaker_names_are_confirmed_explicitly_and_never_matched(
     assert (foreign.status_code, foreign.json()) == (404, {"error": "not found"})
     unlinking = _speak(client, "DELETE", "p1", "Alice W", p2)
     assert (unlinking.status_code, unlinking.json()) == (404, {"error": "not found"})
-    assert _rows(store, seen) == [
+    assert audit_rows(store, seen) == [
         ("refused_confirm_speaker_name", "p2", None, "p1"),
         ("refused_unlink_speaker_name", "p2", None, "p1"),
     ]
@@ -364,13 +356,13 @@ def test_speaker_names_are_confirmed_explicitly_and_never_matched(
     assert removed.status_code == 200, removed.text
     assert removed.json() == {"data": _full(store, "p1")}
     assert _stored(store, "p1").identities.speaker_names == ["A. Wong"]
-    assert _rows(store, seen) == [
+    assert audit_rows(store, seen) == [
         ("put_person", "p1", None, None),
         ("unlink_speaker_name", "p1", None, "p1"),
     ]
     seen = len(store.query_audit())
     assert _speak(client, "DELETE", "p1", "Alice W", p1).status_code == 200
-    assert _rows(store, seen) == []
+    assert audit_rows(store, seen) == []
     assert _speak(client, "DELETE", "p1", "A. Wong", root).status_code == 200
     assert _stored(store, "p1").identities.speaker_names == []
     item = store.get(spoken.core.id, INGEST_READER)
@@ -378,10 +370,10 @@ def test_speaker_names_are_confirmed_explicitly_and_never_matched(
 
 
 def test_speaker_names_compare_as_the_push_binding_normalises_them(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    p1 = _as(issuer, "p1")
+    p1 = person_bearer(issuer, "p1")
     assert _speak(client, "POST", "p1", "Alice W", p1).status_code == 200
     # Another spelling of a linked name is that name: confirming it writes nothing.
     seen = len(store.query_audit())
@@ -389,19 +381,19 @@ def test_speaker_names_compare_as_the_push_binding_normalises_them(
         again = _speak(client, "POST", "p1", spelling, p1)
         assert again.status_code == 200, again.text
     assert _stored(store, "p1").identities.speaker_names == ["Alice W"]
-    assert _rows(store, seen) == []
+    assert audit_rows(store, seen) == []
     # Unlinking another spelling unlinks the linked name.
     removed = _speak(client, "DELETE", "p1", "alice w.", p1)
     assert removed.status_code == 200, removed.text
     assert _stored(store, "p1").identities.speaker_names == []
-    assert ("unlink_speaker_name", "p1", None, "p1") in _rows(store, seen)
+    assert ("unlink_speaker_name", "p1", None, "p1") in audit_rows(store, seen)
 
 
 def test_person_identifiers_over_the_limit_are_refused_and_speaker_names_are_capped(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    root, p4 = _as(issuer, "p0"), _as(issuer, "p4")
+    root, p4 = person_bearer(issuer, "p0"), person_bearer(issuer, "p4")
     # An identifier of TEXT_LIMIT characters once one safe line is taken whole.
     whole = {
         "teams": ["t" * TEXT_LIMIT],
@@ -438,7 +430,7 @@ def test_person_identifiers_over_the_limit_are_refused_and_speaker_names_are_cap
             {"error": "ValueError", "detail": f"name is longer than {TEXT_LIMIT} characters"},
         ), method
     assert _stored(store, "p4") == dave
-    assert _rows(store, seen) == [
+    assert audit_rows(store, seen) == [
         *[("refused_update_person", "p0", None, "p4")] * 4,
         ("refused_confirm_speaker_name", "p4", None, "p4"),
         ("refused_unlink_speaker_name", "p4", None, "p4"),
@@ -463,7 +455,7 @@ def test_person_identifiers_over_the_limit_are_refused_and_speaker_names_are_cap
                 "detail": f"a person has at most {SPEAKER_NAMES_MAX} speaker names",
             },
         )
-    assert _rows(store, seen) == [
+    assert audit_rows(store, seen) == [
         ("refused_confirm_speaker_name", "p4", None, "p4"),
         ("refused_confirm_speaker_name", "p0", None, "p4"),
     ]
@@ -475,11 +467,11 @@ def test_person_identifiers_over_the_limit_are_refused_and_speaker_names_are_cap
 def test_a_demoted_admin_stays_demoted_across_sign_in(
     client: TestClient,
     issuer: FakeIssuer,
-    store: MemoryStore,
+    store: Store,
     signed_in: Callable[..., Person],
 ) -> None:
     persons(store)
-    root = _as(issuer, "p0")
+    root = person_bearer(issuer, "p0")
 
     def alice() -> dict[str, str]:
         """Alice's bearer, carrying the listed admin email, verified."""
@@ -505,7 +497,7 @@ def test_a_demoted_admin_stays_demoted_across_sign_in(
     assert not signed_in("sub-p1", email=LISTED).admin
     assert (_stored(store, "p1").admin, _stored(store, "p1").admin_demoted) == (False, True)
     # The flag is the full record's: a co-member's view never holds it.
-    public = client.get("/v1/persons/p1", headers=_as(issuer, "p2")).json()["data"]
+    public = client.get("/v1/persons/p1", headers=person_bearer(issuer, "p2")).json()["data"]
     assert set(public) == PUBLIC_FIELDS
 
     # Root promotes her again, which clears the flag.
@@ -515,10 +507,14 @@ def test_a_demoted_admin_stays_demoted_across_sign_in(
 
 
 def test_a_speaker_name_another_person_holds_is_confirmed_only_by_an_admin(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    p1, p3, root = _as(issuer, "p1"), _as(issuer, "p3"), _as(issuer, "p0")
+    p1, p3, root = (
+        person_bearer(issuer, "p1"),
+        person_bearer(issuer, "p3"),
+        person_bearer(issuer, "p0"),
+    )
     # Bob's display name, however spelled, is Bob's (a push under it is refused as Alice's).
     seen = len(store.query_audit())
     taken = _speak(client, "POST", "p1", " BOB ", p1)
@@ -526,7 +522,7 @@ def test_a_speaker_name_another_person_holds_is_confirmed_only_by_an_admin(
         400,
         {"error": "ValueError", "detail": "the speaker name is another person's"},
     )
-    assert _rows(store, seen) == [("refused_confirm_speaker_name", "p1", None, "p1")]
+    assert audit_rows(store, seen) == [("refused_confirm_speaker_name", "p1", None, "p1")]
     assert _stored(store, "p1").identities.speaker_names == []
     # So is a speaker name another person confirmed.
     assert _speak(client, "POST", "p1", "Alice W", p1).status_code == 200
@@ -536,7 +532,7 @@ def test_a_speaker_name_another_person_holds_is_confirmed_only_by_an_admin(
         400,
         "the speaker name is another person's",
     )
-    assert _rows(store, seen) == [("refused_confirm_speaker_name", "p3", None, "p3")]
+    assert audit_rows(store, seen) == [("refused_confirm_speaker_name", "p3", None, "p3")]
     assert _stored(store, "p3").identities.speaker_names == []
     # An admin may confirm it.
     by_root = _speak(client, "POST", "p1", "Bob", root)
@@ -545,10 +541,10 @@ def test_a_speaker_name_another_person_holds_is_confirmed_only_by_an_admin(
 
 
 def test_person_text_fields_are_one_safe_line(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    root, p4 = _as(issuer, "p0"), _as(issuer, "p4")
+    root, p4 = person_bearer(issuer, "p0"), person_bearer(issuer, "p4")
     patched = client.patch(
         "/v1/persons/p4",
         json={
@@ -602,14 +598,14 @@ def test_person_text_fields_are_one_safe_line(
     for body in ({"display_name": None}, {"teams": None}, {"admin": None}, {"zebra": "z"}):
         invalid = client.patch("/v1/persons/p4", json=body, headers=root)
         assert (invalid.status_code, invalid.json()) == (400, {"error": "ValidationError"}), body
-    assert _stored(store, "p4") == dave and _rows(store, seen) == []
+    assert _stored(store, "p4") == dave and audit_rows(store, seen) == []
 
 
 def test_persons_routes_refuse_text_holding_nul(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    root = _as(issuer, "p0")
+    root = person_bearer(issuer, "p0")
     before = store.list_persons()
     seen = len(store.query_audit())
     bodies: list[dict[str, Any]] = [
@@ -631,14 +627,14 @@ def test_persons_routes_refuse_text_holding_nul(
         assert (path.status_code, path.json()) == (400, NUL_REFUSED), method
     named = _speak(client, "POST", "p%004", "Dave", root)
     assert (named.status_code, named.json()) == (400, NUL_REFUSED)
-    assert store.list_persons() == before and _rows(store, seen) == []
+    assert store.list_persons() == before and audit_rows(store, seen) == []
 
 
 def test_a_member_removed_from_a_team_reads_nothing_of_it_on_their_next_request(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    p1, root = _as(issuer, "p1"), _as(issuer, "p0")
+    p1, root = person_bearer(issuer, "p1"), person_bearer(issuer, "p0")
     added = client.post(
         "/v1/add",
         json={
@@ -657,7 +653,7 @@ def test_a_member_removed_from_a_team_reads_nothing_of_it_on_their_next_request(
     store.open_dispute(make_dispute([m.core.id for m in members], owner="p1"), actor="test")
 
     # The positive control: while Alice is in team:platform she reads all of it.
-    assert _queued(client, p1) == [candidate]
+    assert queued_ids(client, p1) == [candidate]
     brief = client.post("/v1/brief", json={}, headers=p1)
     assert brief.status_code == 200, brief.text
     assert _ids(brief.json()["data"]["decisions"]) == [decision.core.id]
@@ -666,7 +662,7 @@ def test_a_member_removed_from_a_team_reads_nothing_of_it_on_their_next_request(
     removed = client.patch("/v1/persons/p1", json={"teams": []}, headers=root)
     assert removed.status_code == 200, removed.text
     # Her very next requests read nothing of the team.
-    assert _queued(client, p1) == []
+    assert queued_ids(client, p1) == []
     after = client.post("/v1/brief", json={}, headers=p1)
     assert (after.status_code, after.json()) == (
         200,

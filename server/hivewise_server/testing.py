@@ -47,6 +47,36 @@ def bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def person_bearer(issuer: FakeIssuer, person_id: str) -> dict[str, str]:
+    """The OIDC bearer of a stored person whose subject is `sub-<person_id>`, as `persons`
+    and `seed_team` store each one."""
+    return bearer(issuer.token(f"sub-{person_id}"))
+
+
+# An audit row as the server tests compare it: (action, actor, item_id, related_id).
+AuditRow = tuple[str, str, str | None, str | None]
+
+
+def audit_rows(store: Store, since: int) -> list[AuditRow]:
+    """Every audit row from `since` on, less the sign_in row each OIDC bearer request
+    appends."""
+    return [
+        (e.action, e.actor, e.item_id, e.related_id)
+        for e in store.query_audit()[since:]
+        if e.action != "sign_in"
+    ]
+
+
+def queued_ids(client: TestClient, headers: dict[str, str]) -> list[str]:
+    """The item ids GET /v1/review lists for `headers`, document by document."""
+    response = client.get("/v1/review", headers=headers)
+    assert response.status_code == 200, response.text
+    ids: list[str] = [
+        item["core"]["id"] for document in response.json()["data"] for item in document["items"]
+    ]
+    return ids
+
+
 def person_token(issuer: FakeIssuer, sub: str, **claims: Any) -> str:
     """An OIDC bearer for `sub`: the fake issuer's token, for the client id."""
     return issuer.token(sub, **claims)

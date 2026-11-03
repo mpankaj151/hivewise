@@ -2,7 +2,7 @@ import pytest
 from pydantic import ValidationError
 from ulid import ULID
 
-from hivewise_core.memory_store import MemoryStore
+from hivewise_core.store import Store
 from hivewise_core.testing.factories import T0, FakeClock
 from hivewise_server.identity import display_name_from, person_for_subject, sign_in
 from hivewise_server.oidc import Claims
@@ -10,13 +10,13 @@ from hivewise_server.oidc import Claims
 ROOT = "root@example.test"
 
 
-def _actions(store: MemoryStore, since: int = 0) -> list[tuple[str, str]]:
+def _actions(store: Store, since: int = 0) -> list[tuple[str, str]]:
     """(action, actor) of every audit event from index `since` on."""
     return [(event.action, event.actor) for event in store.query_audit()[since:]]
 
 
 def test_sign_in_creates_a_person_once_and_names_admins_from_config(
-    store: MemoryStore, clock: FakeClock
+    store: Store, clock: FakeClock
 ) -> None:
     claims = Claims(sub="s1", email=ROOT, email_verified=True, name="Root")
     person = sign_in(store, claims, admin_emails=[ROOT], now=clock())
@@ -59,7 +59,7 @@ def test_sign_in_creates_a_person_once_and_names_admins_from_config(
     assert person_for_subject(store, "s3") is None
 
 
-def test_sign_in_never_promotes_a_demoted_admin_again(store: MemoryStore, clock: FakeClock) -> None:
+def test_sign_in_never_promotes_a_demoted_admin_again(store: Store, clock: FakeClock) -> None:
     claims = Claims(sub="s1", email=ROOT, email_verified=True, name="Root")
     person = sign_in(store, claims, admin_emails=[ROOT], now=clock())
     assert (person.admin, person.admin_demoted) == (True, False)
@@ -72,7 +72,7 @@ def test_sign_in_never_promotes_a_demoted_admin_again(store: MemoryStore, clock:
     assert _actions(store, seen) == [("sign_in", person.person_id)]
 
 
-def test_an_unverified_listed_email_is_never_admin(store: MemoryStore, clock: FakeClock) -> None:
+def test_an_unverified_listed_email_is_never_admin(store: Store, clock: FakeClock) -> None:
     unverified = Claims(sub="s1", email=ROOT, email_verified=False, name="Root")
     assert not sign_in(store, unverified, admin_emails=[ROOT], now=clock()).admin
     assert not sign_in(store, unverified, admin_emails=[ROOT], now=clock()).admin
@@ -90,7 +90,7 @@ def test_an_unverified_listed_email_is_never_admin(store: MemoryStore, clock: Fa
     assert promoted.admin and promoted.person_id == created.person_id
 
 
-def test_display_name_falls_back_in_order_and_is_one_safe_line(store: MemoryStore) -> None:
+def test_display_name_falls_back_in_order_and_is_one_safe_line(store: Store) -> None:
     full = Claims(sub="s1", name="Alice", preferred_username="alice", email="a@example.test")
     assert display_name_from(full) == "Alice"
     assert display_name_from(full.model_copy(update={"name": None})) == "alice"

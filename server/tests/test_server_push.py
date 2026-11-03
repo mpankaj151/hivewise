@@ -48,6 +48,7 @@ from hivewise_core.schema import (
     Status,
     new_item_id,
 )
+from hivewise_core.store import Store
 from hivewise_core.testing.factories import T0, FakeClock, make_item, make_key
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_harvester.cli import app as cli_app
@@ -55,19 +56,17 @@ from hivewise_harvester.keys import ensure_device_key, record_enrolment
 from hivewise_harvester.push import PushBatch, payload
 from hivewise_harvester.solo import open_solo
 from hivewise_server import context as server_context
-from hivewise_server.testing import bearer, persons
+from hivewise_server.testing import audit_rows, bearer, persons
 
 PLATFORM = Scope(kind="team", id="platform")
 FINANCE = Scope(kind="team", id="finance")
-
-Row = tuple[str, str, str | None, str | None]
 
 
 class _Member:
     """A member's machine: a device key enrolled on the server store for `person_id`, and a
     store of its own where its candidates are queued and approved."""
 
-    def __init__(self, server: MemoryStore, clock: FakeClock, person_id: str, name: str) -> None:
+    def __init__(self, server: Store, clock: FakeClock, person_id: str, name: str) -> None:
         self.person_id = person_id
         self.key = generate_private_key()
         self.record = make_key(person_id, public_key=public_key_text(self.key))
@@ -126,22 +125,12 @@ def _results(response: httpx.Response) -> list[tuple[str, str, str | None]]:
     return [(r["id"], r["outcome"], r["reason"]) for r in response.json()["results"]]
 
 
-def _rows(store: MemoryStore, since: int) -> list[Row]:
-    """(action, actor, item_id, related_id) of every audit row from `since` on, less the
-    sign_in row each OIDC bearer request appends."""
-    return [
-        (e.action, e.actor, e.item_id, e.related_id)
-        for e in store.query_audit()[since:]
-        if e.action != "sign_in"
-    ]
-
-
-def _absent(store: MemoryStore, *items: Item) -> bool:
+def _absent(store: Store, *items: Item) -> bool:
     return all(store.get(item.core.id, INGEST_READER) is None for item in items)
 
 
 def test_a_signed_push_is_ingested_as_the_keys_person(
-    client: TestClient, store: MemoryStore, clock: FakeClock
+    client: TestClient, store: Store, clock: FakeClock
 ) -> None:
     persons(store)
     alice = _Member(store, clock, "p1", "Alice")
@@ -176,7 +165,7 @@ def test_a_signed_push_is_ingested_as_the_keys_person(
 
 
 def test_an_exact_duplicate_push_from_a_second_member_merges_once(
-    client: TestClient, store: MemoryStore, clock: FakeClock
+    client: TestClient, store: Store, clock: FakeClock
 ) -> None:
     persons(store)
     alice = _Member(store, clock, "p1", "Alice")
@@ -207,7 +196,7 @@ def test_an_exact_duplicate_push_from_a_second_member_merges_once(
 
 
 def test_push_refuses_revoked_unknown_and_mismatched_keys(  # Review Focus 3
-    client: TestClient, store: MemoryStore, clock: FakeClock
+    client: TestClient, store: Store, clock: FakeClock
 ) -> None:
     persons(store)
     alice = _Member(store, clock, "p1", "Alice")
@@ -227,22 +216,30 @@ def test_push_refuses_revoked_unknown_and_mismatched_keys(  # Review Focus 3
     body = {**alice.body([item], sent_at=now), "key_id": unknown}
     refused(_post(client, body, stranger), "unknown_key")
     refused(retired.push(client, [retired.signed()], sent_at=now), "revoked_key")
-    # A body signed by Bob's key naming Alice's, and one whose items changed after signing.
-    refused(alice.push(client, [item], sent_at=now, signer=bob.key), "bad_signature")
+    # A body signed by Bob's key naming Alice's, and one whose items changed after signing:
+    # a signature that does not verify under the named key is answered as an unknown key,
+    # so only a key's holder learns that it is enrolled; a revoked key's and a stale batch's
+    # alike.
+    refused(alice.push(client, [item], sent_at=now, signer=bob.key), "unknown_key")
     body = alice.body([item], sent_at=now)
     signature = sign_payload(body, alice.key)
     body["items"][0]["core"]["claim"] = "Deploys happen on Monday."
     response = client.post("/v1/push", json={**body, "signature": signature})
-    refused(response, "bad_signature")
-    # A batch sent more than an hour from the server's clock, either way.
-    refused(alice.push(client, [item], sent_at=now - timedelta(hours=2)), "stale_push")
+    refused(response, "unknown_key")
+    refused(retired.push(client, [retired.signed()], sent_at=now, signer=bob.key), "unknown_key")
+    stale = now - timedelta(hours=2)
+    refused(alice.push(client, [item], sent_at=stale, signer=bob.key), "unknown_key")
+    # A batch the key signed, sent more than an hour from the server's clock, either way.
+    refused(alice.push(client, [item], sent_at=stale), "stale_push")
     refused(alice.push(client, [item], sent_at=now + timedelta(minutes=61)), "stale_push")
     assert alice.push(client, [], sent_at=now - timedelta(minutes=59)).json() == {"results": []}
     alice_key, retired_key = alice.record.key_id, retired.record.key_id
-    assert _rows(store, since) == [
+    assert audit_rows(store, since) == [
         ("refused_push", f"key:{unknown}", None, unknown),
         ("refused_push", f"key:{retired_key}", None, retired_key),
         ("refused_push", f"key:{alice_key}", None, alice_key),
+        ("refused_push", f"key:{alice_key}", None, alice_key),
+        ("refused_push", f"key:{retired_key}", None, retired_key),
         ("refused_push", f"key:{alice_key}", None, alice_key),
         ("refused_push", f"key:{alice_key}", None, alice_key),
         ("refused_push", f"key:{alice_key}", None, alice_key),
@@ -260,7 +257,7 @@ def test_push_refuses_revoked_unknown_and_mismatched_keys(  # Review Focus 3
         body = {**alice.body([item], sent_at=now), "key_id": key_id, "sent_at": sent_at}
         response = _post(client, body, alice.key)
         assert (response.status_code, response.json()) == (400, {"error": "ValidationError"})
-    assert _rows(store, since) == [] and store.counts_by_status() == {}
+    assert audit_rows(store, since) == [] and store.counts_by_status() == {}
 
     # Inside a batch Alice's key signed: an item another key signed, though she approved it
     # (ingest's step 1), and one authored under another person's id.
@@ -280,7 +277,7 @@ def test_push_refuses_revoked_unknown_and_mismatched_keys(  # Review Focus 3
     assert _results(bob.push(client, [alices], sent_at=now)) == [
         (alices.core.id, "rejected", "approver_not_key_person")
     ]
-    assert _rows(store, since) == [
+    assert audit_rows(store, since) == [
         ("reject_approver_not_key_person", "p1", by_bob_key.core.id, None),
         ("reject_author_not_key_person", "p1", as_carol.core.id, None),
         ("reject_approver_not_key_person", "p2", alices.core.id, None),
@@ -320,7 +317,7 @@ def test_push_refuses_revoked_unknown_and_mismatched_keys(  # Review Focus 3
         (as_speaker.core.id, "written", None),
         (own_again.core.id, "written", None),
     ]
-    assert [row for row in _rows(store, since) if row[0].startswith("reject_")] == [
+    assert [row for row in audit_rows(store, since) if row[0].startswith("reject_")] == [
         ("reject_author_not_key_person", "p1", nobody.core.id, None),
         ("reject_author_name_not_key_person", "p1", as_bob.core.id, None),
         ("reject_author_name_not_key_person", "p1", as_bob_again.core.id, None),
@@ -331,7 +328,7 @@ def test_push_refuses_revoked_unknown_and_mismatched_keys(  # Review Focus 3
 
 
 def test_push_refuses_the_kb_add_marker(  # Review Focus 3
-    client: TestClient, store: MemoryStore, clock: FakeClock
+    client: TestClient, store: Store, clock: FakeClock
 ) -> None:
     persons(store)
     alice = _Member(store, clock, "p1", "Alice")
@@ -392,7 +389,7 @@ def test_push_refuses_the_kb_add_marker(  # Review Focus 3
         (item.core.id, "rejected", reasons.get(name, name)) for name, item in refused.items()
     ]
     assert results == [*expected, (good.core.id, "written", None)]
-    assert _rows(store, since)[: len(refused)] == [
+    assert audit_rows(store, since)[: len(refused)] == [
         (f"reject_{reasons.get(name, name)}", "p1", item.core.id, None)
         for name, item in refused.items()
     ]
@@ -405,7 +402,7 @@ def test_push_refuses_the_kb_add_marker(  # Review Focus 3
     nul_id = "\x00" + body["items"][0]["core"]["id"][1:]
     body["items"][0]["core"]["id"] = nul_id
     assert _results(_post(client, body, alice.key)) == [(nul_id, "rejected", "nul_character")]
-    assert _rows(store, since) == [("reject_nul_character", "p1", None, None)]
+    assert audit_rows(store, since) == [("reject_nul_character", "p1", None, None)]
 
     # An item dict that is no Item: 400 with no detail, echoing none of its text, auditing and
     # writing nothing, even for the valid item ahead of it.
@@ -428,13 +425,13 @@ def test_push_refuses_the_kb_add_marker(  # Review Focus 3
         assert (response.status_code, response.json()) == (400, {"error": "ValidationError"})
         for text in ("Zanzibar", "zanzibar", "quokka", "wiki.example", "nonsense", "dawn"):
             assert text not in response.text, (field, text)
-        assert _rows(store, since) == []
+        assert audit_rows(store, since) == []
         assert _absent(store, ahead, broken)
     assert store.counts_by_status() == {"active": 1}
 
 
 def test_push_refuses_every_managed_field_but_the_member_pipeline_flags(
-    client: TestClient, store: MemoryStore, clock: FakeClock
+    client: TestClient, store: Store, clock: FakeClock
 ) -> None:
     persons(store)
     alice = _Member(store, clock, "p1", "Alice")
@@ -466,7 +463,7 @@ def test_push_refuses_every_managed_field_but_the_member_pipeline_flags(
         (flagged.core.id, "written", None),
         (plain.core.id, "written", None),
     ]
-    assert _rows(store, since)[: len(refused)] == [
+    assert audit_rows(store, since)[: len(refused)] == [
         ("reject_managed_fields", "p1", item.core.id, None) for item in refused
     ]
     assert _absent(store, *refused)
@@ -476,7 +473,7 @@ def test_push_refuses_every_managed_field_but_the_member_pipeline_flags(
 
 
 def test_push_refuses_a_source_type_no_member_path_writes(
-    client: TestClient, store: MemoryStore, clock: FakeClock
+    client: TestClient, store: Store, clock: FakeClock
 ) -> None:
     persons(store)
     alice = _Member(store, clock, "p1", "Alice")
@@ -504,7 +501,7 @@ def test_push_refuses_a_source_type_no_member_path_writes(
         *[(item.core.id, "rejected", "source_type") for item in refused],
         *[(item.core.id, "written", None) for item in landed],
     ]
-    assert _rows(store, since)[: len(refused)] == [
+    assert audit_rows(store, since)[: len(refused)] == [
         ("reject_source_type", "p1", item.core.id, None) for item in refused
     ]
     assert _absent(store, *refused) and store.counts_by_status() == {"active": 3}
@@ -524,7 +521,7 @@ class _Billed:
 @pytest.mark.parametrize("failure", [StoreError, CandidateError])
 def test_a_store_failure_mid_batch_answers_409_and_a_resend_finishes_it(
     client: TestClient,
-    store: MemoryStore,
+    store: Store,
     clock: FakeClock,
     monkeypatch: pytest.MonkeyPatch,
     failure: type[StoreError],
@@ -555,7 +552,7 @@ def test_a_store_failure_mid_batch_answers_409_and_a_resend_finishes_it(
 
 
 def test_a_spent_classify_budget_answers_503_and_a_resend_finishes_it(
-    client: TestClient, store: MemoryStore, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+    client: TestClient, store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     persons(store)
     alice = _Member(store, clock, "p1", "Alice")
@@ -579,7 +576,7 @@ def test_a_spent_classify_budget_answers_503_and_a_resend_finishes_it(
 
 def test_a_member_push_from_kb_review_accept_lands(
     client: TestClient,
-    store: MemoryStore,
+    store: Store,
     clock: FakeClock,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -651,7 +648,7 @@ def test_a_member_push_from_kb_review_accept_lands(
 
 
 def test_push_needs_no_bearer_and_an_unapproved_item_is_rejected_not_fatal(
-    client: TestClient, store: MemoryStore, clock: FakeClock
+    client: TestClient, store: Store, clock: FakeClock
 ) -> None:
     persons(store)
     alice = _Member(store, clock, "p1", "Alice")
@@ -665,7 +662,7 @@ def test_push_needs_no_bearer_and_an_unapproved_item_is_rejected_not_fatal(
         (unapproved.core.id, "rejected", "unapproved"),
         (good.core.id, "written", None),
     ]
-    rows = _rows(store, since)
+    rows = audit_rows(store, since)
     assert rows[0] == ("reject_unapproved", "p1", unapproved.core.id, None)
     assert [row[0] for row in rows if row[2] == unapproved.core.id] == ["reject_unapproved"]
     assert _absent(store, unapproved)
@@ -677,7 +674,7 @@ def test_push_needs_no_bearer_and_an_unapproved_item_is_rejected_not_fatal(
 
 
 def test_a_push_never_discards_a_queued_kb_add_candidate(
-    client: TestClient, store: MemoryStore, clock: FakeClock, issuer: FakeIssuer
+    client: TestClient, store: Store, clock: FakeClock, issuer: FakeIssuer
 ) -> None:
     persons(store)
     p1 = bearer(issuer.token("sub-p1"))
@@ -697,7 +694,7 @@ def test_a_push_never_discards_a_queued_kb_add_candidate(
         assert _results(carol.push(client, [pushed], sent_at=clock.now)) == [
             (candidate_id, "noop", None)
         ]
-    assert _rows(store, since) == [("reject_id_conflict", "p3", candidate_id, None)] * 2
+    assert audit_rows(store, since) == [("reject_id_conflict", "p3", candidate_id, None)] * 2
     assert "discard_candidate" not in [e.action for e in store.query_audit()]
     queue = client.get("/v1/review", headers=p1)
     assert queue.status_code == 200, queue.text

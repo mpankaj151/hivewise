@@ -13,38 +13,42 @@ from mcp.shared.exceptions import MCPError
 from starlette.testclient import TestClient
 
 from hivewise_core.ingest_context import INGEST_READER, KB_ADD_HARVESTER_ID
-from hivewise_core.memory_store import MemoryStore
 from hivewise_core.records import AuditEvent, Principal
 from hivewise_core.schema import Author, Item, Kind, Scope, Status, new_item_id
+from hivewise_core.store import Store
 from hivewise_core.testing.factories import ALICE_PERSON, make_dispute, make_item
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_server.principals import OBO_HEADER
-from hivewise_server.testing import bearer, bot_token, mcp_call, obo_grant, persons
+from hivewise_server.testing import (
+    audit_rows,
+    bearer,
+    bot_token,
+    mcp_call,
+    obo_grant,
+    person_bearer,
+    persons,
+    queued_ids,
+)
 
 PLATFORM = Scope(kind="team", id="platform")
 FINANCE = Scope(kind="team", id="finance")
 ACME = Scope(kind="org", id="acme")
 P1_SCOPE = Scope(kind="person", id="p1")
 
-Row = tuple[str, str, str | None, str | None]
-
-
-def _as(issuer: FakeIssuer, person_id: str) -> dict[str, str]:
-    """The OIDC bearer of a person `persons` stored."""
-    return bearer(issuer.token(f"sub-{person_id}"))
-
 
 def _agent(client: TestClient, issuer: FakeIssuer, person_id: str) -> tuple[dict[str, str], str]:
     """A token bound to the person, minted with their OIDC bearer (so no session cookie is
     left in the jar): its Authorization header and its id."""
     response = client.post(
-        "/v1/tokens", json={"label": "agent", "kind": "person"}, headers=_as(issuer, person_id)
+        "/v1/tokens",
+        json={"label": "agent", "kind": "person"},
+        headers=person_bearer(issuer, person_id),
     )
     assert response.status_code == 201, response.text
     return bearer(response.json()["token"]), response.json()["record"]["token_id"]
 
 
-def _seed(store: MemoryStore, claim: str, scope: Scope, **core: Any) -> Item:
+def _seed(store: Store, claim: str, scope: Scope, **core: Any) -> Item:
     """An active item, already in the store."""
     item = make_item(claim=claim, scope=scope, **core)
     store.insert([item], actor="test")
@@ -69,30 +73,11 @@ def _ids(citations: list[dict[str, Any]]) -> list[str]:
     return [citation["id"] for citation in citations]
 
 
-def _queued(client: TestClient, headers: dict[str, str]) -> list[str]:
-    """The item ids GET /v1/review lists for `headers`, document by document."""
-    response = client.get("/v1/review", headers=headers)
-    assert response.status_code == 200, response.text
-    return [
-        item["core"]["id"] for document in response.json()["data"] for item in document["items"]
-    ]
-
-
-def _events(store: MemoryStore, since: int) -> list[AuditEvent]:
+def _events(store: Store, since: int) -> list[AuditEvent]:
     return store.query_audit()[since:]
 
 
-def _rows(store: MemoryStore, since: int) -> list[Row]:
-    """(action, actor, item_id, related_id) of every row from `since` on, less the sign_in row
-    each OIDC bearer request appends."""
-    return [
-        (e.action, e.actor, e.item_id, e.related_id)
-        for e in _events(store, since)
-        if e.action != "sign_in"
-    ]
-
-
-def _candidate(store: MemoryStore, item_id: str) -> Item:
+def _candidate(store: Store, item_id: str) -> Item:
     """The stored row, which must still be an unapproved candidate."""
     item = store.get(item_id, INGEST_READER)
     assert item is not None and item.status is Status.CANDIDATE
@@ -104,12 +89,12 @@ def _candidate(store: MemoryStore, item_id: str) -> Item:
 
 
 def test_http_and_mcp_search_run_as_the_caller(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
     platform = _seed(store, "Deploys happen on Tuesday.", PLATFORM)
     finance = _seed(store, "Ledger deploys happen on Friday.", FINANCE)
-    p1, p2 = _as(issuer, "p1"), _as(issuer, "p2")
+    p1, p2 = person_bearer(issuer, "p1"), person_bearer(issuer, "p2")
 
     searched = client.post("/v1/search", json={"query": "deploys"}, headers=p1)
     assert searched.status_code == 200, searched.text
@@ -146,7 +131,7 @@ def test_http_and_mcp_search_run_as_the_caller(
 
 
 def test_a_suspended_bots_mcp_call_is_refused(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
     platform = _seed(store, "Deploys happen on Tuesday.", PLATFORM)
@@ -161,11 +146,13 @@ def test_a_suspended_bots_mcp_call_is_refused(
     refused = mcp_call(client, "kb_search", {"query": "deploys"}, headers=bot, expect_error=True)
     assert refused == "Error executing tool kb_search: Forbidden"
     token_id = record.token_id
-    assert _rows(store, seen) == [("refused_suspended_token", f"token:{token_id}", None, token_id)]
+    assert audit_rows(store, seen) == [
+        ("refused_suspended_token", f"token:{token_id}", None, token_id)
+    ]
 
 
 def test_an_mcp_call_on_behalf_of_runs_as_the_person(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
     finance = _seed(store, "The ledger closes on Friday.", FINANCE)
@@ -173,7 +160,7 @@ def test_an_mcp_call_on_behalf_of_runs_as_the_person(
     # The positive control: on its own, p1's agent reads as p1, who cannot read team:finance.
     assert mcp_call(client, "kb_search", {"query": "ledger"}, headers=agent)["result"] == []
 
-    grant = obo_grant(client, token_id, headers=_as(issuer, "p2"))
+    grant = obo_grant(client, token_id, headers=person_bearer(issuer, "p2"))
     acting = {**agent, OBO_HEADER: grant}
     seen = len(store.query_audit())
     out = mcp_call(client, "kb_search", {"query": "ledger"}, headers=acting)
@@ -206,14 +193,16 @@ def test_an_mcp_call_on_behalf_of_runs_as_the_person(
         expect_error=True,
     )
     assert rejected == "Error executing tool kb_search: OnBehalfOfRejected"
-    assert _rows(store, seen) == [("refused_on_behalf_of", f"token:{token_id}", None, token_id)]
+    assert audit_rows(store, seen) == [
+        ("refused_on_behalf_of", f"token:{token_id}", None, token_id)
+    ]
 
 
 def test_kb_add_queues_in_the_actors_queue_with_the_marker_and_a_bot_adds_for_its_owner(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    p1, p2 = _as(issuer, "p1"), _as(issuer, "p2")
+    p1, p2 = person_bearer(issuer, "p1"), person_bearer(issuer, "p2")
 
     added = _add(client, p1, "Deploys happen on Tuesday.")
     [candidate] = store.list_candidates("p1")
@@ -222,8 +211,8 @@ def test_kb_add_queues_in_the_actors_queue_with_the_marker_and_a_bot_adds_for_it
         person_id="p1", display_name="Alice", harvester_id=KB_ADD_HARVESTER_ID
     )
     assert candidate.core.project is None  # the server has no working directory
-    assert _queued(client, p1) == [added]
-    assert _queued(client, p2) == []
+    assert queued_ids(client, p1) == [added]
+    assert queued_ids(client, p2) == []
 
     # A bot adds into its one bound scope, for its owner, under its label.
     text, record = bot_token(
@@ -236,19 +225,19 @@ def test_kb_add_queues_in_the_actors_queue_with_the_marker_and_a_bot_adds_for_it
     assert bots.core.author == Author(
         person_id="p1", display_name="Deploy bot", harvester_id=KB_ADD_HARVESTER_ID
     )
-    assert sorted(_queued(client, p1)) == sorted([added, by_bot])  # the owner reviews it
+    assert sorted(queued_ids(client, p1)) == sorted([added, by_bot])  # the owner reviews it
 
     # Outside its binding, the bot is refused, audited, and nothing is queued.
     seen = len(store.query_audit())
     body = {"claim": "Ledgers close on Friday.", "source_link": "https://wiki.example.test/l"}
     outside = client.post("/v1/add", json={**body, "scope": "team:finance"}, headers=bot)
     assert (outside.status_code, outside.json()) == (403, {"error": "forbidden_scope"})
-    assert _rows(store, seen) == [("refused_add", f"token:{record.token_id}", None, None)]
+    assert audit_rows(store, seen) == [("refused_add", f"token:{record.token_id}", None, None)]
     # So is a person adding into a scope they cannot read.
     seen = len(store.query_audit())
     unreadable = client.post("/v1/add", json={**body, "scope": "team:finance"}, headers=p1)
     assert (unreadable.status_code, unreadable.json()) == (403, {"error": "forbidden_scope"})
-    assert _rows(store, seen) == [("refused_add", "p1", None, None)]
+    assert audit_rows(store, seen) == [("refused_add", "p1", None, None)]
 
     # A bot bound to several scopes names one; acting for a person who reads none of its
     # bound scopes, it has none to add into.
@@ -267,19 +256,19 @@ def test_kb_add_queues_in_the_actors_queue_with_the_marker_and_a_bot_adds_for_it
     seen = len(store.query_audit())
     for_bob = client.post("/v1/add", json=body, headers={**bot, OBO_HEADER: grant})
     assert (for_bob.status_code, for_bob.json()) == (403, {"error": "forbidden_scope"})
-    refused = [row for row in _rows(store, seen) if row[0] != "on_behalf_of"]
+    refused = [row for row in audit_rows(store, seen) if row[0] != "on_behalf_of"]
     assert refused == [("refused_add", f"token:{record.token_id}", None, None)]
     assert len(store.list_candidates("p1")) == 3
     assert store.list_candidates("p2") == []
 
 
 def test_kb_add_refuses_text_holding_nul_on_both_transports(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     """Postgres TEXT and JSONB refuse U+0000, which SQLite stores: both transports refuse it
     as a bad argument before anything reaches the store."""
     persons(store)
-    p1 = _as(issuer, "p1")
+    p1 = person_bearer(issuer, "p1")
     body = {"claim": "Deploys happen on Tuesday.", "source_link": "https://wiki.example.test/d"}
     for field in ("claim", "source_link", "project", "scope"):
         nul = {**body, field: "person:p1\x00" if field == "scope" else "Deploys\x00 on Tuesday"}
@@ -291,7 +280,7 @@ def test_kb_add_refuses_text_holding_nul_on_both_transports(
         ), field
         error = mcp_call(client, "kb_add", nul, headers=p1, expect_error=True)
         assert error == "Error executing tool kb_add: kb_add text must not contain U+0000", field
-        assert _rows(store, seen) == [], field
+        assert audit_rows(store, seen) == [], field
     assert store.list_candidates("p1") == []
     # The positive control: without it, each transport queues the claim.
     over_http = _add(client, p1, "Deploys happen on Tuesday.")
@@ -312,10 +301,10 @@ def _nul_calls(item_id: str) -> list[tuple[str, str, dict[str, Any]]]:
 
 
 def test_search_answer_and_feedback_refuse_text_holding_nul_over_http(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    p1 = _as(issuer, "p1")
+    p1 = person_bearer(issuer, "p1")
     item = _seed(store, "Deploys happen on Tuesday.", PLATFORM)
     for route, tool, args in _nul_calls(item.core.id):
         seen = len(store.query_audit())
@@ -324,7 +313,7 @@ def test_search_answer_and_feedback_refuse_text_holding_nul_over_http(
             400,
             {"error": "ValueError", "detail": f"{tool} text must not contain U+0000"},
         ), tool
-        assert _rows(store, seen) == [], tool
+        assert audit_rows(store, seen) == [], tool
     assert store.list_votes(item.core.id) == []
     # The positive control: without it, the query finds the item and the note is stored.
     found = client.post("/v1/search", json={"query": "deploys"}, headers=p1)
@@ -338,16 +327,16 @@ def test_search_answer_and_feedback_refuse_text_holding_nul_over_http(
 
 
 def test_search_answer_and_feedback_refuse_text_holding_nul_over_mcp(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    p1 = _as(issuer, "p1")
+    p1 = person_bearer(issuer, "p1")
     item = _seed(store, "Deploys happen on Tuesday.", PLATFORM)
     for _, tool, args in _nul_calls(item.core.id):
         seen = len(store.query_audit())
         error = mcp_call(client, tool, args, headers=p1, expect_error=True)
         assert error == f"Error executing tool {tool}: {tool} text must not contain U+0000", tool
-        assert _rows(store, seen) == [], tool
+        assert audit_rows(store, seen) == [], tool
     assert store.list_votes(item.core.id) == []
     # The positive control: without it, the query finds the item and the note is stored.
     found = mcp_call(client, "kb_search", {"query": "deploys"}, headers=p1)
@@ -361,7 +350,7 @@ def test_search_answer_and_feedback_refuse_text_holding_nul_over_mcp(
 
 
 def test_feedback_over_mcp_votes_as_an_agent_and_over_http_as_a_human(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
     voters = ("p1", "p2", "p3")
@@ -379,7 +368,7 @@ def test_feedback_over_mcp_votes_as_an_agent_and_over_http_as_a_human(
         )
     # Three humans' votes over HTTP contest it.
     for pid in voters:
-        vote = client.post("/v1/feedback", json=wrong, headers=_as(issuer, pid))
+        vote = client.post("/v1/feedback", json=wrong, headers=person_bearer(issuer, pid))
         assert vote.status_code == 200, vote.text
     assert list(vote.json()) == ["data"]
     assert (vote.json()["data"]["status"], vote.json()["data"]["contested"]) == ("contested", True)
@@ -393,7 +382,7 @@ def test_feedback_over_mcp_votes_as_an_agent_and_over_http_as_a_human(
             client,
             "kb_feedback",
             {"item_id": second.core.id, "value": "wrong"},
-            headers=_as(issuer, pid),
+            headers=person_bearer(issuer, pid),
         )
         assert (out["item_id"], out["status"], out["contested"]) == (
             second.core.id,
@@ -411,7 +400,7 @@ def test_feedback_over_mcp_votes_as_an_agent_and_over_http_as_a_human(
     # exists is audited.
     finance = _seed(store, "The ledger closes on Friday.", FINANCE)
     absent = new_item_id()
-    p1 = _as(issuer, "p1")
+    p1 = person_bearer(issuer, "p1")
     seen = len(store.query_audit())
     for item_id in (finance.core.id, absent):
         http = client.post("/v1/feedback", json={"item_id": item_id, "value": "wrong"}, headers=p1)
@@ -427,12 +416,12 @@ def test_feedback_over_mcp_votes_as_an_agent_and_over_http_as_a_human(
         for item_id in (finance.core.id, absent)
     ]
     assert texts == ["Error executing tool kb_feedback: not found"] * 2
-    assert _rows(store, seen) == [("refused_feedback", "p1", finance.core.id, None)] * 2
+    assert audit_rows(store, seen) == [("refused_feedback", "p1", finance.core.id, None)] * 2
     assert store.list_votes(finance.core.id) == []
 
 
 def test_on_behalf_of_votes_carry_the_person_in_the_audit_row(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore, kb_dir: Path
+    client: TestClient, issuer: FakeIssuer, store: Store, kb_dir: Path
 ) -> None:
     persons(store)
     finance = _seed(store, "The ledger closes on Friday.", FINANCE)
@@ -441,7 +430,7 @@ def test_on_behalf_of_votes_carry_the_person_in_the_audit_row(
     # The positive control: without the grant, p1's agent cannot read the item.
     alone = client.post("/v1/feedback", json=helpful, headers=agent)
     assert (alone.status_code, alone.json()) == (404, {"error": "not found"})
-    grant = obo_grant(client, token_id, headers=_as(issuer, "p2"))
+    grant = obo_grant(client, token_id, headers=person_bearer(issuer, "p2"))
 
     # An open team:platform dispute with no owner, over two items on "deploy" that Alice
     # wrote; the owners file, rewritten now, names Carol (p3) for the topic.
@@ -476,10 +465,10 @@ def test_on_behalf_of_votes_carry_the_person_in_the_audit_row(
 
 
 def test_answer_and_brief_over_http_are_data_envelopes(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    p1 = _as(issuer, "p1")
+    p1 = person_bearer(issuer, "p1")
     platform = _seed(store, "Deploys happen on Tuesday.", PLATFORM)
     answered = client.post("/v1/answer", json={"question": "When do deploys happen?"}, headers=p1)
     assert answered.status_code == 200, answered.text
@@ -502,10 +491,10 @@ def test_answer_and_brief_over_http_are_data_envelopes(
 
 
 def test_request_bodies_are_validated_without_echoing_them(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    p1 = _as(issuer, "p1")
+    p1 = person_bearer(issuer, "p1")
     refused = client.post("/v1/search", json={"query": 5, "k": 0}, headers=p1)
     assert (refused.status_code, refused.json()) == (400, {"error": "ValidationError"})
     assert "query" not in refused.text
@@ -525,10 +514,10 @@ def test_request_bodies_are_validated_without_echoing_them(
 
 
 def test_review_accept_over_http_writes_the_kb_add_candidate_by_its_approval(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    p1, p2 = _as(issuer, "p1"), _as(issuer, "p2")
+    p1, p2 = person_bearer(issuer, "p1"), person_bearer(issuer, "p2")
     first = _add(client, p1, "Deploys happen on Tuesday.")
     second = _add(client, p1, "Rollbacks need a ticket.")
 
@@ -554,7 +543,7 @@ def test_review_accept_over_http_writes_the_kb_add_candidate_by_its_approval(
     discarded = client.post("/v1/review/reject", json={"item_ids": [second]}, headers=p1)
     assert discarded.json() == {"data": [second]}
     assert store.get(second, INGEST_READER) is None
-    assert _queued(client, p1) == []
+    assert queued_ids(client, p1) == []
 
     # A candidate the operator's CLI harvested onto the team store is the CLI's to review:
     # never listed here, never approved, written or discarded through the server.
@@ -563,27 +552,27 @@ def test_review_accept_over_http_writes_the_kb_add_candidate_by_its_approval(
     harvested_id = harvested.core.id
     assert [c.core.id for c in store.list_candidates("p1")] == [harvested_id]
     seen = len(store.query_audit())
-    assert _queued(client, p1) == []
+    assert queued_ids(client, p1) == []
     untouched = client.post("/v1/review/accept", json={"targets": [harvested_id]}, headers=p1)
     assert untouched.json()["data"]["not_found"] == [harvested_id]
     assert untouched.json()["data"]["written"] == []
     skipped = client.post("/v1/review/reject", json={"item_ids": [harvested_id]}, headers=p1)
     assert skipped.json() == {"data": []}
     _candidate(store, harvested_id)
-    assert _rows(store, seen) == []  # no approve, reject_ or discard_candidate row
+    assert audit_rows(store, seen) == []  # no approve, reject_ or discard_candidate row
 
 
 def test_review_lists_only_kb_add_candidates_whose_scope_the_reviewer_reads_now(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    p1 = _as(issuer, "p1")
+    p1 = person_bearer(issuer, "p1")
     own = _add(client, p1, "Deploys happen on Tuesday.")
     team = _add(client, p1, "Rollbacks need a ticket.", scope="team:platform")
-    assert sorted(_queued(client, p1)) == sorted([own, team])
+    assert sorted(queued_ids(client, p1)) == sorted([own, team])
 
     persons(store, ALICE_PERSON.replace(teams=[]))  # an admin takes Alice off team:platform
-    assert _queued(client, p1) == [own]
+    assert queued_ids(client, p1) == [own]
     accepted = client.post("/v1/review/accept", json={"targets": [team]}, headers=p1)
     assert accepted.json()["data"]["not_found"] == [team]
     rejected = client.post("/v1/review/reject", json={"item_ids": [team]}, headers=p1)
@@ -592,10 +581,10 @@ def test_review_lists_only_kb_add_candidates_whose_scope_the_reviewer_reads_now(
 
 
 def test_an_agent_cannot_approve_its_own_kb_add(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
-    p1 = _as(issuer, "p1")
+    p1 = person_bearer(issuer, "p1")
     agent, token_id = _agent(client, issuer, "p1")
     candidate = _add(client, agent, "Deploys happen on Tuesday.")
     [queued] = store.list_candidates("p1")  # waits in the queue of the person it is bound to
@@ -611,7 +600,7 @@ def test_an_agent_cannot_approve_its_own_kb_add(
     rejected = client.post("/v1/review/reject", json=reject, headers=agent)
     assert (rejected.status_code, rejected.json()) == (403, {"error": "humans_only"})
     actor = f"token:{token_id}"
-    assert _rows(store, seen) == [
+    assert audit_rows(store, seen) == [
         ("refused_review_list", actor, None, None),
         ("refused_review_accept", actor, None, None),
         ("refused_review_reject", actor, None, None),
@@ -646,7 +635,7 @@ def test_an_agent_cannot_approve_its_own_kb_add(
 
 
 def test_concurrent_requests_never_share_an_on_behalf_of_stamp(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     """Request A suspends while reading its body, on the event loop every request shares,
     until request B has been answered: A's on-behalf-of stamp must not reach B's rows."""
@@ -656,10 +645,10 @@ def test_concurrent_requests_never_share_an_on_behalf_of_stamp(
     agent, token_id = _agent(client, issuer, "p1")
     acting = {
         **agent,
-        OBO_HEADER: obo_grant(client, token_id, headers=_as(issuer, "p2")),
+        OBO_HEADER: obo_grant(client, token_id, headers=person_bearer(issuer, "p2")),
         "Content-Type": "application/json",
     }
-    p3 = _as(issuer, "p3")
+    p3 = person_bearer(issuer, "p3")
     portal = client.portal
     assert portal is not None
     seen = len(store.query_audit())

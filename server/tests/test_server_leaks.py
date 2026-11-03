@@ -11,9 +11,12 @@ that owns the rule, never here.
 
 import json
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from typing import Any
 
+import httpx
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from mcp.shared.exceptions import MCPError
 from starlette.testclient import TestClient
 
@@ -44,19 +47,20 @@ from hivewise_core.testing.scope_leaks import FINANCE, PLATFORM, Seeded
 from hivewise_harvester.push import PushBatch, payload
 from hivewise_server.principals import OBO_HEADER
 from hivewise_server.routes.persons import TEXT_LIMIT
-from hivewise_server.testing import bearer, bot_token, mcp_call, obo_grant
+from hivewise_server.testing import (
+    audit_rows,
+    bearer,
+    bot_token,
+    mcp_call,
+    obo_grant,
+    person_bearer,
+    queued_ids,
+)
 
 NOT_FOUND = (404, {"error": "not found"})
 PUBLIC_FIELDS = {"person_id", "display_name", "teams", "org", "admin"}
 PLATFORM_CLAIM = "Platform deploys happen on Tuesday."
 MINE_CLAIM = "Alice deploys from the release branch."
-
-Row = tuple[str, str, str | None, str | None]
-
-
-def _as(issuer: FakeIssuer, person_id: str) -> dict[str, str]:
-    """The OIDC bearer of a seeded person."""
-    return bearer(issuer.token(f"sub-{person_id}"))
 
 
 def _ids(items: list[Item]) -> list[str]:
@@ -107,23 +111,6 @@ def _add(client: TestClient, headers: dict[str, str], claim: str, **body: Any) -
     return data["id"]
 
 
-def _queued(client: TestClient, headers: dict[str, str]) -> list[str]:
-    """The item ids GET /v1/review lists for `headers`."""
-    response = client.get("/v1/review", headers=headers)
-    assert response.status_code == 200, response.text
-    return [item["core"]["id"] for doc in response.json()["data"] for item in doc["items"]]
-
-
-def _rows(store: Store, since: int) -> list[Row]:
-    """(action, actor, item_id, related_id) of every audit row from `since` on, less the
-    sign_in row each OIDC bearer request appends."""
-    return [
-        (e.action, e.actor, e.item_id, e.related_id)
-        for e in store.query_audit()[since:]
-        if e.action != "sign_in"
-    ]
-
-
 def _signed(seeded: Seeded, signer: str, **core: Any) -> Item:
     """An item as a member's accept leaves it: a candidate approved by `signer` and signed
     with `signer`'s seeded key."""
@@ -159,9 +146,11 @@ def test_serving_over_http_and_mcp_never_crosses_scopes(
     client: TestClient, issuer: FakeIssuer, seeded: Seeded
 ) -> None:
     platform = seeded.items["team:platform"].core.id
-    hidden = {seeded.items["person:p1"].core.id, *_ids(seeded.members["platform"])}
+    alices = [seeded.items["person:p1"], *seeded.members["platform"]]
+    # Their ids and their claims: an answer quoting a claim without citing it leaks too.
+    hidden = {*_ids(alices), *(item.core.claim for item in alices)}
     bobs = {seeded.items["org:acme"].core.id, *_ids(seeded.members["finance"])}
-    p1, p2 = _as(issuer, "p1"), _as(issuer, "p2")
+    p1, p2 = person_bearer(issuer, "p1"), person_bearer(issuer, "p2")
     question = "When do platform deploys happen?"
     calls = (
         ("/v1/search", "kb_search", {"query": question, "k": SEARCH_MAX}),
@@ -189,21 +178,25 @@ def test_serving_over_http_and_mcp_never_crosses_scopes(
 def test_unreadable_and_absent_ids_answer_alike(  # Review Focus 1
     client: TestClient, issuer: FakeIssuer, store: Store, seeded: Seeded
 ) -> None:
-    p1, p2, root = _as(issuer, "p1"), _as(issuer, "p2"), _as(issuer, "p0")
+    p1, p2, root, carol = (person_bearer(issuer, p) for p in ("p1", "p2", "p0", "p3"))
     absent = new_item_id()
     platform = seeded.items["team:platform"].core.id
+    org = seeded.items["org:acme"].core.id
+    finance = seeded.items["team:finance"].core.id
     key_id = seeded.keys["p1"][1].key_id
-    _, token_id = _mint(client, p1)
+    agent_text, token_id = _mint(client, p1)
     _, bot = bot_token(client, issuer, "sub-p0", scopes=["team:platform"], owner="p1")
-    candidate = _add(client, p1, "Alice drafts the runbook.")
+    candidate = _add(client, p1, "Alice drafts the runbook.")  # in person:p1
+    # Bob's candidate in org:acme, which alice reads: still his private queue's.
+    shared = _add(client, p2, "Bob drafts the org budget.", scope="org:acme")
 
     # The positive controls: each route acts for a caller who may act on its id.
-    voted = client.post("/v1/feedback", json={"item_id": platform, "value": "wrong"}, headers=p1)
-    assert voted.status_code == 200, voted.text
+    for headers, item_id in ((p1, platform), (p1, org), (p2, org)):
+        vote = {"item_id": item_id, "value": "wrong"}
+        assert client.post("/v1/feedback", json=vote, headers=headers).status_code == 200
     _, spent = _mint(client, p1)
     assert client.post(f"/v1/tokens/{spent}/revoke", json={}, headers=p1).status_code == 200
     carols_key = seeded.keys["p3"][1].key_id
-    carol = _as(issuer, "p3")
     assert client.post(f"/v1/keys/{carols_key}/revoke", json={}, headers=carol).status_code == 200
     owner = client.patch(f"/v1/tokens/{bot.token_id}", json={"owner": "p3"}, headers=root)
     assert owner.status_code == 200, owner.text
@@ -215,59 +208,69 @@ def test_unreadable_and_absent_ids_answer_alike(  # Review Focus 1
         )
         assert spoken.status_code == 200, spoken.text
     assert client.get("/v1/persons/p1", headers=p2).status_code == 200  # a co-member
-    assert candidate in _queued(client, p1)
+    assert candidate in queued_ids(client, p1) and shared in queued_ids(client, p2)
     persons_before = {p: _person(store, p) for p in ("p1", "p4")}
 
     # Each row maps an id to (method, path, body), so the id reaches the body as well as the
-    # path. Every id a row names is one bob may not act on: each answers as an id no record
-    # has, and its refusal is audited on the id.
-    rows: list[tuple[tuple[str, ...], str, Any]] = [
+    # path. Every id a row names is one its caller may not act on: each answers as an id no
+    # record has, and its refusal is audited on the id.
+    def feedback(i: str) -> tuple[str, str, dict[str, Any]]:
+        return "POST", "/v1/feedback", {"item_id": i, "value": "wrong"}
+
+    rows: list[tuple[dict[str, str], str, tuple[str, ...], str, Any]] = [
+        (p2, "p2", (platform, candidate), "refused_feedback", feedback),
+        (p1, "p1", (shared,), "refused_feedback", feedback),
+        (p2, "p2", (key_id,), "refused_revoke", lambda i: ("POST", f"/v1/keys/{i}/revoke", {})),
         (
-            (platform, candidate),
-            "refused_feedback",
-            lambda i: ("POST", "/v1/feedback", {"item_id": i, "value": "wrong"}),
-        ),
-        ((key_id,), "refused_revoke", lambda i: ("POST", f"/v1/keys/{i}/revoke", {})),
-        (
+            p2,
+            "p2",
             (token_id, bot.token_id),
             "refused_revoke_token",
             lambda i: ("POST", f"/v1/tokens/{i}/revoke", {}),
         ),
         (
+            p2,
+            "p2",
             (bot.token_id,),
             "refused_update_token",
             lambda i: ("PATCH", f"/v1/tokens/{i}", {"owner": "p2"}),
         ),
         (
+            p2,
+            "p2",
             ("p1", "p4"),
             "refused_update_person",
             lambda i: ("PATCH", f"/v1/persons/{i}", {"slack_user_id": "U2"}),
         ),
         (
+            p2,
+            "p2",
             ("p1", "p4"),
             "refused_confirm_speaker_name",
             lambda i: ("POST", f"/v1/persons/{i}/speaker-names", {"name": "Bo"}),
         ),
         (
+            p2,
+            "p2",
             ("p1", "p4"),
             "refused_unlink_speaker_name",
             lambda i: ("DELETE", f"/v1/persons/{i}/speaker-names", {"name": "Al"}),
         ),
     ]
-    for known_ids, action, row in rows:
+    for headers, actor, known_ids, action, row in rows:
         method, path, body = row(absent)
-        missing = client.request(method, path, json=body, headers=p2)
+        missing = client.request(method, path, json=body, headers=headers)
         for known in known_ids:
             method, path, body = row(known)
             seen = len(store.query_audit())
-            unreadable = client.request(method, path, json=body, headers=p2)
+            unreadable = client.request(method, path, json=body, headers=headers)
             assert (
                 (unreadable.status_code, unreadable.json())
                 == (missing.status_code, missing.json())
                 == NOT_FOUND
-            ), path
-            [refusal] = _rows(store, seen)
-            assert refusal[:2] == (action, "p2") and known in refusal[2:], (path, refusal)
+            ), (path, known)
+            [refusal] = audit_rows(store, seen)
+            assert refusal[:2] == (action, actor) and known in refusal[2:], (path, refusal)
     revocable = store.get_token(token_id)
     assert revocable is not None and revocable.revoked_at is None
     held = store.get_token(bot.token_id)
@@ -278,22 +281,30 @@ def test_unreadable_and_absent_ids_answer_alike(  # Review Focus 1
         persons_before["p1"],
         persons_before["p4"],
     )
+    assert store.list_votes(candidate) == [] and store.list_votes(shared) == []
 
-    # Review answers 200 naming the request's own id, a foreign candidate exactly as an
-    # absent one; p1's candidate stays queued for p1.
+    # Review: the positive control, alice accepting and rejecting her own candidates, then
+    # bob answered with the request's own id, a foreign candidate exactly as an absent one.
+    accepted_own = _add(client, p1, "Alice reviews the runbook.")
+    rejected_own = _add(client, p1, "Alice retires the runbook.")
+    mine = _data(client, "/v1/review/accept", {"targets": [accepted_own]}, p1)
+    assert [(r["id"], r["outcome"]) for r in mine["written"]] == [(accepted_own, "written")]
+    assert _data(client, "/v1/review/reject", {"item_ids": [rejected_own]}, p1) == [rejected_own]
     for target in (candidate, absent):
-        accepted = client.post("/v1/review/accept", json={"targets": [target]}, headers=p2)
-        assert accepted.status_code == 200, accepted.text
-        data = accepted.json()["data"]
+        data = _data(client, "/v1/review/accept", {"targets": [target]}, p2)
         assert (data["written"], data["skipped_flagged"], data["stopped"]) == ([], [], None)
         assert data["not_found"] == [target]
         rejected = client.post("/v1/review/reject", json={"item_ids": [target]}, headers=p2)
         assert (rejected.status_code, rejected.json()) == (200, {"data": []})
-    assert candidate in _queued(client, p1)
+    assert candidate in queued_ids(client, p1)
 
     # A person bob does not see, and another person's tokens and keys, are absent ids too.
-    seen, unseen = (client.get(f"/v1/persons/{i}", headers=p2) for i in ("p4", absent))
-    assert (seen.status_code, seen.json()) == (unseen.status_code, unseen.json()) == NOT_FOUND
+    seen_person, unseen = (client.get(f"/v1/persons/{i}", headers=p2) for i in ("p4", absent))
+    assert (
+        (seen_person.status_code, seen_person.json())
+        == (unseen.status_code, unseen.json())
+        == NOT_FOUND
+    )
     for route in ("/v1/tokens", "/v1/keys"):
         assert client.get(route, params={"person_id": "p2"}, headers=p2).status_code == 200
         named, nobody = (
@@ -301,35 +312,46 @@ def test_unreadable_and_absent_ids_answer_alike(  # Review Focus 1
         )
         assert (named.status_code, named.json()) == (nobody.status_code, nobody.json()) == NOT_FOUND
 
-    # Over MCP the vote's refusal is the tool error an absent id gets, and core audits it.
+    # Over MCP each refused vote is the tool error an absent id gets, and core audits exactly
+    # the refusals of ids that exist. The positive control: alice's agent client votes.
     agent_vote = {"item_id": platform, "value": "helpful"}
     assert mcp_call(client, "kb_feedback", agent_vote, headers=p1)["item_id"] == platform
+    seen = len(store.query_audit())
+    calls = ((p2, platform), (p2, candidate), (p1, shared), (p2, absent), (p1, absent))
     errors = [
         mcp_call(
-            client,
-            "kb_feedback",
-            {"item_id": i, "value": "wrong"},
-            headers=p2,
-            expect_error=True,
+            client, "kb_feedback", {"item_id": i, "value": "wrong"}, headers=h, expect_error=True
         )
-        for i in (platform, absent)
+        for h, i in calls
     ]
-    assert errors == ["Error executing tool kb_feedback: not found"] * 2
-    assert any(e.action == "refused_feedback" for e in store.query_audit(item_id=platform))
+    assert errors == ["Error executing tool kb_feedback: not found"] * len(calls)
+    assert audit_rows(store, seen) == [
+        ("refused_feedback", "p2", platform, None),
+        ("refused_feedback", "p2", candidate, None),
+        ("refused_feedback", "p1", shared, None),
+    ]
 
-    # The on-behalf-of exchange grants any token id alike, live or absent.
-    live, gone = (
-        client.post("/v1/obo", json={"token_id": t}, headers=p2) for t in (token_id, absent)
-    )
-    assert live.status_code == gone.status_code == 201
+    # The on-behalf-of exchange grants any token id alike, live or absent. The positive
+    # control: bob's grant to alice's live token lets her agent read as bob.
+    agent = bearer(agent_text)
+    finance_search = {"query": "Finance deploys happen on Monday.", "k": SEARCH_MAX}
+    assert finance not in _cited(_data(client, "/v1/search", finance_search, agent))
+    live = client.post("/v1/obo", json={"token_id": token_id}, headers=p2)
+    assert live.status_code == 201, live.text
+    as_bob = {**agent, OBO_HEADER: live.json()["grant"]}
+    assert finance in _cited(_data(client, "/v1/search", finance_search, as_bob))
+    gone = client.post("/v1/obo", json={"token_id": absent}, headers=p2)
+    assert gone.status_code == 201, gone.text
     assert set(live.json()) == set(gone.json()) == {"grant", "expires_at"}
+    assert live.json()["expires_at"] == gone.json()["expires_at"]
+    assert len(live.json()["grant"]) == len(gone.json()["grant"])
 
 
 def test_a_scope_the_caller_cannot_read_answers_as_an_absent_scope(
     client: TestClient, issuer: FakeIssuer, store: Store, seeded: Seeded
 ) -> None:
     platform = seeded.items["team:platform"].core.id
-    p1, p2 = _as(issuer, "p1"), _as(issuer, "p2")
+    p1, p2 = person_bearer(issuer, "p1"), person_bearer(issuer, "p2")
     reads = (
         ("/v1/search", "kb_search", {"query": PLATFORM_CLAIM}),
         ("/v1/answer", "kb_answer", {"question": PLATFORM_CLAIM}),
@@ -346,7 +368,7 @@ def test_a_scope_the_caller_cannot_read_answers_as_an_absent_scope(
         over_mcp = (mcp_call(client, tool, each, headers=p2) for each in (held, nowhere))
         assert next(over_mcp) == next(over_mcp), tool
     added = _add(client, p1, "Platform builds run nightly.", scope="team:platform")
-    assert added in _queued(client, p1)
+    assert added in queued_ids(client, p1)
     claim = {"claim": "Bob reads platform.", "source_link": "https://example.test/bob"}
     refusals = [
         client.post("/v1/add", json={**claim, "scope": s}, headers=p2)
@@ -402,7 +424,7 @@ def test_a_bot_never_reads_a_person_scope_and_stays_inside_its_binding(  # Revie
 ) -> None:
     mine = seeded.items["person:p1"].core.id
     platform = seeded.items["team:platform"].core.id
-    p1, p2 = _as(issuer, "p1"), _as(issuer, "p2")
+    p1, p2 = person_bearer(issuer, "p1"), person_bearer(issuer, "p2")
     bound = ["team:platform", "org:acme"]
     text, ops = bot_token(client, issuer, "sub-p0", scopes=bound, owner="p1", label="Ops bot")
     bot = bearer(text)
@@ -434,7 +456,7 @@ def test_a_bot_never_reads_a_person_scope_and_stays_inside_its_binding(  # Revie
         "p1",
         "Ops bot",
     )
-    assert queued in _queued(client, p1)
+    assert queued in queued_ids(client, p1)
 
     # On behalf of alice, who reads person:p1, the bot still reads only its bound scopes.
     acting = {**bot, OBO_HEADER: obo_grant(client, ops.token_id, headers=p1)}
@@ -447,8 +469,9 @@ def test_a_bot_never_reads_a_person_scope_and_stays_inside_its_binding(  # Revie
         ("/v1/brief", "kb_brief", {}),
         ("/v1/brief", "kb_brief", {"scope": "person:p1"}),
     ):
-        assert not _holds(_data(client, route, args, acting), {mine}), (route, args)
-        assert not _holds(mcp_call(client, tool, args, headers=acting), {mine}), (tool, args)
+        hidden = {mine, MINE_CLAIM}
+        assert not _holds(_data(client, route, args, acting), hidden), (route, args)
+        assert not _holds(mcp_call(client, tool, args, headers=acting), hidden), (tool, args)
     refused = client.post("/v1/add", json={**add, "scope": "person:p1"}, headers=acting)
     assert (refused.status_code, refused.json()) == (403, {"error": "forbidden_scope"})
     landed = _add(client, acting, "Ops page the on-call lead.", scope="team:platform")
@@ -466,7 +489,7 @@ def test_a_bot_never_reads_a_person_scope_and_stays_inside_its_binding(  # Revie
     seen = len(store.query_audit())
     nowhere = client.post("/v1/add", json=add, headers=as_bob)
     assert (nowhere.status_code, nowhere.json()) == (403, {"error": "forbidden_scope"})
-    assert ("refused_add", f"token:{lone.token_id}", None, None) in _rows(store, seen)
+    assert ("refused_add", f"token:{lone.token_id}", None, None) in audit_rows(store, seen)
     assert store.list_candidates("p1") == queue
 
 
@@ -474,7 +497,7 @@ def test_on_behalf_of_reads_as_the_person_and_a_mismatch_reads_nothing(
     client: TestClient, issuer: FakeIssuer, store: Store, seeded: Seeded
 ) -> None:
     platform = seeded.items["team:platform"].core.id
-    p1, p2 = _as(issuer, "p1"), _as(issuer, "p2")
+    p1, p2 = person_bearer(issuer, "p1"), person_bearer(issuer, "p2")
     text, token_id = _mint(client, p2)
     agent = bearer(text)
     question = {"query": PLATFORM_CLAIM, "k": SEARCH_MAX}
@@ -506,7 +529,7 @@ def test_a_suspended_bot_and_a_revoked_token_read_nothing(
     client: TestClient, issuer: FakeIssuer, store: Store, seeded: Seeded
 ) -> None:
     platform = seeded.items["team:platform"].core.id
-    root, carol = _as(issuer, "p0"), _as(issuer, "p3")
+    root, carol = person_bearer(issuer, "p0"), person_bearer(issuer, "p3")
     bot_text, ops = bot_token(client, issuer, "sub-p0", scopes=["team:platform"], owner="p1")
     agent_text, agent_id = _mint(client, carol)
     bot, agent = bearer(bot_text), bearer(agent_text)
@@ -537,7 +560,7 @@ def test_a_suspended_bot_and_a_revoked_token_read_nothing(
             seen = len(store.query_audit())
             answer = client.request(method, route, json=body, headers=headers)
             assert (answer.status_code, answer.json()) == refusal, route
-            assert _rows(store, seen) == [(action, f"token:{token_id}", None, token_id)], route
+            assert audit_rows(store, seen) == [(action, f"token:{token_id}", None, token_id)], route
     for _, tool, args in reads:
         suspended = mcp_call(client, tool, args, headers=bot, expect_error=True)
         assert suspended == f"Error executing tool {tool}: Forbidden"
@@ -563,10 +586,10 @@ def _listed(client: TestClient, route: str, headers: dict[str, str], **params: s
 def test_review_queues_are_private_and_persons_list_only_co_members(
     client: TestClient, issuer: FakeIssuer, store: Store, seeded: Seeded
 ) -> None:
-    p1, p2, p4, root = (_as(issuer, p) for p in ("p1", "p2", "p4", "p0"))
+    p1, p2, p4, root = (person_bearer(issuer, p) for p in ("p1", "p2", "p4", "p0"))
     candidate = _add(client, p1, "Alice drafts the runbook.")
-    assert candidate in _queued(client, p1)  # the positive control
-    assert candidate not in _queued(client, p2)
+    assert candidate in queued_ids(client, p1)  # the positive control
+    assert candidate not in queued_ids(client, p2)
     report = _data(client, "/v1/review/accept", {"targets": [candidate]}, p2)
     assert (report["not_found"], report["written"]) == ([candidate], [])
 
@@ -585,9 +608,9 @@ def test_review_queues_are_private_and_persons_list_only_co_members(
 
     # A reviewer who lost the candidate's scope (handlers.reviewable) reviews it no more.
     lost = _add(client, p1, "Platform deploys need a ticket.", scope="team:platform")
-    assert lost in _queued(client, p1)
+    assert lost in queued_ids(client, p1)
     assert client.patch("/v1/persons/p1", json={"teams": []}, headers=root).status_code == 200
-    assert lost not in _queued(client, p1)
+    assert lost not in queued_ids(client, p1)
     report = _data(client, "/v1/review/accept", {"targets": [lost]}, p1)
     assert (report["not_found"], report["written"]) == ([lost], [])
     assert _data(client, "/v1/review/reject", {"item_ids": [lost]}, p1) == []
@@ -598,7 +621,7 @@ def test_review_queues_are_private_and_persons_list_only_co_members(
 def test_persons_show_a_person_only_to_co_members_and_identities_only_to_themself(
     client: TestClient, issuer: FakeIssuer, store: Store, seeded: Seeded
 ) -> None:
-    p1, p2, p4, root = (_as(issuer, p) for p in ("p1", "p2", "p4", "p0"))
+    p1, p2, p4, root = (person_bearer(issuer, p) for p in ("p1", "p2", "p4", "p0"))
     platform = seeded.items["team:platform"].core.id
     # The positive control: alice links her own Slack id and a speaker name, and sees both.
     linked = client.patch("/v1/persons/p1", json={"slack_user_id": "U-ALICE"}, headers=p1)
@@ -650,7 +673,7 @@ def test_persons_show_a_person_only_to_co_members_and_identities_only_to_themsel
 def test_two_team_ids_sharing_an_80_character_prefix_are_refused_never_merged(
     client: TestClient, issuer: FakeIssuer, store: Store, seeded: Seeded
 ) -> None:
-    root, p1 = _as(issuer, "p0"), _as(issuer, "p1")
+    root, p1 = person_bearer(issuer, "p0"), person_bearer(issuer, "p1")
     prefix = "platform-" + "x" * (TEXT_LIMIT - len("platform-"))
     claim = "Long teams deploy on Monday."
     item = make_item(
@@ -677,9 +700,9 @@ def test_two_team_ids_sharing_an_80_character_prefix_are_refused_never_merged(
             400,
             {"error": "ValueError", "detail": f"a team is longer than {TEXT_LIMIT} characters"},
         )
-        assert _rows(store, seen) == [("refused_update_person", "p0", None, person_id)]
+        assert audit_rows(store, seen) == [("refused_update_person", "p0", None, person_id)]
         assert _person(store, person_id) == before
-        served = _data(client, "/v1/search", {"query": claim}, _as(issuer, person_id))
+        served = _data(client, "/v1/search", {"query": claim}, person_bearer(issuer, person_id))
         assert item.core.id not in _cited(served)
     # An org id likewise: two long org ids sharing a prefix would be one org.
     long_org = f"acme-{'y' * TEXT_LIMIT}"
@@ -715,16 +738,24 @@ def _merge_into(store: Store, target: Item) -> str:
 def test_push_is_bound_to_the_keys_person(  # Review Focus 3
     client: TestClient, store: Store, seeded: Seeded, clock: FakeClock
 ) -> None:
-    item = _signed(seeded, "p1", claim="Builds run nightly.", scope=PLATFORM)
-    # A batch signed with bob's key, carrying an item alice approved and signed.
+    # The positive control: alice's own batch lands.
+    own = _signed(seeded, "p1", claim="Builds run nightly.", scope=PLATFORM)
+    [landed] = _push(client, seeded, "p1", [own], clock)
+    assert (landed["id"], landed["outcome"]) == (own.core.id, "written")
+    # A batch signed with bob's key, carrying an item alice approved and signed, writes
+    # nothing; in alice's own batch the same item lands.
+    item = _signed(seeded, "p1", claim="Builds run hourly on main.", scope=PLATFORM)
     [forged] = _push(client, seeded, "p2", [item], clock)
     assert (forged["outcome"], forged["reason"]) == ("rejected", "approver_not_key_person")
     assert store.get(item.core.id, INGEST_READER) is None
-    # The positive control: alice's own batch is written.
-    [own] = _push(client, seeded, "p1", [item], clock)
-    assert (own["id"], own["outcome"]) == (item.core.id, "written")
-    # Alice approving into team:finance, which she cannot read, is rejected.
-    outside = _signed(seeded, "p1", claim="Invoices go out monthly.", scope=FINANCE)
+    [later] = _push(client, seeded, "p1", [item], clock)
+    assert (later["id"], later["outcome"]) == (item.core.id, "written")
+    # Bob's batch into team:finance lands; alice approving into it, which she cannot read,
+    # is rejected.
+    bobs_own = _signed(seeded, "p2", claim="Invoices go out weekly.", scope=FINANCE, author=BOB)
+    [written] = _push(client, seeded, "p2", [bobs_own], clock)
+    assert (written["id"], written["outcome"]) == (bobs_own.core.id, "written")
+    outside = _signed(seeded, "p1", claim="Expense reports close on Friday.", scope=FINANCE)
     [refused] = _push(client, seeded, "p1", [outside], clock)
     assert (refused["outcome"], refused["reason"]) == ("rejected", "approver_cannot_read_scope")
     assert store.get(outside.core.id, INGEST_READER) is None
@@ -744,12 +775,17 @@ def test_push_is_bound_to_the_keys_person(  # Review Focus 3
 def test_a_push_answers_every_id_held_where_the_pusher_cannot_read_alike(
     client: TestClient, issuer: FakeIssuer, store: Store, seeded: Seeded, clock: FakeClock
 ) -> None:
+    bob = person_bearer(issuer, "p2")
     finance = seeded.items["team:finance"]
-    candidate = _add(client, _as(issuer, "p2"), "Bob reconciles the ledger.")  # person:p2
+    candidate = _add(client, bob, "Bob reconciles the ledger.")  # in person:p2
+    # In org:acme, a scope alice reads: still bob's private queue's, so its scope class is
+    # no more hers to learn than the person-scope candidate's.
+    shared = _add(client, bob, "Bob reconciles the org ledger.", scope="org:acme")
     merged_id = _merge_into(store, finance)
     held = {
         finance.core.id: ("rejected", "id_conflict", None),
         candidate: ("rejected", "id_conflict", None),
+        shared: ("rejected", "id_conflict", None),
         merged_id: ("noop", None, finance.core.id),
     }
     # The positive control: bob, who reads what holds each id, is told what holds it.
@@ -760,14 +796,14 @@ def test_a_push_answers_every_id_held_where_the_pusher_cannot_read_alike(
             outcome,
             reason,
             target_id,
-        )
+        ), held_id
     # So is alice for an id an item she reads holds.
     daves = seeded.members["platform"][1].core.id
     readable = _signed(seeded, "p1", id=daves, claim="Alice pushes.", scope=PLATFORM)
     [result] = _push(client, seeded, "p1", [readable], clock)
     assert (result["outcome"], result["reason"]) == ("rejected", "id_conflict")
 
-    # Alice, who reads none of them, is answered each alike: the id is taken, and nothing
+    # Alice, who may read none of them, is answered each alike: the id is taken, and nothing
     # says by what (a live item, a queued candidate or a merged duplicate), where, or whose.
     # Core still audits each conflict by its reason.
     finance_now = store.get(finance.core.id, INGEST_READER)
@@ -775,18 +811,69 @@ def test_a_push_answers_every_id_held_where_the_pusher_cannot_read_alike(
     for held_id in held:
         pushed = _signed(seeded, "p1", id=held_id, claim="Alice pushes.", scope=PLATFORM)
         [result] = _push(client, seeded, "p1", [pushed], clock)
-        assert result == {"id": held_id, "outcome": "noop", "target_id": None, "reason": None}
-    assert _rows(store, seen) == [
+        assert result == {
+            "id": held_id,
+            "outcome": "noop",
+            "target_id": None,
+            "reason": None,
+        }, held_id
+    assert audit_rows(store, seen) == [
         ("reject_id_conflict", "p1", finance.core.id, None),
         ("reject_id_conflict", "p1", candidate, None),
+        ("reject_id_conflict", "p1", shared, None),
     ]
     assert store.get(finance.core.id, INGEST_READER) == finance_now
-    assert candidate in _queued(client, _as(issuer, "p2"))
-    # The residual the controller rules on: an id no record holds is written, so a push
-    # still tells an id held elsewhere from an absent one, and nothing more.
+    queue = queued_ids(client, bob)
+    assert candidate in queue and shared in queue
+    # The residual the controller ruled acceptable: an id no record holds is written, so a
+    # push still tells an id held elsewhere from an absent one, and nothing more.
     absent = _signed(seeded, "p1", claim="Alice pushes something new.", scope=PLATFORM)
     [written] = _push(client, seeded, "p1", [absent], clock)
     assert written["outcome"] == "written"
+
+
+def test_a_push_tells_a_key_ids_state_only_to_the_keys_holder(
+    client: TestClient, store: Store, seeded: Seeded, clock: FakeClock
+) -> None:
+    alice_key, alice = seeded.keys["p1"]
+    carol_key, carol = seeded.keys["p3"]
+    stranger = generate_private_key()
+    item = _signed(seeded, "p1", claim="Builds run nightly.", scope=PLATFORM)
+
+    def post(key_id: str, signer: Ed25519PrivateKey, sent_at: datetime) -> httpx.Response:
+        batch = PushBatch(id=new_item_id(), key_id=key_id, created_at=T0, items=[item])
+        body = payload(batch, key_id=key_id, sent_at=sent_at)
+        return client.post("/v1/push", json={**body, "signature": sign_payload(body, signer)})
+
+    # The positive controls: a batch alice's key signs lands; and only to the holder of a
+    # revoked key, or of a key whose batch is stale, does a batch it signs say so.
+    landed = post(alice.key_id, alice_key, clock.now)
+    assert landed.status_code == 200 and landed.json()["results"][0]["outcome"] == "written"
+    store.revoke_key(carol.key_id, revoked_at=clock.now, actor="p3")
+    revoked = post(carol.key_id, carol_key, clock.now)
+    assert (revoked.status_code, revoked.json()) == (401, {"error": "revoked_key"})
+    stale = clock.now - timedelta(hours=2)
+    late = post(alice.key_id, alice_key, stale)
+    assert (late.status_code, late.json()) == (401, {"error": "stale_push"})
+
+    # Without the private key, a key id no one enrolled, alice's live key, carol's revoked
+    # one and a stale batch on alice's key answer byte for byte alike, each audited on the
+    # key id alone.
+    unknown = key_id_for(public_key_text(stranger))
+    seen = len(store.query_audit())
+    named = (
+        (unknown, clock.now),
+        (alice.key_id, clock.now),
+        (carol.key_id, clock.now),
+        (alice.key_id, stale),
+    )
+    answers = [post(key_id, stranger, sent_at) for key_id, sent_at in named]
+    assert {(r.status_code, r.content, tuple(sorted(r.headers.items()))) for r in answers} == {
+        (401, b'{"error":"unknown_key"}', tuple(sorted(answers[0].headers.items())))
+    }
+    assert audit_rows(store, seen) == [
+        ("refused_push", f"key:{key_id}", None, key_id) for key_id, _ in named
+    ]
 
 
 # --- notices and disputes -------------------------------------------------------------------
@@ -798,7 +885,11 @@ def test_notices_and_disputes_reach_only_their_readers_through_the_server(
     mine = seeded.items["person:p1"].core.id
     notice = seeded.notices["p1"].id
     platform_members = set(_ids(seeded.members["platform"]))
-    p1, p2, p4 = _as(issuer, "p1"), _as(issuer, "p2"), _as(issuer, "p4")
+    p1, p2, p4 = (
+        person_bearer(issuer, "p1"),
+        person_bearer(issuer, "p2"),
+        person_bearer(issuer, "p4"),
+    )
     # The positive controls: alice holds the notice, is cited her own item, and her brief
     # lists the platform dispute.
     assert [n.id for n in store.list_notices("p1")] == [notice]
@@ -809,9 +900,9 @@ def test_notices_and_disputes_reach_only_their_readers_through_the_server(
     # Dave wrote a platform member but reads no team: his brief lists no dispute.
     daves = _data(client, "/v1/brief", {}, p4)
     assert daves["disputes"] == [] and not _holds(daves, platform_members)
-    # No response to bob holds alice's notice or her person-scope item. Every seeded item
-    # carries make_item's default source link and excerpt, so a link check could not tell a
-    # leak from bob's own citations: the ids are what is compared.
+    # No response to bob holds alice's notice or her person-scope item, by id or by claim.
+    # Every seeded item carries make_item's default source link and excerpt, so a link check
+    # could not tell a leak from bob's own citations: the ids and the claim are compared.
     responses = (
         client.get("/me", headers=p2),
         client.post("/v1/brief", json={}, headers=p2),
@@ -820,4 +911,4 @@ def test_notices_and_disputes_reach_only_their_readers_through_the_server(
     )
     for response in responses:
         assert response.status_code == 200, response.text
-        assert not _holds(response.text, {notice, mine}), response.request.url
+        assert not _holds(response.text, {notice, mine, MINE_CLAIM}), response.request.url

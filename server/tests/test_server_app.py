@@ -38,6 +38,7 @@ from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.records import Dispute, Person
 from hivewise_core.schema import Author
+from hivewise_core.store import Store
 from hivewise_core.testing.factories import TEAM_PERSONS, FakeClock, make_dispute, make_item
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_server import context as server_context
@@ -85,7 +86,7 @@ def _callback(
 
 
 def _context(
-    kb_dir: Path, issuer: FakeIssuer, clock: FakeClock, store: MemoryStore, http: httpx.Client
+    kb_dir: Path, issuer: FakeIssuer, clock: FakeClock, store: Store, http: httpx.Client
 ) -> ServerContext:
     """A context opened as the ctx fixture opens it, over kb_dir's kb.toml as it now is."""
     return ServerContext.open(kb_dir, http=http, clock=clock, store=store)
@@ -193,7 +194,7 @@ def test_healthz_needs_no_auth_and_me_needs_a_session(client: TestClient) -> Non
 
 
 def test_login_redirects_to_the_issuer_with_pkce_and_callback_signs_in(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore, signed_in: Callable[..., Person]
+    client: TestClient, issuer: FakeIssuer, store: Store, signed_in: Callable[..., Person]
 ) -> None:
     login = client.get("/auth/login", follow_redirects=False)
     assert login.status_code == 302
@@ -240,7 +241,7 @@ def test_login_redirects_to_the_issuer_with_pkce_and_callback_signs_in(
 
 
 def test_callback_refuses_a_wrong_state_a_bad_code_and_a_wrong_nonce(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore, clock: FakeClock
+    client: TestClient, issuer: FakeIssuer, store: Store, clock: FakeClock
 ) -> None:
     def refused(response: httpx.Response, error: str, *, code: str) -> None:
         assert (response.status_code, response.json()) == (400, {"error": error})
@@ -300,7 +301,7 @@ def test_an_api_audience_still_signs_people_in_through_the_callback(
     kb_dir: Path,
     issuer: FakeIssuer,
     clock: FakeClock,
-    store: MemoryStore,
+    store: Store,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path = kb_dir / CONFIG_FILENAME
@@ -346,7 +347,7 @@ def test_next_must_be_a_local_path(client: TestClient, issuer: FakeIssuer) -> No
 
 
 def test_logout_clears_the_session(
-    client: TestClient, store: MemoryStore, signed_in: Callable[..., Person]
+    client: TestClient, store: Store, signed_in: Callable[..., Person]
 ) -> None:
     person = signed_in("sub-1")
     # A cookie POST from another origin, or from none, is refused, audited and writes nothing.
@@ -379,7 +380,7 @@ def test_cookies_are_secure_and_testserver_is_no_host_on_an_https_public_url(
     kb_dir: Path,
     issuer: FakeIssuer,
     clock: FakeClock,
-    store: MemoryStore,
+    store: Store,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path = kb_dir / CONFIG_FILENAME
@@ -558,7 +559,7 @@ def test_open_requires_server_and_oidc_sections_and_the_session_secret(
         ctx.close()
 
 
-def _dispute_on(store: MemoryStore, topic: str) -> Dispute:
+def _dispute_on(store: Store, topic: str) -> Dispute:
     """An open team:platform dispute with no owner, over two items on `topic` that Carol (p3)
     wrote: without an owners entry, routing would name her, its scope's top author."""
     carol = Author(person_id="p3", display_name="Carol", harvester_id="h3")
@@ -569,7 +570,7 @@ def _dispute_on(store: MemoryStore, topic: str) -> Dispute:
     return dispute
 
 
-def _owner(store: MemoryStore, dispute: Dispute) -> str | None:
+def _owner(store: Store, dispute: Dispute) -> str | None:
     stored = store.get_dispute(dispute.id)
     assert stored is not None
     return stored.owner
@@ -578,7 +579,7 @@ def _owner(store: MemoryStore, dispute: Dispute) -> str | None:
 def test_owners_file_is_reloaded_when_it_changes(
     ctx: ServerContext,
     kb_dir: Path,
-    store: MemoryStore,
+    store: Store,
     client: TestClient,
     signed_in: Callable[..., Person],
     monkeypatch: pytest.MonkeyPatch,

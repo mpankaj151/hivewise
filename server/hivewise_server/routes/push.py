@@ -183,9 +183,12 @@ async def push(request: Request) -> Response:
     """POST /v1/push: `{"results": [WriteResult...]}`, one per item, in order.
 
     A key id not of key_id_for's shape, or a sent_at without a UTC offset, is a bad body
-    (400, nothing audited). An unknown or revoked key, a sent_at more than an hour from the
-    server's clock either way, and a signature that does not verify over the received body
-    less its signature are 401 with that code, each audited `refused_push`. A result names
+    (400, nothing audited). Every refusal of the key is 401 with a fixed code, audited
+    `refused_push` on the key id: an unknown key, and a known one whose signature does not
+    verify over the received body less its signature, are both `unknown_key`, so no one
+    without the private key learns whether a key id is enrolled; only a batch that verifies
+    learns `revoked_key` (so the key's holder keeps the CLI's re-enrol path), or `stale_push`
+    for a sent_at more than an hour from the server's clock either way. A result names
     its target, or says what holds its id, only when the key's person reads that scope (see
     `_shown`): ingest answers an id any item's merged sources record `noop` naming that item,
     and an id another row holds `id_conflict`, whatever the scope.
@@ -199,15 +202,15 @@ async def push(request: Request) -> Response:
     store = ctx.store
     with store.acting_for(None):
         key = store.get_key(body.key_id)
-        if key is None:
+        received = {"key_id": body.key_id, "sent_at": body.sent_at, "items": body.items}
+        if key is None or not verify_payload(received, body.signature, key.public_key):
+            # A key whose signature does not verify is answered as an unknown one: only its
+            # holder learns that a key id is enrolled, or anything of its state.
             return _refused(ctx, body.key_id, "unknown_key")
         if key.revoked_at is not None:
             return _refused(ctx, body.key_id, "revoked_key")
         if abs(ctx.clock() - sent_at) > PUSH_WINDOW:
             return _refused(ctx, body.key_id, "stale_push")
-        received = {"key_id": body.key_id, "sent_at": body.sent_at, "items": body.items}
-        if not verify_payload(received, body.signature, key.public_key):
-            return _refused(ctx, body.key_id, "bad_signature")
         items = _items(body.items)
         binding = _Binding(key, store.list_persons())
         context = ctx.ingest_context(server_side=False)
@@ -265,21 +268,30 @@ def _shown(
     only when they read its scope.
 
     An id already held (a `noop`, or an `id_conflict` rejection) is held by the target it was
-    merged into, else by its own row. Held in a scope the key's person cannot read, it is
+    merged into, else by its own row. Held where the key's person cannot read, it is
     answered `noop` naming nothing, whatever holds it: a live item, a queued candidate and a
     merged duplicate answer alike, so a push says that an id is taken and nothing of what,
-    where or whose (the reason stays in the audit log). A push still tells a taken id from
-    one no record holds, which is written.
+    where or whose (the reason stays in the audit log). A candidate waits in its reviewer's
+    private queue, so only its author reads it, whatever its scope. A push still tells a
+    taken id from one no record holds, which is written.
     """
     taken = result.outcome is WriteOutcome.NOOP or result.reason == "id_conflict"
     if not taken and result.target_id is None:
         return result
     holder = ctx.store.get(result.target_id or result.id, INGEST_READER)
-    if holder is not None and graph.can_read(person_id, str(holder.core.scope)):
+    if holder is not None and _reads(holder, person_id=person_id, graph=graph):
         return result
     if taken:
         return WriteResult(id=result.id, outcome=WriteOutcome.NOOP)
     return result.model_copy(update={"target_id": None})
+
+
+def _reads(holder: Item, *, person_id: str, graph: ScopeGraph) -> bool:
+    """Whether the key's person may learn what holds an id: a candidate only when they
+    authored it, any other item when they read its scope."""
+    if holder.status is Status.CANDIDATE:
+        return holder.core.author.person_id == person_id
+    return graph.can_read(person_id, str(holder.core.scope))
 
 
 ROUTES: list[RouteSpec] = [

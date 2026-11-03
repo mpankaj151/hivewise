@@ -13,10 +13,10 @@ import pytest
 from starlette.testclient import TestClient
 
 from hivewise_core.errors import StoreError
-from hivewise_core.memory_store import MemoryStore
 from hivewise_core.records import AuditEvent, Person
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import new_item_id
+from hivewise_core.store import Store
 from hivewise_core.testing.factories import ALICE_PERSON, FakeClock, team_graph
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_server import app as server_app
@@ -26,6 +26,7 @@ from hivewise_server.oidc import OidcClient
 from hivewise_server.principals import OBO_HEADER
 from hivewise_server.testing import (
     agent_token,
+    audit_rows,
     bearer,
     bot_token,
     obo_grant,
@@ -37,17 +38,12 @@ from hivewise_server.tokens import parse_token, seal_grant
 Row = tuple[str, str, str | None, str | None]
 
 
-def _events(store: MemoryStore, since: int) -> list[Row]:
+def _events(store: Store, since: int) -> list[Row]:
     """(action, actor, item_id, related_id) of every audit row from `since` on."""
     return [(e.action, e.actor, e.item_id, e.related_id) for e in store.query_audit()[since:]]
 
 
-def _not_sign_in(store: MemoryStore, since: int) -> list[Row]:
-    """The rows from `since` on, less the sign_in row each OIDC bearer request appends."""
-    return [row for row in _events(store, since) if row[0] != "sign_in"]
-
-
-def _no_row_holds(store: MemoryStore, *texts: str) -> bool:
+def _no_row_holds(store: Store, *texts: str) -> bool:
     """Whether no audit row, as JSON, holds any of `texts`. A bare boolean, so a failing
     assertion never prints a token."""
     rows = [event.model_dump_json() for event in store.query_audit()]
@@ -71,7 +67,7 @@ def _mint(client: TestClient, headers: dict[str, str], **body: Any) -> tuple[str
 
 
 def test_an_oidc_bearer_is_a_human_caller_and_a_session_is_the_same_person(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore, signed_in: Callable[..., Person]
+    client: TestClient, issuer: FakeIssuer, store: Store, signed_in: Callable[..., Person]
 ) -> None:
     persons(store)
     alice = sorted(team_graph().reader("p1").scopes or ())
@@ -109,7 +105,7 @@ def test_an_oidc_bearer_is_a_human_caller_and_a_session_is_the_same_person(
 def test_issue_list_and_revoke_a_person_bound_token(
     client: TestClient,
     issuer: FakeIssuer,
-    store: MemoryStore,
+    store: Store,
     signed_in: Callable[..., Person],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -174,7 +170,7 @@ def test_issue_list_and_revoke_a_person_bound_token(
     for person_id in ("p1", "p9"):
         hidden = client.get("/v1/tokens", params={"person_id": person_id}, headers=p2)
         assert (hidden.status_code, hidden.json()) == (404, {"error": "not found"}), person_id
-    assert _not_sign_in(store, seen) == []
+    assert audit_rows(store, seen) == []
 
     # An agent mints no token, while it is live.
     seen = len(store.query_audit())
@@ -199,7 +195,7 @@ def test_issue_list_and_revoke_a_person_bound_token(
     seen = len(store.query_audit())
     foreign = client.post(f"/v1/tokens/{token_id}/revoke", json={}, headers=p2)
     assert (foreign.status_code, foreign.json()) == (404, {"error": "not found"})
-    assert _not_sign_in(store, seen) == [("refused_revoke_token", "p2", None, token_id)]
+    assert audit_rows(store, seen) == [("refused_revoke_token", "p2", None, token_id)]
     # Text that is no token id in the path or the query, a pasted token say, answers alike
     # and reaches neither an audit row nor the exception the answer is mapped from.
     raised: list[Exception] = []
@@ -213,7 +209,7 @@ def test_issue_list_and_revoke_a_person_bound_token(
     seen = len(store.query_audit())
     pasted = client.post(f"/v1/tokens/{text}/revoke", json={}, headers=p2)
     assert (pasted.status_code, pasted.json()) == (404, {"error": "not found"})
-    assert _not_sign_in(store, seen) == [("refused_revoke_token", "p2", None, None)]
+    assert audit_rows(store, seen) == [("refused_revoke_token", "p2", None, None)]
     named = client.get("/v1/tokens", params={"person_id": text}, headers=p2)
     assert (named.status_code, named.json()) == (404, {"error": "not found"})
     assert len(raised) == 2
@@ -246,7 +242,7 @@ def test_issue_list_and_revoke_a_person_bound_token(
 
 
 def test_a_cookie_write_from_another_origin_is_refused_and_writes_nothing(
-    client: TestClient, store: MemoryStore, signed_in: Callable[..., Person]
+    client: TestClient, store: Store, signed_in: Callable[..., Person]
 ) -> None:
     person = signed_in("sub-1")
     body = {"label": "x", "kind": "person"}
@@ -275,7 +271,7 @@ def test_a_cookie_write_from_another_origin_is_refused_and_writes_nothing(
 
 
 def test_a_bot_token_reads_only_its_bound_scopes(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
     text, record = bot_token(client, issuer, "sub-p0", scopes=["team:platform"], owner="p1")
@@ -322,7 +318,7 @@ def test_a_bot_token_reads_only_its_bound_scopes(
     seen = len(store.query_audit())
     refused = mint(p1)
     assert (refused.status_code, refused.json()) == (403, {"error": "admins_only"})
-    assert _not_sign_in(store, seen) == [("refused_issue_token", "p1", None, None)]
+    assert audit_rows(store, seen) == [("refused_issue_token", "p1", None, None)]
     assert store.list_tokens("p1") == held
 
     # The label, which reviewers and classify prompts see, is one safe line.
@@ -352,7 +348,7 @@ def test_a_bot_token_reads_only_its_bound_scopes(
 
 
 def test_a_bot_whose_owner_lost_a_scope_is_suspended_until_an_admin_names_a_new_owner(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+    client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
     persons(store)
     text, record = bot_token(client, issuer, "sub-p0", scopes=["team:platform"], owner="p1")
@@ -389,12 +385,12 @@ def test_a_bot_whose_owner_lost_a_scope_is_suspended_until_an_admin_names_a_new_
         f"/v1/tokens/{token_id}", json={"owner": "p1"}, headers=bearer(issuer.token("sub-p3"))
     )
     assert (owner.status_code, owner.json()) == (404, {"error": "not found"})
-    assert _not_sign_in(store, seen) == [("refused_update_token", "p3", None, token_id)]
+    assert audit_rows(store, seen) == [("refused_update_token", "p3", None, token_id)]
     absent = new_item_id()
     seen = len(store.query_audit())
     unknown = client.patch(f"/v1/tokens/{absent}", json={"owner": "p3"}, headers=root)
     assert (unknown.status_code, unknown.json()) == (404, {"error": "not found"})
-    assert _not_sign_in(store, seen) == [("refused_update_token", "p0", None, absent)]
+    assert audit_rows(store, seen) == [("refused_update_token", "p0", None, absent)]
     final = store.get_token(token_id)
     assert final is not None and final.owner == "p3"
     # Only a bot has an owner to change.
@@ -409,7 +405,7 @@ def test_a_bot_whose_owner_lost_a_scope_is_suspended_until_an_admin_names_a_new_
 def test_on_behalf_of_exchange_runs_as_the_person_and_refuses_mismatches(
     client: TestClient,
     issuer: FakeIssuer,
-    store: MemoryStore,
+    store: Store,
     clock: FakeClock,
     ctx: ServerContext,
     signed_in: Callable[..., Person],
@@ -420,7 +416,7 @@ def test_on_behalf_of_exchange_runs_as_the_person_and_refuses_mismatches(
     p1, p2 = bearer(issuer.token("sub-p1")), bearer(issuer.token("sub-p2"))
     seen = len(store.query_audit())
     grant = obo_grant(client, token_id, headers=p2)
-    assert _not_sign_in(store, seen) == [("issue_obo", "p2", None, token_id)]
+    assert audit_rows(store, seen) == [("issue_obo", "p2", None, token_id)]
 
     # With p2's grant beside its own bearer the agent runs as p2, one audited request each.
     acting = {**agent, OBO_HEADER: grant}
@@ -488,7 +484,7 @@ def test_on_behalf_of_exchange_runs_as_the_person_and_refuses_mismatches(
         400,
         {"error": "ValueError", "detail": "on-behalf-of needs an agent or bot bearer"},
     )
-    assert _not_sign_in(store, seen) == [("refused_on_behalf_of", "p1", None, None)]
+    assert audit_rows(store, seen) == [("refused_on_behalf_of", "p1", None, None)]
 
     # Only a human grants: never an agent, nor an agent acting for someone.
     for headers in (agent, {**agent, OBO_HEADER: fresh}):
@@ -509,7 +505,7 @@ def test_on_behalf_of_exchange_runs_as_the_person_and_refuses_mismatches(
         answer = client.post("/v1/obo", json={"token_id": granted}, headers=p2)
         assert answer.status_code == 201 and set(answer.json()) == set(live.json())
         assert set(live.json()) == {"grant", "expires_at"}
-        assert _not_sign_in(store, seen) == [("issue_obo", "p2", None, granted)]
+        assert audit_rows(store, seen) == [("issue_obo", "p2", None, granted)]
         grants[granted] = answer.json()["grant"]
     bad = client.post("/v1/obo", json={"token_id": "x"}, headers=p2)
     assert (bad.status_code, bad.json()) == (400, {"error": "ValidationError"})
@@ -530,7 +526,7 @@ def test_on_behalf_of_exchange_runs_as_the_person_and_refuses_mismatches(
 
 def test_a_revoked_token_is_refused_even_when_verified_moments_before(
     client: TestClient,
-    store: MemoryStore,
+    store: Store,
     clock: FakeClock,
     signed_in: Callable[..., Person],
     monkeypatch: pytest.MonkeyPatch,
@@ -565,7 +561,7 @@ def test_the_verifier_names_each_kind_and_never_raises(
     client: TestClient,
     ctx: ServerContext,
     issuer: FakeIssuer,
-    store: MemoryStore,
+    store: Store,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
