@@ -120,6 +120,60 @@ def test_default_config_has_every_role_and_harvest_section() -> None:
         "roots": ["~/.claude/projects/*/memory"],
     }
     assert cfg.privacy.blocklist == []
+    # Solo mode: no team server to push to, and no server of its own.
+    assert cfg.team.server_url is None and cfg.server is None and cfg.oidc is None
+
+
+def test_server_and_oidc_sections_hold_their_defaults(tmp_path: Path) -> None:
+    # A server's kb.toml is written by hand: only the URLs and the client id are required.
+    (tmp_path / CONFIG_FILENAME).write_text(
+        '[server]\npublic_url = "https://kb.test"\n\n'
+        '[oidc]\nissuer = "https://issuer.test"\nclient_id = "hivewise-test"\n'
+    )
+    cfg = load_config(tmp_path)
+    assert cfg.server is not None and cfg.server.model_dump() == {
+        "public_url": "https://kb.test",
+        "host": "127.0.0.1",
+        "port": 8787,
+        "session_secret_env": "HIVEWISE_SESSION_SECRET",
+        "session_hours": 12,
+        "obo_minutes": 60,
+        "admin_emails": [],
+    }
+    assert cfg.oidc is not None and cfg.oidc.model_dump() == {
+        "issuer": "https://issuer.test",
+        "client_id": "hivewise-test",
+        "client_secret_env": "HIVEWISE_OIDC_CLIENT_SECRET",
+        "scopes": ["openid", "email", "profile"],
+        "audience": None,
+        "algorithms": ["RS256", "ES256"],
+    }
+    for bad in (
+        '[server]\nhost = "0.0.0.0"\n',  # no public_url
+        '[server]\npublic_url = "https://kb.test"\nport = 0\n',
+        '[server]\npublic_url = "https://kb.test"\nport = 65536\n',
+        '[server]\npublic_url = "https://kb.test"\nsession_hours = 0\n',
+        '[server]\npublic_url = "https://kb.test"\nobo_minutes = 0\n',
+        '[oidc]\nissuer = "https://issuer.test"\n',  # no client_id
+        '[oidc]\nissuer = "https://issuer.test"\nclient_id = "c"\nclient_secret = "s"\n',
+        '[team]\nserver = "https://kb.test"\n',
+    ):
+        (tmp_path / CONFIG_FILENAME).write_text(bad)
+        with pytest.raises(ConfigError):
+            load_config(tmp_path)
+
+
+def test_team_server_url_is_set_by_replacing_the_commented_line(tmp_path: Path) -> None:
+    # Later fixtures set [team] server_url this way; a second [team] table would not parse.
+    text = default_config_toml()
+    assert text.count("[team]\n") == 1
+    (tmp_path / CONFIG_FILENAME).write_text(
+        text.replace('# server_url = "https://kb.example.com"', 'server_url = "https://kb.test"')
+    )
+    assert load_config(tmp_path).team.server_url == "https://kb.test"
+    (tmp_path / CONFIG_FILENAME).write_text(text + '\n[team]\nserver_url = "https://kb.test"\n')
+    with pytest.raises(ConfigError):
+        load_config(tmp_path)
 
 
 def test_config_has_the_copilot_and_opencode_paths(tmp_path: Path) -> None:
@@ -221,10 +275,16 @@ def test_build_completer_fake_and_openai(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_default_config_toml_parses_to_defaults() -> None:
     # Every setting is written out, each holding its default, so kb.toml documents them all;
     # but clis, whose default keeps an M2a kb.toml's two CLIs, while a new install gets all.
+    # A setting whose default is None is left out of both: [team] holds only its commented
+    # server_url, and [server] and [oidc] are written by hand on a server, never by kb init.
     written = tomllib.loads(default_config_toml())
     assert written["harvest"]["sessions"].pop("clis") == list(ALL_CLIS)
-    defaults = Config().model_dump()
+    defaults = Config().model_dump(exclude_none=True)
     assert defaults["harvest"]["sessions"].pop("clis") == ["claude", "codex"]
+    assert written["store"]["dsn_env"] == "HIVEWISE_PG_DSN"
+    assert written["team"] == {}
+    for section in ("server", "oidc"):
+        assert section not in written and section not in defaults
     assert written == defaults
 
 

@@ -14,6 +14,7 @@ members = [
     "hivewise-evals",
     "hivewise-harvester",
     "hivewise-postgres",
+    "hivewise-server",
     "hivewise-sqlite",
     "hivewise-workspace",
 ]
@@ -405,6 +406,31 @@ requires-dist = [
 ]
 
 [[package]]
+name = "hivewise-server"
+version = "0.1.0"
+source = { editable = "server" }
+dependencies = [
+    { name = "hivewise-core" },
+    { name = "hivewise-postgres" },
+    { name = "httpx" },
+    { name = "mcp" },
+    { name = "pyjwt", extra = ["crypto"] },
+    { name = "starlette" },
+    { name = "uvicorn" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "hivewise-core", editable = "core" },
+    { name = "hivewise-postgres", editable = "adapters/postgres" },
+    { name = "httpx", specifier = ">=0.27,<1" },
+    { name = "mcp", specifier = ">=2.3,<3" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15,<3" },
+    { name = "starlette", specifier = ">=1.10,<2" },
+    { name = "uvicorn", specifier = ">=0.54,<1" },
+]
+
+[[package]]
 name = "hivewise-sqlite"
 version = "0.1.0"
 source = { editable = "adapters/sqlite" }
@@ -431,6 +457,7 @@ dev = [
     { name = "hivewise-evals" },
     { name = "hivewise-harvester" },
     { name = "hivewise-postgres" },
+    { name = "hivewise-server" },
     { name = "hivewise-sqlite" },
     { name = "mcp" },
     { name = "mypy" },
@@ -447,6 +474,7 @@ dev = [
     { name = "hivewise-evals", editable = "evals" },
     { name = "hivewise-harvester", editable = "harvester" },
     { name = "hivewise-postgres", editable = "adapters/postgres" },
+    { name = "hivewise-server", editable = "server" },
     { name = "hivewise-sqlite", editable = "adapters/sqlite" },
     { name = "mcp", specifier = ">=2.3,<3" },
     { name = "mypy", specifier = ">=1.14" },

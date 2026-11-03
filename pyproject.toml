@@ -9,7 +9,15 @@ dependencies = []
 package = false
 
 [tool.uv.workspace]
-members = ["core", "adapters/sqlite", "adapters/postgres", "connectors", "harvester", "evals"]
+members = [
+  "core",
+  "adapters/sqlite",
+  "adapters/postgres",
+  "connectors",
+  "harvester",
+  "evals",
+  "server",
+]
 
 [tool.uv.sources]
 hivewise-core = { workspace = true }
@@ -18,6 +26,7 @@ hivewise-postgres = { workspace = true }
 hivewise-connectors = { workspace = true }
 hivewise-harvester = { workspace = true }
 hivewise-evals = { workspace = true }
+hivewise-server = { workspace = true }
 
 [dependency-groups]
 dev = [
@@ -31,6 +40,7 @@ dev = [
   "hivewise-connectors",
   "hivewise-harvester",
   "hivewise-evals",
+  "hivewise-server",
 ]
 
 [tool.pytest.ini_options]
@@ -41,6 +51,7 @@ testpaths = [
   "connectors/tests",
   "harvester/tests",
   "evals/tests",
+  "server/tests",
 ]
 addopts = "-q"
 
@@ -60,6 +71,7 @@ known-first-party = [
   "hivewise_connectors",
   "hivewise_harvester",
   "hivewise_evals",
+  "hivewise_server",
 ]
 
 [tool.mypy]
@@ -72,8 +84,9 @@ packages = [
   "hivewise_connectors",
   "hivewise_harvester",
   "hivewise_evals",
+  "hivewise_server",
 ]
-mypy_path = "core:adapters/sqlite:adapters/postgres:connectors:harvester:evals"
+mypy_path = "core:adapters/sqlite:adapters/postgres:connectors:harvester:evals:server"
 
 [[tool.mypy.overrides]]
 module = ["sqlite_vec", "rfc8785"]

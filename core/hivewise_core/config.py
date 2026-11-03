@@ -150,6 +150,44 @@ class PrivacyConfig(_Section):
     blocklist: list[str] = []
 
 
+class TeamConfig(_Section):
+    """The team server this member pushes to. Unset is solo mode."""
+
+    server_url: str | None = None
+
+
+class OidcConfig(_Section):
+    """The OIDC issuer `kb server` signs people in with.
+
+    The client secret is never written here: `client_secret_env` names the environment
+    variable holding it. `audience` is the API audience of access tokens presented as
+    bearers, the client id when unset; an id token's audience is always the client id.
+    """
+
+    issuer: str
+    client_id: str
+    client_secret_env: str = "HIVEWISE_OIDC_CLIENT_SECRET"
+    scopes: list[str] = ["openid", "email", "profile"]
+    audience: str | None = None
+    algorithms: list[str] = ["RS256", "ES256"]
+
+
+class ServerConfig(_Section):
+    """`kb server`: where it listens, its public URL, and who is an admin at sign-in.
+
+    The session secret is never written here: `session_secret_env` names the environment
+    variable holding it. Only a verified email listed in `admin_emails` makes an admin.
+    """
+
+    public_url: str
+    host: str = "127.0.0.1"
+    port: int = Field(default=8787, ge=1, le=65535)
+    session_secret_env: str = "HIVEWISE_SESSION_SECRET"
+    session_hours: int = Field(default=12, ge=1)
+    obo_minutes: int = Field(default=60, ge=1)
+    admin_emails: list[str] = []
+
+
 class Config(_Section):
     store: StoreConfig = Field(default_factory=StoreConfig)
     models: ModelsConfig = Field(default_factory=ModelsConfig)
@@ -158,6 +196,10 @@ class Config(_Section):
     harvest: HarvestConfig = Field(default_factory=HarvestConfig)
     privacy: PrivacyConfig = Field(default_factory=PrivacyConfig)
     ingest: IngestSettings = Field(default_factory=IngestSettings)
+    team: TeamConfig = Field(default_factory=TeamConfig)
+    # Only a server's kb.toml, written by hand, has these.
+    server: ServerConfig | None = None
+    oidc: OidcConfig | None = None
 
 
 def default_config_toml() -> str:
@@ -246,6 +288,9 @@ def default_config_toml() -> str:
         "\n"
         "[privacy]\n"
         "blocklist = []  # names and words always redacted, whole word, any case\n"
+        "\n"
+        "[team]\n"
+        '# server_url = "https://kb.example.com"  # set to push to a team server\n'
     )
 
 
