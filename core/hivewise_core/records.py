@@ -80,12 +80,16 @@ class Identities(_Record):
 
 
 class Person(_Record):
+    """A person. `admin_demoted` records that an admin took `admin` away, so a sign-in with
+    an email `[server] admin_emails` lists never grants it back; granting it clears it."""
+
     person_id: str = Field(min_length=1)
     display_name: str = Field(min_length=1)
     identities: Identities = Field(default_factory=Identities)
     teams: list[str] = Field(default_factory=list)
     org: str | None = None
     admin: bool = False
+    admin_demoted: bool = False
 
 
 class KeyRecord(_Record):

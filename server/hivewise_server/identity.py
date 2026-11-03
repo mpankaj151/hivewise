@@ -2,7 +2,9 @@
 
 Sign-in creates, never edits. A subject with no person gets one; a later sign-in changes
 nothing but `admin`, set when the claims name a verified email `[server] admin_emails` has
-newly listed. Teams, org, display name and other identities change only through the admin API.
+newly listed, unless an admin demoted the person (`admin_demoted`): a demotion sticks while
+the email stays listed. Teams, org, display name and other identities change only through
+the admin API.
 """
 
 from __future__ import annotations
@@ -41,9 +43,9 @@ def display_name_from(claims: Claims) -> str:
 def sign_in(store: Store, claims: Claims, *, admin_emails: Sequence[str], now: datetime) -> Person:
     """The stored person for the claims' subject, created on first sign-in; audited `sign_in`.
 
-    Only a listed email the issuer says is verified makes an admin, at creation or later.
-    One batch holds the lookup and the writes, so on Postgres the writer lock keeps two
-    servers from creating two persons for one subject.
+    Only a listed email the issuer says is verified makes an admin, at creation or later;
+    later, never a person an admin demoted. One batch holds the lookup and the writes, so on
+    Postgres the writer lock keeps two servers from creating two persons for one subject.
     """
     listed = claims.email_verified is True and claims.email in admin_emails
     with store.batch():
@@ -57,7 +59,7 @@ def sign_in(store: Store, claims: Claims, *, admin_emails: Sequence[str], now: d
                 admin=listed,
             )
             store.put_person(person, actor=person_id)
-        elif listed and not person.admin:
+        elif listed and not person.admin and not person.admin_demoted:
             person = person.replace(admin=True)
             store.put_person(person, actor=person.person_id)
         audit(

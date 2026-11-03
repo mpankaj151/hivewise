@@ -59,6 +59,19 @@ def test_sign_in_creates_a_person_once_and_names_admins_from_config(
     assert person_for_subject(store, "s3") is None
 
 
+def test_sign_in_never_promotes_a_demoted_admin_again(store: MemoryStore, clock: FakeClock) -> None:
+    claims = Claims(sub="s1", email=ROOT, email_verified=True, name="Root")
+    person = sign_in(store, claims, admin_emails=[ROOT], now=clock())
+    assert (person.admin, person.admin_demoted) == (True, False)
+    # An admin demoted them over the admin API; their email is still listed.
+    demoted = person.replace(admin=False, admin_demoted=True)
+    store.put_person(demoted, actor="admin")
+    seen = len(store.query_audit())
+    assert sign_in(store, claims, admin_emails=[ROOT], now=clock()) == demoted
+    assert store.get_person(person.person_id) == demoted
+    assert _actions(store, seen) == [("sign_in", person.person_id)]
+
+
 def test_an_unverified_listed_email_is_never_admin(store: MemoryStore, clock: FakeClock) -> None:
     unverified = Claims(sub="s1", email=ROOT, email_verified=False, name="Root")
     assert not sign_in(store, unverified, admin_emails=[ROOT], now=clock()).admin

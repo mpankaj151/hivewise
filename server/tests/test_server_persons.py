@@ -2,22 +2,29 @@
 flag, a person's own linked identities, and speaker names linked only by a confirmation that
 names them."""
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
+import pytest
 from starlette.testclient import TestClient
 
 from hivewise_core.ingest_context import INGEST_READER
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.records import Person
 from hivewise_core.schema import Author, Item, Kind, Scope
+from hivewise_core.scopes import ScopeGraph
 from hivewise_core.testing.factories import make_dispute, make_item
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_server.principals import OBO_HEADER
+from hivewise_server.routes.persons import SPEAKER_NAMES_MAX, TEXT_LIMIT
 from hivewise_server.testing import bearer, bot_token, obo_grant, persons
 
 PLATFORM = Scope(kind="team", id="platform")
 PUBLIC_FIELDS = {"person_id", "display_name", "teams", "org", "admin"}
 NUL_REFUSED = {"error": "ValueError", "detail": "persons API text must not contain U+0000"}
+# The email the server's [server] admin_emails lists (conftest's server_config).
+LISTED = "root@example.test"
 
 Row = tuple[str, str, str | None, str | None]
 
@@ -201,6 +208,38 @@ def test_admins_set_teams_org_and_admin_and_memberships_reroute_open_disputes(
     assert (_stored(store, "p2").teams, _stored(store, "p2").org) == ([], None)
 
 
+def test_a_persons_checks_read_the_store_under_the_writer_lock(
+    client: TestClient,
+    store: MemoryStore,
+    signed_in: Callable[..., Person],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    persons(store)
+    assert signed_in("sub-p0").admin  # Root's session: the PATCH below opens the only batch
+    dave = _stored(store, "p4")
+    original = store.batch
+
+    @contextmanager
+    def racing() -> Iterator[None]:
+        """Another server puts team:support in org:beta and commits just before this
+        request's batch takes the writer lock."""
+        monkeypatch.setattr(store, "batch", original)
+        store.put_person(dave.replace(teams=["support"], org="beta"), actor="other-server")
+        with original():
+            yield
+
+    monkeypatch.setattr(store, "batch", racing)
+    alice = _stored(store, "p1")
+    joined = client.patch("/v1/persons/p1", json={"teams": ["platform", "support"]})
+    assert (joined.status_code, joined.json()) == (
+        400,
+        {"error": "ValueError", "detail": "a team belongs to one org"},
+    )
+    assert _stored(store, "p1") == alice
+    assert _stored(store, "p4").org == "beta"  # the other server's write stands
+    ScopeGraph.from_persons(store.list_persons())  # no team is in two orgs
+
+
 def test_a_person_links_their_own_slack_and_git_identities_but_not_their_teams(
     client: TestClient, issuer: FakeIssuer, store: MemoryStore
 ) -> None:
@@ -295,6 +334,9 @@ def test_speaker_names_are_confirmed_explicitly_and_never_matched(
         ("put_person", "p1", None, None),
         ("confirm_speaker_name", "p1", None, "p1"),
     ]
+    # While the name is linked, no item is linked by its author's name: it stays unlinked.
+    item = store.get(spoken.core.id, INGEST_READER)
+    assert item is not None and item.core.author == author
     # Confirming it again changes nothing and writes nothing.
     seen = len(store.query_audit())
     again = _speak(client, "POST", "p1", "Alice W", p1)
@@ -331,10 +373,118 @@ def test_speaker_names_are_confirmed_explicitly_and_never_matched(
     assert _rows(store, seen) == []
     assert _speak(client, "DELETE", "p1", "A. Wong", root).status_code == 200
     assert _stored(store, "p1").identities.speaker_names == []
-
-    # No confirmation links an item by its author's name: the item stays unlinked.
     item = store.get(spoken.core.id, INGEST_READER)
     assert item is not None and item.core.author == author
+
+
+def test_speaker_names_compare_as_the_push_binding_normalises_them(
+    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+) -> None:
+    persons(store)
+    p1 = _as(issuer, "p1")
+    assert _speak(client, "POST", "p1", "Alice W", p1).status_code == 200
+    # Another spelling of a linked name is that name: confirming it writes nothing.
+    seen = len(store.query_audit())
+    for spelling in ("alice w", " ALICE  W. "):
+        again = _speak(client, "POST", "p1", spelling, p1)
+        assert again.status_code == 200, again.text
+    assert _stored(store, "p1").identities.speaker_names == ["Alice W"]
+    assert _rows(store, seen) == []
+    # Unlinking another spelling unlinks the linked name.
+    removed = _speak(client, "DELETE", "p1", "alice w.", p1)
+    assert removed.status_code == 200, removed.text
+    assert _stored(store, "p1").identities.speaker_names == []
+    assert ("unlink_speaker_name", "p1", None, "p1") in _rows(store, seen)
+
+
+def test_person_text_fields_are_cut_and_speaker_names_are_capped(
+    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+) -> None:
+    persons(store)
+    root, p4 = _as(issuer, "p0"), _as(issuer, "p4")
+    long = {
+        "teams": ["t" * 100],
+        "org": "o" * 100,
+        "slack_user_id": "U" * 100,
+        "git_email": "e" * 100,
+    }
+    patched = client.patch("/v1/persons/p4", json=long, headers=root)
+    assert patched.status_code == 200, patched.text
+    dave = _stored(store, "p4")
+    assert (dave.teams, dave.org) == (["t" * TEXT_LIMIT], "o" * TEXT_LIMIT)
+    assert (dave.identities.slack_user_id, dave.identities.git_email) == (
+        "U" * TEXT_LIMIT,
+        "e" * TEXT_LIMIT,
+    )
+    cut = _speak(client, "POST", "p4", "N" * 100, p4)
+    assert cut.status_code == 200, cut.text
+    assert _stored(store, "p4").identities.speaker_names == ["N" * TEXT_LIMIT]
+
+    # A person holds at most SPEAKER_NAMES_MAX speaker names; one more is refused, audited,
+    # for the person and for an admin alike.
+    for n in range(1, SPEAKER_NAMES_MAX):
+        assert _speak(client, "POST", "p4", f"Dave {n}", p4).status_code == 200, n
+    full = _stored(store, "p4")
+    assert len(full.identities.speaker_names) == SPEAKER_NAMES_MAX
+    seen = len(store.query_audit())
+    for headers in (p4, root):
+        over = _speak(client, "POST", "p4", "Dave Extra", headers)
+        assert (over.status_code, over.json()) == (
+            400,
+            {
+                "error": "ValueError",
+                "detail": f"a person has at most {SPEAKER_NAMES_MAX} speaker names",
+            },
+        )
+    assert _rows(store, seen) == [
+        ("refused_confirm_speaker_name", "p4", None, "p4"),
+        ("refused_confirm_speaker_name", "p0", None, "p4"),
+    ]
+    assert _stored(store, "p4") == full
+    # A name already linked is still confirmed at the cap: it writes nothing.
+    assert _speak(client, "POST", "p4", "dave 1", p4).status_code == 200
+
+
+def test_a_demoted_admin_stays_demoted_across_sign_in(
+    client: TestClient,
+    issuer: FakeIssuer,
+    store: MemoryStore,
+    signed_in: Callable[..., Person],
+) -> None:
+    persons(store)
+    root = _as(issuer, "p0")
+
+    def alice() -> dict[str, str]:
+        """Alice's bearer, carrying the listed admin email, verified."""
+        return bearer(issuer.token("sub-p1", email=LISTED, email_verified=True))
+
+    # A listed email, newly verified, makes Alice (never demoted) an admin on her next
+    # request.
+    assert client.get("/v1/persons/p1", headers=alice()).status_code == 200
+    promoted = _stored(store, "p1")
+    assert (promoted.admin, promoted.admin_demoted) == (True, False)
+
+    # Root demotes her: the demotion sticks across her next bearer request and a browser
+    # sign-in, though her email is still listed.
+    demoted = client.patch("/v1/persons/p1", json={"admin": False}, headers=root)
+    assert demoted.status_code == 200, demoted.text
+    assert (demoted.json()["data"]["admin"], demoted.json()["data"]["admin_demoted"]) == (
+        False,
+        True,
+    )
+    own = client.get("/v1/persons/p1", headers=alice())
+    assert own.status_code == 200, own.text
+    assert (own.json()["data"]["admin"], own.json()["data"]["admin_demoted"]) == (False, True)
+    assert not signed_in("sub-p1", email=LISTED).admin
+    assert (_stored(store, "p1").admin, _stored(store, "p1").admin_demoted) == (False, True)
+    # The flag is the full record's: a co-member's view never holds it.
+    public = client.get("/v1/persons/p1", headers=_as(issuer, "p2")).json()["data"]
+    assert set(public) == PUBLIC_FIELDS
+
+    # Root promotes her again, which clears the flag.
+    again = client.patch("/v1/persons/p1", json={"admin": True}, headers=root)
+    assert again.status_code == 200, again.text
+    assert (_stored(store, "p1").admin, _stored(store, "p1").admin_demoted) == (True, False)
 
 
 def test_a_speaker_name_another_person_holds_is_confirmed_only_by_an_admin(
