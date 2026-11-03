@@ -301,6 +301,65 @@ def test_kb_add_refuses_text_holding_nul_on_both_transports(
     assert queued == sorted([over_http, over_mcp["id"]])
 
 
+def _nul_calls(item_id: str) -> list[tuple[str, str, dict[str, Any]]]:
+    """(route, tool, arguments) of a search query, a question and a vote's note, each holding
+    U+0000, which Postgres TEXT refuses."""
+    return [
+        ("/v1/search", "kb_search", {"query": "deploys\x00"}),
+        ("/v1/answer", "kb_answer", {"question": "When do deploys\x00 run?"}),
+        ("/v1/feedback", "kb_feedback", {"item_id": item_id, "value": "wrong", "note": "old\x00"}),
+    ]
+
+
+def test_search_answer_and_feedback_refuse_text_holding_nul_over_http(
+    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+) -> None:
+    persons(store)
+    p1 = _as(issuer, "p1")
+    item = _seed(store, "Deploys happen on Tuesday.", PLATFORM)
+    for route, tool, args in _nul_calls(item.core.id):
+        seen = len(store.query_audit())
+        refused = client.post(route, json=args, headers=p1)
+        assert (refused.status_code, refused.json()) == (
+            400,
+            {"error": "ValueError", "detail": f"{tool} text must not contain U+0000"},
+        ), tool
+        assert _rows(store, seen) == [], tool
+    assert store.list_votes(item.core.id) == []
+    # The positive control: without it, the query finds the item and the note is stored.
+    found = client.post("/v1/search", json={"query": "deploys"}, headers=p1)
+    assert _ids(found.json()["data"]) == [item.core.id]
+    asked = client.post("/v1/answer", json={"question": "When do deploys run?"}, headers=p1)
+    assert asked.status_code == 200, asked.text
+    vote = {"item_id": item.core.id, "value": "wrong", "note": "old"}
+    assert client.post("/v1/feedback", json=vote, headers=p1).status_code == 200
+    [stored] = store.list_votes(item.core.id)
+    assert stored.note == "old"
+
+
+def test_search_answer_and_feedback_refuse_text_holding_nul_over_mcp(
+    client: TestClient, issuer: FakeIssuer, store: MemoryStore
+) -> None:
+    persons(store)
+    p1 = _as(issuer, "p1")
+    item = _seed(store, "Deploys happen on Tuesday.", PLATFORM)
+    for _, tool, args in _nul_calls(item.core.id):
+        seen = len(store.query_audit())
+        error = mcp_call(client, tool, args, headers=p1, expect_error=True)
+        assert error == f"Error executing tool {tool}: {tool} text must not contain U+0000", tool
+        assert _rows(store, seen) == [], tool
+    assert store.list_votes(item.core.id) == []
+    # The positive control: without it, the query finds the item and the note is stored.
+    found = mcp_call(client, "kb_search", {"query": "deploys"}, headers=p1)
+    assert _ids(found["result"]) == [item.core.id]
+    answered = mcp_call(client, "kb_answer", {"question": "When do deploys run?"}, headers=p1)
+    assert isinstance(answered, dict)
+    vote = {"item_id": item.core.id, "value": "wrong", "note": "old"}
+    mcp_call(client, "kb_feedback", vote, headers=p1)
+    [stored] = store.list_votes(item.core.id)
+    assert stored.note == "old"
+
+
 def test_feedback_over_mcp_votes_as_an_agent_and_over_http_as_a_human(
     client: TestClient, issuer: FakeIssuer, store: MemoryStore
 ) -> None:

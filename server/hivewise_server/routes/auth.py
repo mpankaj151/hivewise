@@ -19,6 +19,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
 from hivewise_core.ingest_context import audit
+from hivewise_core.records import Person
 from hivewise_server.context import ServerContext
 from hivewise_server.identity import sign_in
 from hivewise_server.oidc import OidcError, pkce_pair
@@ -200,17 +201,23 @@ def _who(ctx: ServerContext, caller: Caller) -> dict[str, Any]:
         raise Unauthenticated()
     answer = {"person": person.model_dump(mode="json"), "scopes": scopes, "admin": caller.admin}
     if caller.is_human:
-        answer["enrol_command"] = " ".join(
-            [
-                "kb enrol",
-                shlex.quote(ctx.public_url),
-                "--person-id",
-                shlex.quote(person.person_id),
-                "--display-name",
-                shlex.quote(person.display_name),
-            ]
-        )
+        answer["enrol_command"] = enrol_command(ctx, person)
     return answer
+
+
+def enrol_command(ctx: ServerContext, person: Person) -> str:
+    """The `kb enrol` line that makes a member's install name `person`, each value
+    shell-quoted: /me and the enrol page show it."""
+    return " ".join(
+        [
+            "kb enrol",
+            shlex.quote(ctx.public_url),
+            "--person-id",
+            shlex.quote(person.person_id),
+            "--display-name",
+            shlex.quote(person.display_name),
+        ]
+    )
 
 
 ROUTES: list[RouteSpec] = [

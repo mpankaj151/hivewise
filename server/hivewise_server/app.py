@@ -47,7 +47,7 @@ from hivewise_server.handlers import AddArgs, AnswerArgs, BriefArgs, FeedbackArg
 from hivewise_server.identity import sign_in
 from hivewise_server.oidc import OidcError
 from hivewise_server.principals import Caller, Unauthenticated, resolve_caller
-from hivewise_server.routes import Handler, auth, review, serving, tokens
+from hivewise_server.routes import Handler, auth, enrol, keys, review, serving, tokens
 from hivewise_server.tokens import TOKEN_PREFIX, authenticate_token, parse_token
 
 logger = logging.getLogger("hivewise_server")
@@ -322,7 +322,15 @@ def build_app(ctx: ServerContext, *, host: str | None = None, port: int | None =
         auth=AuthSettings(issuer_url=AnyHttpUrl(ctx.oidc.config.issuer), resource_server_url=None),
     )
     _serve_tools(mcp, ctx)
-    for path, methods, handler in [*auth.ROUTES, *tokens.ROUTES, *serving.ROUTES, *review.ROUTES]:
+    routes = [
+        *auth.ROUTES,
+        *tokens.ROUTES,
+        *serving.ROUTES,
+        *review.ROUTES,
+        *enrol.ROUTES,
+        *keys.ROUTES,
+    ]
+    for path, methods, handler in routes:
         mcp.custom_route(path, methods=methods)(_answering_errors(handler))
     app = mcp.streamable_http_app(
         streamable_http_path="/mcp",

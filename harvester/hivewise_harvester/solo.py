@@ -1,7 +1,9 @@
-"""Solo mode: one person's kb CLI, on their own SQLite file or on the team's Postgres store."""
+"""Solo mode: one person's kb CLI, on their own SQLite file or on the team's Postgres store,
+and the rewrite of its `[solo]` identity to the person a team server minted."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,7 +12,8 @@ from pydantic import ValidationError
 from hivewise_core.config import CONFIG_FILENAME, Config, build_embedder, load_config
 from hivewise_core.errors import ConfigError
 from hivewise_core.ingest_context import KB_ADD_HARVESTER_ID, KB_RULE_HARVESTER_ID
-from hivewise_core.schema import Author, Scope
+from hivewise_core.sanitize import one_line_safe
+from hivewise_core.schema import ITEM_ID_PATTERN, Author, Scope
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Reader, Store
 from hivewise_sqlite.store import SqliteStore
@@ -24,6 +27,17 @@ _NO_POSTGRES_EXTRA = (
     "uv pip install 'hivewise-harvester[postgres]'"
 )
 NOT_A_TEAM_PERSON = "[solo] person_id is not a person on the team store; sign in to kb server first"
+_EMPTY_ON_TEAM_STORE = (
+    "[solo] person_id is empty; on the team store it must be your person id, as kb server's "
+    "/me shows it"
+)
+# The batches a member's kb push has yet to send, beside kb.toml.
+PUSH_QUEUE_DIR = "push-queue"
+# The longest display name `rewrite_solo_identity` writes, as sign-in cuts one.
+DISPLAY_NAME_LIMIT = 80
+# A TOML table header (`[name]` or `[[name]]`), and a `key =` line: its indent and its key.
+_TABLE = re.compile(r"\s*\[\[?\s*([^\[\]]+?)\s*\]\]?\s*(?:#.*)?")
+_KEY = re.compile(r"(\s*)([A-Za-z0-9_-]+)\s*=")
 
 
 @dataclass
@@ -78,15 +92,19 @@ def _team_reader(store: Store, person_id: str) -> Reader:
 def open_solo(directory: Path) -> Solo:
     """The solo install in `directory`, its store open.
 
-    On the team store the `[solo]` person is one of its persons, reading as one; on SQLite
-    they read without restriction. An M2b store's legacy disagreement pairs are adopted as
-    disputes first, so every command on an upgraded store sees them as disputes. A failure
-    after the store opens closes it again.
+    On the team store the `[solo]` person is one of its persons, reading as one, and an empty
+    `[solo] person_id` is refused; on SQLite they read without restriction. An M2b store's
+    legacy disagreement pairs are adopted as disputes first, so every command on an upgraded
+    store sees them as disputes. A failure after the store opens closes it again.
     """
     config = load_config(directory)
     solo = config.solo
     path = directory / CONFIG_FILENAME
     # Validate [solo] before opening the store, and never echo the offending values.
+    if config.store.adapter == "postgres" and not solo.person_id:
+        # Candidates would be authored under "" while the reader is a stored person, so the
+        # queue would list none of them.
+        raise ConfigError(f"{path}: {_EMPTY_ON_TEAM_STORE}")
     try:
         scope = Scope.parse(solo.scope)
     except ValueError as exc:  # pydantic's ValidationError is a ValueError too
@@ -122,3 +140,96 @@ def open_solo(directory: Path) -> Solo:
         store.close()
         raise
     return opened
+
+
+def rewrite_solo_identity(directory: Path, person_id: str, display_name: str) -> None:
+    """Make `[solo]` name the person a team server minted, so the member's approvals, key and
+    pushed items name that person.
+
+    kb.toml's `[solo]` `person_id` and `display_name` lines are rewritten in place (the name
+    one safe line of at most 80 characters, as a TOML basic string), and its `scope` line to
+    `person:<person_id>` only when it is the current person's own person scope (`kb init`'s
+    `person:solo` included): a team or org scope stays as written, since team-mode `kb add`
+    and `kb harvest` write into it. Every other line is kept as written.
+
+    ConfigError, naming the option only, with kb.toml unchanged: for a person id that is not
+    the 26 Crockford base32 characters sign-in mints; for a display name that cleans to
+    nothing; and, when the person changes, while candidates are queued for the current one
+    (they are keyed on the old author id, so `kb review` would stop listing them) or batches
+    wait in the push queue (their approvals are signed for the old person, so the server would
+    reject every item).
+    """
+    if re.fullmatch(ITEM_ID_PATTERN, person_id) is None:
+        raise ConfigError("--person-id is not a person id")
+    name = one_line_safe(display_name, limit=DISPLAY_NAME_LIMIT)
+    if not name:
+        raise ConfigError("--display-name is empty")
+    config = load_config(directory)
+    current = config.solo.person_id or config.solo.harvester_id  # Solo.person_id's rule
+    if person_id != current:
+        _refuse_pending(directory, current)
+    values = {"person_id": _toml_string(person_id), "display_name": _toml_string(name)}
+    if config.solo.scope == f"person:{current}":
+        values["scope"] = _toml_string(f"person:{person_id}")
+    path = directory / CONFIG_FILENAME
+    text = path.read_bytes().decode("utf-8")
+    path.write_bytes(_rewrite_table(text, "solo", values).encode("utf-8"))
+
+
+def _refuse_pending(directory: Path, current: str) -> None:
+    """ConfigError while candidates are queued for, or batches wait in the push queue of,
+    `current`, the install's person. The install is closed before anything is written."""
+    solo = open_solo(directory)
+    try:
+        # The id the queue is listed under, as `kb review` lists it: "" under an empty
+        # [solo] person_id, whose candidates are authored so.
+        queued = len(solo.store.list_candidates(solo.reader.person_id))
+    finally:
+        solo.store.close()
+    if queued:
+        raise ConfigError(
+            f"--person-id: {queued} candidates are queued for {current}; "
+            "accept or reject them first"
+        )
+    batches = sum(1 for batch in (directory / PUSH_QUEUE_DIR).glob("*.json") if batch.is_file())
+    if batches:
+        raise ConfigError(
+            f"--person-id: {batches} batches wait in push-queue for {current}; run kb push first"
+        )
+
+
+def _toml_string(value: str) -> str:
+    """`value` as a TOML basic string; it holds no control character."""
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _rewrite_table(text: str, table: str, values: dict[str, str]) -> str:
+    """`text` with each line of `[table]` setting a key `values` names replaced by
+    `key = <its value>`, each key it lacks added after the header (or in a new table at the
+    end), and every other line exactly as it was."""
+    lines = text.splitlines(keepends=True)
+    current: str | None = None
+    header: int | None = None
+    seen: set[str] = set()
+    for index, line in enumerate(lines):
+        body = line.rstrip("\r\n")
+        heading = _TABLE.fullmatch(body)
+        if heading is not None:
+            current = heading.group(1)
+            if current == table and header is None:
+                header = index
+            continue
+        key = _KEY.match(body)
+        if current == table and key is not None and key.group(2) in values:
+            name = key.group(2)
+            lines[index] = f"{key.group(1)}{name} = {values[name]}{line[len(body) :]}"
+            seen.add(name)
+    missing = [f"{key} = {value}\n" for key, value in values.items() if key not in seen]
+    if not missing:
+        return "".join(lines)
+    if header is None:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        return "".join([*lines, f"\n[{table}]\n", *missing])
+    return "".join([*lines[: header + 1], *missing, *lines[header + 1 :]])

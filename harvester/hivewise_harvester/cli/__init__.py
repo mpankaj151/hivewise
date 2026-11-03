@@ -1,21 +1,31 @@
-"""The kb command line: init, add, search, status, forget, brief, serve, server, harvest,
-review, hook, key, disputes, rule, feedback, confirm and retract."""
+"""The kb command line: init, add, search, status, forget, brief, serve, server, enrol,
+harvest, review, hook, key, disputes, rule, feedback, confirm and retract."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
 import os
+import re
 import sys
+import time
 from collections import Counter
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
+from urllib.parse import urlsplit
 
+import httpx
 import typer
 
 from hivewise_core import review
-from hivewise_core.config import CONFIG_FILENAME, build_classifier, default_config_toml
+from hivewise_core.config import (
+    CONFIG_FILENAME,
+    build_classifier,
+    default_config_toml,
+    load_config,
+)
 from hivewise_core.disputes import reroute_open_disputes
 from hivewise_core.errors import BudgetExhausted, ConfigError
 from hivewise_core.feedback import flagged_notes, unlisted_contested
@@ -23,8 +33,18 @@ from hivewise_core.ingest import WriteOutcome, ingest
 from hivewise_core.ingest_context import tombstoned
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.project import normalise_project, project_for_cwd
+from hivewise_core.records import KeyRecord
 from hivewise_core.sanitize import one_line_safe
-from hivewise_core.schema import EXCERPT_MAX, Item, Kind, SignedCore, Source, Status, new_item_id
+from hivewise_core.schema import (
+    EXCERPT_MAX,
+    ITEM_ID_PATTERN,
+    Item,
+    Kind,
+    SignedCore,
+    Source,
+    Status,
+    new_item_id,
+)
 from hivewise_core.serving import _shadowed, kb_brief
 from hivewise_core.store import SearchQuery
 from hivewise_core.withdrawal import forget_item
@@ -53,8 +73,14 @@ from hivewise_harvester.cli.team_cmd import (
 from hivewise_harvester.harvest import build_connectors, build_roles, load_status
 from hivewise_harvester.harvest import harvest as run_harvest
 from hivewise_harvester.hook import render_brief, session_start
-from hivewise_harvester.keys import DEVICE_KEY_FILENAME, ensure_device_key, sign_items
-from hivewise_harvester.solo import Solo
+from hivewise_harvester.keys import (
+    DEVICE_KEY_FILENAME,
+    enrolment_url,
+    ensure_device_key,
+    record_enrolment,
+    sign_items,
+)
+from hivewise_harvester.solo import Solo, rewrite_solo_identity
 
 __all__ = ["app", "write_line"]
 
@@ -515,6 +541,173 @@ def server_command(
     except ConfigError as exc:  # it names sections and variables, never a value
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
+
+
+# Seconds each request to the team server may take, and between two asks of the key status.
+_ENROL_TIMEOUT = 10
+_POLL_SECONDS = 2
+_NOT_A_SERVER_PERSON = "kb enrol needs --person-id: [solo] person_id is not a server person id"
+
+
+def _usage(message: str) -> NoReturn:
+    typer.echo(message, err=True)
+    raise typer.Exit(2)
+
+
+def _http_url(url: str) -> bool:
+    """Whether `url` is an http or https URL naming a host."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:  # an unclosed IPv6 bracket, say
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.hostname)
+
+
+class _Unanswered(Exception):
+    """The server did not answer a key status; the message is the line to print."""
+
+
+def _key_status(
+    http: httpx.Client, server_url: str, key_id: str, person_id: str
+) -> tuple[bool, bool]:
+    """(enrolled, revoked) as the server reports `key_id` for `person_id`."""
+    try:
+        response = http.get(
+            f"{server_url}/v1/keys/{key_id}/status", params={"person_id": person_id}
+        )
+    except (httpx.TransportError, httpx.InvalidURL) as exc:
+        raise _Unanswered(f"server unreachable ({type(exc).__name__})") from None
+    try:
+        body = response.json() if response.status_code == 200 else None
+    except ValueError:  # not JSON
+        body = None
+    if isinstance(body, dict):
+        enrolled, revoked = body.get("enrolled"), body.get("revoked")
+        if isinstance(enrolled, bool) and isinstance(revoked, bool):
+            return enrolled, revoked
+    raise _Unanswered(f"server answered {response.status_code} without a key status")
+
+
+def _enrol_device_key(
+    solo: Solo,
+    http: httpx.Client,
+    server_url: str,
+    *,
+    wait: int,
+    notify: Callable[[str], None],
+) -> int:
+    """`kb enrol`'s exchange with the server, once the `[solo]` person is a server person."""
+    key, record = ensure_device_key(solo, notify=notify)
+    enrolled, revoked = _key_status(http, server_url, record.key_id, solo.person_id)
+    if revoked:
+        # The server refuses every push this key signs: retire it for a fresh one, which
+        # ensure_device_key mints and notify reports.
+        solo.store.revoke_key(record.key_id, revoked_at=datetime.now(UTC), actor=solo.person_id)
+        key, record = ensure_device_key(solo, notify=notify)
+    elif enrolled:
+        return _enrolled(solo, server_url, record)
+    label = solo.config.solo.device_label
+    typer.echo(f"open this link signed in to enrol key {record.key_id} ({one_line_safe(label)}):")
+    typer.echo(enrolment_url(server_url, key, label=label, person_id=solo.person_id))
+    if wait == 0:
+        return 0
+    waited = 0
+    while waited < wait:
+        time.sleep(_POLL_SECONDS)
+        waited += _POLL_SECONDS
+        enrolled, revoked = _key_status(http, server_url, record.key_id, solo.person_id)
+        if enrolled and not revoked:
+            return _enrolled(solo, server_url, record)
+    typer.echo("not enrolled yet; run kb enrol again or check the server", err=True)
+    return 1
+
+
+def _enrolled(solo: Solo, server_url: str, record: KeyRecord) -> int:
+    record_enrolment(solo, server_url=server_url, key_id=record.key_id)
+    typer.echo(f"enrolled {record.key_id}")
+    return 0
+
+
+@app.command()
+def enrol(
+    server_url: Annotated[
+        str | None,
+        typer.Argument(
+            metavar="SERVER_URL",
+            help="The team server's URL; [team] server_url by default",
+            show_default=False,
+        ),
+    ] = None,
+    person_id: Annotated[
+        str | None,
+        typer.Option(
+            "--person-id",
+            help="Your person id on the server, as its /me and enrol page show it; needs "
+            "--display-name",
+        ),
+    ] = None,
+    display_name: Annotated[
+        str | None,
+        typer.Option("--display-name", help="Your display name on the server"),
+    ] = None,
+    wait: Annotated[
+        int,
+        typer.Option(
+            "--wait",
+            min=0,
+            metavar="SECONDS",
+            help="How long to wait for the browser confirmation; 0 prints the link and exits",
+        ),
+    ] = 300,
+    directory: DirOption = Path("."),
+) -> None:
+    """Enrol this device's key on a team server. Open the printed link signed in, check the
+    key id it shows against the one printed here, and type its last 4 characters; this waits
+    until the server reports the key enrolled. With --person-id and --display-name (the line
+    the server's /me and enrol page show), [solo] is first rewritten to name that person, so
+    your approvals and pushed items name them. Only the public key is sent."""
+    if person_id is not None and display_name is None:
+        _usage("--person-id needs --display-name")
+    if display_name is not None and person_id is None:
+        _usage("--display-name needs --person-id")
+    try:
+        config = load_config(directory)
+        url = (server_url or config.team.server_url or "").rstrip("/")
+        if not url:
+            _usage("server url required")
+        if not _http_url(url):
+            _usage("server url must be an http:// or https:// URL")
+        # The scope is not compared: a team or org [solo] scope is never rewritten.
+        if (
+            person_id is not None
+            and display_name is not None
+            and (config.solo.person_id, config.solo.display_name) != (person_id, display_name)
+        ):
+            rewrite_solo_identity(directory, person_id, display_name)
+            config = load_config(directory)
+    except ConfigError as exc:  # it names the option or the file, never a value
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    # sign_in mints every server person id so: kb init's "solo", or "", is no server person,
+    # and recording it would sign approvals for a person the server never bound the key to.
+    if re.fullmatch(ITEM_ID_PATTERN, config.solo.person_id) is None:
+        _usage(_NOT_A_SERVER_PERSON)
+
+    def body(solo: Solo) -> int:
+        try:
+            with httpx.Client(timeout=_ENROL_TIMEOUT) as http:
+                return _enrol_device_key(
+                    solo,
+                    http,
+                    url,
+                    wait=wait,
+                    notify=lambda line: typer.echo(line, err=True),
+                )
+        except _Unanswered as exc:
+            typer.echo(str(exc), err=True)
+            return 1
+
+    _with_solo(directory, body)
 
 
 @app.command(name="harvest")

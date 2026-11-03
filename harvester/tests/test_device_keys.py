@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -14,8 +15,14 @@ from hivewise_core.keys import (
     public_key_text,
 )
 from hivewise_harvester.cli import app
-from hivewise_harvester.keys import DEVICE_KEY_FILENAME, ensure_device_key
-from hivewise_harvester.solo import Solo, open_solo
+from hivewise_harvester.keys import (
+    DEVICE_KEY_FILENAME,
+    ENROLMENT_FILE,
+    ensure_device_key,
+    is_enrolled,
+    record_enrolment,
+)
+from hivewise_harvester.solo import Solo, open_solo, rewrite_solo_identity
 
 runner = CliRunner()
 
@@ -169,5 +176,79 @@ def test_a_device_key_that_cannot_be_read_names_the_error_type(tmp_path: Path) -
             ensure_device_key(solo)
         assert str(info.value) == f"{path}: device key unreadable (IsADirectoryError)"
         assert path.is_dir() and solo.store.list_keys("solo") == []
+    finally:
+        solo.store.close()
+
+
+# A person id of the shape kb server's sign_in mints, and another.
+PERSON = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+ANOTHER_PERSON = "01BX5ZZKBKACTAV9WEVGEMMVRZ"
+_TEAM_LINE = '# server_url = "https://kb.example.com"  # set to push to a team server'
+
+
+def _member(directory: Path, *, server_url: str | None) -> Solo:
+    """A member's install of the person PERSON, pushing to `server_url` (None: solo mode)."""
+    text = default_config_toml()
+    assert 'person_id = "solo"' in text and _TEAM_LINE in text
+    text = text.replace('person_id = "solo"', f'person_id = "{PERSON}"')
+    if server_url is not None:
+        text = text.replace(_TEAM_LINE, f'server_url = "{server_url}"')
+    (directory / CONFIG_FILENAME).write_text(text)
+    return open_solo(directory)
+
+
+def _enrolled(directory: Path, key_id: str, *, server_url: str | None) -> bool:
+    solo = _member(directory, server_url=server_url)
+    try:
+        return is_enrolled(solo, key_id)
+    finally:
+        solo.store.close()
+
+
+def test_record_enrolment_and_is_enrolled_bind_server_person_and_key(tmp_path: Path) -> None:
+    path = tmp_path / ENROLMENT_FILE
+    solo = _member(tmp_path, server_url="http://kb.test/")
+    try:
+        _, record = ensure_device_key(solo)
+        key_id = record.key_id
+        assert not is_enrolled(solo, key_id)  # no file
+        record_enrolment(solo, server_url="http://kb.test//", key_id=key_id)
+        assert json.loads(path.read_text()) == {
+            "server_url": "http://kb.test",
+            "person_id": PERSON,
+            "key_id": key_id,
+        }
+        assert _mode(path) == 0o600
+        # Each side's trailing "/" is dropped before the two are compared.
+        assert is_enrolled(solo, key_id)
+        assert not is_enrolled(solo, "0" * 16)  # another key, as after a rotation
+    finally:
+        solo.store.close()
+    assert _enrolled(tmp_path, key_id, server_url="http://kb.test")
+    assert not _enrolled(tmp_path, key_id, server_url=None)  # an unset server_url
+    assert not _enrolled(tmp_path, key_id, server_url="http://other.test")  # another server
+
+    recorded = path.read_text()
+    malformed = [
+        "{not json",
+        "[]",
+        json.dumps({"server_url": "http://kb.test", "person_id": PERSON}),
+        json.dumps({"server_url": "http://kb.test", "person_id": PERSON, "key_id": 7}),
+    ]
+    for text in malformed:
+        path.write_text(text)
+        assert not _enrolled(tmp_path, key_id, server_url="http://kb.test"), text
+    path.unlink()
+    path.mkdir()  # reading a directory raises an OSError
+    assert not _enrolled(tmp_path, key_id, server_url="http://kb.test")
+    path.rmdir()
+    path.write_text(recorded)
+    assert _enrolled(tmp_path, key_id, server_url="http://kb.test")
+
+    # Another person, once the install's identity is rewritten to them.
+    rewrite_solo_identity(tmp_path, ANOTHER_PERSON, "Me")
+    solo = open_solo(tmp_path)
+    try:
+        assert solo.person_id == ANOTHER_PERSON and not is_enrolled(solo, key_id)
     finally:
         solo.store.close()

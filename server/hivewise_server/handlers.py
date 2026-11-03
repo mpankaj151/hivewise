@@ -14,7 +14,7 @@ other candidate on the team store is reviewed through the CLI that holds its aut
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from typing import Literal
 
@@ -88,8 +88,23 @@ class RejectArgs(_Args):
     item_ids: list[str]
 
 
+def holds_nul(texts: Iterable[str | None]) -> bool:
+    """Whether any text holds U+0000, which Postgres TEXT and JSONB can neither store nor
+    query with. Every route and tool refuses such caller text before it reaches the store."""
+    return any(text is not None and "\x00" in text for text in texts)
+
+
+def refuse_nul(what: str, texts: Iterable[str | None]) -> None:
+    """ValueError(`<what> must not contain U+0000`) when `holds_nul(texts)`."""
+    if holds_nul(texts):
+        raise ValueError(f"{what} must not contain U+0000")
+
+
 def search(ctx: ServerContext, caller: Caller, args: SearchArgs) -> list[Citation]:
-    """The items matching the query that the caller can read, best first."""
+    """The items matching the query that the caller can read, best first; text holding
+    U+0000 is refused first (`ValueError`)."""
+    texts = (args.query, args.scope, args.project, *(args.topics or ()))
+    refuse_nul("kb_search text", texts)
     return serving.kb_search(
         ctx.store,
         reader=caller.reader,
@@ -105,7 +120,9 @@ def search(ctx: ServerContext, caller: Caller, args: SearchArgs) -> list[Citatio
 
 
 def answer(ctx: ServerContext, caller: Caller, args: AnswerArgs) -> Answer:
-    """An answer from the items the caller can read; an outage is reported, never raised."""
+    """An answer from the items the caller can read; an outage is reported, never raised.
+    Text holding U+0000 is refused first (`ValueError`)."""
+    refuse_nul("kb_answer text", (args.question, args.scope))
     return serving.kb_answer(
         ctx.store,
         reader=caller.reader,
@@ -121,7 +138,9 @@ def answer(ctx: ServerContext, caller: Caller, args: AnswerArgs) -> Answer:
 
 def brief(ctx: ServerContext, caller: Caller, args: BriefArgs) -> Brief:
     """The caller's brief as of the server's clock. A scope the caller cannot read (a bot's
-    outside its binding among them) is simply empty: no error, so no oracle."""
+    outside its binding among them) is simply empty: no error, so no oracle. Text holding
+    U+0000 is refused first (`ValueError`)."""
+    refuse_nul("kb_brief text", (args.project, args.scope))
     return serving.kb_brief(
         ctx.store,
         reader=caller.reader,
@@ -143,9 +162,7 @@ def add(ctx: ServerContext, caller: Caller, args: AddArgs) -> AddResult:
     a bot's owner under the bot's label, else for the person the caller is, is bound to or
     acts for. The project is as given: the server has no working directory.
     """
-    texts = (args.claim, args.source_link, args.project, args.scope)
-    if any(text is not None and "\x00" in text for text in texts):
-        raise ValueError("kb_add text must not contain U+0000")
+    refuse_nul("kb_add text", (args.claim, args.source_link, args.project, args.scope))
     scope = _add_scope(ctx, caller, args.scope)
     return serving.kb_add(
         ctx.store,
@@ -200,7 +217,9 @@ def feedback(
     """Record the caller's vote. With `as_agent`, a person in person votes as their agent
     (`agent:<person>`), whose vote never counts toward the contested threshold: the MCP
     tool passes it, since whatever calls /mcp is an agent client. Agents and bots vote as
-    themselves either way."""
+    themselves either way. Text holding U+0000 is refused first (`ValueError`), before the
+    note's screen spends anything."""
+    refuse_nul("kb_feedback text", (args.item_id, args.note))
     principal = caller.principal
     if as_agent and caller.is_human:
         principal = Principal(

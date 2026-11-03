@@ -19,6 +19,9 @@ from hivewise_core.records import KeyRecord
 from hivewise_core.schema import Item, SignedCore, canonical_signed_json
 
 _BASE64URL = re.compile(r"[A-Za-z0-9_-]*")
+# The shape key_id_for emits: 16 lower-case hex digits.
+KEY_ID_PATTERN = r"^[0-9a-f]{16}$"
+_PUBLIC_KEY_BYTES = 32
 
 
 def _encode(data: bytes) -> str:
@@ -43,6 +46,18 @@ def public_key_text(key: Ed25519PrivateKey | Ed25519PublicKey) -> str:
     """The public key as a KeyRecord stores it: base64url, no padding, of its raw bytes."""
     public = key.public_key() if isinstance(key, Ed25519PrivateKey) else key
     return _encode(public.public_bytes_raw())
+
+
+def public_key_from_text(text: str) -> Ed25519PublicKey:
+    """The Ed25519 public key `text` is the canonical base64url, unpadded text of; ValueError
+    for any other text, 32 raw bytes or not. The error never carries the text."""
+    try:
+        data = _decode(text)
+        if len(data) != _PUBLIC_KEY_BYTES:
+            raise ValueError("not 32 bytes")
+        return Ed25519PublicKey.from_public_bytes(data)
+    except ValueError:  # binascii.Error included
+        raise ValueError("not an Ed25519 public key") from None
 
 
 def key_id_for(public_key_text: str) -> str:

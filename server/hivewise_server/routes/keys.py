@@ -1,0 +1,113 @@
+"""A person's device keys over HTTP: GET /v1/keys lists them, and POST
+/v1/keys/{key_id}/revoke revokes one through compromise_key.
+
+Every handler resolves its caller, then reads its body (its only await), then runs its store
+calls inside the caller's one acting block. Only a human revokes, the key's person or an
+admin (spec Identity and scopes > Harvester keys); a key the caller may not revoke answers
+exactly as an unknown one does, and core audits the refusal.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+
+from pydantic import BaseModel, ConfigDict
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+
+from hivewise_core.errors import NotFound
+from hivewise_core.keys import KEY_ID_PATTERN
+from hivewise_core.privacy.redact import redact_text
+from hivewise_core.records import KeyRecord
+from hivewise_core.sanitize import one_line_safe
+from hivewise_core.withdrawal import compromise_key
+from hivewise_server.handlers import refuse_nul
+from hivewise_server.principals import forbid, resolve_caller
+from hivewise_server.routes import RouteSpec, ctx_of, envelope, json_body
+
+# What a refusal of text holding U+0000 names, on every keys route.
+KEYS_API_TEXT = "keys API text"
+
+
+class RevokeKeyBody(BaseModel):
+    """Both fields optional, so `{}` revokes with no compromise time and no reason."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    compromised_since: datetime | None = None
+    reason: str | None = None
+
+
+def _key_shaped(key_id: str) -> str | None:
+    """A path's key id when it has the shape key_id_for emits, so no other text a caller put
+    in the path reaches the ids-only audit log or the store."""
+    return key_id if re.fullmatch(KEY_ID_PATTERN, key_id) else None
+
+
+async def list_keys(request: Request) -> Response:
+    """GET /v1/keys: `{"data": [KeyRecord...]}`, the caller's own keys; `?person_id=` names
+    another person's for an admin, and from anyone else any id but their own answers as an
+    unknown one does. A bot holds no key. A read: nothing is audited."""
+    ctx = ctx_of(request)
+    caller = resolve_caller(request, ctx=ctx)
+    named = request.query_params.get("person_id")
+    refuse_nul(KEYS_API_TEXT, (named,))
+    # Each NotFound names a fixed word, never the query's text, which may be anything pasted.
+    with caller.acting(ctx.store):
+        if caller.is_bot or caller.person_id is None:
+            if named is not None:
+                raise NotFound("person")
+            keys: list[KeyRecord] = []
+        elif named is None or named == caller.person_id:
+            keys = ctx.store.list_keys(caller.person_id)
+        elif caller.admin:
+            keys = ctx.store.list_keys(named)
+        else:
+            raise NotFound("person")
+    return JSONResponse({"data": [key.model_dump(mode="json") for key in keys]})
+
+
+async def revoke(request: Request) -> Response:
+    """POST /v1/keys/{key_id}/revoke: `{"data": CompromiseReport}`.
+
+    Only a human revokes: an agent, a bot and an on-behalf-of caller are `humans_only`,
+    audited `refused_revoke_key` (an on-behalf-of caller's row names whom it acted for). Text
+    holding U+0000 is refused, and a `compromised_since` without a UTC offset is a
+    `ValueError` (never read as UTC), before compromise_key runs. The reason is stored as the
+    deterministic redaction rules and [privacy] blocklist leave it, as one line, as `kb key
+    revoke` stores it. An unknown key, and one the caller may not revoke, are 404 alike.
+    """
+    ctx = ctx_of(request)
+    caller = resolve_caller(request, ctx=ctx)
+    body = await json_body(request, RevokeKeyBody)
+    key_id = request.path_params["key_id"]
+    with caller.acting(ctx.store):
+        if not caller.is_human or caller.person_id is None:
+            forbid(ctx, caller, "humans_only", action="revoke_key", related_id=_key_shaped(key_id))
+        refuse_nul(KEYS_API_TEXT, (key_id, body.reason))
+        since = body.compromised_since
+        if since is not None and since.utcoffset() is None:
+            raise ValueError("compromised_since needs a UTC offset")
+        if _key_shaped(key_id) is None:
+            raise NotFound("key")
+        reason = None
+        if body.reason is not None:
+            redacted = redact_text(body.reason, blocklist=ctx.config.privacy.blocklist).text
+            reason = one_line_safe(redacted) or None
+        report = compromise_key(
+            ctx.store,
+            key_id,
+            compromised_since=since,
+            reason=reason,
+            person_id=caller.person_id,
+            context=ctx.ingest_context(),
+            actor=caller.actor,
+        )
+    return envelope(report)
+
+
+ROUTES: list[RouteSpec] = [
+    ("/v1/keys", ["GET"], list_keys),
+    ("/v1/keys/{key_id}/revoke", ["POST"], revoke),
+]
