@@ -24,6 +24,7 @@ from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
     DirOption,
     JsonOption,
+    _merged_target,
     _with_solo,
     _withdrawal_classifier,
 )
@@ -326,14 +327,21 @@ def kb_retract(item_id: str, directory: DirOption = Path(".")) -> None:
     now cannot be added again. You may if you wrote it, are a listed expert for its topics
     who reads its scope, are the person of its person scope, or are an admin. What it
     superseded is restored, what it was linked to is re-checked, and co-contributors who
-    read it are notified."""
+    read it are notified. An item merged into another is retracted from it, its merged
+    entry's author counting as its author."""
 
     def body(solo: Solo) -> int:
+        target_id = _merged_target(solo, item_id)
         with _withdrawal_classifier(solo) as classifier:
             context = team.ingest_context(solo, classifier)
             report = retract(
                 solo.store, item_id, person_id=solo.person_id, context=context, actor=solo.person_id
             )
+        if target_id is not None:
+            typer.echo(
+                f"retracted {item_id} (merged into {target_id}): {report.tombstones} tombstones"
+            )
+            return 0
         typer.echo(
             f"retracted {item_id}: {report.unlinked} links removed, "
             f"restored {report.restored or 'nothing'}, rechecked {len(report.rechecked)}, "

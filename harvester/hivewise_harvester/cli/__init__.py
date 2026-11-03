@@ -35,6 +35,7 @@ from hivewise_harvester.cli._common import (
     _check_person_input,
     _classifier,
     _hit_dict,
+    _merged_target,
     _text_leaves_machine,
     _with_solo,
     _withdrawal_classifier,
@@ -381,9 +382,11 @@ def forget(
     every author. You may if you wrote it, are a listed expert for its topics who reads its
     scope, are the person of its person scope, or are an admin (--everyone: only such an
     expert or an admin). What it superseded is restored, what it was linked to is
-    re-checked, and co-contributors who read it are notified."""
+    re-checked, and co-contributors who read it are notified. An item merged into another is
+    erased from it, its merged entry's author counting as its author."""
 
     def body(solo: Solo) -> int:
+        target_id = _merged_target(solo, item_id)
         with _withdrawal_classifier(solo) as classifier:
             context = team.ingest_context(solo, classifier)
             erasure, withdrawal = forget_item(
@@ -394,6 +397,11 @@ def forget(
                 context=context,
                 actor=solo.person_id,
             )
+        if target_id is not None:
+            typer.echo(
+                f"forgot {item_id} (merged into {target_id}): {erasure.tombstones} tombstones"
+            )
+            return 0
         typer.echo(
             f"forgot {item_id}: {erasure.tombstones} tombstones, {erasure.unlinked} links removed, "
             f"restored {withdrawal.restored or 'nothing'}, rechecked {len(withdrawal.rechecked)}, "

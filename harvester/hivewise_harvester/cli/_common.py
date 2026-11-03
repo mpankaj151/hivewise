@@ -15,6 +15,7 @@ from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import Config, build_classifier
 from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound
 from hivewise_core.ingest import check_person_input
+from hivewise_core.ingest_context import INGEST_READER
 from hivewise_core.schema import Kind
 from hivewise_harvester.harvest import load_status, save_status
 from hivewise_harvester.solo import Solo, open_solo
@@ -49,6 +50,16 @@ def _with_solo(directory: Path, body: Callable[[Solo], int]) -> None:
         solo.store.close()
     if code:
         raise typer.Exit(code)
+
+
+def _merged_target(solo: Solo, item_id: str) -> str | None:
+    """The target an id with no row was merged into, which `kb forget` and `kb retract` erase
+    it from; None when the id has a row or no merged entry. Read before the command runs:
+    neither report carries it, and the erasure removes the entry."""
+    if solo.store.get(item_id, INGEST_READER) is not None:
+        return None
+    found = solo.store.merged_entry(item_id)
+    return None if found is None else found[0]
 
 
 @contextmanager

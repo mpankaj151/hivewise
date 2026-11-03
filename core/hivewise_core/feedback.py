@@ -35,6 +35,7 @@ from hivewise_core.ingest_context import (
     dismiss_item_notices,
     has_open_notice,
     notice_for_item,
+    post_notice,
 )
 from hivewise_core.models import Completer, TokenBudget
 from hivewise_core.owners import OwnersFile, Routing, route
@@ -129,7 +130,7 @@ def set_contested(
     if owner is None or has_open_notice(store, item.core.id, NoticeKind.CONTESTED, recipient=owner):
         return
     notice = notice_for_item(item, kind=NoticeKind.CONTESTED, recipient=owner, now=context.now())
-    store.put_notice(notice, actor=actor)
+    post_notice(store, notice, graph=context.graph, scope=str(item.core.scope), actor=actor)
 
 
 def settle_live(

@@ -2275,6 +2275,56 @@ def test_kb_retract_and_forget_print_notices_and_review_list_shows_them(tmp_path
     assert code == 1 and out.startswith("not found: ")
 
 
+def test_kb_forget_and_retract_on_a_merged_id(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    t1 = _added("Deploys are Tuesday.", "--dir", d)
+    t2 = _added("Releases are Friday.", "--dir", d)
+    bob = Author(person_id="p2", display_name="Bob", harvester_id="h2")
+    # Through the store: the CLI's exact-duplicate pre-check never merges a second person's
+    # entry. Bob's copies merge with no row of their own.
+    merged: dict[str, str] = {}
+    solo = open_solo(tmp_path)
+    try:
+        for target_id in (t1, t2):
+            target = solo.store.get(target_id, solo.reader)
+            assert target is not None
+            merged[target_id] = new_item_id()
+            source = Source(
+                type="session",
+                link=f"https://example.test/{merged[target_id]}",
+                excerpt="Bob said so.",
+                captured_at=datetime.now(UTC),
+            )
+            solo.store.merge(
+                target_id,
+                merged[target_id],
+                [source],
+                "p2",
+                author=bob,
+                content_hash=target.content_hash,
+                actor="t",
+            )
+    finally:
+        solo.store.close()
+    m1, m2 = merged[t1], merged[t2]
+    _rewrite_config(tmp_path, 'person_id = "solo"', 'person_id = "p2"')
+
+    code, out = run("retract", m1, "--dir", d)
+    assert (code, out) == (0, f"retracted {m1} (merged into {t1}): 2 tombstones\n")
+    code, out = run("forget", m2, "--dir", d)
+    assert (code, out) == (0, f"forgot {m2} (merged into {t2}): 2 tombstones\n")
+    for target_id in (t1, t2):
+        target = _stored(tmp_path, target_id)
+        assert (target.status, target.merged_sources, target.corroborated_by) == (
+            Status.ACTIVE,
+            [],
+            [],
+        )
+    code, out = run("forget", m1, "--dir", d)  # the retract removed M1's entry
+    assert (code, out) == (1, f"not found: {m1}\n")
+
+
 @pytest.mark.parametrize("command", ["forget", "retract"])
 def test_kb_forget_erases_when_the_status_file_is_unreadable(tmp_path: Path, command: str) -> None:
     d = str(tmp_path)

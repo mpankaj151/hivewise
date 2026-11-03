@@ -89,6 +89,7 @@ from hivewise_core.ingest_context import (
     has_open_notice,
     is_kb_add,
     notice_for_item,
+    post_notice,
     tombstoned,
 )
 from hivewise_core.keys import verify_core
@@ -622,19 +623,17 @@ def _act_across_scopes(
 def _notify_wider_conflict(store: Store, item: Item, *, context: IngestContext, actor: str) -> None:
     """Ask the narrower item's author, by one notice, to share a wider-scoped copy.
 
-    Only an author who reads the item's scope is asked: notices go only to readers of the
-    item they change, and a linked author of a team item need not be one. None is written
-    while an undismissed one about the item waits.
+    Only an author who reads the item's scope is asked (`post_notice`): notices go only to
+    readers of the item they change, and a linked author of a team item need not be one.
+    None is written while an undismissed one about the item waits.
     """
     person_id = item.core.author.person_id
-    if person_id is None or not context.graph.can_read(person_id, str(item.core.scope)):
-        return
-    if has_open_notice(store, item.core.id, NoticeKind.WIDER_CONFLICT):
+    if person_id is None or has_open_notice(store, item.core.id, NoticeKind.WIDER_CONFLICT):
         return
     notice = notice_for_item(
         item, kind=NoticeKind.WIDER_CONFLICT, recipient=person_id, now=context.now()
     )
-    store.put_notice(notice, actor=actor)
+    post_notice(store, notice, graph=context.graph, scope=str(item.core.scope), actor=actor)
 
 
 def _add_flag(store: Store, item_id: str, flag: str, *, actor: str) -> None:

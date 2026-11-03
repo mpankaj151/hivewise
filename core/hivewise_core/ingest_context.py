@@ -186,6 +186,19 @@ def notice_for_item(item: Item, *, kind: NoticeKind, recipient: str, now: dateti
     )
 
 
+def post_notice(store: Store, notice: Notice, *, graph: ScopeGraph, scope: str, actor: str) -> bool:
+    """Write the notice when its recipient reads `scope`, the scope of the item it is about;
+    whether it was written.
+
+    The one reader guard: a notice names only items its recipient can read, so every notice
+    core writes goes through here and none of its writers checks `can_read` itself.
+    """
+    if not graph.can_read(notice.recipient, scope):
+        return False
+    store.put_notice(notice, actor=actor)
+    return True
+
+
 def _open_notices(
     store: Store, item_id: str, kind: NoticeKind, recipient: str | None = None
 ) -> list[Notice]:
