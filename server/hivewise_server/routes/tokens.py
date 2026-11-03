@@ -69,16 +69,18 @@ def _audited_id(token_id: str) -> str | None:
 
 
 def _refused(ctx: ServerContext, caller: Caller, action: str, token_id: str) -> NotFound:
-    """Audit `refused_<action>` on the token id, before the unknown-id answer is raised."""
+    """Audit `refused_<action>` on the token id, before the unknown-id answer is raised.
+    Neither the row nor the exception holds path text that is not an id."""
+    audited = _audited_id(token_id)
     audit(
         ctx.store,
         action=f"refused_{action}",
         item_id=None,
-        related_id=_audited_id(token_id),
+        related_id=audited,
         actor=caller.actor,
         now=ctx.clock(),
     )
-    return NotFound(token_id)
+    return NotFound(audited or "token")
 
 
 def _may_revoke(caller: Caller, record: TokenRecord) -> bool:
@@ -140,17 +142,18 @@ async def list_tokens(request: Request) -> Response:
     ctx = ctx_of(request)
     caller = resolve_caller(request, ctx=ctx)
     named = request.query_params.get("person_id")
+    # Each NotFound names a fixed word, never the query's text, which may be anything pasted.
     with caller.acting(ctx.store):
         if caller.is_bot or caller.person_id is None:
             if named is not None:
-                raise NotFound(named)
+                raise NotFound("person")
             tokens: list[TokenRecord] = []
         elif named is None:
             tokens = ctx.store.list_tokens(caller.person_id)
         elif named == caller.person_id or caller.admin:
             tokens = ctx.store.list_tokens(named)
         else:
-            raise NotFound(named)
+            raise NotFound("person")
     return JSONResponse({"data": [_public(token) for token in tokens]})
 
 

@@ -8,6 +8,7 @@ from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 
+import httpx
 import pytest
 from starlette.testclient import TestClient
 
@@ -18,8 +19,10 @@ from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import new_item_id
 from hivewise_core.testing.factories import ALICE_PERSON, FakeClock, team_graph
 from hivewise_core.testing.oidc import FakeIssuer
+from hivewise_server import app as server_app
 from hivewise_server.app import HivewiseTokenVerifier
 from hivewise_server.context import ServerContext
+from hivewise_server.oidc import OidcClient
 from hivewise_server.principals import OBO_HEADER
 from hivewise_server.testing import (
     agent_token,
@@ -104,7 +107,11 @@ def test_an_oidc_bearer_is_a_human_caller_and_a_session_is_the_same_person(
 
 
 def test_issue_list_and_revoke_a_person_bound_token(
-    client: TestClient, issuer: FakeIssuer, store: MemoryStore, signed_in: Callable[..., Person]
+    client: TestClient,
+    issuer: FakeIssuer,
+    store: MemoryStore,
+    signed_in: Callable[..., Person],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     persons(store)
     assert signed_in("sub-p1").person_id == "p1"  # the jar holds p1's session throughout
@@ -193,6 +200,24 @@ def test_issue_list_and_revoke_a_person_bound_token(
     foreign = client.post(f"/v1/tokens/{token_id}/revoke", json={}, headers=p2)
     assert (foreign.status_code, foreign.json()) == (404, {"error": "not found"})
     assert _not_sign_in(store, seen) == [("refused_revoke_token", "p2", None, token_id)]
+    # Text that is no token id in the path or the query, a pasted token say, answers alike
+    # and reaches neither an audit row nor the exception the answer is mapped from.
+    raised: list[Exception] = []
+    answer_error = server_app.json_error
+
+    def recording(exc: Exception) -> Any:
+        raised.append(exc)
+        return answer_error(exc)
+
+    monkeypatch.setattr(server_app, "json_error", recording)
+    seen = len(store.query_audit())
+    pasted = client.post(f"/v1/tokens/{text}/revoke", json={}, headers=p2)
+    assert (pasted.status_code, pasted.json()) == (404, {"error": "not found"})
+    assert _not_sign_in(store, seen) == [("refused_revoke_token", "p2", None, None)]
+    named = client.get("/v1/tokens", params={"person_id": text}, headers=p2)
+    assert (named.status_code, named.json()) == (404, {"error": "not found"})
+    assert len(raised) == 2
+    assert not any(secret in f"{exc} {exc!r}" for exc in raised)
     plain = client.post(
         f"/v1/tokens/{token_id}/revoke",
         content=b"{}",
@@ -564,17 +589,50 @@ def test_the_verifier_names_each_kind_and_never_raises(
     assert (person.client_id, person.subject) == (issuer.client_id, "p2")
     assert person.claims == {"kind": "person", "person_id": "p2"}
 
-    # A refusal whose audit write fails still answers None, and nothing is logged.
+    detail = "outage-detail-7f3"  # in each failure's message, so a log of str(exc) shows
+
+    def refused(token: str) -> tuple[list[Row], list[str]]:
+        """Verify `token`, which must be refused: the audit rows it appended, and the server
+        logger's messages. Neither the token nor a failure's message is ever logged."""
+        seen = len(store.query_audit())
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG):
+            assert asyncio.run(verifier.verify_token(token)) is None
+        leaked = token in caplog.text or detail in caplog.text
+        assert not leaked  # a bare boolean: a failure never prints the token
+        messages = [r.getMessage() for r in caplog.records if r.name == "hivewise_server"]
+        return _events(store, seen), messages
+
+    def store_down(*args: Any, **kwargs: Any) -> Any:
+        raise StoreError(detail)
+
+    # A refused credential is audited and logs nothing.
+    assert refused("garbage") == ([("refused_bearer", "anonymous", None, None)], [])
+    # An outage of the store or of the issuer is no verdict on the bearer: refused all the
+    # same, audited as no refusal, and logged by its type or fixed reason word alone.
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "list_persons", store_down)  # sign_in's first read
+        assert refused(issuer.token("sub-p2")) == ([], ["bearer not verified: StoreError"])
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "get_token", store_down)
+        assert refused(agent_text) == ([], ["bearer not verified: StoreError"])
+    with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(503))) as down:
+        offline = OidcClient(ctx.oidc.config, http=down, client_secret=None, now=ctx.clock)
+        with monkeypatch.context() as patch:
+            patch.setattr(ctx, "oidc", offline)
+            assert refused(issuer.token("sub-p2")) == (
+                [],
+                ["bearer not verified: oidc discovery"],
+            )
+
+    # A refusal whose audit write fails is refused all the same, and logged by type.
     def failing(event: AuditEvent) -> None:
-        raise StoreError("the audit log is down")
+        raise StoreError(detail)
 
     monkeypatch.setattr(store, "append_audit", failing)
     altered = agent_text[:-1] + ("A" if agent_text[-1] != "A" else "B")
-    presented = ("garbage", f"hwt_{new_item_id()}_x", "hwt_short", altered)
-    with caplog.at_level(logging.DEBUG):
-        for token in presented:
-            assert asyncio.run(verifier.verify_token(token)) is None
-    assert not any(token in caplog.text for token in presented)
+    for token in ("garbage", f"hwt_{new_item_id()}_x", "hwt_short", altered):
+        assert refused(token) == ([], ["bearer not verified: StoreError"])
 
 
 def test_token_text_parses_only_its_own_shape() -> None:

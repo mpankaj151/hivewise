@@ -13,6 +13,7 @@ verified bearer, or the session cookie, to its caller through `resolve_caller`.
 
 from __future__ import annotations
 
+import logging
 from urllib.parse import urlsplit
 
 from mcp.server import MCPServer
@@ -29,8 +30,11 @@ from hivewise_core.tool_args import INSTRUCTIONS
 from hivewise_server.context import ServerContext
 from hivewise_server.errors import json_error
 from hivewise_server.identity import sign_in
+from hivewise_server.oidc import OidcError
 from hivewise_server.routes import Handler, auth, tokens
 from hivewise_server.tokens import TOKEN_PREFIX, authenticate_token, parse_token
+
+logger = logging.getLogger("hivewise_server")
 
 
 class HivewiseTokenVerifier:
@@ -38,7 +42,9 @@ class HivewiseTokenVerifier:
 
     A verified bearer's claims name its kind, which `resolve_caller` reads. A refused bearer
     is audited first, naming at most a stored token's id, never any part of the presented
-    text; nothing is logged and nothing raises, and the middleware answers a refusal 401.
+    text. A bearer the server could not judge, because the store or the issuer's discovery or
+    JWKS failed (or a bug), is refused too, but logged by its type or fixed reason word
+    instead, never by message or token. Nothing raises: the middleware answers either 401.
     """
 
     def __init__(self, ctx: ServerContext) -> None:
@@ -49,7 +55,8 @@ class HivewiseTokenVerifier:
             if token.startswith(TOKEN_PREFIX):
                 return self._agent_or_bot(token)
             return self._person(token)
-        except Exception:  # a failing store read or audit write included: never a 500
+        except Exception as exc:  # a failing store read or audit write included: never a 500
+            logger.warning("bearer not verified: %s", type(exc).__name__)
             return None
 
     def _agent_or_bot(self, token: str) -> AccessToken | None:
@@ -78,13 +85,17 @@ class HivewiseTokenVerifier:
         ctx = self._ctx
         try:
             claims = ctx.oidc.verify(token)
-            # Outside any batch: sign_in runs its own.
-            person = sign_in(
-                ctx.store, claims, admin_emails=ctx.server.admin_emails, now=ctx.clock()
-            )
-        except Exception:  # refused by verify or by sign_in, alike
+        except OidcError as exc:
+            if exc.reason != "token":
+                # The issuer's discovery or JWKS is out of reach: no verdict on the bearer.
+                logger.warning("bearer not verified: oidc %s", exc.reason)
+                return None
             self._refuse("refused_bearer", actor="anonymous", token_id=None)
             return None
+        # sign_in refuses nothing verify passed (Claims keeps sub non-empty, so the person
+        # record always builds): a failure here is the store's, logged by verify_token. It
+        # runs outside any batch, since sign_in runs its own.
+        person = sign_in(ctx.store, claims, admin_emails=ctx.server.admin_emails, now=ctx.clock())
         return AccessToken(
             token=token,
             client_id=ctx.oidc.config.client_id,
