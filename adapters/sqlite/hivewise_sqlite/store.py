@@ -82,11 +82,11 @@ from hivewise_core.schema import (
     SignedCore,
     Source,
     Status,
-    canonical_signed_json,
     normalise_claim,
 )
 from hivewise_core.store import (
     SUPERSEDE_CHAIN,
+    ActingFor,
     Capabilities,
     Clock,
     ErasureReport,
@@ -161,7 +161,7 @@ class _InsertPlan:
     actions: list[tuple[str, str]] = field(default_factory=list)
 
 
-class SqliteStore:
+class SqliteStore(ActingFor):
     def __init__(self, path: str | Path, embedder: Embedder, *, clock: Clock | None = None) -> None:
         self._conn = open_connection(path)
         apply_migrations(self._conn)
@@ -169,25 +169,11 @@ class SqliteStore:
         self._embedder = embedder
         self._clock: Clock = clock or (lambda: datetime.now(UTC))
         self._in_batch = False
-        # The person every audit row is stamped as acting for, inside an acting_for block.
-        self._on_behalf_of: str | None = None
+        # The person an acting_for block acts for (see ActingFor).
+        self._on_behalf_of = None
 
     def close(self) -> None:
         self._conn.close()
-
-    @contextmanager
-    def acting_for(self, person_id: str | None) -> Iterator[None]:
-        """Stamp every audit row written inside the block on_behalf_of=person_id; see Store."""
-        if self._on_behalf_of is not None:
-            raise StoreError("acting_for does not nest")
-        if person_id is None:
-            yield
-            return
-        self._on_behalf_of = person_id
-        try:
-            yield
-        finally:
-            self._on_behalf_of = None
 
     @contextmanager
     def batch(self) -> Iterator[None]:
@@ -232,13 +218,15 @@ class SqliteStore:
     def _audit_event(
         self, actor: str, action: str, item_id: str | None, related_id: str | None = None
     ) -> AuditEvent:
-        return AuditEvent(
-            time=self._now(),
-            actor=actor,
-            on_behalf_of=self._on_behalf_of,
-            action=action,
-            item_id=item_id,
-            related_id=related_id,
+        return self._stamped(
+            AuditEvent(
+                time=self._now(),
+                actor=actor,
+                on_behalf_of=None,
+                action=action,
+                item_id=item_id,
+                related_id=related_id,
+            )
         )
 
     def _audit_row(self, event: AuditEvent) -> None:
@@ -500,12 +488,10 @@ class SqliteStore:
         self, item: Item, staged: dict[str, Item]
     ) -> tuple[InsertOutcome, str | None]:
         earlier = staged.get(item.core.id)
-        if earlier is not None:
-            if canonical_signed_json(earlier.core) == canonical_signed_json(item.core):
-                return InsertOutcome.NOOP, None
-            return InsertOutcome.REJECTED, "id_conflict"
-        row = self._fetch(item.core.id)
-        return insert_outcome(None if row is None else self._load(row, None), item)
+        # An earlier item of the batch decides whatever is stored, so the row is not read then.
+        row = None if earlier is not None else self._fetch(item.core.id)
+        stored = None if row is None else self._load(row, None)
+        return insert_outcome(stored, item, earlier=earlier)
 
     # --- links and state -----------------------------------------------------------
 
@@ -901,10 +887,9 @@ class SqliteStore:
         return state
 
     def append_audit(self, event: AuditEvent) -> None:
-        if event.on_behalf_of is None and self._on_behalf_of is not None:
-            event = event.replace(on_behalf_of=self._on_behalf_of)
+        stamped = self._stamped(event)
         with self._tx():
-            self._audit_row(event)
+            self._audit_row(stamped)
 
     def query_audit(
         self, *, item_id: str | None = None, since: datetime | None = None

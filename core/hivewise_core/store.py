@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 from enum import StrEnum
 from typing import Literal, Protocol
@@ -143,6 +143,7 @@ class Store(Protocol):
     # the event already names one. acting_for(None) is a no-op block. Blocks do not nest:
     # acting_for inside a block acting for someone raises StoreError, even acting_for(None).
     # The setting is store-wide, so nothing inside a block may yield to another request.
+    # Every adapter inherits the rule from ActingFor.
     def acting_for(self, person_id: str | None) -> AbstractContextManager[None]: ...
 
     # Transactions. Inside `with store.batch():` every mutating call joins one transaction:
@@ -393,6 +394,38 @@ class Store(Protocol):
     def capabilities(self) -> Capabilities: ...
 
 
+class ActingFor:
+    """The acting_for rule, for every adapter to inherit (see Store.acting_for).
+
+    The adapter sets `self._on_behalf_of = None` in its __init__, so the person a block acts
+    for is instance state (a batch that snapshots the instance's attributes covers it), and
+    passes every audit event it writes, its own and append_audit's, through `_stamped`.
+    """
+
+    _on_behalf_of: str | None
+
+    @contextmanager
+    def acting_for(self, person_id: str | None) -> Iterator[None]:
+        """Stamp every audit event written inside the block on_behalf_of=person_id."""
+        if self._on_behalf_of is not None:
+            raise StoreError("acting_for does not nest")
+        if person_id is None:
+            yield
+            return
+        self._on_behalf_of = person_id
+        try:
+            yield
+        finally:
+            self._on_behalf_of = None
+
+    def _stamped(self, event: AuditEvent) -> AuditEvent:
+        """The event as the store writes it: inside a block, one that names no on_behalf_of
+        takes the block's person."""
+        if event.on_behalf_of is None and self._on_behalf_of is not None:
+            return event.replace(on_behalf_of=self._on_behalf_of)
+        return event
+
+
 def refuse_managed_collections(item: Item, operation: str) -> None:
     """Raise StoreError when an incoming item carries a collection only the store may fill."""
     carried = [
@@ -411,15 +444,23 @@ def refuse_managed_collections(item: Item, operation: str) -> None:
         )
 
 
-def insert_outcome(stored: Item | None, incoming: Item) -> tuple[InsertOutcome, str | None]:
-    """The outcome insert gives an item against its stored row, for every adapter.
+def insert_outcome(
+    stored: Item | None, incoming: Item, *, earlier: Item | None = None
+) -> tuple[InsertOutcome, str | None]:
+    """The outcome insert gives an item, for every adapter.
 
-    CREATED for an id with no row; REJECTED `id_conflict` when the signed cores' canonical
-    bytes differ; NOOP when the stored row is not a candidate (a resend); REJECTED
-    `unapproved_candidate` for a stored candidate with no approval; else PROMOTED. An item
-    whose id an earlier item in the same insert call already staged is the adapter's to decide
-    first.
+    `earlier` is the item an earlier item of the same insert call staged under this id (the
+    one it created or promoted), and it decides first, whatever is stored: NOOP when the
+    signed cores' canonical bytes match, else REJECTED `id_conflict`, so a batch never
+    overwrites its own write. Otherwise, against the stored row: CREATED for an id with no
+    row; REJECTED `id_conflict` when the canonical bytes differ; NOOP when the stored row is
+    not a candidate (a resend); REJECTED `unapproved_candidate` for a stored candidate with no
+    approval; else PROMOTED.
     """
+    if earlier is not None:
+        if canonical_signed_json(earlier.core) == canonical_signed_json(incoming.core):
+            return InsertOutcome.NOOP, None
+        return InsertOutcome.REJECTED, "id_conflict"
     if stored is None:
         return InsertOutcome.CREATED, None
     if canonical_signed_json(stored.core) != canonical_signed_json(incoming.core):

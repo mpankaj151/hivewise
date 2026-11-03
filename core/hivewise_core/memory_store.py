@@ -46,11 +46,11 @@ from hivewise_core.schema import (
     SignedCore,
     Source,
     Status,
-    canonical_signed_json,
     normalise_claim,
 )
 from hivewise_core.store import (
     SUPERSEDE_CHAIN,
+    ActingFor,
     Capabilities,
     Clock,
     ErasureReport,
@@ -89,7 +89,7 @@ class _Row:
     vector: list[float]
 
 
-class MemoryStore:
+class MemoryStore(ActingFor):
     def __init__(self, embedder: Embedder, *, clock: Clock | None = None) -> None:
         self._embedder = embedder
         self._clock: Clock = clock or (lambda: datetime.now(UTC))
@@ -113,25 +113,12 @@ class MemoryStore:
             secret=secrets.token_hex(32),
         )
         self._in_batch = False
-        # The person every audit row is stamped as acting for, inside an acting_for block.
-        self._on_behalf_of: str | None = None
+        # The person an acting_for block acts for (see ActingFor). Store state: batch()
+        # snapshots it with the rest.
+        self._on_behalf_of = None
 
     def close(self) -> None:
         """Nothing to release."""
-
-    @contextmanager
-    def acting_for(self, person_id: str | None) -> Iterator[None]:
-        """Stamp every audit row written inside the block on_behalf_of=person_id; see Store."""
-        if self._on_behalf_of is not None:
-            raise StoreError("acting_for does not nest")
-        if person_id is None:
-            yield
-            return
-        self._on_behalf_of = person_id
-        try:
-            yield
-        finally:
-            self._on_behalf_of = None
 
     @contextmanager
     def batch(self) -> Iterator[None]:
@@ -161,13 +148,15 @@ class MemoryStore:
     def _audit_event(
         self, actor: str, action: str, item_id: str | None, related_id: str | None = None
     ) -> AuditEvent:
-        return AuditEvent(
-            time=self._clock(),
-            actor=actor,
-            on_behalf_of=self._on_behalf_of,
-            action=action,
-            item_id=item_id,
-            related_id=related_id,
+        return self._stamped(
+            AuditEvent(
+                time=self._clock(),
+                actor=actor,
+                on_behalf_of=None,
+                action=action,
+                item_id=item_id,
+                related_id=related_id,
+            )
         )
 
     def _audit_write(
@@ -306,13 +295,10 @@ class MemoryStore:
     def _insert_outcome(
         self, item: Item, staged: dict[str, Item]
     ) -> tuple[InsertOutcome, str | None]:
-        earlier = staged.get(item.core.id)
-        if earlier is not None:
-            if canonical_signed_json(earlier.core) == canonical_signed_json(item.core):
-                return InsertOutcome.NOOP, None
-            return InsertOutcome.REJECTED, "id_conflict"
         existing = self._rows.get(item.core.id)
-        return insert_outcome(None if existing is None else existing.item, item)
+        return insert_outcome(
+            None if existing is None else existing.item, item, earlier=staged.get(item.core.id)
+        )
 
     # --- reads ---------------------------------------------------------------------
 
@@ -551,9 +537,7 @@ class MemoryStore:
     # --- supporting records --------------------------------------------------------
 
     def append_audit(self, event: AuditEvent) -> None:
-        if event.on_behalf_of is None and self._on_behalf_of is not None:
-            event = event.replace(on_behalf_of=self._on_behalf_of)
-        self._audit.append(event)
+        self._audit.append(self._stamped(event))
 
     def query_audit(
         self, *, item_id: str | None = None, since: datetime | None = None

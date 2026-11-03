@@ -78,6 +78,16 @@ def test_insert_outcome_matches_the_sqlite_rule() -> None:
     promoted = approved.model_copy(update={"status": Status.ACTIVE})
     assert insert_outcome(approved, promoted) == (InsertOutcome.PROMOTED, None)
 
+    # An item an earlier item of the same insert call staged decides first, whatever is
+    # stored: the same core again is a NOOP, another core an id_conflict.
+    assert insert_outcome(None, active, earlier=active) == (InsertOutcome.NOOP, None)
+    assert insert_outcome(approved, promoted, earlier=promoted) == (InsertOutcome.NOOP, None)
+    assert insert_outcome(None, changed, earlier=active) == (InsertOutcome.REJECTED, "id_conflict")
+    assert insert_outcome(active, active, earlier=changed) == (
+        InsertOutcome.REJECTED,
+        "id_conflict",
+    )
+
 
 def test_core_audit_names_on_behalf_of_or_takes_the_acting_blocks() -> None:
     store = MemoryStore(FakeEmbedder(dimension=8))
