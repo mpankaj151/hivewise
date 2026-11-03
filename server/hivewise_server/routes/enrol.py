@@ -10,8 +10,8 @@ whose last 4 characters only the sender's terminal printed.
 
 A bearer is not a sign-in: both /enrol routes read the session cookie alone, and refuse a
 request carrying an Authorization header without reading the cookie. Each refusal they
-answer (that 401, and every 400 and 409) is first audited `refused_enrol` with ids only,
-outside any batch.
+answer (that 401, every 400 and 409, and the 413 for a form past MAX_BODY_BYTES) is first
+audited `refused_enrol` with ids only, outside any batch.
 """
 
 from __future__ import annotations
@@ -31,10 +31,10 @@ from hivewise_core.keys import KEY_ID_PATTERN, key_id_for, public_key_from_text
 from hivewise_core.records import KeyRecord, Person
 from hivewise_core.sanitize import one_line_safe
 from hivewise_server.context import ServerContext
-from hivewise_server.errors import BodyInvalid
+from hivewise_server.errors import BodyInvalid, BodyTooLarge
 from hivewise_server.handlers import holds_nul, refuse_nul
 from hivewise_server.principals import Unauthenticated, session_person
-from hivewise_server.routes import RouteSpec, ctx_of
+from hivewise_server.routes import RouteSpec, ctx_of, read_body
 from hivewise_server.routes.auth import enrol_command
 from hivewise_server.routes.keys import KEYS_API_TEXT
 from hivewise_server.session import seal, unseal
@@ -176,9 +176,9 @@ def _bearer_refused(ctx: ServerContext, request: Request, key_id: str | None) ->
 async def _form(request: Request) -> dict[str, str]:
     """The posted form's fields, "" for one not posted and the last value of one posted twice
     (as the query's are read): the browser posts the form URL-encoded, and a body that is not
-    UTF-8 posts nothing."""
+    UTF-8 posts nothing. A body past MAX_BODY_BYTES is BodyTooLarge, unread (`read_body`)."""
     try:
-        text = (await request.body()).decode("utf-8")
+        text = (await read_body(request)).decode("utf-8")
     except UnicodeDecodeError:
         text = ""
     posted = parse_qs(text, keep_blank_values=True)
@@ -255,7 +255,11 @@ async def enrol_key(request: Request) -> Response:
     bearer = "authorization" in request.headers
     # Before the body's await: session_person's own refusal audit runs here.
     person = None if bearer else session_person(request, ctx)
-    form = await _form(request)
+    try:
+        form = await _form(request)
+    except BodyTooLarge:
+        actor = "anonymous" if person is None else person.person_id
+        return _refused(ctx, actor, None, "body_too_large", status=413)
     key, key_id = form["key"], _key_id(form["key"])
     refused = _bearer_refused(ctx, request, key_id)
     if refused is not None:

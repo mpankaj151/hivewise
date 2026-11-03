@@ -37,6 +37,13 @@ class ContentTypeError(HivewiseError):
         super().__init__("content_type")
 
 
+class BodyTooLarge(HivewiseError):
+    """A request body larger than the server reads."""
+
+    def __init__(self) -> None:
+        super().__init__("body_too_large")
+
+
 class BodyInvalid(HivewiseError):
     """A body that is not JSON or does not validate. It never carries the validator's
     message, which quotes the input."""
@@ -61,6 +68,8 @@ def http_error(exc: Exception) -> tuple[int, dict[str, str]]:
         return 403, {"error": exc.reason}
     if isinstance(exc, ContentTypeError):
         return 415, {"error": "content_type"}
+    if isinstance(exc, BodyTooLarge):
+        return 413, {"error": "body_too_large"}
     # Ahead of the ValueError row it is a subclass of: pydantic's message quotes the input.
     if isinstance(exc, BodyInvalid | ValidationError):
         return 400, {"error": "ValidationError"}

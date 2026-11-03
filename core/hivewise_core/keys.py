@@ -25,6 +25,9 @@ _BASE64URL = re.compile(r"[A-Za-z0-9_-]*")
 # The shape key_id_for emits: 16 lower-case hex digits.
 KEY_ID_PATTERN = r"^[0-9a-f]{16}$"
 _PUBLIC_KEY_BYTES = 32
+# An Ed25519 signature's bytes, and the length of their base64url text without padding.
+SIGNATURE_BYTES = 64
+SIGNATURE_TEXT_LENGTH = 86
 
 
 def _encode(data: bytes) -> str:
@@ -87,6 +90,18 @@ def sign_payload(payload: Mapping[str, Any], key: Ed25519PrivateKey) -> str:
     """The base64url signature over the payload's canonical JSON (RFC 8785): a member push's
     batch signature, over the whole body less the signature itself."""
     return _encode(key.sign(rfc8785.dumps(dict(payload))))
+
+
+def is_signature_text(text: str) -> bool:
+    """Whether `text` is a signature as `sign_core` and `sign_payload` write one: the
+    canonical base64url, unpadded text of 64 bytes. Its length is checked first, so a text of
+    any other length is never decoded."""
+    if len(text) != SIGNATURE_TEXT_LENGTH:
+        return False
+    try:
+        return len(_decode(text)) == SIGNATURE_BYTES
+    except ValueError:  # binascii.Error included
+        return False
 
 
 def canonical_payload(payload: Mapping[str, Any]) -> bytes | None:

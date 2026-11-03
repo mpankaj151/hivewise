@@ -43,7 +43,14 @@ from hivewise_core.ingest_context import (
     is_kb_add,
     is_kb_rule,
 )
-from hivewise_core.keys import KEY_ID_PATTERN, canonical_payload, verify_canonical
+from hivewise_core.keys import (
+    KEY_ID_PATTERN,
+    canonical_payload,
+    generate_private_key,
+    is_signature_text,
+    public_key_text,
+    verify_canonical,
+)
 from hivewise_core.privacy.pipeline import MEMBER_SOURCE_TYPES, PIPELINE_FLAGS
 from hivewise_core.records import KeyRecord, Person
 from hivewise_core.schema import Item, Kind, Status, normalise_claim
@@ -57,6 +64,10 @@ from hivewise_server.routes import RouteSpec, ctx_of, json_body
 PUSH_WINDOW = timedelta(hours=1)
 # The fields a member sets: the signed core, its signature, and its pipeline's flags.
 _MEMBER_FIELDS = frozenset({"core", "signature", "signer_key_id", "flags"})
+# The public half of a key made at start and never kept: a batch naming an unknown key id is
+# verified against it, and its result discarded, so an unknown key costs what a known one
+# does.
+_NO_ONES_KEY = public_key_text(generate_private_key())
 
 
 def _as_accepted(item: Item) -> bool:
@@ -182,38 +193,40 @@ class _Binding:
 async def push(request: Request) -> Response:
     """POST /v1/push: `{"results": [WriteResult...]}`, one per item, in order.
 
-    A key id not of key_id_for's shape, or a sent_at without a UTC offset, is a bad body
-    (400, nothing audited). Every refusal of the key is 401 with a fixed code, audited
-    `refused_push` on the key id: an unknown key, and a known one whose signature does not
-    verify over the received body less its signature, are both `unknown_key`, so no one
-    without the private key learns whether a key id is enrolled; only a batch that verifies
+    A body past MAX_BODY_BYTES is 413, unread. A key id not of key_id_for's shape, a
+    sent_at without a UTC offset, or a signature not of the shape sign_payload writes
+    (`is_signature_text`) is a bad body (400, nothing audited), before any key is read.
+    Every refusal of the key is 401 with a fixed code, audited `refused_push` on the key id:
+    an unknown key, and a known one whose signature does not verify over the received body
+    less its signature, are both `unknown_key`. Both run the same canonicalisation and
+    verification (an unknown key's against a key no one holds), so the answers are identical
+    and the work the same up to the key's store hit or miss. Only a batch that verifies
     learns `revoked_key` (so the key's holder keeps the CLI's re-enrol path), or `stale_push`
-    for a sent_at more than an hour from the server's clock either way. A result names
-    its target, or says what holds its id, only when the key's person reads that scope (see
-    `_shown`): ingest answers an id any item's merged sources record `noop` naming that item,
-    and an id another row holds `id_conflict`, whatever the scope.
+    for a sent_at more than an hour from the server's clock either way. A result names its
+    target, or says what holds its id, only when the key's person reads that scope (see
+    `_shown`): ingest answers an id any item's merged sources record `noop` naming that
+    item, and an id another row holds `id_conflict`, whatever the scope.
     """
     ctx = ctx_of(request)
     ctx.refresh_owners()  # as resolve_caller does, before any acting block
     body = await json_body(request, PushBody)
     sent_at = _sent_at(body.sent_at)
-    if re.fullmatch(KEY_ID_PATTERN, body.key_id) is None or sent_at is None:
+    shaped = re.fullmatch(KEY_ID_PATTERN, body.key_id) is not None
+    if not shaped or sent_at is None or not is_signature_text(body.signature):
         raise BodyInvalid()
     store = ctx.store
     with store.acting_for(None):
-        # Canonicalised before the key is read, so its cost, and any failure, are the same
-        # whatever key id the body names.
+        # Canonicalised before the key is read, and verified whether or not the key is
+        # stored (an unknown key against a key no one holds), so every key id gets the same
+        # answer from the same work, up to the store's hit or miss.
         received = {"key_id": body.key_id, "sent_at": body.sent_at, "items": body.items}
         canonical = canonical_payload(received)
         key = store.get_key(body.key_id)
-        if (
-            key is None
-            or canonical is None
-            or not verify_canonical(canonical, body.signature, key.public_key)
-        ):
-            # A body whose signature does not verify under the key it names is answered as
-            # an unknown key: only its holder learns that a key id is enrolled, or anything
-            # of its state.
+        public = _NO_ONES_KEY if key is None else key.public_key
+        verified = canonical is not None and verify_canonical(canonical, body.signature, public)
+        if key is None or not verified:
+            # Only the key's holder learns that a key id is enrolled, or anything of its
+            # state.
             return _refused(ctx, body.key_id, "unknown_key")
         if key.revoked_at is not None:
             return _refused(ctx, body.key_id, "revoked_key")

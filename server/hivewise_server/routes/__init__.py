@@ -17,7 +17,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from hivewise_server.context import ServerContext
-from hivewise_server.errors import BodyInvalid, ContentTypeError
+from hivewise_server.errors import BodyInvalid, BodyTooLarge, ContentTypeError
 from hivewise_server.principals import Caller, resolve_caller
 
 Handler = Callable[[Request], Awaitable[Response]]
@@ -30,24 +30,44 @@ Result = BaseModel | Sequence[BaseModel] | Sequence[str]
 # recurses (validation, RFC 8785 canonicalisation) ever meets one, and its answer is the
 # same whatever it names.
 MAX_JSON_DEPTH = 32
+# How many bytes a request body may hold. A push batch is the largest body any route reads:
+# one document's accepted items, about 0.8 KB each and under 8 KB for a generous one (a
+# thousand-character claim, ten sources with long links and full excerpts), so even 200
+# generous items (1.6 MB) stay well under it. Any larger body is refused unread.
+MAX_BODY_BYTES = 4 * 1024 * 1024
 
 
 def nesting_depth(value: object) -> int:
     """How deep `value`'s objects and arrays nest: 0 for a scalar, 1 for `{}` or `[]`.
-    Walked without recursion, so no depth makes it fail."""
+    Walked without recursion, stacking containers only, so no depth makes it fail and a
+    wide flat body costs it nothing per value."""
+    if not isinstance(value, dict | list):
+        return 0
     deepest = 0
-    stack: list[tuple[object, int]] = [(value, 1)]
+    stack: list[tuple[dict[object, object] | list[object], int]] = [(value, 1)]
     while stack:
         current, depth = stack.pop()
-        if isinstance(current, dict):
-            children: Iterable[object] = current.values()
-        elif isinstance(current, list):
-            children = current
-        else:
-            continue
         deepest = max(deepest, depth)
-        stack.extend((child, depth + 1) for child in children)
+        children: Iterable[object] = current.values() if isinstance(current, dict) else current
+        stack.extend((child, depth + 1) for child in children if isinstance(child, dict | list))
     return deepest
+
+
+async def read_body(request: Request) -> bytes:
+    """The request's body, refused BodyTooLarge past MAX_BODY_BYTES: by a Content-Length
+    that states more, before anything is read, and otherwise as soon as the stream passes
+    the limit, so no more of it is read."""
+    stated = request.headers.get("content-length", "").strip()
+    if stated.isdigit() and int(stated) > MAX_BODY_BYTES:
+        raise BodyTooLarge()
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > MAX_BODY_BYTES:
+            raise BodyTooLarge()
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def ctx_of(request: Request) -> ServerContext:
@@ -62,15 +82,17 @@ async def json_body[M: BaseModel](request: Request, model: type[M]) -> M:
     """The request's JSON body as `model`: the one body reader of every `/v1/*` POST and PATCH.
 
     A Content-Type other than `application/json` (parameters such as charset allowed) is
-    ContentTypeError; a body that is not JSON, nests deeper than MAX_JSON_DEPTH (the
-    parser's own limit included) or does not validate is BodyInvalid, which never carries
-    the validator's message.
+    ContentTypeError; a body past MAX_BODY_BYTES is BodyTooLarge, unread (`read_body`); a
+    body that is not JSON, nests deeper than MAX_JSON_DEPTH (the parser's own limit
+    included) or does not validate is BodyInvalid, which never carries the validator's
+    message.
     """
     media_type = request.headers.get("content-type", "").partition(";")[0]
     if media_type.strip().lower() != "application/json":
         raise ContentTypeError()
+    raw = await read_body(request)
     try:
-        data = json.loads(await request.body())
+        data = json.loads(raw)
     except (ValueError, RecursionError):  # JSONDecodeError and UnicodeDecodeError included
         raise BodyInvalid() from None
     if nesting_depth(data) > MAX_JSON_DEPTH:

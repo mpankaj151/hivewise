@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import tracemalloc
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
@@ -49,11 +50,12 @@ from hivewise_server.context import ServerContext
 from hivewise_server.errors import BodyInvalid, ContentTypeError, http_error, json_error, tool_error
 from hivewise_server.oidc import OidcError
 from hivewise_server.principals import Forbidden, OnBehalfOfRejected, Unauthenticated
-from hivewise_server.routes import MAX_JSON_DEPTH, json_body, nesting_depth
+from hivewise_server.routes import MAX_BODY_BYTES, MAX_JSON_DEPTH, json_body, nesting_depth
 from hivewise_server.session import seal, unseal
 from hivewise_server.testing import (
     SESSION_SECRET,
     agent_token,
+    audit_rows,
     bearer,
     persons,
     s256_challenge,
@@ -562,6 +564,55 @@ def test_json_body_refuses_a_body_nested_past_the_limit(
                 400,
                 {"error": "ValidationError"},
             ), (route, depth)
+
+
+def test_nesting_depth_holds_no_entry_per_scalar() -> None:
+    """A wide flat body costs the walk nothing per value: only containers are stacked."""
+    wide = [0] * 200_000
+    tracemalloc.start()
+    try:
+        assert nesting_depth(wide) == 1
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 64 * 1024, peak
+    assert nesting_depth([{"a": [1, {"b": []}]}, 2, [[]]]) == 5
+    assert nesting_depth(7) == 0 and nesting_depth({}) == 1
+
+
+def _padded(body: dict[str, Any], size: int) -> bytes:
+    """`body` as JSON padded with trailing spaces to exactly `size` bytes."""
+    text = json.dumps(body).encode()
+    return text + b" " * (size - len(text))
+
+
+def test_a_body_over_the_size_limit_is_refused_before_it_is_read(
+    client: TestClient, issuer: FakeIssuer, store: Store
+) -> None:
+    persons(store)
+    alice = {**bearer(issuer.token("sub-p1")), "content-type": "application/json"}
+    too_large = (413, {"error": "body_too_large"})
+    # The positive control: a search body of exactly MAX_BODY_BYTES is read and served.
+    at_limit = client.post(
+        "/v1/search", content=_padded({"query": "deploys"}, MAX_BODY_BYTES), headers=alice
+    )
+    assert (at_limit.status_code, at_limit.json()) == (200, {"data": []})
+    # One byte more is refused by its Content-Length, before the body is read; a body sent
+    # without one is refused once the stream passes the limit.
+    over = _padded({"query": "deploys"}, MAX_BODY_BYTES + 1)
+    stated = client.post("/v1/search", content=over, headers=alice)
+    assert (stated.status_code, stated.json()) == too_large
+    chunks = [over[i : i + 65536] for i in range(0, len(over), 65536)]
+    streamed = client.post("/v1/search", content=iter(chunks), headers=alice)
+    assert "content-length" not in streamed.request.headers
+    assert (streamed.status_code, streamed.json()) == too_large
+
+    # The enrol form is read by the same bounded reader, and its refusal is audited.
+    seen = len(store.query_audit())
+    form = {"content-type": "application/x-www-form-urlencoded"}
+    enrolled = client.post("/enrol", content=b"k" * (MAX_BODY_BYTES + 1), headers=form)
+    assert (enrolled.status_code, enrolled.json()) == too_large
+    assert audit_rows(store, seen) == [("refused_enrol", "anonymous", None, None)]
 
 
 # --- the server context -------------------------------------------------------------------

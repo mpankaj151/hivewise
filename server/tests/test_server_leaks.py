@@ -46,6 +46,8 @@ from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import FINANCE, PLATFORM, Seeded
 from hivewise_harvester.push import PushBatch, payload
 from hivewise_server.principals import OBO_HEADER
+from hivewise_server.routes import MAX_BODY_BYTES
+from hivewise_server.routes import push as push_route
 from hivewise_server.routes.persons import TEXT_LIMIT
 from hivewise_server.testing import (
     audit_rows,
@@ -875,12 +877,12 @@ def test_a_push_tells_a_key_ids_state_only_to_the_keys_holder(
         ("refused_push", f"key:{key_id}", None, key_id) for key_id, _ in named
     ]
 
-    def raw(key_id: str, items: str) -> httpx.Response:
+    def raw(key_id: str, items: str, *, signature: str = "A" * 86) -> httpx.Response:
         """POST /v1/push of a body whose items are the JSON text `items`, with a signature
-        no key made."""
+        no key made (by default 64 zero bytes, in the form sign_payload writes)."""
         text = (
             f'{{"key_id": {json.dumps(key_id)}, "sent_at": {json.dumps(clock.now.isoformat())},'
-            f' "items": [{items}], "signature": {json.dumps("A" * 86)}}}'
+            f' "items": [{items}], "signature": {json.dumps(signature)}}}'
         )
         return client.post("/v1/push", content=text, headers={"Content-Type": "application/json"})
 
@@ -904,6 +906,64 @@ def test_a_push_tells_a_key_ids_state_only_to_the_keys_holder(
     assert audit_rows(store, seen) == [
         ("refused_push", f"key:{key_id}", None, key_id) for key_id in (unknown, alice.key_id)
     ]
+
+    # A signature that is not the 86-character base64url of 64 bytes sign_payload writes (too
+    # long, too short, padded, another alphabet, a non-canonical last character) is a bad
+    # body before any key is read, for every key id alike: nothing is audited.
+    seen = len(store.query_audit())
+    malformed = ("A" * 87, "A" * 1_000_000, "A" * 85, "A" * 86 + "==", "!" * 86, "A" * 85 + "B")
+    shaped = [raw(k, "", signature=s) for s in malformed for k in (unknown, alice.key_id)]
+    assert alike(shaped) == alike(nested[:1])
+    assert audit_rows(store, seen) == []
+
+    # A body past MAX_BODY_BYTES is refused before it is read, for every key id alike.
+    seen = len(store.query_audit())
+    filler = json.dumps({"n": "x" * MAX_BODY_BYTES})
+    large = [raw(key_id, filler) for key_id in (unknown, alice.key_id)]
+    assert alike(large) == {
+        (413, b'{"error":"body_too_large"}', tuple(sorted(large[0].headers.items())))
+    }
+    assert audit_rows(store, seen) == []
+
+
+def test_a_push_verifies_the_signature_whatever_key_id_it_names(
+    client: TestClient,
+    store: Store,
+    seeded: Seeded,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unknown key's batch is verified as a known key's is, against a key no one holds,
+    so the signature's decode and the payload's hash run whatever key id the body names; the
+    answers are alike, and the work differs only by the key's store hit or miss."""
+    alice_key, alice = seeded.keys["p1"]
+    stranger = generate_private_key()
+    calls: list[tuple[bytes, str, str]] = []
+    real = push_route.verify_canonical
+
+    def recorded(canonical: bytes, signature: str, public_key_text: str) -> bool:
+        calls.append((canonical, signature, public_key_text))
+        return real(canonical, signature, public_key_text)
+
+    monkeypatch.setattr(push_route, "verify_canonical", recorded)
+    item = _signed(seeded, "p1", claim="Builds run nightly.", scope=PLATFORM)
+    unknown = key_id_for(public_key_text(stranger))
+    # The positive control: alice's own batch verifies under her key, and lands.
+    for key_id, signer, status in (
+        (alice.key_id, alice_key, 200),
+        (unknown, stranger, 401),
+        (alice.key_id, stranger, 401),
+    ):
+        batch = PushBatch(id=new_item_id(), key_id=key_id, created_at=T0, items=[item])
+        body = payload(batch, key_id=key_id, sent_at=clock.now)
+        sent = client.post("/v1/push", json={**body, "signature": sign_payload(body, signer)})
+        assert sent.status_code == status, sent.text
+    [(_, _, own), (_, _, dummy), (_, _, named)] = calls
+    stored = {k.public_key for p in ("p0", "p1", "p2", "p3", "p4") for k in store.list_keys(p)}
+    assert own == named == alice.public_key
+    # The unknown key's batch was verified too, against a key no stored record holds, and
+    # (signed by the stranger) did not verify.
+    assert dummy not in stored and dummy != public_key_text(stranger)
 
 
 # --- notices and disputes -------------------------------------------------------------------
