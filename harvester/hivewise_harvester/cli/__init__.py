@@ -53,19 +53,21 @@ from hivewise_core.withdrawal import forget_item
 from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
     _BLOCKED,
-    _ENROL_AGAIN,
     DirOption,
     JsonOption,
     _check_person_input,
     _classifier,
     _hit_dict,
+    _key_status,
     _merged_target,
     _not_enrolled,
     _push,
     _push_after_accept,
+    _push_failure,
     _push_line,
     _returned_line,
     _text_leaves_machine,
+    _Unanswered,
     _with_solo,
     _withdrawal_classifier,
 )
@@ -88,7 +90,7 @@ from hivewise_harvester.keys import (
     record_enrolment,
     sign_items,
 )
-from hivewise_harvester.push import queue_sink, queued, refused_count, team_mode
+from hivewise_harvester.push import queue_sink, queued, refused_count, rejected_ids, team_mode
 from hivewise_harvester.solo import Solo, rewrite_solo_identity, set_team_server_url
 
 __all__ = ["app", "write_line"]
@@ -373,10 +375,12 @@ def status(
             "expired": len(review.expired_documents(solo.store, reader=solo.reader)),
         }
         batches = queued(solo)
-        push_queue = {
+        push_queue: dict[str, Any] = {
             "items": sum(len(batch.items) for batch in batches),
             "batches": len(batches),
             "refused": refused_count(solo),
+            # What the server rejected for good, kept as sent: ids only, never a claim.
+            "rejected_ids": rejected_ids(solo),
         }
         # Only the returned ids still waiting unapproved count: one approved or rejected
         # since is handled. kb status writes nothing, so the list is pruned by kb push.
@@ -458,6 +462,11 @@ def status(
             )
         if push_queue["refused"]:
             typer.echo(f"push refused: {push_queue['refused']} batches in push-queue/refused")
+        if push_queue["rejected_ids"]:
+            kept = [one_line_safe(item_id) for item_id in push_queue["rejected_ids"]]
+            typer.echo(
+                f"push rejected: {len(kept)} items kept in push-queue/rejected: {' '.join(kept)}"
+            )
         if returned:
             typer.echo(
                 f"returned for re-review: {returned} items the server rejected for now; "
@@ -641,31 +650,6 @@ def _http_url(url: str) -> bool:
     return parts.scheme in ("http", "https") and bool(parts.hostname)
 
 
-class _Unanswered(Exception):
-    """The server did not answer a key status; the message is the line to print."""
-
-
-def _key_status(
-    http: httpx.Client, server_url: str, key_id: str, person_id: str
-) -> tuple[bool, bool]:
-    """(enrolled, revoked) as the server reports `key_id` for `person_id`."""
-    try:
-        response = http.get(
-            f"{server_url}/v1/keys/{key_id}/status", params={"person_id": person_id}
-        )
-    except (httpx.TransportError, httpx.InvalidURL) as exc:
-        raise _Unanswered(f"server unreachable ({type(exc).__name__})") from None
-    try:
-        body = response.json() if response.status_code == 200 else None
-    except ValueError:  # not JSON
-        body = None
-    if isinstance(body, dict):
-        enrolled, revoked = body.get("enrolled"), body.get("revoked")
-        if isinstance(enrolled, bool) and isinstance(revoked, bool):
-            return enrolled, revoked
-    raise _Unanswered(f"server answered {response.status_code} without a key status")
-
-
 def _enrol_device_key(
     solo: Solo,
     http: httpx.Client,
@@ -829,8 +813,7 @@ def push_command(as_json: JsonOption = False, directory: DirOption = Path(".")) 
                 typer.echo(returned)
         if report.error is None:
             return 0
-        then = "; run kb enrol" if report.error in _ENROL_AGAIN else ""
-        typer.echo(f"push failed: {report.error}{then}", err=True)
+        typer.echo(_push_failure(solo, record.key_id, report.error, otherwise=None), err=True)
         return 1
 
     _with_solo(directory, body)

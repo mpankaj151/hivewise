@@ -1799,22 +1799,24 @@ class StoreContract:
         store.delete_notices_for(i, actor="withdrawal")
         store.delete_item(i, actor="withdrawal")
         events = store.query_audit()[before:]
-        assert [(e.actor, e.action, e.item_id) for e in events] == [
-            ("admin", "put_person", None),
-            ("p1", "put_key", None),
-            ("p1", "revoke_key", None),
-            ("ingest", "open_dispute", None),
-            ("ingest", "update_dispute", None),
-            ("p1", "close_dispute", None),
-            ("p1", "record_vote", i),
-            ("p1", "clear_votes", i),
-            ("ingest", "put_notice", i),
-            ("erasure", "put_notice", None),
-            ("p1", "dismiss_notice", i),
-            ("withdrawal", "delete_notices_for", i),
-            ("withdrawal", "delete_item", i),
+        # A key's enrolment and revocation rows name the key, as a token's name the token.
+        k = key.key_id
+        assert [(e.actor, e.action, e.item_id, e.related_id) for e in events] == [
+            ("admin", "put_person", None, None),
+            ("p1", "put_key", None, k),
+            ("p1", "revoke_key", None, k),
+            ("ingest", "open_dispute", None, None),
+            ("ingest", "update_dispute", None, None),
+            ("p1", "close_dispute", None, None),
+            ("p1", "record_vote", i, None),
+            ("p1", "clear_votes", i, None),
+            ("ingest", "put_notice", i, None),
+            ("erasure", "put_notice", None, None),
+            ("p1", "dismiss_notice", i, None),
+            ("withdrawal", "delete_notices_for", i, None),
+            ("withdrawal", "delete_item", i, None),
         ]
-        assert all(e.time == clock.now and e.related_id is None for e in events)
+        assert all(e.time == clock.now for e in events)
 
     def test_batch_rollback_undoes_every_team_record_write(
         self, store: Store, clock: FakeClock

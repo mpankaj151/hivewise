@@ -20,6 +20,7 @@ from hivewise_core.ingest_context import audit
 from hivewise_core.records import TokenRecord, bot_scopes_valid
 from hivewise_core.sanitize import one_line_safe
 from hivewise_server.context import ServerContext
+from hivewise_server.handlers import holds_nul
 from hivewise_server.principals import Caller, forbid, resolve_caller
 from hivewise_server.routes import RouteSpec, ctx_of, json_body
 from hivewise_server.tokens import TOKEN_ID_PATTERN, issue_token, seal_grant
@@ -66,6 +67,15 @@ def _audited_id(token_id: str) -> str | None:
     """A path's token id as an audit row may hold it: only an id-shaped one, so no other text
     a caller put in the path reaches the ids-only log."""
     return token_id if re.fullmatch(TOKEN_ID_PATTERN, token_id) else None
+
+
+def _stored(ctx: ServerContext, token_id: str) -> TokenRecord | None:
+    """The token a path names, or None, as for an absent id, when the path text is not of
+    the token-id shape (U+0000 included): such text never reaches the store, where a NUL
+    would be a StoreError on Postgres."""
+    if _audited_id(token_id) is None:
+        return None
+    return ctx.store.get_token(token_id)
 
 
 def _refused(ctx: ServerContext, caller: Caller, action: str, token_id: str) -> NotFound:
@@ -151,7 +161,9 @@ async def list_tokens(request: Request) -> Response:
         elif named is None:
             tokens = ctx.store.list_tokens(caller.person_id)
         elif named == caller.person_id or caller.admin:
-            tokens = ctx.store.list_tokens(named)
+            # No person id holds U+0000 (Postgres TEXT cannot store it), so such a name is
+            # answered as an absent person's, with no store read.
+            tokens = [] if holds_nul((named,)) else ctx.store.list_tokens(named)
         else:
             raise NotFound("person")
     return JSONResponse({"data": [_public(token) for token in tokens]})
@@ -165,7 +177,7 @@ async def revoke(request: Request) -> Response:
     await json_body(request, RevokeTokenBody)
     token_id = request.path_params["token_id"]
     with caller.acting(ctx.store):
-        record = ctx.store.get_token(token_id)
+        record = _stored(ctx, token_id)
         if record is None or not _may_revoke(caller, record):
             raise _refused(ctx, caller, "revoke_token", token_id)
         revoked = ctx.store.revoke_token(token_id, revoked_at=ctx.clock(), actor=caller.actor)
@@ -180,7 +192,7 @@ async def update(request: Request) -> Response:
     body = await json_body(request, UpdateTokenBody)
     token_id = request.path_params["token_id"]
     with caller.acting(ctx.store):
-        record = ctx.store.get_token(token_id)
+        record = _stored(ctx, token_id)
         if record is None or not caller.admin:
             raise _refused(ctx, caller, "update_token", token_id)
         if record.kind != "bot":

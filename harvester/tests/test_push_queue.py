@@ -32,6 +32,7 @@ from hivewise_harvester.push import (
     push_all,
     queue_sink,
     queued,
+    rejected_ids,
     team_mode,
 )
 from hivewise_harvester.solo import PUSH_QUEUE_DIR, Solo, open_solo
@@ -191,6 +192,23 @@ def test_queue_sink_queues_signed_items_and_discards_their_candidates(solo: Solo
     discards = [e for e in solo.store.query_audit() if e.action == "discard_candidate"]
     assert sorted((e.item_id, e.actor) for e in discards) == [(i, solo.person_id) for i in ids]
     assert _mode(solo.directory / PUSH_QUEUE_DIR / f"{batch.id}.json") == 0o600
+
+
+def test_queue_sink_splits_a_long_documents_items_into_batches_of_at_most_the_limit(
+    solo: Solo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two a batch here, so five candidates from one document fill three batch files; the
+    # real limit, 200, keeps every batch a fifth of what the server's MAX_PUSH_ITEMS takes.
+    monkeypatch.setattr(push_module, "PUSH_BATCH_ITEMS", 2)
+    signer = ensure_device_key(solo)
+    candidates = [_candidate(solo, f"Deploys need {n} approvals.") for n in range(5)]
+    report = _accept(solo, [candidates[0].core.sources[0].link], signer)  # their one document
+    ids = sorted(item.core.id for item in candidates)
+    assert report.written == [WriteResult(id=i, outcome=WriteOutcome.QUEUED) for i in ids]
+    batches = queued(solo)
+    assert [len(batch.items) for batch in batches] == [2, 2, 1]
+    assert [item.core.id for batch in batches for item in batch.items] == ids  # in order, once
+    assert solo.store.list_candidates(solo.reader.person_id) == []
 
 
 def test_queue_sink_leaves_a_kb_add_candidate_in_place(solo: Solo) -> None:
@@ -368,7 +386,7 @@ def test_push_all_returns_revoked_key_items_unapproved_and_keeps_the_batch_until
     assert load_status(solo.directory).returned_for_review == []
 
 
-def test_push_all_returns_what_the_server_may_take_later_and_drops_the_rest(
+def test_push_all_returns_what_the_server_may_take_later_and_keeps_the_rest(
     solo: Solo,
 ) -> None:
     key, record = ensure_device_key(solo)
@@ -377,11 +395,11 @@ def test_push_all_returns_what_the_server_may_take_later_and_drops_the_rest(
         "approver_cannot_read_scope": "Builds run nightly.",  # until an admin adds the team
         "author_name_not_key_person": "Releases are tagged.",  # until a rename resolves
         "revoked_key": "Canaries run first.",
-        "managed_fields": "Hotfixes skip the queue.",  # never valid: dropped
+        "managed_fields": "Hotfixes skip the queue.",  # never valid here: kept aside
         "ruling_source": "Rollbacks need a ticket.",
     }
     items = {reason: _approved(solo, claim) for reason, claim in claims.items()}
-    enqueue(solo, list(items.values()), key_id=record.key_id)
+    batch = enqueue(solo, list(items.values()), key_id=record.key_id)
     answer = _results(
         *(
             {"id": item.core.id, "outcome": "written"}
@@ -402,6 +420,49 @@ def test_push_all_returns_what_the_server_may_take_later_and_drops_the_rest(
     assert sorted(item.core.id for item in back) == returned
     assert all(item.core.approval is None and item.signature is None for item in back)
     assert sorted(load_status(solo.directory).returned_for_review) == returned
+    # What the server rejected for good is kept as it was sent, in push-queue/rejected under
+    # the batch's own file name, readable by its owner only: nothing approved disappears.
+    folder = solo.directory / PUSH_QUEUE_DIR / "rejected"
+    kept_path = folder / f"{batch.id}.json"
+    assert [path.name for path in folder.iterdir()] == [kept_path.name]  # no temporary file
+    assert (_mode(folder), _mode(kept_path)) == (0o700, 0o600)
+    kept = PushBatch.model_validate_json(kept_path.read_bytes())
+    assert kept.items == [items["managed_fields"], items["ruling_source"]]
+    assert (kept.id, kept.key_id, kept.created_at) == (batch.id, batch.key_id, batch.created_at)
+    assert rejected_ids(solo) == [items["managed_fields"].core.id, items["ruling_source"].core.id]
+    # A crash after the items were kept and before the batch file went: the batch is sent
+    # again, and the same answer keeps the same file once.
+    kept_bytes = kept_path.read_bytes()
+    (solo.directory / PUSH_QUEUE_DIR / f"{batch.id}.json").write_text(
+        batch.model_dump_json(indent=2) + "\n"
+    )
+    client, _ = _client([answer])
+    push_all(solo, key=key, key_id=record.key_id, client=client, now=_NOW)
+    assert queued(solo) == [] and [path.name for path in folder.iterdir()] == [kept_path.name]
+    assert kept_path.read_bytes() == kept_bytes
+
+
+def test_push_all_keeps_the_batch_when_its_rejected_items_cannot_be_kept(
+    solo: Solo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key, record = ensure_device_key(solo)
+    item = _approved(solo, "Hotfixes skip the queue.")
+    batch = enqueue(solo, [item], key_id=record.key_id)
+    rejected = {"id": item.core.id, "outcome": "rejected", "reason": "managed_fields"}
+    real = push_module._write_atomically
+
+    def full_disk(path: Path, text: str) -> None:
+        if path.parent.name == "rejected":
+            raise OSError(28, "No space left on device")
+        real(path, text)
+
+    monkeypatch.setattr(push_module, "_write_atomically", full_disk)
+    client, _ = _client([_results(rejected)])
+    report = push_all(solo, key=key, key_id=record.key_id, client=client, now=_NOW)
+    # The batch file stays, its items' only copy, to be sent again.
+    assert (report.error, report.sent_batches, report.left) == ("OSError", 0, 1)
+    assert [each.id for each in queued(solo)] == [batch.id]
+    assert rejected_ids(solo) == []
 
 
 def test_push_all_keeps_a_batch_the_results_do_not_match(solo: Solo) -> None:

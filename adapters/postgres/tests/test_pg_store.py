@@ -130,6 +130,53 @@ def test_two_connections_closing_one_dispute_commit_exactly_once(
         b.close()
 
 
+_SESSION = (
+    "SELECT current_user AS who, current_setting('search_path') AS path, "
+    "current_setting('TimeZone') AS zone"
+)
+
+
+def test_a_lost_connection_fails_its_call_and_the_next_call_reopens_it(
+    pg_schema_dsn: str, clock: FakeClock
+) -> None:
+    store = PgStore(pg_schema_dsn, FakeEmbedder(16), clock=clock)
+    admin = psycopg.connect(pg_schema_dsn, autocommit=True, row_factory=dict_row)
+    try:
+        kept = make_item()
+        store.insert([kept], actor="ingest")
+        opened = store._conn.execute(_SESSION).fetchone()
+        assert opened is not None and (opened["who"], opened["zone"]) == ("hivewise_app", "UTC")
+        assert opened["path"].startswith("hw_")  # the test schema, pinned before SET ROLE
+        for lost_by in ("terminated", "terminated again"):
+            # The server ends the store's backend, as a restart, a failover or an idle TCP
+            # connection a load balancer drops would.
+            pid = store._conn.info.backend_pid
+            admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+            # The call that meets the lost connection answers its StoreError, naming only a
+            # type, and a write is never retried: nothing of it was written.
+            lost = make_item(claim=f"Backups run nightly, {lost_by}.")
+            with pytest.raises(StoreError, match=r"^postgres: \w+$") as refused:
+                store.insert([lost], actor="ingest")
+            assert refused.value.__cause__ is None, lost_by
+            # The next call reopens the connection, in the session settings the store first
+            # opened with, and runs: the role, the pinned search path and UTC, and the vector
+            # type registered (a search embeds its query).
+            stored = store.get(kept.core.id, SOLO)
+            assert stored is not None and stored.core == kept.core, lost_by
+            assert store.get(lost.core.id, SOLO) is None, lost_by
+            assert store._conn.info.backend_pid != pid, lost_by
+            assert store._conn.execute(_SESSION).fetchone() == opened, lost_by
+            hits = store.search(SearchQuery(text=kept.core.claim), SOLO)
+            assert [h.item.core.id for h in hits] == [kept.core.id], lost_by
+        # A store closed by its owner stays closed: only a broken connection is reopened.
+        store.close()
+        with pytest.raises(StoreError, match=r"^postgres: \w+$"):
+            store.get(kept.core.id, SOLO)
+    finally:
+        admin.close()
+        store.close()
+
+
 def test_every_postgres_test_skips_cleanly_without_a_dsn(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HIVEWISE_PG_DSN", raising=False)
     with pytest.raises(pytest.skip.Exception) as skipped:

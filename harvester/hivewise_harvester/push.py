@@ -4,7 +4,8 @@ Data flows > Member harvest, Error handling > Push queue).
 In team mode (`[team] server_url` set) `kb review accept` and `kb add` sign each approved
 candidate with the device key and queue it here instead of writing it locally: `queue_sink`
 is `accept`'s sink. A batch is one file, `push-queue/<batch id>.json` beside kb.toml, readable
-by its owner only, and it is its items' only copy until the server has answered.
+by its owner only, of at most PUSH_BATCH_ITEMS items, and it is its items' only copy until the
+server has answered.
 
 `push_all` sends each batch, oldest first, to `POST <server_url>/v1/push`, signed as a whole
 by the device key over `payload`, the exact dict both sides sign and verify, and acts on the
@@ -16,8 +17,10 @@ answer:
   queued, its approver does not read its scope yet, or its author name is another
   person's for now) is first put back into the local review queue unapproved and
   unsigned, for a person to approve again: nothing re-signs it, since a revoked key may
-  have been compromised and approval stays human. Every other rejection is final and
-  dropped.
+  have been compromised and approval stays human. Every other rejection is final: its
+  items are kept, as sent, in `push-queue/rejected/<batch file name>` before the batch file
+  is deleted, and `kb status` counts them, so nothing a person approved disappears
+  silently.
 - 400: the batch is invalid and never will be valid; it moves to `push-queue/refused/`.
 - 401: the device key was refused; the batch stays, its code is recorded and the loop stops.
 - any other status, or no answer: the batch stays, to be sent again (ingest is idempotent),
@@ -64,11 +67,19 @@ __all__ = [
     "queue_sink",
     "queued",
     "refused_count",
+    "rejected_ids",
     "team_mode",
 ]
 
 # Where a batch the server refused as invalid (400) is kept, inside the push queue.
 REFUSED_DIR = "refused"
+# Where the items of a batch the server rejected for good (a 200 rejecting them for a reason
+# outside RETURNED_REASONS) are kept, as sent, under the batch's own file name.
+REJECTED_DIR = "rejected"
+# How many items one batch file holds at most: an accept that queues more (a long document's
+# many candidates) writes several, in order. The server refuses a batch of more than its
+# MAX_PUSH_ITEMS, five times this, so no batch a member queues ever meets that limit.
+PUSH_BATCH_ITEMS = 200
 # The reason queue_sink rejects a kb_add candidate with: kb_add is server-side in team mode.
 KB_ADD_SERVER_SIDE = "kb_add_server_side"
 # The codes a 401 from the push route names; any other 401 counts as "unauthorised".
@@ -201,9 +212,31 @@ def refused_count(solo: Solo) -> int:
     return sum(1 for path in folder.glob("*.json") if path.is_file())
 
 
+def rejected_ids(solo: Solo) -> list[str]:
+    """The ids of the items kept in push-queue/rejected, which the server rejected for good:
+    by file name, then in each file's order. A file that cannot be read as a batch is
+    skipped, logged by its error type."""
+    folder = _folder(solo) / REJECTED_DIR
+    if not folder.is_dir():
+        return []
+    ids: list[str] = []
+    for path in sorted(folder.glob("*.json")):
+        if not path.is_file() or path.name.startswith("."):  # never a temporary file
+            continue
+        try:
+            batch = _read(path)
+        except HivewiseError as exc:  # StoreError included
+            logger.warning("rejected items unreadable (%s)", type(exc).__name__)
+            continue
+        if batch is not None:
+            ids.extend(item.core.id for item in batch.items)
+    return ids
+
+
 def queue_sink(solo: Solo, key_id: str) -> Callable[[Sequence[Item]], list[WriteResult]]:
-    """`accept`'s sink in team mode: queue the items as one batch, then discard each one's
-    candidate row, since the batch file is now its durable copy; one QUEUED result per item.
+    """`accept`'s sink in team mode: queue the items as one batch (several, in order, of at
+    most PUSH_BATCH_ITEMS each, for a document with more), then discard each one's candidate
+    row, since the batch file is now its durable copy; one QUEUED result per item.
 
     A crash between the two leaves the candidates approved: the next accept queues them
     again, and the server's idempotent ingest answers the copy it already has `noop`. A
@@ -214,7 +247,9 @@ def queue_sink(solo: Solo, key_id: str) -> Callable[[Sequence[Item]], list[Write
     def sink(items: Sequence[Item]) -> list[WriteResult]:
         pushed = [item for item in items if not is_kb_add(item)]
         if pushed:
-            enqueue(solo, pushed, key_id=key_id)
+            size = PUSH_BATCH_ITEMS
+            for start in range(0, len(pushed), size):
+                enqueue(solo, pushed[start : start + size], key_id=key_id)
             for item in pushed:
                 solo.store.discard_candidate(item.core.id, actor=solo.person_id)
         return [
@@ -328,16 +363,17 @@ class _Pusher:
             # Not this batch's answer: deleting the file would lose an item it never named.
             report.error = MISMATCHED
             return False
-        later = [
-            r.id
-            for r in results
-            if r.outcome is WriteOutcome.REJECTED and r.reason in RETURNED_REASONS
-        ]
+        rejected = [r for r in results if r.outcome is WriteOutcome.REJECTED]
+        later = [r.id for r in rejected if r.reason in RETURNED_REASONS]
+        final = [r.id for r in rejected if r.reason not in RETURNED_REASONS]
         try:
             report.returned += len(_return_for_review(self.solo, batch, later))
         except HivewiseError as exc:  # the batch stays: it is these items' only copy
             report.error = type(exc).__name__
             return False
+        if final:
+            # Before the batch file goes; an OSError keeps the batch, through send().
+            _keep_rejected(self.solo, batch, final, name=path.name)
         self.returned.extend(later)  # held ones too: a crash may have lost their record
         path.unlink(missing_ok=True)  # another push may have handled it meanwhile
         report.sent_batches += 1
@@ -408,6 +444,18 @@ def _return_for_review(solo: Solo, batch: PushBatch, ids: Sequence[str]) -> list
             continue  # a push running beside this one put it back first
         stored.append(item_id)
     return stored
+
+
+def _keep_rejected(solo: Solo, batch: PushBatch, ids: Sequence[str], *, name: str) -> None:
+    """Keep the batch's items `ids` names, as they were sent, in push-queue/rejected/<name>:
+    the batch's own id, key and time with only those items, written atomically, readable by
+    its owner only, in a directory only its owner can open. The server rejected them for
+    good, and nothing a person approved disappears silently. A resent batch writes the same
+    file again."""
+    wanted = set(ids)
+    kept = batch.model_copy(update={"items": [i for i in batch.items if i.core.id in wanted]})
+    folder = _private_dir(_folder(solo) / REJECTED_DIR)
+    _write_atomically(folder / name, kept.model_dump_json(indent=2) + "\n")
 
 
 def _record(solo: Solo, counted: Counter[str], returned: Sequence[str]) -> None:

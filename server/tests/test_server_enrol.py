@@ -118,7 +118,7 @@ def test_enrol_needs_a_session_then_confirms_the_key_for_the_signed_in_person(
         enrolled_at=clock.now,
     )
     assert store.get_key(key_id) == enrolled
-    assert audit_rows(store, seen) == [("put_key", person.person_id, None, None)]
+    assert audit_rows(store, seen) == [("put_key", person.person_id, None, key_id)]
     # The same person posting again is a no-op upsert.
     again = client.post("/enrol", data={**form, "confirm": key_id[-4:]})
     assert again.status_code == 200 and store.list_keys(person.person_id) == [enrolled]

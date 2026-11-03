@@ -33,6 +33,11 @@ instead, and catches a filter the Python forgot.
 Errors: every psycopg.Error leaving a `_tx()` becomes StoreError("postgres: <type>"), naming
 neither the SQL nor the values, which a driver message can quote.
 
+A lost connection: a Postgres restart, a failover or a dropped TCP connection fails the call
+that meets it with its StoreError, and nothing is retried. The next call's outermost `_tx()`
+reopens the connection in the store's own session settings (UTC, the pinned search path, SET
+ROLE hivewise_app) before it begins; a connection lost inside a batch fails the batch.
+
 The embedder never runs while the write lock is held on the common path, as in the SQLite
 adapter: `put_candidate` and `edit_candidate` embed before `_tx()`, and `insert` plans its
 batch once in a read transaction to embed the claims it would create, then plans again under
@@ -180,9 +185,13 @@ class PgStore(ActingFor):
         except BaseException:
             self._conn.close()
             raise
+        # Kept only to reopen a broken connection; never logged or shown.
+        self._dsn = dsn
         self._embedder = embedder
         self._clock: Clock = clock or (lambda: datetime.now(UTC))
         self._in_batch = False
+        # How many _tx blocks are open: a broken connection is reopened only at depth 0.
+        self._depth = 0
         # The person an acting_for block acts for (see ActingFor).
         self._on_behalf_of = None
 
@@ -211,9 +220,13 @@ class PgStore(ActingFor):
         """One transaction, or a savepoint inside one, under the store's own authority.
 
         The outermost one of a write takes the writer lock first. A psycopg error leaving it
-        becomes a StoreError naming only its type.
+        becomes a StoreError naming only its type. The outermost one also reopens a
+        connection an earlier call found broken (`_reopen_if_broken`) before it begins.
         """
+        if self._depth == 0:
+            self._reopen_if_broken()
         outermost = self._conn.info.transaction_status == pq.TransactionStatus.IDLE
+        self._depth += 1
         try:
             with self._conn.transaction():
                 if write and outermost:
@@ -222,6 +235,30 @@ class PgStore(ActingFor):
                     yield
         except psycopg.Error as exc:
             raise StoreError(f"postgres: {type(exc).__name__}") from None
+        finally:
+            self._depth -= 1
+
+    def _reopen_if_broken(self) -> None:
+        """Replace the connection when the server or the network broke it.
+
+        A connection lost under a call fails that call with its StoreError, and nothing
+        retries it: a write's fate is the caller's to learn. psycopg marks the connection
+        broken then, and the next outermost transaction opens a new one with exactly the
+        session settings the store first ran under: `open_connection`'s UTC zone and vector
+        type, then `set_role`'s row-security check, search-path pin and SET ROLE
+        hivewise_app. A connection the store's owner closed is never broken, so a closed
+        store stays closed. A failed reopen is that call's StoreError, and the next call
+        tries again.
+        """
+        if not self._conn.broken:
+            return
+        conn = open_connection(self._dsn)
+        try:
+            set_role(conn)
+        except BaseException:
+            conn.close()
+            raise
+        self._conn = conn
 
     def _set_scopes(self, value: str) -> None:
         self._conn.execute("SELECT set_config('hivewise.scopes', %s, true)", (value,))
@@ -1050,7 +1087,7 @@ class PgStore(ActingFor):
     def put_key(self, key: KeyRecord, *, actor: str) -> None:
         with self._tx(write=True):
             self._write_key(upserted_key(self.get_key(key.key_id), key))
-            self._audit_write(actor, "put_key", None)
+            self._audit_write(actor, "put_key", None, related_id=key.key_id)
 
     def get_key(self, key_id: str) -> KeyRecord | None:
         with self._tx(write=False):
@@ -1086,7 +1123,7 @@ class PgStore(ActingFor):
                 stored, revoked_at=revoked_at, compromised_since=compromised_since, reason=reason
             )
             self._write_key(revoked)
-            self._audit_write(actor, "revoke_key", None)
+            self._audit_write(actor, "revoke_key", None, related_id=key_id)
         return revoked
 
     # --- tokens ----------------------------------------------------------------------------

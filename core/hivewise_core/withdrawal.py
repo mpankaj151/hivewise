@@ -67,7 +67,13 @@ from hivewise_core.records import (
 )
 from hivewise_core.schema import LIVE_STATUSES, Author, Item, MergedSource, Source, Status
 from hivewise_core.scopes import ScopeGraph
-from hivewise_core.store import ErasureReport, Store, still_superseded, superseded_predecessors
+from hivewise_core.store import (
+    ErasureReport,
+    Reader,
+    Store,
+    still_superseded,
+    superseded_predecessors,
+)
 from hivewise_core.trust import compute_trust
 
 _NOT_ON_THE_LIST = (
@@ -632,6 +638,7 @@ def compromise_key(
     person_id: str,
     context: IngestContext,
     actor: str,
+    reader: Reader | None = None,
 ) -> CompromiseReport:
     """Revoke the key (`kb key revoke`) and, given the time it was compromised since, hold
     and withdraw what it signed after then; what was done.
@@ -648,6 +655,12 @@ def compromise_key(
     again), each through `_withdraw_writes`, and removes each of the key's merged entries
     ingested after it, recomputing its target's trust. After that batch commits, everything
     the holds unlinked is re-checked once; the holds stand whatever the re-checks do.
+
+    `reader` is whom the report is for. Given one (the server's answer to a remote caller),
+    the report names only items it can read: `held`, `rechecked` and `deferred` are filtered
+    to them, `unmerged` to the pairs whose target it can read, and `notified` lists only the
+    notices about the held items it keeps, so nothing about an item it cannot read appears,
+    not even as a count. None reports everything done, as `kb key revoke` prints it.
     """
     key = store.get_key(key_id)
     if key is None:
@@ -675,7 +688,9 @@ def compromise_key(
     # The earliest compromise time ever given; revoked_key never stores a later one or None.
     since = compromised_since if revoked.compromised_since is None else revoked.compromised_since
     held: list[str] = []
-    notified: list[str] = []
+    # Each held item's notice recipient, by held id, so a report for a reader keeps only
+    # the notices about the items it keeps.
+    notice_to: dict[str, str] = {}
     to_recheck: set[str] = set()
     with store.batch():
         for signed in store.items_signed_by(key_id, ingested_after=since):
@@ -687,17 +702,26 @@ def compromise_key(
             held.append(item.core.id)
             to_recheck.update(ids)
             if recipient is not None:
-                notified.append(recipient)
+                notice_to[item.core.id] = recipient
         unmerged = store.merged_entries_by_key(key_id, ingested_after=since)
         _unmerge(store, unmerged, context=context, actor=actor)
     rechecked, deferred = recheck_all(store, sorted(to_recheck), context=context, actor=actor)
+    if reader is not None:
+
+        def readable(item_id: str) -> bool:
+            return store.get(item_id, reader) is not None
+
+        held = [item_id for item_id in held if readable(item_id)]
+        unmerged = [(target, entry) for target, entry in unmerged if readable(target)]
+        rechecked = [item_id for item_id in rechecked if readable(item_id)]
+        deferred = [item_id for item_id in deferred if readable(item_id)]
     return CompromiseReport(
         key_id=key_id,
         held=held,
         unmerged=unmerged,
         rechecked=rechecked,
         deferred=deferred,
-        notified=notified,
+        notified=[notice_to[item_id] for item_id in held if item_id in notice_to],
     )
 
 

@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+import psycopg
 import pytest
 from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.applications import Starlette
@@ -38,25 +39,42 @@ from hivewise_core.errors import (
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.records import Dispute, Person
-from hivewise_core.schema import Author, Link, LinkType, MergedSource, new_item_id
+from hivewise_core.schema import Author, Link, LinkType, MergedSource, Source, new_item_id
 from hivewise_core.store import Store
-from hivewise_core.testing.factories import TEAM_PERSONS, FakeClock, make_dispute, make_item
+from hivewise_core.testing.factories import (
+    T0,
+    TEAM_PERSONS,
+    FakeClock,
+    make_dispute,
+    make_item,
+)
 from hivewise_core.testing.oidc import FakeIssuer
-from hivewise_harvester.push import PushBatch, payload
+from hivewise_harvester.push import PUSH_BATCH_ITEMS, PushBatch, payload
+from hivewise_postgres.store import PgStore
+from hivewise_postgres.testing import require_dsn
 from hivewise_server import context as server_context
-from hivewise_server import main
+from hivewise_server import handlers, main
 from hivewise_server.app import build_app, transport_security
 from hivewise_server.context import ServerContext
 from hivewise_server.errors import BodyInvalid, ContentTypeError, http_error, json_error, tool_error
 from hivewise_server.oidc import OidcError
 from hivewise_server.principals import Forbidden, OnBehalfOfRejected, Unauthenticated
-from hivewise_server.routes import MAX_BODY_BYTES, MAX_JSON_DEPTH, json_body, nesting_depth
+from hivewise_server.routes import (
+    MAX_BODY_BYTES,
+    MAX_JSON_DEPTH,
+    MAX_JSON_NODES,
+    json_body,
+    json_shape,
+    nesting_depth,
+)
 from hivewise_server.session import seal, unseal
 from hivewise_server.testing import (
     SESSION_SECRET,
     agent_token,
     audit_rows,
     bearer,
+    mcp_call,
+    person_bearer,
     persons,
     s256_challenge,
     token_form,
@@ -195,6 +213,61 @@ def test_healthz_needs_no_auth_and_me_needs_a_session(client: TestClient) -> Non
     unauthenticated = client.post("/mcp", json={})
     assert unauthenticated.status_code == 401
     assert "resource_metadata" not in unauthenticated.headers["www-authenticate"]
+
+
+def test_healthz_reads_the_store_and_answers_503_when_the_read_fails(
+    client: TestClient,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    real = store.get_person
+    reads: list[str] = []
+
+    def counted(person_id: str) -> Person | None:
+        reads.append(person_id)
+        return real(person_id)
+
+    monkeypatch.setattr(store, "get_person", counted)
+    healthy = client.get("/healthz")
+    assert (healthy.status_code, healthy.json()) == (200, {"ok": True})
+    assert len(reads) == 1  # one cheap store read per probe
+
+    # A store that cannot be read, a lost Postgres connection among them, is unhealthy, so a
+    # supervisor sees the outage; the log names the failure's type and nothing else.
+    for failure in (StoreError("postgres: OperationalError"), RuntimeError("anything at all")):
+
+        def failing(person_id: str, failure: Exception = failure) -> Person | None:
+            raise failure
+
+        monkeypatch.setattr(store, "get_person", failing)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="hivewise_server"):
+            down = client.get("/healthz")
+        assert (down.status_code, down.json()) == (503, {"error": "unavailable"})
+        logged = [r.getMessage() for r in caplog.records if r.name == "hivewise_server"]
+        assert logged == [f"healthz: store read failed: {type(failure).__name__}"]
+        assert all(r.exc_info is None for r in caplog.records)
+    monkeypatch.setattr(store, "get_person", real)
+    assert client.get("/healthz").status_code == 200  # healthy again once the store answers
+
+
+def test_healthz_sees_a_lost_postgres_connection_and_the_server_recovers(
+    client: TestClient, store: Store, issuer: FakeIssuer
+) -> None:
+    if not isinstance(store, PgStore):
+        pytest.skip("a Postgres connection only")
+    persons(store)
+    p1 = person_bearer(issuer, "p1")
+    assert client.get("/me", headers=p1).status_code == 200
+    with psycopg.connect(require_dsn(), autocommit=True) as admin:
+        admin.execute("SELECT pg_terminate_backend(%s)", (store._conn.info.backend_pid,))
+    # The probe that meets the lost connection answers 503; the next call reopens it, and
+    # the server serves again without a restart.
+    down = client.get("/healthz")
+    assert (down.status_code, down.json()) == (503, {"error": "unavailable"})
+    assert client.get("/healthz").json() == {"ok": True}
+    assert client.get("/me", headers=p1).status_code == 200
 
 
 def test_login_redirects_to_the_issuer_with_pkce_and_callback_signs_in(
@@ -452,6 +525,33 @@ def test_errors_map_to_status_codes_and_never_echo_values(caplog: pytest.LogCapt
     assert tool_error(RuntimeError("sk-ant-api03-FAKE")) == "RuntimeError"
 
 
+def test_an_unexpected_error_in_a_tool_is_logged_by_its_type_alone(
+    client: TestClient,
+    issuer: FakeIssuer,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    persons(store)
+    p1 = person_bearer(issuer, "p1")
+    args = {"query": "deploys"}
+    assert mcp_call(client, "kb_search", args, headers=p1) is not None  # the positive control
+
+    def broken(*_: Any) -> Any:
+        raise RuntimeError("row sk-ant-api03-FAKE")
+
+    monkeypatch.setattr(handlers, "search", broken)
+    with caplog.at_level(logging.DEBUG):
+        error = mcp_call(client, "kb_search", args, headers=p1, expect_error=True)
+    assert error == "Error executing tool kb_search: InternalError"
+    # The server's own line names the type, and no record anywhere (the SDK's included)
+    # carries the message or a traceback.
+    ours = [r.getMessage() for r in caplog.records if r.name == "hivewise_server"]
+    assert ours == ["tool failed: RuntimeError"]
+    assert "sk-ant" not in caplog.text
+    assert all(r.exc_info is None for r in caplog.records)
+
+
 class _Body(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -572,12 +672,57 @@ def test_nesting_depth_holds_no_entry_per_scalar() -> None:
     tracemalloc.start()
     try:
         assert nesting_depth(wide) == 1
+        assert json_shape(wide) == (1, 200_001)  # every value counted, none stacked
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
     assert peak < 64 * 1024, peak
     assert nesting_depth([{"a": [1, {"b": []}]}, 2, [[]]]) == 5
     assert nesting_depth(7) == 0 and nesting_depth({}) == 1
+    # Every value, containers and scalars alike, is counted once; an object's keys are not.
+    assert json_shape([{"a": [1, {"b": []}]}, 2, [[]]]) == (5, 9)
+    assert json_shape(7) == (0, 1) and json_shape({}) == (1, 1)
+    assert json_shape({"a": None, "b": "x", "c": 1.5, "d": True}) == (1, 5)
+
+
+def test_json_body_refuses_a_body_holding_more_values_than_the_limit() -> None:
+    # The largest legitimate body is a push batch. A member queues at most PUSH_BATCH_ITEMS
+    # items a batch, and 200 generous items (a thousand-character claim, eight topics, ten
+    # sources with long links and full excerpts) hold under a tenth of the limit's values.
+    item = make_item(
+        claim="c" * 1000,
+        topics=[f"topic-{n}" for n in range(8)],
+        sources=[
+            Source(
+                type="session",
+                link="https://example.test/" + "l" * 400,
+                excerpt="e" * 280,
+                captured_at=T0,
+            )
+            for _ in range(10)
+        ],
+        author=Author(person_id="p1", display_name="Alice", harvester_id="h1"),
+    )
+    batch = PushBatch(id=new_item_id(), key_id="0" * 16, created_at=T0, items=[item] * 200)
+    pushed = {**payload(batch, key_id="0" * 16, sent_at=T0), "signature": "s"}
+    assert PUSH_BATCH_ITEMS <= 200
+    assert json_shape(pushed)[1] * 10 < MAX_JSON_NODES
+
+    def flat(values: int) -> str:
+        """A body `{"v": [0, ...]}` holding `values` JSON values in all."""
+        return '{"v": [' + ", ".join(["0"] * (values - 2)) + "]}"
+
+    json_type = {"content-type": "application/json"}
+    with TestClient(Starlette(routes=[Route("/nested", _nested, methods=["POST"])])) as unit:
+        # The positive control: a body holding exactly the limit's values is read.
+        at_limit = unit.post("/nested", content=flat(MAX_JSON_NODES), headers=json_type)
+        assert (at_limit.status_code, at_limit.json()) == (200, {"ok": True})
+        # One value more, or a body of empty objects as wide as the size limit allows, is a
+        # bad body: one answer, which names nothing of the body.
+        wide = '{"v": [' + ",".join(["{}"] * (MAX_BODY_BYTES // 3 - 4)) + "]}"
+        for body in (flat(MAX_JSON_NODES + 1), wide):
+            refused = unit.post("/nested", content=body, headers=json_type)
+            assert (refused.status_code, refused.json()) == (400, {"error": "ValidationError"})
 
 
 def _padded(body: dict[str, Any], size: int) -> bytes:

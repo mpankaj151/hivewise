@@ -164,11 +164,19 @@ def transport_security(
 def _refusals() -> Iterator[None]:
     """Report a refused argument or a Hivewise failure to the calling agent as a tool error,
     in `tool_error`'s words: a not-found and a not-authorised alike, a refused argument's
-    message, and otherwise only the failure's type."""
+    message, and otherwise only the failure's type.
+
+    Anything else is unexpected: it is logged by its type alone through the
+    `hivewise_server` logger, as the HTTP path logs it, and answered `InternalError`, raised
+    from None so that the SDK, which logs an unexpected exception with its message and
+    traceback, sees only that word."""
     try:
         yield
     except (HivewiseError, ValueError) as exc:
         raise ToolError(tool_error(exc)) from exc
+    except Exception as exc:
+        logger.error("tool failed: %s", type(exc).__name__)
+        raise ToolError("InternalError") from None
 
 
 def _serve_tools(mcp: MCPServer, server_ctx: ServerContext) -> None:

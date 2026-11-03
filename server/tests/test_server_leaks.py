@@ -31,8 +31,10 @@ from hivewise_core.keys import (
 from hivewise_core.records import Person
 from hivewise_core.schema import (
     Approval,
+    Author,
     Item,
     Kind,
+    LinkType,
     Scope,
     Source,
     Status,
@@ -41,14 +43,15 @@ from hivewise_core.schema import (
 )
 from hivewise_core.serving import ANSWER_K_MAX
 from hivewise_core.store import SEARCH_MAX, Store
-from hivewise_core.testing.factories import BOB, T0, FakeClock, make_item
+from hivewise_core.testing.factories import ALICE, BOB, T0, FakeClock, make_item
 from hivewise_core.testing.oidc import FakeIssuer
-from hivewise_core.testing.scope_leaks import FINANCE, PLATFORM, Seeded
-from hivewise_harvester.push import PushBatch, payload
+from hivewise_core.testing.scope_leaks import ACME, CAROL, FINANCE, PLATFORM, Seeded
+from hivewise_harvester.push import PUSH_BATCH_ITEMS, PushBatch, payload
 from hivewise_server.principals import OBO_HEADER
-from hivewise_server.routes import MAX_BODY_BYTES
+from hivewise_server.routes import MAX_BODY_BYTES, MAX_JSON_NODES
 from hivewise_server.routes import push as push_route
 from hivewise_server.routes.persons import TEXT_LIMIT
+from hivewise_server.routes.push import MAX_PUSH_ITEMS
 from hivewise_server.testing import (
     audit_rows,
     bearer,
@@ -347,6 +350,108 @@ def test_unreadable_and_absent_ids_answer_alike(  # Review Focus 1
     assert set(live.json()) == set(gone.json()) == {"grant", "expires_at"}
     assert live.json()["expires_at"] == gone.json()["expires_at"]
     assert len(live.json()["grant"]) == len(gone.json()["grant"])
+
+
+def test_a_key_revocation_answers_only_ids_the_revoker_reads(
+    client: TestClient, issuer: FakeIssuer, store: Store, seeded: Seeded, clock: FakeClock
+) -> None:
+    key_id = seeded.keys["p1"][1].key_id
+
+    def kept(scope: Scope, claim: str, author: Author, *, signed: bool = False) -> Item:
+        approval = Approval(approver=author.person_id or "p1", approved_at=clock.now)
+        item = make_item(Status.ACTIVE, claim=claim, scope=scope, author=author, approval=approval)
+        store.insert([item.replace(signer_key_id=key_id) if signed else item], actor="test")
+        got = store.get(item.core.id, INGEST_READER)
+        assert got is not None
+        return got
+
+    def corroborated(target: Item) -> None:
+        """Alice's key merges a source into the target, as a push's merge does."""
+        source = Source(
+            type="session",
+            link=f"https://example.test/{target.core.id}",
+            excerpt="Alice said so",
+            captured_at=clock.now,
+        )
+        store.merge(
+            target.core.id,
+            new_item_id(),
+            [source],
+            "p1",
+            author=ALICE,
+            content_hash=target.content_hash,
+            signer_key_id=key_id,
+            actor="test",
+        )
+
+    # What alice's key signed: an org item, which a team:finance item of bob's and a
+    # platform item of hers link to, and an item in team:finance, a scope she reads no more.
+    org = kept(ACME, "Acme deploys go through the release train.", ALICE, signed=True)
+    theirs = kept(FINANCE, "Finance ships the ledger on Fridays.", BOB)
+    mine = kept(PLATFORM, "Platform ships the runner on Fridays.", ALICE)
+    for linked in (theirs, mine):
+        store.link(linked.core.id, LinkType.RELATED, org.core.id, actor="test")
+    gone = kept(FINANCE, "Finance closes the books monthly.", ALICE, signed=True)
+    # And it corroborated bob's finance item and her own platform item.
+    for target in (theirs, mine):
+        corroborated(target)
+    hidden = {theirs.core.id, gone.core.id}
+    clock.tick(hours=1)
+
+    since = (clock.now - timedelta(days=1)).isoformat()
+    response = client.post(
+        f"/v1/keys/{key_id}/revoke",
+        json={"compromised_since": since},
+        headers=person_bearer(issuer, "p1"),
+    )
+    assert response.status_code == 200, response.text
+    report = response.json()["data"]
+    # The positive control: everything she reads that the revocation touched is named.
+    assert report["held"] == [org.core.id]
+    assert report["rechecked"] == [mine.core.id]
+    # Each merge left a merged source and a corroboration: the two entries in hers.
+    assert [target for target, _ in report["unmerged"]] == [mine.core.id] * 2
+    assert report["notified"] == ["p1"]  # the one held notice, about the org item
+    # Nothing about bob's finance item or the finance item her key signed appears, as an
+    # id or as a count, though the revocation held, unlinked and unmerged both.
+    assert not _holds(report, hidden)
+    assert _stored_status(store, gone.core.id) is Status.HELD
+    unlinked = store.get(theirs.core.id, INGEST_READER)
+    assert unlinked is not None and unlinked.links == []
+    assert (unlinked.merged_sources, unlinked.corroborated_by) == ([], [])
+
+    # An admin revoking another person's key is answered only what the admin reads: root
+    # reads none of carol's org item, so the answer names nothing, the held notice carol
+    # was sent included, though the item is held.
+    carols = seeded.keys["p3"][1].key_id
+    approval = Approval(approver="p3", approved_at=clock.now)
+    signed = make_item(
+        Status.ACTIVE, claim="Acme ships on Mondays.", scope=ACME, author=CAROL, approval=approval
+    )
+    store.insert([signed.replace(signer_key_id=carols)], actor="test")
+    clock.tick(hours=1)
+    by_root = client.post(
+        f"/v1/keys/{carols}/revoke",
+        json={"compromised_since": since},
+        headers=person_bearer(issuer, "p0"),
+    )
+    assert by_root.status_code == 200, by_root.text
+    assert by_root.json()["data"] == {
+        "key_id": carols,
+        "held": [],
+        "unmerged": [],
+        "rechecked": [],
+        "deferred": [],
+        "notified": [],
+    }
+    assert _stored_status(store, signed.core.id) is Status.HELD
+    assert [n.recipient for n in store.list_notices("p3") if n.item_id == signed.core.id] == ["p3"]
+
+
+def _stored_status(store: Store, item_id: str) -> Status:
+    item = store.get(item_id, INGEST_READER)
+    assert item is not None
+    return item.status
 
 
 def test_a_scope_the_caller_cannot_read_answers_as_an_absent_scope(
@@ -924,6 +1029,83 @@ def test_a_push_tells_a_key_ids_state_only_to_the_keys_holder(
         (413, b'{"error":"body_too_large"}', tuple(sorted(large[0].headers.items())))
     }
     assert audit_rows(store, seen) == []
+
+
+def test_a_push_past_the_value_or_item_limit_is_a_bad_body_for_every_key_id(
+    client: TestClient,
+    store: Store,
+    seeded: Seeded,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The value and item limits run before canonicalisation and before any key is read, so
+    an anonymous caller's oversized body costs the event loop a bounded walk, and its
+    answer is the same whatever key id it names."""
+    alice = seeded.keys["p1"][1]
+    unknown = key_id_for(public_key_text(generate_private_key()))
+    keys_read: list[str] = []
+    canonicalised: list[object] = []
+    real_get_key, real_canonical = store.get_key, push_route.canonical_payload
+
+    def get_key(key_id: str) -> Any:
+        keys_read.append(key_id)
+        return real_get_key(key_id)
+
+    def canonical(value: Any) -> bytes | None:
+        canonicalised.append(value)
+        return real_canonical(value)
+
+    monkeypatch.setattr(store, "get_key", get_key)
+    monkeypatch.setattr(push_route, "canonical_payload", canonical)
+
+    def raw(key_id: str, items: str) -> httpx.Response:
+        """POST /v1/push of a body whose `items` list holds the JSON text `items`, signed by
+        no key (64 zero bytes, in the form sign_payload writes)."""
+        text = (
+            f'{{"key_id": {json.dumps(key_id)}, "sent_at": {json.dumps(clock.now.isoformat())},'
+            f' "items": [{items}], "signature": {json.dumps("A" * 86)}}}'
+        )
+        return client.post("/v1/push", content=text, headers={"Content-Type": "application/json"})
+
+    def alike(responses: list[httpx.Response]) -> set[tuple[int, bytes, tuple[Any, ...]]]:
+        return {(r.status_code, r.content, tuple(sorted(r.headers.items()))) for r in responses}
+
+    # The body's own five values (the object, key_id, sent_at, items and signature) and one
+    # item `{"n": [0, ...]}`'s two containers leave the rest of the limit to the zeros.
+    def one_item(values: int) -> str:
+        return '{"n": [' + ", ".join(["0"] * (values - 7)) + "]}"
+
+    many_items = ", ".join(["{}"] * MAX_PUSH_ITEMS)
+    # The positive controls: a body holding exactly the limit's values, and a batch of
+    # exactly MAX_PUSH_ITEMS items, are read, canonicalised and checked against the key.
+    for items in (one_item(MAX_JSON_NODES), many_items):
+        keys_read.clear()
+        canonicalised.clear()
+        seen = len(store.query_audit())
+        answers = [raw(key_id, items) for key_id in (unknown, alice.key_id)]
+        assert [(r.status_code, r.json()) for r in answers] == [(401, {"error": "unknown_key"})] * 2
+        assert keys_read == [unknown, alice.key_id] and len(canonicalised) == 2
+        assert len(audit_rows(store, seen)) == 2
+
+    # One value more, one item more, or the size limit's worth of empty items, is a bad body
+    # for an unknown key id and alice's live one alike: nothing is canonicalised, no key is
+    # read and nothing is audited.
+    keys_read.clear()
+    canonicalised.clear()
+    seen = len(store.query_audit())
+    widest = ",".join(["{}"] * (MAX_BODY_BYTES // 3 - 100))
+    refused = [
+        raw(key_id, items)
+        for items in (one_item(MAX_JSON_NODES + 1), many_items + ", {}", widest)
+        for key_id in (unknown, alice.key_id)
+    ]
+    assert alike(refused) == {
+        (400, b'{"error":"ValidationError"}', tuple(sorted(refused[0].headers.items())))
+    }
+    assert (keys_read, canonicalised) == ([], [])
+    assert audit_rows(store, seen) == []
+    # The member side never sends a batch near the limit: it queues at most PUSH_BATCH_ITEMS.
+    assert MAX_PUSH_ITEMS >= 5 * PUSH_BATCH_ITEMS
 
 
 def test_a_push_verifies_the_signature_whatever_key_id_it_names(

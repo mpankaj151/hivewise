@@ -3415,12 +3415,22 @@ def test_team_mode_accept_and_add_queue_push_and_report(
     assert result.stdout.splitlines()[1] == _pushed(batches=0, left=1)
     assert result.stderr == "push failed: HTTP 503; run kb push\n"
     assert "push queue: 1 items in 1 batches" in _status_lines(tmp_path)
-    assert _status_json(tmp_path)["push_queue"] == {"items": 1, "batches": 1, "refused": 0}
+    assert _status_json(tmp_path)["push_queue"] == {
+        "items": 1,
+        "batches": 1,
+        "refused": 0,
+        "rejected_ids": [],
+    }
     server.answers(200)
     result = _invoke("push", "--dir", d)
     assert (result.exit_code, result.stdout, result.stderr) == (0, _pushed(written=1) + "\n", "")
     assert not any(line.startswith("push queue:") for line in _status_lines(tmp_path))
-    assert _status_json(tmp_path)["push_queue"] == {"items": 0, "batches": 0, "refused": 0}
+    assert _status_json(tmp_path)["push_queue"] == {
+        "items": 0,
+        "batches": 0,
+        "refused": 0,
+        "rejected_ids": [],
+    }
 
     # kb review accept queues and pushes the same way.
     candidate = _put(tmp_path, "Deploys need a green build.", link="file:///notes/deploys.md")
@@ -3430,7 +3440,8 @@ def test_team_mode_accept_and_add_queue_push_and_report(
 
     # What the server rejects or blocks is reported, under its reason, by kb status. A
     # rejection that can pass later (a scope the approver will read once an admin adds them)
-    # comes back to the local queue unapproved; a permanent one is dropped.
+    # comes back to the local queue unapproved; a permanent one is kept in
+    # push-queue/rejected, which kb status counts by id.
     server.answers(200, "rejected", reason="approver_cannot_read_scope")
     result = _invoke("add", "Releases are tagged.", "--dir", d)
     assert result.exit_code == 0, result.output
@@ -3446,9 +3457,13 @@ def test_team_mode_accept_and_add_queue_push_and_report(
     assert _WAITING.format(n=1) in lines
     assert _status_json(tmp_path)["server_rejections"] == {"approver_cannot_read_scope": 1}
     assert _status_json(tmp_path)["returned_for_review"] == 1
+    assert not any(line.startswith("push rejected:") for line in lines)
     server.answers(200, "rejected", reason="managed_fields")
     result = _invoke("add", "Rollbacks need a ticket.", "--dir", d)
     assert result.exit_code == 0 and result.stdout.splitlines()[1:] == [_pushed(rejected=1)]
+    kept = result.stdout.splitlines()[0].removeprefix("queued ")
+    assert f"push rejected: 1 items kept in push-queue/rejected: {kept}" in _status_lines(tmp_path)
+    assert _status_json(tmp_path)["push_queue"]["rejected_ids"] == [kept]
     listed = _invoke("review", "list", "--json", "--dir", d)
     assert [i["core"]["id"] for doc in json.loads(listed.stdout) for i in doc["items"]] == [
         unreadable
@@ -3492,7 +3507,65 @@ def test_team_mode_accept_and_add_queue_push_and_report(
     lines = _status_lines(tmp_path)
     assert "push refused: 1 batches in push-queue/refused" in lines
     assert not any(line.startswith("push queue:") for line in lines)
-    assert _status_json(tmp_path)["push_queue"] == {"items": 0, "batches": 0, "refused": 1}
+    assert _status_json(tmp_path)["push_queue"] == {
+        "items": 0,
+        "batches": 0,
+        "refused": 1,
+        "rejected_ids": [kept],
+    }
+
+
+def test_a_push_whose_key_is_enrolled_says_the_signature_failed_not_to_enrol_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    key_id = _team(tmp_path)
+    solo = open_solo(tmp_path)
+    person_id = solo.person_id
+    solo.store.close()
+    status: dict[str, Any] = {
+        "push": "unknown_key",  # a known key whose batch did not verify answers this too
+        "code": 200,
+        "body": {"enrolled": True, "revoked": False},
+    }
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/push":
+            return httpx.Response(401, json={"error": status["push"]})
+        return httpx.Response(status["code"], json=status["body"])
+
+    requests = _server(monkeypatch, answer)
+    unverified = "push failed: the server could not verify this batch's signature\n"
+    enrol_again = "push failed: HTTP 401 unknown_key; run kb enrol\n"
+    # Enrolled and live on the server: only the signature failed, and kb enrol would change
+    # nothing. The batch stays queued, after a team-mode add and a kb push alike.
+    result = _invoke("add", "Deploys are Tuesday.", "--dir", d)
+    assert (result.exit_code, result.stderr) == (0, unverified), result.output
+    result = _invoke("push", "--dir", d)
+    assert (result.exit_code, result.stderr) == (1, unverified)
+    assert "push queue: 1 items in 1 batches" in _status_lines(tmp_path)
+    asked = [r for r in requests if r.url.path != "/v1/push"]
+    assert len(asked) == 2 and {str(r.url) for r in asked} == {
+        f"http://kb.test/v1/keys/{key_id}/status?person_id={person_id}"
+    }
+    assert all(r.method == "GET" for r in asked)
+    # Not enrolled, revoked, or no status answered: the key must be enrolled again.
+    for code, body in (
+        (200, {"enrolled": False, "revoked": False}),
+        (200, {"enrolled": True, "revoked": True}),
+        (503, None),
+        (200, {"enrolled": "yes"}),
+    ):
+        status.update(code=code, body=body)
+        result = _invoke("push", "--dir", d)
+        assert (result.exit_code, result.stderr) == (1, enrol_again), (code, body)
+    # Any other refusal never asks.
+    status.update(push="revoked_key", code=200, body={"enrolled": True, "revoked": False})
+    seen = len(requests)
+    result = _invoke("push", "--dir", d)
+    revoked = "push failed: HTTP 401 revoked_key; run kb enrol\n"
+    assert (result.exit_code, result.stderr) == (1, revoked)
+    assert [r.url.path for r in requests[seen:]] == ["/v1/push"]
 
 
 def test_team_mode_accept_and_add_refuse_until_the_device_is_enrolled(

@@ -241,6 +241,71 @@ def test_issue_list_and_revoke_a_person_bound_token(
     assert _no_row_holds(store, text, secret, altered, unknown, garbage, root_text)
 
 
+def test_token_routes_answer_text_that_is_no_id_as_an_absent_id_without_reading_it(
+    client: TestClient, issuer: FakeIssuer, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    persons(store)
+    p1, root = bearer(issuer.token("sub-p1")), bearer(issuer.token("sub-p0"))
+    _, own = _mint(client, p1, kind="person")
+    _, bot = bot_token(client, issuer, "sub-p0", scopes=["team:platform"], owner="p1")
+    read: list[str] = []
+    get_token, list_tokens = store.get_token, store.list_tokens
+
+    def reading_token(token_id: str) -> Any:
+        read.append(token_id)
+        return get_token(token_id)
+
+    def reading_list(person_id: str) -> Any:
+        read.append(person_id)
+        return list_tokens(person_id)
+
+    monkeypatch.setattr(store, "get_token", reading_token)
+    monkeypatch.setattr(store, "list_tokens", reading_list)
+    absent = new_item_id()
+    # The positive controls: an id-shaped id is read, and a stored one acted on.
+    assert client.patch(f"/v1/tokens/{bot.token_id}", json={"owner": "p3"}, headers=root).is_success
+    assert client.post(f"/v1/tokens/{own}/revoke", json={}, headers=p1).status_code == 200
+    assert client.get("/v1/tokens", params={"person_id": "p1"}, headers=root).is_success
+    assert {bot.token_id, own, "p1"} <= set(read)  # a store's writes may read them again
+
+    # A path id holding U+0000, or of no token id's shape, answers what an absent id gets,
+    # audited on no id, and reaches no store read: on Postgres a NUL would be a StoreError.
+    for method, path, body, action in (
+        ("POST", "/v1/tokens/{}/revoke", {}, "refused_revoke_token"),
+        ("PATCH", "/v1/tokens/{}", {"owner": "p1"}, "refused_update_token"),
+    ):
+        read.clear()
+        seen = len(store.query_audit())
+        missing = client.request(method, path.format(absent), json=body, headers=root)
+        assert read == [absent], path
+        assert audit_rows(store, seen) == [(action, "p0", None, absent)], path
+        for text in ("%00", f"{absent[:-1]}%00", "not-a-token-id"):
+            read.clear()
+            seen = len(store.query_audit())
+            refused = client.request(method, path.format(text), json=body, headers=root)
+            assert (
+                (refused.status_code, refused.json())
+                == ((missing.status_code, missing.json()))
+                == (404, {"error": "not found"})
+            ), (path, text)
+            assert read == [], (path, text)
+            assert audit_rows(store, seen) == [(action, "p0", None, None)], (path, text)
+
+    # An admin's ?person_id= holding U+0000 names no person, so it lists what an absent
+    # person's lists, without a store read; to anyone else it is not found, as before.
+    read.clear()
+    nobody = client.get("/v1/tokens", params={"person_id": absent}, headers=root)
+    assert (nobody.status_code, nobody.json()) == (200, {"data": []})
+    assert read == [absent]
+    read.clear()
+    for named in ("\x00", "p1\x00"):
+        listed = client.get("/v1/tokens", params={"person_id": named}, headers=root)
+        assert (listed.status_code, listed.json()) == (200, {"data": []}), named
+        hidden = client.get("/v1/tokens", params={"person_id": named}, headers=p1)
+        assert (hidden.status_code, hidden.json()) == (404, {"error": "not found"}), named
+    assert read == []
+
+
 def test_a_cookie_write_from_another_origin_is_refused_and_writes_nothing(
     client: TestClient, store: Store, signed_in: Callable[..., Person]
 ) -> None:

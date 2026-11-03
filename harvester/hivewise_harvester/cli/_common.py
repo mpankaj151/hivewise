@@ -117,7 +117,10 @@ def _add_spend(solo: Solo, classifier: ClassifyRole) -> None:
 # Seconds each push request to the team server may take.
 _PUSH_TIMEOUT = 30
 # The push errors after which this device's key must be enrolled again.
-_ENROL_AGAIN = frozenset({"HTTP 401 revoked_key", "HTTP 401 unknown_key"})
+_UNKNOWN_KEY = "HTTP 401 unknown_key"
+_ENROL_AGAIN = frozenset({"HTTP 401 revoked_key", _UNKNOWN_KEY})
+# What a push answered `unknown_key` prints when the server reports the key enrolled.
+_UNVERIFIED = "push failed: the server could not verify this batch's signature"
 
 
 def _not_enrolled(solo: Solo, key_id: str) -> bool:
@@ -169,8 +172,8 @@ def _returned_line(report: PushReport) -> str | None:
 def _push_after_accept(solo: Solo, signer: tuple[Ed25519PrivateKey, KeyRecord]) -> None:
     """Push the queue a team-mode accept or add just added to, and print the push line (and
     the returned line). A failed push leaves its batch queued and says to run kb push, or kb
-    enrol when the server refused the device key; the accept stands, so it changes no exit
-    code."""
+    enrol when the server refused the device key, or that the batch's signature failed
+    (`_push_failure`); the accept stands, so it changes no exit code."""
     try:
         report = _push(solo, signer[0], signer[1].key_id)
     except (HivewiseError, OSError) as exc:  # a queued batch it cannot read: kb push names it
@@ -181,8 +184,61 @@ def _push_after_accept(solo: Solo, signer: tuple[Ed25519PrivateKey, KeyRecord]) 
     if returned is not None:
         typer.echo(returned)
     if report.error is not None:
-        then = "run kb enrol" if report.error in _ENROL_AGAIN else "run kb push"
-        typer.echo(f"push failed: {report.error}; {then}", err=True)
+        line = _push_failure(solo, signer[1].key_id, report.error, otherwise="run kb push")
+        typer.echo(line, err=True)
+
+
+class _Unanswered(Exception):
+    """The server did not answer a key status; the message is the line to print."""
+
+
+def _key_status(
+    http: httpx.Client, server_url: str, key_id: str, person_id: str
+) -> tuple[bool, bool]:
+    """(enrolled, revoked) as the server reports `key_id` for `person_id`."""
+    try:
+        response = http.get(
+            f"{server_url}/v1/keys/{key_id}/status", params={"person_id": person_id}
+        )
+    except (httpx.TransportError, httpx.InvalidURL) as exc:
+        raise _Unanswered(f"server unreachable ({type(exc).__name__})") from None
+    try:
+        body = response.json() if response.status_code == 200 else None
+    except ValueError:  # not JSON
+        body = None
+    if isinstance(body, dict):
+        enrolled, revoked = body.get("enrolled"), body.get("revoked")
+        if isinstance(enrolled, bool) and isinstance(revoked, bool):
+            return enrolled, revoked
+    raise _Unanswered(f"server answered {response.status_code} without a key status")
+
+
+def _signature_failed(solo: Solo, key_id: str) -> bool:
+    """Whether a push the server answered `unknown_key` failed only on its batch signature:
+    the server reports this device's key enrolled, and not revoked, for the `[solo]` person
+    (`GET /v1/keys/{key_id}/status`, the pair the key status route answers truthfully). An
+    unanswered status counts as no, so the line falls back to kb enrol."""
+    server_url = (solo.config.team.server_url or "").rstrip("/")
+    try:
+        with httpx.Client(timeout=_PUSH_TIMEOUT) as http:
+            enrolled, revoked = _key_status(http, server_url, key_id, solo.person_id)
+    except _Unanswered:
+        return False
+    return enrolled and not revoked
+
+
+def _push_failure(solo: Solo, key_id: str, error: str, *, otherwise: str | None) -> str:
+    """The stderr line for a push that failed with `error`, the batch still queued.
+
+    Since the server answers a known key whose batch signature does not verify exactly as
+    an unknown key, `unknown_key` from a key the server reports enrolled says the signature
+    failed: `kb enrol` would report `enrolled` and change nothing. Any other refused key
+    names kb enrol; every other failure names `otherwise`, when given.
+    """
+    if error == _UNKNOWN_KEY and _signature_failed(solo, key_id):
+        return _UNVERIFIED
+    then = "run kb enrol" if error in _ENROL_AGAIN else otherwise
+    return f"push failed: {error}" + ("" if then is None else f"; {then}")
 
 
 def _check_person_input(claim: str | None, kind: Kind | None) -> None:

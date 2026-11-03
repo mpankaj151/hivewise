@@ -21,6 +21,7 @@ from starlette.responses import JSONResponse, RedirectResponse, Response
 from hivewise_core.ingest_context import audit
 from hivewise_core.records import Person
 from hivewise_server.context import ServerContext
+from hivewise_server.errors import logger
 from hivewise_server.identity import sign_in
 from hivewise_server.oidc import OidcError, pkce_pair
 from hivewise_server.principals import Caller, Unauthenticated, resolve_caller, session_person
@@ -31,6 +32,8 @@ from hivewise_server.session import OIDC_COOKIE, SESSION_COOKIE, seal, unseal
 LOGIN_TTL = timedelta(minutes=10)
 # Where a sign-in lands without a local `next`.
 DEFAULT_NEXT = "/me"
+# The person id /healthz looks up: not a ULID, so no person holds it.
+_HEALTH_PROBE_ID = "healthz"
 # "/" not followed by "/" or "\": a browser resolves `Location: ///evil.test` against the
 # server's origin as https://evil.test/, though urlsplit reads its netloc as empty.
 _LOCAL_PATH = re.compile(r"/(?![/\\])")
@@ -101,7 +104,20 @@ def _login_state(request: Request, ctx: ServerContext) -> dict[str, str] | None:
 
 
 async def healthz(request: Request) -> Response:
-    """Liveness: no authentication and no store call."""
+    """Health: no authentication, and one cheap store read, so a store the server cannot
+    reach (a lost Postgres connection among them) is seen by a supervisor.
+
+    The read is a primary-key lookup of an id no person holds: `get_meta` would not do,
+    since every adapter answers it from memory. 200 `{"ok": true}` when the read answers;
+    503 `{"error": "unavailable"}` when it raises anything, logged by the failure's type
+    alone. Nothing is audited.
+    """
+    ctx = ctx_of(request)
+    try:
+        ctx.store.get_person(_HEALTH_PROBE_ID)
+    except Exception as exc:
+        logger.warning("healthz: store read failed: %s", type(exc).__name__)
+        return JSONResponse({"error": "unavailable"}, status_code=503)
     return JSONResponse({"ok": True})
 
 

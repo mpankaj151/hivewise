@@ -1008,7 +1008,7 @@ class SqliteStore(ActingFor):
     def put_key(self, key: KeyRecord, *, actor: str) -> None:
         with self._tx():
             self._write_key(upserted_key(self.get_key(key.key_id), key))
-            self._audit_write(actor, "put_key", None)
+            self._audit_write(actor, "put_key", None, related_id=key.key_id)
 
     def get_key(self, key_id: str) -> KeyRecord | None:
         row = self._conn.execute(
@@ -1040,7 +1040,7 @@ class SqliteStore(ActingFor):
                 stored, revoked_at=revoked_at, compromised_since=compromised_since, reason=reason
             )
             self._write_key(revoked)
-            self._audit_write(actor, "revoke_key", None)
+            self._audit_write(actor, "revoke_key", None, related_id=key_id)
         return revoked
 
     # --- tokens ----------------------------------------------------------------------------

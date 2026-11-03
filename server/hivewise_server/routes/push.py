@@ -62,6 +62,10 @@ from hivewise_server.routes import RouteSpec, ctx_of, json_body
 
 # How far a batch's sent_at may be from the server's clock, either way.
 PUSH_WINDOW = timedelta(hours=1)
+# How many items a batch may carry: five times the 200 a member queues at most (the
+# harvester's PUSH_BATCH_ITEMS), so a member never meets it. A batch with more is a bad body,
+# refused before canonicalisation and before any key is read, alike for every key id.
+MAX_PUSH_ITEMS = 1000
 # The fields a member sets: the signed core, its signature, and its pipeline's flags.
 _MEMBER_FIELDS = frozenset({"core", "signature", "signer_key_id", "flags"})
 # The public half of a key made at start and never kept: a batch naming an unknown key id is
@@ -193,9 +197,11 @@ class _Binding:
 async def push(request: Request) -> Response:
     """POST /v1/push: `{"results": [WriteResult...]}`, one per item, in order.
 
-    A body past MAX_BODY_BYTES is 413, unread. A key id not of key_id_for's shape, a
-    sent_at without a UTC offset, or a signature not of the shape sign_payload writes
-    (`is_signature_text`) is a bad body (400, nothing audited), before any key is read.
+    A body past MAX_BODY_BYTES is 413, unread. A body holding more than MAX_JSON_NODES values
+    (`json_body`), a batch of more than MAX_PUSH_ITEMS items, a key id not of key_id_for's
+    shape, a sent_at without a UTC offset, or a signature not of the shape sign_payload
+    writes (`is_signature_text`) is a bad body (400, nothing audited), before the body is
+    canonicalised and before any key is read, so it is answered alike for every key id.
     Every refusal of the key is 401 with a fixed code, audited `refused_push` on the key id:
     an unknown key, and a known one whose signature does not verify over the received body
     less its signature, are both `unknown_key`. Both run the same canonicalisation and
@@ -210,6 +216,8 @@ async def push(request: Request) -> Response:
     ctx = ctx_of(request)
     ctx.refresh_owners()  # as resolve_caller does, before any acting block
     body = await json_body(request, PushBody)
+    if len(body.items) > MAX_PUSH_ITEMS:
+        raise BodyInvalid()
     sent_at = _sent_at(body.sent_at)
     shaped = re.fullmatch(KEY_ID_PATTERN, body.key_id) is not None
     if not shaped or sent_at is None or not is_signature_text(body.signature):

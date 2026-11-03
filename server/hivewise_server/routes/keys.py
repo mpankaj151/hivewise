@@ -70,7 +70,8 @@ async def list_keys(request: Request) -> Response:
 
 
 async def revoke(request: Request) -> Response:
-    """POST /v1/keys/{key_id}/revoke: `{"data": CompromiseReport}`.
+    """POST /v1/keys/{key_id}/revoke: `{"data": CompromiseReport}`, naming only items the
+    caller's reader reads, every list (and so every count) computed over those alone.
 
     Only a human revokes: an agent, a bot and an on-behalf-of caller are `humans_only`,
     audited `refused_revoke_key` (an on-behalf-of caller's row names whom it acted for). Text
@@ -117,6 +118,10 @@ async def revoke(request: Request) -> Response:
             person_id=caller.person_id,
             context=ctx.ingest_context(),
             actor=caller.actor,
+            # The answer names only items the caller reads, and counts only those: a link
+            # from a narrower scope, or a scope the key's person has left, never tells an
+            # id's existence (the existence-oracle rule).
+            reader=caller.reader,
         )
     return envelope(report)
 

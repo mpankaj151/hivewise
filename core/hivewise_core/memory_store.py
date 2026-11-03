@@ -704,7 +704,7 @@ class MemoryStore(ActingFor):
 
     def put_key(self, key: KeyRecord, *, actor: str) -> None:
         self._keys[key.key_id] = upserted_key(self._keys.get(key.key_id), key)
-        self._audit_write(actor, "put_key", None)
+        self._audit_write(actor, "put_key", None, related_id=key.key_id)
 
     def get_key(self, key_id: str) -> KeyRecord | None:
         return self._keys.get(key_id)
@@ -731,7 +731,7 @@ class MemoryStore(ActingFor):
             stored, revoked_at=revoked_at, compromised_since=compromised_since, reason=reason
         )
         self._keys[key_id] = revoked
-        self._audit_write(actor, "revoke_key", None)
+        self._audit_write(actor, "revoke_key", None, related_id=key_id)
         return revoked
 
     # --- tokens --------------------------------------------------------------------------
