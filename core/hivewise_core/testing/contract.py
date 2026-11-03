@@ -778,12 +778,27 @@ class StoreContract:
     def test_keyword_search_splits_hostnames_and_folds_diacritics(self, store: Store) -> None:
         # Keyword search follows FTS5's unicode61 tokenizer on every adapter: a hostname is
         # its words, and a diacritic folds away.
-        item = make_item(claim="Deploys go through deploy.internal.example.com from the café")
+        item = make_item(claim="Deploys go through deploy.internal.example.com from the caf\u00e9")
         store.insert([item], actor="t")
         for text in ("example", "cafe"):
             hits = store.search(SearchQuery(text=text), SOLO)
             assert hits and hits[0].item.core.id == item.core.id, text
             assert hits[0].keyword_rank == 1, text
+
+    def test_keyword_search_matches_a_punctuated_word_as_a_phrase(self, store: Store) -> None:
+        # SQLite quotes each word of a query as an FTS5 phrase, so a word with punctuation in
+        # it matches its parts in order, never one part alone. Every adapter does the same.
+        mail = make_item(claim="Mail alice@example.com for access")
+        docs = make_item(claim="Docs live at docs.example.org")
+        store.insert([mail, docs], actor="t")
+
+        def keyword_hits(text: str) -> set[str]:
+            hits = store.search(SearchQuery(text=text, k=10), SOLO)
+            return {h.item.core.id for h in hits if h.keyword_rank is not None}
+
+        assert keyword_hits("example") == {mail.core.id, docs.core.id}
+        assert keyword_hits("alice@example.com") == {mail.core.id}
+        assert keyword_hits("example.org") == {docs.core.id}
 
     def test_k_limits_results(self, store: Store) -> None:
         self._seed(store)

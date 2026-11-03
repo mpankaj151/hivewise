@@ -49,9 +49,9 @@ CREATE TABLE items (
   ingested_at         TIMESTAMPTZ,
   question_state_json JSONB,
   -- The claim's and topics' search_tokens joined by spaces: the words SQLite's unicode61
-  -- tokenizer puts in items_fts, casefolded, NFKC-normalised, split at every character that is
-  -- not a letter or number and with diacritics folded, none of which to_tsvector does on its
-  -- own. search_tsv replaces items_fts.
+  -- tokenizer puts in items_fts (hivewise_core.schema.search_tokens states its rules), which
+  -- to_tsvector alone would neither split nor fold the same way. search_tsv replaces
+  -- items_fts.
   search_text         TEXT NOT NULL,
   search_tsv          TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple', search_text)) STORED
 );

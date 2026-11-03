@@ -28,6 +28,23 @@ SCHEMA_VERSION = 1
 EXCERPT_MAX = 280
 _TRAILING_PUNCTUATION = ".!?;:,"
 _WHITESPACE = re.compile(r"\s+")
+# The combining diacritics FTS5's unicode61 drops from a token, from SQLite's
+# sqlite3Fts5UnicodeIsdiacritic: U+0300-0304, 0306-030C, 030F, 0311, 031B, 0323-0328,
+# 032D-032E and 0330-0331.
+_DIACRITICS = frozenset(
+    [
+        *range(0x300, 0x305),
+        *range(0x306, 0x30D),
+        0x30F,
+        0x311,
+        0x31B,
+        *range(0x323, 0x329),
+        0x32D,
+        0x32E,
+        0x330,
+        0x331,
+    ]
+)
 
 
 class Kind(StrEnum):
@@ -262,27 +279,62 @@ def normalise_claim(claim: str) -> str:
     return text.rstrip(_TRAILING_PUNCTUATION).rstrip()
 
 
+def _folded(char: str) -> str:
+    """unicode61's default remove_diacritics=1 for one token character: a letter that is an
+    ASCII letter with one diacritic becomes that letter; one with two diacritics, and every
+    letter of another script, is kept."""
+    parts = unicodedata.normalize("NFD", char)
+    if (
+        len(parts) == 2
+        and parts[0].isascii()
+        and parts[0].isalpha()
+        and ord(parts[1]) in _DIACRITICS
+    ):
+        return parts[0]
+    return char
+
+
 def search_tokens(text: str) -> list[str]:
     """The words keyword search indexes and matches, by the rules of SQLite FTS5's unicode61
-    tokenizer, the reference: `normalise_claim`, then NFD with every combining mark removed
-    (unicode61's default remove_diacritics), then a split at every character that is not a
-    Unicode letter or number. A hostname, path, email or version is its words, and "café"
-    is "cafe". An adapter whose own tokenizer differs indexes and queries these words only.
+    tokenizer with its defaults, the reference, applied to `normalise_claim(text)`.
+
+    Letters (L*), numbers (N*) and private-use characters (Co) are token characters, and
+    every other character separates, so a hostname, path, email or version is its words.
+    Diacritics fold from Latin letters only: a letter that is an ASCII letter with one
+    diacritic becomes that letter ("café" is "cafe"), while a letter with two diacritics
+    ("ệ") and every letter of another script ("й", "が", "ά") is kept. A standalone
+    combining diacritic of unicode61's set is dropped from its token; any other combining
+    mark separates. An adapter whose own tokenizer differs indexes and queries these words.
     """
     words: list[str] = []
     word: list[str] = []
-    for char in unicodedata.normalize("NFD", normalise_claim(text)):
-        category = unicodedata.category(char)[0]
-        if category == "M":
+    for char in normalise_claim(text):
+        if ord(char) in _DIACRITICS:
             continue
-        if category in ("L", "N"):
-            word.append(char)
+        category = unicodedata.category(char)
+        if category[0] in ("L", "N") or category == "Co":
+            word.append(_folded(char))
         elif word:
             words.append("".join(word))
             word = []
     if word:
         words.append("".join(word))
     return words
+
+
+def search_phrases(text: str) -> list[list[str]]:
+    """The phrases a keyword query matches, any one of them: the `search_tokens` of each
+    space-separated word of `normalise_claim(text)`, in order, for each word that has any.
+
+    SQLite's adapter quotes each such word, its double quotes dropped, as one FTS5 phrase, so
+    a word with punctuation in it ("alice@example.com") matches its tokens as a contiguous
+    run and never one token alone.
+    """
+    return [
+        tokens
+        for word in normalise_claim(text).split()
+        if (tokens := search_tokens(word.replace('"', "")))
+    ]
 
 
 def content_hash(claim: str, scope: Scope) -> str:

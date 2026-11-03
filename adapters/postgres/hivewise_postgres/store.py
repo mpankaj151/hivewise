@@ -91,7 +91,7 @@ from hivewise_core.schema import (
     SignedCore,
     Source,
     Status,
-    search_tokens,
+    search_phrases,
 )
 from hivewise_core.store import (
     SUPERSEDE_CHAIN,
@@ -627,23 +627,25 @@ class PgStore(ActingFor):
         return self._conn.execute(statement, params).fetchall()
 
     def _keyword_ranking(self, text: str, allowed: dict[str, _Row]) -> list[str]:
-        # The words the index holds (rows.search_text), so the parser sees plain words only.
-        tokens = search_tokens(text)
-        if not tokens:
+        # One phrase per query word, in the words the index holds (rows.search_text), so the
+        # parser sees plain words only.
+        phrases = [" ".join(phrase) for phrase in search_phrases(text)]
+        if not phrases:
             return []
-        # Any word matches, as SQLite's OR of quoted tokens does. The OR of the per-word
-        # queries sits in parentheses wherever it is used: @@ and || share one precedence and
-        # associate left, so a bare `search_tsv @@ a || b` would parse as (search_tsv @@ a) || b.
-        # Each token is a bound parameter, never sql.Literal, which does not double a %.
+        # Any phrase matches, as SQLite's OR of quoted words does: phraseto_tsquery needs a
+        # punctuated word's tokens as a contiguous run. The OR of the per-phrase queries sits
+        # in parentheses wherever it is used: @@ and || share one precedence and associate
+        # left, so a bare `search_tsv @@ a || b` would parse as (search_tsv @@ a) || b. Each
+        # phrase is a bound parameter, never sql.Literal, which does not double a %.
         # Normalisation 2 divides the rank by the document's length, as bm25 and the memory
         # store's overlap ratio weigh it: without it, a short exact match ties a longer row
         # that holds the same words, and the tie falls to the lower id.
-        match = sql.SQL(" || ").join(sql.SQL("plainto_tsquery('simple', %s)") for _ in tokens)
+        match = sql.SQL(" || ").join(sql.SQL("phraseto_tsquery('simple', %s)") for _ in phrases)
         statement = sql.SQL(
             "SELECT id FROM items WHERE id = ANY(%s::text[]) AND search_tsv @@ ({match}) "
             "ORDER BY ts_rank_cd(search_tsv, ({match}), 2) DESC, id"
         ).format(match=match)
-        rows = self._conn.execute(statement, [list(allowed), *tokens, *tokens])
+        rows = self._conn.execute(statement, [list(allowed), *phrases, *phrases])
         return [r["id"] for r in rows]
 
     def _vector_ranking(self, vector: Sequence[float], allowed: dict[str, _Row]) -> list[str]:

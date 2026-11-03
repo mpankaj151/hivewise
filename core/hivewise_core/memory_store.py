@@ -46,6 +46,7 @@ from hivewise_core.schema import (
     SignedCore,
     Source,
     Status,
+    search_phrases,
     search_tokens,
 )
 from hivewise_core.store import (
@@ -76,6 +77,15 @@ from hivewise_core.store import (
 # Attributes that configure the store rather than hold its state. batch() snapshots every
 # other attribute, so a container added later is covered without being listed.
 _NOT_STATE = frozenset({"_embedder", "_clock", "_meta", "_in_batch"})
+
+
+def _holds(words: Sequence[str], phrase: Sequence[str]) -> bool:
+    """Whether `phrase` occurs in `words` as a contiguous run."""
+    size = len(phrase)
+    return any(
+        tuple(words[start : start + size]) == tuple(phrase)
+        for start in range(len(words) - size + 1)
+    )
 
 
 def _in_notice_order(notices: Iterable[Notice]) -> list[Notice]:
@@ -377,13 +387,14 @@ class MemoryStore(ActingFor):
             ]
         keyword: list[str] = []
         if text is not None:
-            tokens = set(search_tokens(text))
+            # Any phrase matches, as a contiguous run of the claim's or of one topic's words.
+            phrases = {tuple(phrase) for phrase in search_phrases(text)}
             scored: list[tuple[float, int, str]] = []
             for row in rows:
-                words = set(search_tokens(row.item.core.claim)) | {
-                    word for topic in row.item.core.topics for word in search_tokens(topic)
-                }
-                overlap = len(tokens & words)
+                runs = [search_tokens(row.item.core.claim)]
+                runs.extend(search_tokens(topic) for topic in row.item.core.topics)
+                words = {word for run in runs for word in run}
+                overlap = sum(1 for phrase in phrases if any(_holds(run, phrase) for run in runs))
                 if overlap:
                     scored.append((overlap / max(len(words), 1), overlap, row.item.core.id))
             # Best first; exact ties fall back to ascending id, matching the final hit order.
