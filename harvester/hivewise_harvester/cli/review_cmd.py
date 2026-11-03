@@ -264,10 +264,15 @@ def review_reject(
     item_ids: Annotated[list[str], typer.Argument(help="Candidate ids")],
     directory: DirOption = Path("."),
 ) -> None:
-    """Discard candidates."""
+    """Discard candidates in your queue."""
 
     def body(solo: Solo) -> int:
-        rejected = review.reject(solo.store, item_ids, actor=solo.config.solo.person_id)
+        rejected = review.reject(
+            solo.store,
+            item_ids,
+            reviewer=solo.reader.person_id,  # the id the queue is listed under
+            actor=solo.config.solo.person_id,
+        )
         for item_id in rejected:
             typer.echo(f"rejected {item_id}")
         for item_id in item_ids:
@@ -286,13 +291,14 @@ def review_edit(
     topic: Annotated[list[str] | None, typer.Option(help="Repeatable; replaces the topics")] = None,
     directory: DirOption = Path("."),
 ) -> None:
-    """Rewrite an unapproved candidate's claim, kind or topics."""
+    """Rewrite an unapproved candidate's claim, kind or topics in your queue."""
     _check_person_input(claim, kind)
 
     def body(solo: Solo) -> int:
         edited = review.edit(
             solo.store,
             item_id,
+            reviewer=solo.reader.person_id,  # the id the queue is listed under
             claim=claim,
             kind=kind,
             topics=topic,

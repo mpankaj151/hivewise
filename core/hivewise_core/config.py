@@ -30,8 +30,14 @@ class _Section(BaseModel):
 
 
 class StoreConfig(_Section):
-    adapter: Literal["sqlite"] = "sqlite"
+    """Where items are kept: this person's own SQLite file, or the team's Postgres store.
+
+    The DSN is never written here: `dsn_env` names the environment variable holding it.
+    """
+
+    adapter: Literal["sqlite", "postgres"] = "sqlite"
     path: str = "kb.sqlite"
+    dsn_env: str = "HIVEWISE_PG_DSN"
 
 
 class EmbedConfig(_Section):
@@ -160,6 +166,8 @@ def default_config_toml() -> str:
         "[store]\n"
         'adapter = "sqlite"\n'
         'path = "kb.sqlite"\n'
+        'dsn_env = "HIVEWISE_PG_DSN"  # environment variable holding the Postgres DSN when '
+        'adapter = "postgres"\n'
         "\n"
         "[models.embed]\n"
         '# "fake" is offline and deterministic. "openai" works with any OpenAI-compatible\n'

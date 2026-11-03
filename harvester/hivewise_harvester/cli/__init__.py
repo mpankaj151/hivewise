@@ -299,8 +299,10 @@ def status(
             "pending_write": sum(len(doc.pending_write) for doc in documents),
             "expired": len(review.expired_documents(solo.store, reader=solo.reader)),
         }
+        # The team store is named by its adapter, and its DSN's variable on the text line:
+        # never the DSN, which can carry a password.
         report: dict[str, Any] = {
-            "store": str(directory / solo.config.store.path),
+            "store": "postgres" if solo.on_team_store else str(directory / solo.config.store.path),
             "embedding": {"model": meta.embedding_model, "dimension": meta.embedding_dimension},
             "counts": solo.store.counts_by_status(),
             "pending_candidates": queue["candidates"],
@@ -325,7 +327,10 @@ def status(
         if as_json:
             typer.echo(json.dumps(report, indent=2))
             return 0
-        typer.echo(f"store: {report['store']}")
+        if solo.on_team_store:
+            typer.echo(f"store: postgres ({solo.config.store.dsn_env})")
+        else:
+            typer.echo(f"store: {report['store']}")
         typer.echo(f"embedding: {meta.embedding_model} ({meta.embedding_dimension} dims)")
         for status_name, count in report["counts"].items():
             typer.echo(f"  {status_name}: {count}")
@@ -457,17 +462,26 @@ _NO_SERVE_EXTRA = (
     "kb serve needs the serve extra: pip install 'hivewise-harvester[serve]' "
     "(or uv pip install 'hivewise-harvester[serve]')"
 )
+_TEAM_STORE_SERVE = (
+    "kb serve is the solo stdio server; on the team store agents use kb server's /mcp"
+)
 
 
 @app.command()
 def serve(directory: DirOption = Path(".")) -> None:
-    """Serve kb_search, kb_answer, kb_brief and kb_add to an agent over MCP on stdio."""
+    """Serve kb_search, kb_answer, kb_brief and kb_add to an agent over MCP on stdio, from a
+    SQLite store; on the team store agents use kb server's /mcp."""
     if importlib.util.find_spec("mcp") is None:
         typer.echo(_NO_SERVE_EXTRA, err=True)
         raise typer.Exit(1)
     from hivewise_harvester.mcp_server import build_server
 
     def body(solo: Solo) -> int:
+        if solo.on_team_store:
+            # On the team store every agent is a principal kb server authenticates, never one
+            # that borrows the [solo] person's reads over stdio.
+            typer.echo(_TEAM_STORE_SERVE, err=True)
+            return 1
         build_server(solo).run()  # stdio; blocks until the client disconnects
         return 0
 

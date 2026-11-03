@@ -369,6 +369,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+postgres = [
+    { name = "hivewise-postgres" },
+]
 serve = [
     { name = "mcp" },
 ]
@@ -377,11 +380,12 @@ serve = [
 requires-dist = [
     { name = "hivewise-connectors", editable = "connectors" },
     { name = "hivewise-core", editable = "core" },
+    { name = "hivewise-postgres", marker = "extra == 'postgres'", editable = "adapters/postgres" },
     { name = "hivewise-sqlite", editable = "adapters/sqlite" },
     { name = "mcp", marker = "extra == 'serve'", specifier = ">=2.3,<3" },
     { name = "typer", specifier = ">=0.15,<1" },
 ]
-provides-extras = ["serve"]
+provides-extras = ["serve", "postgres"]
 
 [[package]]
 name = "hivewise-postgres"

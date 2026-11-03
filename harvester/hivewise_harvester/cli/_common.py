@@ -130,6 +130,12 @@ def _text_leaves_machine(config: Config) -> list[str]:
     """Every path by which text leaves this machine, naming hosts only."""
     models = config.models
     leaves: list[str] = []
+    if config.store.adapter == "postgres":
+        # The database may be on another host. The variable is named, never the DSN it holds.
+        leaves.append(
+            "items (claims, excerpts, source links, projects) are stored in the Postgres "
+            f"database {config.store.dsn_env} names"
+        )
     if models.embed.provider != "fake":
         # `kb search` embeds its query text with the same model as the claims (295).
         host = _host(models.embed.base_url)

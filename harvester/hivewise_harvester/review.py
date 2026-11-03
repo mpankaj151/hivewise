@@ -50,9 +50,6 @@ from hivewise_core.schema import Item, Kind, SignedCore, Status
 from hivewise_core.store import SEARCH_MAX, Reader, SearchQuery, Store
 from hivewise_harvester.keys import sign_items
 
-# edit() reads the candidate it rewrites; review runs in solo mode, where reads are unrestricted.
-_SOLO_READER = Reader(person_id="review", scopes=None)
-
 
 class QueueDocument(BaseModel):
     key: str
@@ -249,10 +246,14 @@ def _write(
             return
 
 
-def reject(store: Store, item_ids: Sequence[str], *, actor: str) -> list[str]:
-    """Discard each candidate; the ids discarded. An id that is not a candidate is skipped."""
+def reject(store: Store, item_ids: Sequence[str], *, reviewer: str, actor: str) -> list[str]:
+    """Discard each of the reviewer's candidates; the ids discarded. An id that is not a
+    candidate in the reviewer's queue is skipped, another person's as an absent one is."""
+    queued = {item.core.id for item in store.list_candidates(reviewer)}
     discarded = []
     for item_id in item_ids:
+        if item_id not in queued:
+            continue
         try:
             store.discard_candidate(item_id, actor=actor)
         except (NotFound, CandidateError):
@@ -273,25 +274,28 @@ def edit(
     store: Store,
     item_id: str,
     *,
+    reviewer: str,
     claim: str | None,
     kind: Kind | None,
     topics: Sequence[str] | None,
     blocklist: Sequence[str] = (),
 ) -> Item:
-    """Rewrite an unapproved candidate's claim, kind or topics; None leaves a field as it is.
+    """Rewrite an unapproved candidate in the reviewer's queue: its claim, kind or topics;
+    None leaves a field as it is.
 
     A new claim is stored as deterministic redaction with `blocklist` leaves it, since the
     classify model and the embedder read it, and new topics are cleaned by `clean_topics`.
     The edited core is validated afresh. Raises `ValueError` for a refused claim or kind,
     `RedactionError` when redaction fails, before anything is read or written, `NotFound`
-    for an unknown id and `CandidateError` for an item that is not an unapproved candidate.
+    for an id that is not a candidate in the reviewer's queue (another person's included) and
+    `CandidateError` for an approved one.
     """
     check_person_input(claim=claim, kind=kind)
     if claim is not None:
         claim = redact_text(claim, blocklist=blocklist).text
     if topics is not None:
         topics = clean_topics(topics, blocklist=blocklist)
-    item = store.get(item_id, _SOLO_READER)
+    item = next((c for c in store.list_candidates(reviewer) if c.core.id == item_id), None)
     if item is None:
         raise NotFound(item_id)
     changes: dict[str, object] = {}

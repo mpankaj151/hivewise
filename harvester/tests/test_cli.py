@@ -5,6 +5,7 @@ import shutil
 import socket
 import sqlite3
 import subprocess
+import sys
 from collections.abc import Sequence
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -17,7 +18,13 @@ from typer.testing import CliRunner
 from ulid import ULID
 
 from hivewise_core.classify import ClassifyRole
-from hivewise_core.config import Config, build_classifier, default_config_toml
+from hivewise_core.config import (
+    Config,
+    build_classifier,
+    build_embedder,
+    default_config_toml,
+    load_config,
+)
 from hivewise_core.errors import HivewiseError, RedactionError
 from hivewise_core.ingest import WriteOutcome, WriteResult, ingest
 from hivewise_core.ingest_context import DISAGREEMENT
@@ -36,13 +43,15 @@ from hivewise_core.records import (
 )
 from hivewise_core.schema import Author, Item, Kind, LinkType, Scope, Source, Status, new_item_id
 from hivewise_core.store import Reader, SearchHit, SearchQuery
-from hivewise_core.testing.factories import make_item, make_key
+from hivewise_core.testing.factories import ALICE, BOB, T0, TEAM_PERSONS, make_item, make_key
 from hivewise_harvester import cli, review, team
 from hivewise_harvester.cli import _common, app
 from hivewise_harvester.cli.review_cmd import _header
 from hivewise_harvester.harvest import HarvestStatus, build_roles, load_status, save_status
 from hivewise_harvester.keys import DEVICE_KEY_FILENAME
 from hivewise_harvester.solo import Solo, open_solo
+from hivewise_postgres.store import PgStore
+from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_sqlite.store import SqliteStore
 
 runner = CliRunner()
@@ -2622,3 +2631,220 @@ def test_kb_key_revoke_reports_deferred_rechecks_and_still_exits_0(
     )
     assert _stored(tmp_path, first).status is Status.HELD  # the hold stands
     assert _stored(tmp_path, second).status is Status.ACTIVE
+
+
+# --- the team store ----------------------------------------------------------------------
+
+STORED_IN_POSTGRES = (
+    "items (claims, excerpts, source links, projects) are stored in the Postgres database "
+    "HIVEWISE_PG_DSN names"
+)
+_NOT_A_PERSON = "[solo] person_id is not a person on the team store; sign in to kb server first"
+_NO_TEAM_SERVE = "kb serve is the solo stdio server; on the team store agents use kb server's /mcp"
+
+
+def _team_store(directory: Path) -> PgStore:
+    """The team store HIVEWISE_PG_DSN names, opened with the embedder kb.toml builds, as kb
+    opens it: the schema's first open fixes its embedder, so the CLI must find the same one."""
+    embedder = build_embedder(load_config(directory).models.embed)
+    return PgStore(os.environ["HIVEWISE_PG_DSN"], embedder)
+
+
+def _init_on_the_team_store(directory: Path, monkeypatch: pytest.MonkeyPatch, dsn: str) -> None:
+    """kb init in `directory`, then kb.toml pointed at the schema `dsn` selects."""
+    monkeypatch.setenv("HIVEWISE_PG_DSN", dsn)
+    assert run("init", "--dir", str(directory))[0] == 0
+    _rewrite_config(directory, 'adapter = "sqlite"', 'adapter = "postgres"')
+
+
+def test_a_postgres_kb_toml_opens_the_team_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dsn = require_dsn()
+    d = str(tmp_path)
+    with fresh_schema(dsn) as schema_dsn:
+        _init_on_the_team_store(tmp_path, monkeypatch, schema_dsn)
+        # The [solo] person's sign-in, as adapter_dir stands in for it.
+        with closing(_team_store(tmp_path)) as store:
+            person = Person.build(person_id="solo", display_name="Me", admin=True)
+            store.put_person(person, actor="solo")
+
+        code, out = run("add", "Deploys are Tuesday.", "--dir", d)
+        assert code == 0 and out.startswith("added "), out
+        item_id = out.split()[1]
+        code, out = run("search", "Deploys are Tuesday.", "--json", "--dir", d)
+        assert code == 0 and [hit["id"] for hit in json.loads(out)] == [item_id]
+
+        text = runner.invoke(app, ["status", "--dir", d])
+        assert text.exit_code == 0, text.output
+        lines = text.stdout.splitlines()
+        assert lines[0] == "store: postgres (HIVEWISE_PG_DSN)"
+        [leaves] = [line for line in lines if line.startswith("text leaves this machine: ")]
+        assert leaves == f"text leaves this machine: {STORED_IN_POSTGRES}"
+        machine = runner.invoke(app, ["status", "--json", "--dir", d])
+        assert machine.exit_code == 0, machine.output
+        report = json.loads(machine.stdout)
+        assert report["store"] == "postgres"
+        assert report["text_leaves_machine"] == [STORED_IN_POSTGRES]
+        # The variable is named, never the DSN it holds.
+        for output in (text.output, machine.output):
+            assert os.environ["HIVEWISE_PG_DSN"] not in output and dsn not in output
+
+        # The SQLite file kb init created holds nothing: the add went to the team store.
+        _rewrite_config(tmp_path, 'adapter = "postgres"', 'adapter = "sqlite"')
+        code, out = run("search", "Deploys are Tuesday.", "--json", "--dir", d)
+        assert code == 0 and json.loads(out) == []
+
+
+def test_a_postgres_kb_toml_without_the_dsn_names_the_variable_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, 'adapter = "sqlite"', 'adapter = "postgres"')
+    monkeypatch.delenv("HIVEWISE_PG_DSN", raising=False)
+    result = runner.invoke(app, ["status", "--dir", d])
+    assert (result.exit_code, result.stderr) == (1, "HIVEWISE_PG_DSN is not set\n")
+    # An empty value is unset too: libpq would read "" as its own defaults, another database.
+    monkeypatch.setenv("HIVEWISE_PG_DSN", "")
+    result = runner.invoke(app, ["status", "--dir", d])
+    assert (result.exit_code, result.stderr) == (1, "HIVEWISE_PG_DSN is not set\n")
+
+
+def test_a_postgres_kb_toml_without_the_postgres_extra_says_how_to_install_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, 'adapter = "sqlite"', 'adapter = "postgres"')
+    monkeypatch.setitem(sys.modules, "hivewise_postgres", None)  # the extra is not installed
+    result = runner.invoke(app, ["status", "--dir", d])
+    assert (result.exit_code, result.stderr) == (
+        1,
+        '[store] adapter = "postgres" needs the postgres extra: '
+        "uv pip install 'hivewise-harvester[postgres]'\n",
+    )
+
+
+def test_a_postgres_kb_toml_reads_only_the_operators_scopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dsn = require_dsn()
+    d = str(tmp_path)
+    finance_scope = Scope(kind="team", id="finance")
+    bobs_scope = Scope(kind="person", id="p2")
+    platform = [
+        make_item(claim="Platform deploys run on Tuesday.", author=ALICE),
+        make_item(claim="Platform deploys run on Thursday.", author=ALICE),
+    ]
+    finance = [
+        make_item(claim="Finance deploys run on Monday.", author=BOB, scope=finance_scope),
+        make_item(claim="Finance deploys run on Friday.", author=BOB, scope=finance_scope),
+    ]
+    bobs = make_item(claim="Bob deploys from his laptop.", author=BOB, scope=bobs_scope)
+    platform_dispute = Dispute(
+        id=new_item_id(),
+        scope="team:platform",
+        item_ids=[item.core.id for item in platform],
+        owner="p3",
+        opened_at=T0,
+    )
+    finance_dispute = Dispute(
+        id=new_item_id(),
+        scope="team:finance",
+        item_ids=[item.core.id for item in finance],
+        owner="p2",
+        opened_at=T0,
+    )
+    # A candidate waiting for p2's own review, a kb_add one say.
+    waiting = make_item(
+        Status.CANDIDATE, claim="Bob reviews deploys on Friday.", author=BOB, scope=bobs_scope
+    )
+    hidden = [finance_dispute.id, *(item.core.id for item in finance), bobs.core.id]
+    with fresh_schema(dsn) as schema_dsn:
+        _init_on_the_team_store(tmp_path, monkeypatch, schema_dsn)
+        _rewrite_config(tmp_path, 'person_id = "solo"', 'person_id = "p1"')
+        _rewrite_config(tmp_path, 'scope = "person:solo"', 'scope = "person:p1"')
+        with closing(_team_store(tmp_path)) as store:
+            for person in TEAM_PERSONS:
+                store.put_person(person, actor="seed")
+            store.insert([*platform, *finance, bobs], actor="seed")
+            # Each owner reads its scope, so the reroute kb disputes runs first keeps both.
+            store.open_dispute(platform_dispute, actor="seed")
+            store.open_dispute(finance_dispute, actor="seed")
+            store.put_candidate(waiting)
+            persons = store.list_persons()
+            candidates = store.list_candidates("p2")
+
+        code, out = run("search", "deploys", "--dir", d)
+        assert code == 0, out
+        assert {item.core.id for item in platform} & set(out.split())
+        assert [item_id for item_id in hidden if item_id in out] == []
+
+        result = runner.invoke(app, ["disputes", "--dir", d])
+        assert result.exit_code == 0, result.output
+        header, *members = result.stdout.splitlines()
+        assert header == f"dispute {platform_dispute.id}  scope team:platform  owner p3"
+        assert len(members) == len(platform_dispute.item_ids)
+        for line, member_id in zip(members, platform_dispute.item_ids, strict=True):
+            assert line.startswith(f"  {member_id}  active  "), line
+        assert [item_id for item_id in hidden if item_id in result.output] == []
+
+        # p2's candidate is not p1's to discard or rewrite: it answers as an absent id does.
+        code, lines, err = _review("reject", waiting.core.id, "--dir", d)
+        assert (code, lines, err.splitlines()) == (1, [], [f"not found: {waiting.core.id}"])
+        code, lines, err = _review("edit", waiting.core.id, "--claim", "x", "--dir", d)
+        assert (code, lines, err.splitlines()) == (1, [], [f"not found: {waiting.core.id}"])
+
+        result = runner.invoke(app, ["serve", "--dir", d])
+        assert (result.exit_code, result.stdout, result.stderr) == (1, "", f"{_NO_TEAM_SERVE}\n")
+
+        # No command changed a person record or p2's queue.
+        with closing(_team_store(tmp_path)) as store:
+            assert store.list_persons() == persons
+            assert store.list_candidates("p2") == candidates
+
+        # A [solo] scope grants nothing without membership on the team store.
+        _rewrite_config(tmp_path, 'scope = "person:p1"', 'scope = "team:finance"')
+        solo = open_solo(tmp_path)
+        try:
+            p1_scopes = frozenset({"person:p1", "team:platform", "org:acme"})
+            assert solo.reader == Reader(person_id="p1", scopes=p1_scopes)
+            assert team.graph_for(solo).reader("p1") == solo.reader
+            assert solo.store.list_persons() == persons
+        finally:
+            solo.store.close()
+
+        # The [solo] person must be a person on the team store, before any command reads:
+        # kb search builds no ingest context, so only open_solo can refuse it.
+        _rewrite_config(tmp_path, 'person_id = "p1"', 'person_id = "nobody"')
+        for command in (["search", "deploys"], ["status"]):
+            result = runner.invoke(app, [*command, "--dir", d])
+            assert (result.exit_code, result.stdout, result.stderr) == (
+                1,
+                "",
+                f"{_NOT_A_PERSON}\n",
+            ), command
+
+
+def test_review_reject_and_edit_find_candidates_under_an_empty_solo_person_id(
+    tmp_path: Path,
+) -> None:
+    # Under [solo] person_id = "" the queue is listed under "", the candidates' author
+    # person id, while the solo person is the harvester id.
+    d = str(tmp_path)
+    config = default_config_toml().replace('person_id = "solo"', 'person_id = ""')
+    (tmp_path / "kb.toml").write_text(config)
+    first = _put(tmp_path, "Deploys run on Tuesday.", link="file:///notes/deploys.md")
+    second = _put(tmp_path, "Releases ship from main.", link="file:///notes/releases.md")
+
+    code, lines, _ = _review("edit", first, "--claim", "Deploys run on Wednesday.", "--dir", d)
+    assert (code, lines) == (0, [f"edited {first}"])
+    code, lines, err = _review("reject", second, "--dir", d)
+    assert (code, lines, err) == (0, [f"rejected {second}"], "")
+    solo = open_solo(tmp_path)
+    try:
+        [kept] = solo.store.list_candidates("")
+    finally:
+        solo.store.close()
+    assert (kept.core.id, kept.core.claim) == (first, "Deploys run on Wednesday.")

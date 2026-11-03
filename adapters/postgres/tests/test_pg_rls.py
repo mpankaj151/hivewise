@@ -1,0 +1,221 @@
+"""Row-level security on its own (Review Focus 4): the policies of 0001_init.sql enforce a
+reader's scopes even where no Python filter runs.
+
+These tests reach into the adapter on purpose. `store._conn` is the store's own connection,
+which runs as hivewise_app; raw SQL through it bypasses every Python-side scope filter, so
+what it returns is what the policies alone allow. `_Unfiltered` and `_SeesAll` switch the
+Python filter of `get`, `search` and `history` off while leaving their scope setting in
+place, so those three are shown to set the reader's scopes themselves.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+
+from hivewise_core.errors import NotFound
+from hivewise_core.models import FakeEmbedder
+from hivewise_core.schema import Author, LinkType, Scope, Source
+from hivewise_core.store import Reader, SearchQuery
+from hivewise_core.testing.factories import (
+    ALICE,
+    ALICE_HUMAN,
+    BOB,
+    FINANCE,
+    SOLO,
+    T0,
+    TEAM_PERSONS,
+    make_item,
+)
+from hivewise_postgres.store import PgStore
+
+CAROL = Author(person_id="p3", display_name="Carol", harvester_id="h3")
+
+# The setting a finance reader's team and org give, as _scoped joins scopes.
+FINANCE_AND_ORG = "team:finance" + chr(31) + "org:acme"
+CLAIMS = {
+    "person:p1": "Alice deploys from the release branch.",
+    "team:platform": "Platform deploys happen on Tuesday.",
+    "team:finance": "Finance deploys happen on Monday.",
+    "org:acme": "Acme deploys need a change ticket.",
+}
+
+_Row = dict[str, Any]
+
+
+@pytest.fixture
+def store(pg_schema_dsn: str) -> Iterator[PgStore]:
+    store = PgStore(pg_schema_dsn, FakeEmbedder(16))
+    yield store
+    store.close()
+
+
+def _seed(store: PgStore) -> dict[str, str]:
+    """Every TEAM_PERSONS record; one ACTIVE item per scope; a link from the platform item to
+    the org item; a vote on the platform item; and a second platform claim merged into it with
+    p3 corroborating. The item ids, by scope."""
+    for person in TEAM_PERSONS:
+        store.put_person(person, actor="seed")
+    authors = {"person:p1": ALICE, "team:platform": ALICE, "team:finance": BOB, "org:acme": CAROL}
+    items = [
+        make_item(claim=claim, scope=Scope.parse(scope), author=authors[scope])
+        for scope, claim in CLAIMS.items()
+    ]
+    store.insert(items, actor="seed")
+    ids = {str(item.core.scope): item.core.id for item in items}
+    platform = ids["team:platform"]
+    # A cross-scope link is stored on the narrower item, pointing at the wider one.
+    store.link(platform, LinkType.REFINED_BY, ids["org:acme"], actor="seed")
+    store.record_vote(platform, ALICE_HUMAN, "helpful", actor="seed")
+    second = make_item(
+        claim="Platform deploys run every Tuesday.",
+        scope=Scope.parse("team:platform"),
+        author=CAROL,
+        sources=[Source(type="session", link="session://carol", excerpt="tuesday", captured_at=T0)],
+    )
+    store.merge(
+        platform,
+        second.core.id,
+        second.core.sources,
+        "p3",
+        author=second.core.author,
+        content_hash=second.content_hash,
+        actor="seed",
+    )
+    return ids
+
+
+def _ids(store: PgStore, table: str) -> list[str]:
+    rows = store._conn.execute(f"SELECT id FROM {table} ORDER BY id").fetchall()
+    return [str(row["id"]) for row in rows]
+
+
+def _count(store: PgStore, table: str) -> int:
+    row = store._conn.execute(f"SELECT count(*) AS n FROM {table}").fetchone()
+    assert row is not None
+    return int(row["n"])
+
+
+def _set_scopes(store: PgStore, value: str) -> None:
+    store._conn.execute("SELECT set_config('hivewise.scopes', %s, true)", (value,))
+
+
+def _restricted_ids(store: PgStore) -> tuple[list[str], list[str]]:
+    """The items and items_vec ids a finance-and-org setting reads, in one transaction."""
+    with store._conn.transaction():
+        _set_scopes(store, FINANCE_AND_ORG)
+        return _ids(store, "items"), _ids(store, "items_vec")
+
+
+def test_rls_hides_rows_outside_the_setting_without_the_python_filter(
+    store: PgStore,
+) -> None:  # Review Focus 4
+    ids = _seed(store)
+    who = store._conn.execute("SELECT current_user AS who").fetchone()
+    assert who is not None and who["who"] == "hivewise_app"
+
+    # The positive control: the store's own setting reads every seeded row.
+    with store._conn.transaction():
+        _set_scopes(store, "*")
+        assert _count(store, "persons") == len(TEAM_PERSONS) == 5
+        assert _count(store, "items") == 4 and _count(store, "items_vec") == 4
+        for table in ("links", "merged_sources", "corroborations", "votes"):
+            assert _count(store, table) >= 1, table
+
+    # A restricted setting reads only its scopes' items, and nothing hanging off another's.
+    expected = sorted([ids["team:finance"], ids["org:acme"]])
+    with store._conn.transaction():
+        _set_scopes(store, FINANCE_AND_ORG)
+        assert _ids(store, "items") == expected
+        assert _ids(store, "items_vec") == expected
+        # Every seeded link, merge entry, corroboration and vote has the platform item as its
+        # end; the org-to-platform direction is stored on the narrower item, so never exists.
+        for table in ("links", "merged_sources", "corroborations", "votes"):
+            assert _count(store, table) == 0, table
+        assert _count(store, "persons") == 0  # a restricted setting reads no persons
+
+    # With the setting unset, nothing is visible: fail closed.
+    with store._conn.transaction():
+        assert _count(store, "items") == 0 and _count(store, "items_vec") == 0
+    with store._conn.transaction():
+        _set_scopes(store, "*")
+        assert _count(store, "items") == 4 and _count(store, "items_vec") == 4
+
+
+def test_rls_holds_on_a_superuser_dsn(store: PgStore) -> None:
+    row = store._conn.execute(
+        "SELECT rolsuper FROM pg_roles WHERE rolname = session_user"
+    ).fetchone()
+    if row is None or not row["rolsuper"]:
+        pytest.skip("needs a superuser DSN")
+    ids = _seed(store)
+    # The session's user bypasses row security, but every statement runs as hivewise_app.
+    who = store._conn.execute("SELECT current_user AS who").fetchone()
+    assert who is not None and who["who"] == "hivewise_app"
+    expected = sorted([ids["team:finance"], ids["org:acme"]])
+    assert _restricted_ids(store) == (expected, expected)
+
+
+def test_a_scoped_read_inside_a_batch_restores_the_star_setting(store: PgStore) -> None:
+    ids = _seed(store)
+    platform = ids["team:platform"]
+    with store.batch():
+        assert store.get(platform, FINANCE) is None
+        setting = store._conn.execute(
+            "SELECT current_setting('hivewise.scopes', true) AS scopes"
+        ).fetchone()
+        assert setting is not None and setting["scopes"] == "*"
+        assert store.get(platform, SOLO) is not None
+        # The write policy needs '*' again after the restricted read.
+        updated = store.update_state(platform, trust=0.7, actor="t")
+    assert updated.trust == 0.7
+    stored = store.get(platform, SOLO)
+    assert stored is not None and stored.trust == 0.7
+
+
+class _SeesAll(Reader):
+    """A reader whose Python-side check admits every scope; its `scopes` still set the
+    store's hivewise.scopes."""
+
+    def can_read(self, scope: Scope | str) -> bool:
+        return True
+
+
+class _Unfiltered(PgStore):
+    """A PgStore whose search filter runs no scope clause of its own."""
+
+    def _filtered(self, query: SearchQuery, reader: Reader) -> list[_Row]:
+        return super()._filtered(query, Reader(person_id=reader.person_id, scopes=None))
+
+
+def test_get_search_and_history_set_the_readers_scopes_without_the_python_filter(
+    pg_schema_dsn: str,
+) -> None:
+    store = _Unfiltered(pg_schema_dsn, FakeEmbedder(16))
+    try:
+        ids = _seed(store)
+        assert FINANCE.scopes is not None
+        finance = _SeesAll(person_id=FINANCE.person_id, scopes=FINANCE.scopes)
+        platform, own = ids["team:platform"], ids["team:finance"]
+
+        # The positive control: with the Python filter off, finance still reads its own item,
+        # and an unrestricted reader reads the platform one.
+        assert store.get(own, finance) is not None
+        own_hits = store.search(SearchQuery(text=CLAIMS["team:finance"]), finance)
+        assert own in {hit.item.core.id for hit in own_hits}
+        assert store.history(own, finance) != []
+        assert store.get(platform, SOLO) is not None
+        platform_hits = store.search(SearchQuery(text=CLAIMS["team:platform"]), SOLO)
+        assert platform in {hit.item.core.id for hit in platform_hits}
+
+        # Only the setting each call puts in place stands between finance and platform.
+        assert store.get(platform, finance) is None
+        hits = store.search(SearchQuery(text=CLAIMS["team:platform"]), finance)
+        assert platform not in {hit.item.core.id for hit in hits}
+        assert {hit.item.core.id for hit in hits} <= {own, ids["org:acme"]}
+        with pytest.raises(NotFound):
+            store.history(platform, finance)
+    finally:
+        store.close()
