@@ -508,9 +508,9 @@ def _erase_merged(
     `refused_retract` with the id, outside any batch. Then one batch removes the id's merged
     entries from the target, and every corroboration by the entry's author once no other
     merged entry of theirs remains there (each merge mints its own, and trust counts
-    distinct persons); writes its stones at the entry's content hash, under the entry
-    author's keys and, for everyone, the author-free one, a retraction never replacing a
-    forget stone; recomputes the target's trust from the record; and audits
+    distinct persons), recomputing the target's trust from the record (`_unmerge`); writes
+    its stones at the entry's content hash, under the entry author's keys and, for
+    everyone, the author-free one, a retraction never replacing a forget stone; and audits
     `forget_merged` or `retract_merged` with the target as related id. Nothing is withdrawn
     (an entry has no links, dispute or answer) and no one is notified: the entry's author
     is the one erased, not a co-contributor of a removed row.
@@ -536,16 +536,13 @@ def _erase_merged(
     if author_id is not None and all(m.author.person_id != author_id for m in remaining):
         entry_ids += [c.entry_id for c in target.corroborated_by if c.person_id == author_id]
     with store.batch():
-        store.unmerge(target_id, entry_ids, actor=actor)
+        _unmerge(store, [(target_id, e) for e in entry_ids], context=context, actor=actor)
         if kind is TombstoneKind.FORGET:
             tombstones = _forget_tombstones(
                 store, item_id, entry.content_hash, entry.author, everyone=everyone
             )
         else:
             tombstones = _retraction_tombstones(store, item_id, entry.content_hash, entry.author)
-        votes = store.list_votes(target_id)
-        trust = compute_trust(_row(store, target_id), votes, authority=context.source_authority)
-        store.update_state(target_id, trust=trust, actor=actor)
         audit(
             store,
             action=f"{action}_merged",
