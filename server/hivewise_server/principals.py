@@ -116,7 +116,7 @@ def session_person(request: Request, ctx: ServerContext) -> Person | None:
 def forbid(
     ctx: ServerContext,
     caller: Caller,
-    reason: Literal["humans_only", "admins_only"],
+    reason: Literal["forbidden_scope", "humans_only", "admins_only"],
     *,
     action: str,
     related_id: str | None = None,

@@ -17,7 +17,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import Field
@@ -39,28 +39,12 @@ from hivewise_core.serving import (
     FeedbackResult,
 )
 from hivewise_core.store import SEARCH_MAX
-from hivewise_core.tool_args import INSTRUCTIONS
+from hivewise_core.tool_args import INSTRUCTIONS, AsOfArg, ProjectArg, ScopeArg, utc
 from hivewise_harvester import team
 from hivewise_harvester.solo import Solo
 
 if TYPE_CHECKING:
     from mcp.server import MCPServer
-
-# The tools' argument types, which the SDK publishes as their input schema.
-ScopeArg = Annotated[str | None, Field(description="Only items in this scope, of the form kind:id")]
-ProjectArg = Annotated[
-    str | None,
-    Field(description="Only items about this project: a normalised git remote URL or folder"),
-]
-AsOfArg = Annotated[
-    datetime | None,
-    Field(description="What held at this ISO 8601 time; one without a zone is read as UTC"),
-]
-
-
-def _utc(when: datetime | None) -> datetime | None:
-    """`when` as an aware datetime, reading a naive one as UTC, as `kb search` does."""
-    return when.replace(tzinfo=UTC) if when is not None and when.tzinfo is None else when
 
 
 def build_server(solo: Solo) -> MCPServer:
@@ -127,7 +111,7 @@ def build_server(solo: Solo) -> MCPServer:
                 kinds=kinds,
                 project=project,
                 topics=topics,
-                as_of=_utc(as_of),
+                as_of=utc(as_of),
                 k=k,
                 blocklist=config.privacy.blocklist,
             )
@@ -149,7 +133,7 @@ def build_server(solo: Solo) -> MCPServer:
             question=question,
             answer_completer=answerer,
             scope=scope,
-            as_of=_utc(as_of),
+            as_of=utc(as_of),
             k=k,
             blocklist=config.privacy.blocklist,
             source_authority=config.ingest.source_authority,
@@ -174,7 +158,7 @@ def build_server(solo: Solo) -> MCPServer:
                 reader=reader,
                 project=project,
                 scope=scope,
-                since=_utc(since),
+                since=utc(since),
                 source_authority=config.ingest.source_authority,
             )
 

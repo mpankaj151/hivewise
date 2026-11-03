@@ -14,6 +14,7 @@ from typing import Annotated, Any
 
 import typer
 
+from hivewise_core import review
 from hivewise_core.config import CONFIG_FILENAME, build_classifier, default_config_toml
 from hivewise_core.disputes import reroute_open_disputes
 from hivewise_core.errors import BudgetExhausted, ConfigError
@@ -27,7 +28,7 @@ from hivewise_core.schema import EXCERPT_MAX, Item, Kind, SignedCore, Source, St
 from hivewise_core.serving import _shadowed, kb_brief
 from hivewise_core.store import SearchQuery
 from hivewise_core.withdrawal import forget_item
-from hivewise_harvester import review, team
+from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
     _BLOCKED,
     DirOption,

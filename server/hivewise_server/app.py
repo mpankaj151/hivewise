@@ -7,31 +7,47 @@ transport needs no event stream. No OAuth protected-resource metadata is publish
 client is never led to run OAuth and present the person's own access token; members register
 agents with tokens of their own.
 
-The middleware verifies a bearer on every route, /mcp and ours alike; a route resolves the
-verified bearer, or the session cookie, to its caller through `resolve_caller`.
+The middleware verifies a bearer on every route, /mcp and ours alike; a route or a tool
+resolves the verified bearer, or the session cookie, to its caller through `resolve_caller`,
+which also applies a bot's suspension, an on-behalf-of grant and a revocation since the
+verifier ran. The five tools at /mcp and the serving routes call the same `handlers`.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from mcp.server import MCPServer
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import AnyHttpUrl
+from pydantic import AnyHttpUrl, Field
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import Response
 
+from hivewise_core.errors import HivewiseError
+from hivewise_core.feedback import FeedbackResult
 from hivewise_core.ingest_context import audit
-from hivewise_core.tool_args import INSTRUCTIONS
+from hivewise_core.schema import Kind
+from hivewise_core.serving import ANSWER_K_MAX, AddResult, Answer, Brief, Citation
+from hivewise_core.store import SEARCH_MAX
+from hivewise_core.tool_args import INSTRUCTIONS, AsOfArg, ProjectArg, ScopeArg
+from hivewise_server import handlers
 from hivewise_server.context import ServerContext
-from hivewise_server.errors import json_error
+from hivewise_server.errors import json_error, tool_error
+from hivewise_server.handlers import AddArgs, AnswerArgs, BriefArgs, FeedbackArgs, SearchArgs
 from hivewise_server.identity import sign_in
 from hivewise_server.oidc import OidcError
-from hivewise_server.routes import Handler, auth, tokens
+from hivewise_server.principals import Caller, Unauthenticated, resolve_caller
+from hivewise_server.routes import Handler, auth, review, serving, tokens
 from hivewise_server.tokens import TOKEN_PREFIX, authenticate_token, parse_token
 
 logger = logging.getLogger("hivewise_server")
@@ -134,6 +150,156 @@ def transport_security(
     )
 
 
+@contextmanager
+def _refusals() -> Iterator[None]:
+    """Report a refused argument or a Hivewise failure to the calling agent as a tool error,
+    in `tool_error`'s words: a not-found and a not-authorised alike, a refused argument's
+    message, and otherwise only the failure's type."""
+    try:
+        yield
+    except (HivewiseError, ValueError) as exc:
+        raise ToolError(tool_error(exc)) from exc
+
+
+def _serve_tools(mcp: MCPServer, server_ctx: ServerContext) -> None:
+    """Register the five tools on `mcp`. Each resolves its caller from the request /mcp
+    received, then calls its handler inside the caller's one acting block.
+
+    Every tool is `async def` and never awaits: the store sees the event loop's one thread,
+    and no other request runs between resolving the caller and leaving its acting block.
+    """
+
+    def caller_of(ctx: Context) -> Caller:
+        request = ctx.request_context.request
+        if not isinstance(request, Request):
+            raise Unauthenticated()
+        return resolve_caller(request, ctx=server_ctx)
+
+    store = server_ctx.store
+
+    @mcp.tool()
+    async def kb_search(
+        query: Annotated[str, Field(description="What to search for, in words")],
+        scope: ScopeArg = None,
+        kinds: Annotated[list[Kind] | None, Field(description="Only items of these kinds")] = None,
+        project: ProjectArg = None,
+        topics: Annotated[
+            list[str] | None, Field(description="Only items tagged with these topics")
+        ] = None,
+        as_of: AsOfArg = None,
+        k: Annotated[int, Field(ge=1, le=SEARCH_MAX, description="How many items")] = 10,
+        *,
+        ctx: Context,
+    ) -> list[Citation]:
+        """Search the knowledge base by keyword and meaning: matching items, best first."""
+        with _refusals():
+            caller = caller_of(ctx)
+            args = SearchArgs(
+                query=query,
+                scope=scope,
+                kinds=kinds,
+                project=project,
+                topics=topics,
+                as_of=as_of,
+                k=k,
+            )
+            with caller.acting(store):
+                return handlers.search(server_ctx, caller, args)
+
+    @mcp.tool()
+    async def kb_answer(
+        question: Annotated[str, Field(description="The question to answer")],
+        scope: ScopeArg = None,
+        as_of: AsOfArg = None,
+        k: Annotated[
+            int, Field(ge=1, le=ANSWER_K_MAX, description="How many items to answer from")
+        ] = 5,
+        *,
+        ctx: Context,
+    ) -> Answer:
+        """Answer a question from the knowledge base, citing the items it rests on."""
+        # The answer reports an outage in its result and never raises one; only resolving
+        # the caller can refuse.
+        with _refusals():
+            caller = caller_of(ctx)
+            args = AnswerArgs(question=question, scope=scope, as_of=as_of, k=k)
+            with caller.acting(store):
+                return handlers.answer(server_ctx, caller, args)
+
+    @mcp.tool()
+    async def kb_brief(
+        project: ProjectArg = None,
+        scope: ScopeArg = None,
+        since: Annotated[
+            datetime | None,
+            Field(
+                description="List decisions ingested since this ISO 8601 time, one without a "
+                "zone read as UTC; 14 days ago by default"
+            ),
+        ] = None,
+        *,
+        ctx: Context,
+    ) -> Brief:
+        """Recent decisions and active disputes, newest first."""
+        with _refusals():
+            caller = caller_of(ctx)
+            args = BriefArgs(project=project, scope=scope, since=since)
+            with caller.acting(store):
+                return handlers.brief(server_ctx, caller, args)
+
+    @mcp.tool()
+    async def kb_add(
+        claim: Annotated[str, Field(description="One self-contained claim to remember")],
+        source_link: Annotated[
+            str, Field(description="Where the claim came from: a URL, file or session")
+        ],
+        kind: Annotated[
+            Kind, Field(description="fact, decision, how-to or preference")
+        ] = Kind.FACT,
+        project: Annotated[
+            str | None,
+            Field(
+                description="The project the claim is about: a normalised git remote URL or "
+                "folder name"
+            ),
+        ] = None,
+        scope: ScopeArg = None,
+        *,
+        ctx: Context,
+    ) -> AddResult:
+        """Queue a claim for its owner to review; it is not served until accepted."""
+        with _refusals():
+            caller = caller_of(ctx)
+            args = AddArgs(
+                claim=claim, source_link=source_link, kind=kind, project=project, scope=scope
+            )
+            with caller.acting(store):
+                return handlers.add(server_ctx, caller, args)
+
+    @mcp.tool()
+    async def kb_feedback(
+        item_id: Annotated[str, Field(description="The id of the item the vote is on")],
+        value: Annotated[
+            Literal["helpful", "wrong"], Field(description="Whether the item helped or is wrong")
+        ],
+        note: Annotated[
+            str | None, Field(description="Why, in a sentence; stored redacted with the vote")
+        ] = None,
+        *,
+        ctx: Context,
+    ) -> FeedbackResult:
+        """Vote an item helpful or wrong; a later vote on the same item replaces this one.
+
+        The vote moves the item's trust. An agent's vote never makes an item contested.
+        """
+        with _refusals():
+            caller = caller_of(ctx)
+            args = FeedbackArgs(item_id=item_id, value=value, note=note)
+            with caller.acting(store):
+                # Whatever calls /mcp is an agent client: a person's vote here is their agent's.
+                return handlers.feedback(server_ctx, caller, args, as_agent=True)
+
+
 def _answering_errors(handler: Handler) -> Handler:
     """`handler`, answering any exception it raises through the error mapping."""
 
@@ -155,7 +321,8 @@ def build_app(ctx: ServerContext, *, host: str | None = None, port: int | None =
         token_verifier=HivewiseTokenVerifier(ctx),
         auth=AuthSettings(issuer_url=AnyHttpUrl(ctx.oidc.config.issuer), resource_server_url=None),
     )
-    for path, methods, handler in [*auth.ROUTES, *tokens.ROUTES]:
+    _serve_tools(mcp, ctx)
+    for path, methods, handler in [*auth.ROUTES, *tokens.ROUTES, *serving.ROUTES, *review.ROUTES]:
         mcp.custom_route(path, methods=methods)(_answering_errors(handler))
     app = mcp.streamable_http_app(
         streamable_http_path="/mcp",

@@ -14,6 +14,10 @@ from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import parse_qs
 
+import httpx2
+from mcp.client import Client
+from mcp.client.streamable_http import streamable_http_client
+from mcp.types import TextContent
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
@@ -111,3 +115,47 @@ def obo_grant(client: TestClient, token_id: str, *, headers: dict[str, str]) -> 
     grant = response.json()["grant"]
     assert isinstance(grant, str)
     return grant
+
+
+def mcp_call(
+    client: TestClient,
+    tool: str,
+    args: dict[str, Any],
+    *,
+    headers: dict[str, str],
+    expect_error: bool = False,
+) -> Any:
+    """Call `tool` over the app's /mcp with `headers`, through the SDK's own streamable HTTP
+    client and an in-process ASGI transport: no server, no socket.
+
+    It runs on the TestClient's own event loop, so call it inside `with TestClient(app)`: the
+    app's lifespan started the MCP session manager's task group on that loop, and no other
+    loop can reach it. The result's structured content; with `expect_error`, the text of the
+    tool error the call must end in, as the SDK wrote it (`Error executing tool <tool>: ...`).
+    """
+    portal = client.portal
+    if portal is None:
+        raise RuntimeError("mcp_call runs inside `with TestClient(app)`")
+
+    async def _call() -> Any:
+        async with (
+            httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=client.app),
+                base_url="http://testserver",
+                headers=headers,
+            ) as http,
+            Client(streamable_http_client("http://testserver/mcp", http_client=http)) as session,
+        ):
+            result = await session.call_tool(tool, args)
+        if not expect_error:
+            if result.is_error:
+                raise AssertionError(result.content)
+            return result.structured_content
+        if not result.is_error:
+            raise AssertionError(f"{tool} answered without an error")
+        [content] = result.content
+        if not isinstance(content, TextContent):
+            raise AssertionError(content)
+        return content.text
+
+    return portal.call(_call)

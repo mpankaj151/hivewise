@@ -10,13 +10,14 @@ from typing import Annotated
 
 import typer
 
+from hivewise_core import review
 from hivewise_core.config import build_classifier
 from hivewise_core.feedback import flagged_notes
 from hivewise_core.ingest import WriteOutcome, WriteResult
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Kind
 from hivewise_core.withdrawal import WithdrawalReport, decline, dismiss, reapprove
-from hivewise_harvester import review, team
+from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
     DirOption,
     JsonOption,
