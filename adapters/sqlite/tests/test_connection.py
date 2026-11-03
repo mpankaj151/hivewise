@@ -5,7 +5,7 @@ import pytest
 
 from hivewise_core.errors import EmbedderMismatch, StoreError
 from hivewise_core.models import FakeEmbedder
-from hivewise_core.testing.factories import ALICE_PERSON, SOLO, make_item
+from hivewise_core.testing.factories import ALICE_PERSON, SOLO, make_item, make_token
 from hivewise_sqlite import connection
 from hivewise_sqlite.connection import apply_migrations, ensure_meta, open_connection
 from hivewise_sqlite.store import SqliteStore
@@ -36,7 +36,7 @@ def test_open_turns_on_secure_delete(tmp_path: Path, where: str) -> None:
 
 def test_migrations_create_tables_and_are_idempotent(tmp_path: Path) -> None:
     conn = open_connection(tmp_path / "kb.sqlite")
-    assert apply_migrations(conn) == 2
+    assert apply_migrations(conn) == 3
     assert {
         "meta",
         "items",
@@ -53,9 +53,10 @@ def test_migrations_create_tables_and_are_idempotent(tmp_path: Path) -> None:
         "dispute_items",
         "votes",
         "notices",
+        "tokens",
     } <= tables(conn)
-    assert apply_migrations(conn) == 2
-    assert conn.execute("select value from meta where key='db_version'").fetchone()[0] == "2"
+    assert apply_migrations(conn) == 3
+    assert conn.execute("select value from meta where key='db_version'").fetchone()[0] == "3"
 
 
 def test_a_version_1_store_upgrades_in_place(
@@ -79,14 +80,29 @@ def test_a_version_1_store_upgrades_in_place(
     assert kept is not None and kept.core == item.core
     assert [e.action for e in upgraded.query_audit(item_id=item.core.id)] == ["insert"]
     assert upgraded.get_meta() == meta
-    assert {"persons", "keys", "disputes", "dispute_items", "votes", "notices"} <= tables(
+    assert {"persons", "keys", "disputes", "dispute_items", "votes", "notices", "tokens"} <= tables(
         upgraded._conn
     )
     assert (
-        upgraded._conn.execute("select value from meta where key='db_version'").fetchone()[0] == "2"
+        upgraded._conn.execute("select value from meta where key='db_version'").fetchone()[0] == "3"
     )
     upgraded.put_person(ALICE_PERSON, actor="p1")
     assert upgraded.list_persons() == [ALICE_PERSON]
+    token = make_token()
+    upgraded.put_token(token, actor="p1")
+    assert upgraded.list_tokens("p1") == [token]
+
+
+def test_a_version_2_store_gains_the_tokens_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = open_connection(tmp_path / "kb.sqlite")
+    up_to_2 = [entry for entry in connection._migrations() if entry[0] <= 2]
+    monkeypatch.setattr(connection, "_migrations", lambda: up_to_2)
+    assert apply_migrations(conn) == 2 and "tokens" not in tables(conn)
+    monkeypatch.undo()
+    assert apply_migrations(conn) == 3 and "tokens" in tables(conn)
+    assert conn.execute("select value from meta where key='db_version'").fetchone()[0] == "3"
 
 
 def test_ensure_meta_creates_then_verifies(tmp_path: Path) -> None:

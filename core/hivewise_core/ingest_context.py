@@ -84,13 +84,17 @@ def audit(
     actor: str,
     now: datetime,
     related_id: str | None = None,
+    on_behalf_of: str | None = None,
 ) -> None:
-    """Append one audit event that a core function writes itself (ids only, never text)."""
+    """Append one audit event that a core function writes itself (ids only, never text).
+
+    Inside a store.acting_for block, an event that names no on_behalf_of takes the block's.
+    """
     store.append_audit(
         AuditEvent(
             time=now,
             actor=actor,
-            on_behalf_of=None,
+            on_behalf_of=on_behalf_of,
             action=action,
             item_id=item_id,
             related_id=related_id,

@@ -23,7 +23,17 @@ def test_batch_rollback_restores_every_state_attribute() -> None:
     # including one a later change adds, keeps its in-batch value here and fails the test.
     store = MemoryStore(FakeEmbedder(dimension=8), clock=FakeClock())
     state = sorted(set(vars(store)) - NOT_STATE)
-    assert {"_rows", "_audit", "_persons", "_keys", "_disputes", "_votes", "_notices"} <= set(state)
+    assert {
+        "_rows",
+        "_audit",
+        "_persons",
+        "_keys",
+        "_tokens",
+        "_disputes",
+        "_votes",
+        "_notices",
+        "_on_behalf_of",
+    } <= set(state)
     before = {name: copy.deepcopy(getattr(store, name)) for name in state}
     with pytest.raises(RuntimeError), store.batch():
         for name in state:

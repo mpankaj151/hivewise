@@ -20,6 +20,7 @@ from hivewise_core.records import (
     Notice,
     Person,
     Principal,
+    TokenRecord,
     Tombstone,
     TombstoneKind,
     Vote,
@@ -35,6 +36,7 @@ from hivewise_core.schema import (
     SignedCore,
     Source,
     Status,
+    canonical_signed_json,
 )
 
 Clock = Callable[[], datetime]
@@ -129,12 +131,19 @@ class Capabilities(BaseModel):
 
 
 class Store(Protocol):
-    """The spec's store interface as far as M3a needs it.
+    """The spec's store interface as far as M3b needs it.
 
     Items, candidates and their supporting records, plus the team records: persons, keys,
-    disputes, votes and notices. Tokens and questions come later. Every mutating call takes an
+    tokens, disputes, votes and notices. Questions come later. Every mutating call takes an
     actor and is audit-logged.
     """
+
+    # Acting for a person. Inside `with store.acting_for(person_id):` every audit row the store
+    # writes, its own mutators' and append_audit's alike, carries on_behalf_of=person_id unless
+    # the event already names one. acting_for(None) is a no-op block. Blocks do not nest:
+    # acting_for inside a block acting for someone raises StoreError, even acting_for(None).
+    # The setting is store-wide, so nothing inside a block may yield to another request.
+    def acting_for(self, person_id: str | None) -> AbstractContextManager[None]: ...
 
     # Transactions. Inside `with store.batch():` every mutating call joins one transaction:
     # a clean exit commits all of them, an exception that leaves the block rolls all of them
@@ -207,6 +216,16 @@ class Store(Protocol):
     def has_tombstone(self, keyed_hash: str) -> Tombstone | None: ...
     def tombstones_since(self, since: datetime) -> list[Tombstone]: ...
     def get_meta(self) -> KBMeta: ...
+    def counts_by_status(self) -> dict[str, int]:
+        """How many items, candidates included, have each status, keyed by its value.
+
+        A status no item has is absent.
+        """
+        ...
+
+    def close(self) -> None:
+        """Release the store's resources. The store is not used after it is closed."""
+        ...
 
     # Persons and keys. put_person upserts. put_key upserts by key_id, but a stored
     # revoked_at, compromised_since or reason stands, and a key never moves to another person
@@ -234,6 +253,19 @@ class Store(Protocol):
         reason: str | None = None,
         actor: str,
     ) -> KeyRecord: ...
+
+    # Tokens. put_token upserts by token_id, but a stored revoked_at stands, and a token's
+    # kind, person, scopes and secret hash never change while its owner and label may (see
+    # upserted_token). revoke_token is idempotent: the first revoked_at stands (see
+    # revoked_token). These audit with item_id None and related_id the token id.
+    def put_token(self, token: TokenRecord, *, actor: str) -> None: ...
+    def get_token(self, token_id: str) -> TokenRecord | None: ...
+    def list_tokens(self, person_id: str) -> list[TokenRecord]:
+        """Every token the person owns or is bound to, revoked or not, by issued_at and then
+        token_id."""
+        ...
+
+    def revoke_token(self, token_id: str, *, revoked_at: datetime, actor: str) -> TokenRecord: ...
 
     # Disputes. open_dispute refuses an id already stored. update_dispute replaces item_ids
     # when given and sets owner when given ("clear" sets it to None). close_dispute refuses a
@@ -379,6 +411,26 @@ def refuse_managed_collections(item: Item, operation: str) -> None:
         )
 
 
+def insert_outcome(stored: Item | None, incoming: Item) -> tuple[InsertOutcome, str | None]:
+    """The outcome insert gives an item against its stored row, for every adapter.
+
+    CREATED for an id with no row; REJECTED `id_conflict` when the signed cores' canonical
+    bytes differ; NOOP when the stored row is not a candidate (a resend); REJECTED
+    `unapproved_candidate` for a stored candidate with no approval; else PROMOTED. An item
+    whose id an earlier item in the same insert call already staged is the adapter's to decide
+    first.
+    """
+    if stored is None:
+        return InsertOutcome.CREATED, None
+    if canonical_signed_json(stored.core) != canonical_signed_json(incoming.core):
+        return InsertOutcome.REJECTED, "id_conflict"
+    if stored.status != Status.CANDIDATE:
+        return InsertOutcome.NOOP, None
+    if stored.core.approval is None:
+        return InsertOutcome.REJECTED, "unapproved_candidate"
+    return InsertOutcome.PROMOTED, None
+
+
 def superseded_predecessors(store: Store, item: Item) -> list[str]:
     """The ids of the items `item` superseded, under both link encodings, each once.
 
@@ -463,6 +515,38 @@ def revoked_key(
         compromised_since=since,
         reason=key.reason if reason is None else reason,
     )
+
+
+def upserted_token(stored: TokenRecord | None, incoming: TokenRecord) -> TokenRecord:
+    """The record put_token stores, for every adapter.
+
+    A new token_id stores the incoming record. A stored one takes the incoming fields, except
+    that a stored revoked_at stands, so a put never undoes or moves a revocation. A token's
+    binding (its kind, person and scopes) and its secret never change, so no re-put widens what
+    a token reads or swaps the secret behind a trusted id (StoreError either way); its owner and
+    label may, so an admin can name a bot a new owner.
+    """
+    if stored is None:
+        return incoming
+    if (incoming.kind, incoming.person_id, incoming.scopes) != (
+        stored.kind,
+        stored.person_id,
+        stored.scopes,
+    ):
+        raise StoreError("put_token cannot rebind a token")
+    if incoming.secret_hash != stored.secret_hash:
+        raise StoreError("put_token cannot change a token's secret")
+    if stored.revoked_at is None:
+        return incoming
+    return incoming.replace(revoked_at=stored.revoked_at)
+
+
+def revoked_token(token: TokenRecord, *, revoked_at: datetime) -> TokenRecord:
+    """The token after one more revoke_token call, for every adapter. The first revoked_at
+    stands."""
+    if token.revoked_at is not None:
+        return token
+    return token.replace(revoked_at=revoked_at)
 
 
 def updated_dispute(

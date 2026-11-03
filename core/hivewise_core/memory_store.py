@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import secrets
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from hivewise_core.records import (
     Notice,
     Person,
     Principal,
+    TokenRecord,
     Tombstone,
     TombstoneKind,
     Vote,
@@ -60,12 +62,15 @@ from hivewise_core.store import (
     SearchQuery,
     Store,
     closed_dispute,
+    insert_outcome,
     refuse_managed_collections,
     revoked_key,
+    revoked_token,
     still_superseded,
     superseded_predecessors,
     updated_dispute,
     upserted_key,
+    upserted_token,
 )
 
 # Attributes that configure the store rather than hold its state. batch() snapshots every
@@ -94,6 +99,7 @@ class MemoryStore:
         self._cursors: dict[tuple[str, str], ConnectorState] = {}
         self._persons: dict[str, Person] = {}
         self._keys: dict[str, KeyRecord] = {}
+        self._tokens: dict[str, TokenRecord] = {}
         self._disputes: dict[str, Dispute] = {}
         self._votes: dict[str, dict[str, Vote]] = {}  # item_id -> principal id -> vote
         self._notices: dict[str, Notice] = {}
@@ -107,6 +113,25 @@ class MemoryStore:
             secret=secrets.token_hex(32),
         )
         self._in_batch = False
+        # The person every audit row is stamped as acting for, inside an acting_for block.
+        self._on_behalf_of: str | None = None
+
+    def close(self) -> None:
+        """Nothing to release."""
+
+    @contextmanager
+    def acting_for(self, person_id: str | None) -> Iterator[None]:
+        """Stamp every audit row written inside the block on_behalf_of=person_id; see Store."""
+        if self._on_behalf_of is not None:
+            raise StoreError("acting_for does not nest")
+        if person_id is None:
+            yield
+            return
+        self._on_behalf_of = person_id
+        try:
+            yield
+        finally:
+            self._on_behalf_of = None
 
     @contextmanager
     def batch(self) -> Iterator[None]:
@@ -139,7 +164,7 @@ class MemoryStore:
         return AuditEvent(
             time=self._clock(),
             actor=actor,
-            on_behalf_of=None,
+            on_behalf_of=self._on_behalf_of,
             action=action,
             item_id=item_id,
             related_id=related_id,
@@ -281,22 +306,13 @@ class MemoryStore:
     def _insert_outcome(
         self, item: Item, staged: dict[str, Item]
     ) -> tuple[InsertOutcome, str | None]:
-        incoming = canonical_signed_json(item.core)
         earlier = staged.get(item.core.id)
         if earlier is not None:
-            if canonical_signed_json(earlier.core) == incoming:
+            if canonical_signed_json(earlier.core) == canonical_signed_json(item.core):
                 return InsertOutcome.NOOP, None
             return InsertOutcome.REJECTED, "id_conflict"
         existing = self._rows.get(item.core.id)
-        if existing is None:
-            return InsertOutcome.CREATED, None
-        if canonical_signed_json(existing.item.core) != incoming:
-            return InsertOutcome.REJECTED, "id_conflict"
-        if existing.item.status != Status.CANDIDATE:
-            return InsertOutcome.NOOP, None
-        if existing.item.core.approval is None:
-            return InsertOutcome.REJECTED, "unapproved_candidate"
-        return InsertOutcome.PROMOTED, None
+        return insert_outcome(None if existing is None else existing.item, item)
 
     # --- reads ---------------------------------------------------------------------
 
@@ -535,6 +551,8 @@ class MemoryStore:
     # --- supporting records --------------------------------------------------------
 
     def append_audit(self, event: AuditEvent) -> None:
+        if event.on_behalf_of is None and self._on_behalf_of is not None:
+            event = event.replace(on_behalf_of=self._on_behalf_of)
         self._audit.append(event)
 
     def query_audit(
@@ -548,6 +566,10 @@ class MemoryStore:
 
     def get_meta(self) -> KBMeta:
         return self._meta
+
+    def counts_by_status(self) -> dict[str, int]:
+        counts = Counter(row.item.status.value for row in self._rows.values())
+        return dict(sorted(counts.items()))
 
     @property
     def capabilities(self) -> Capabilities:
@@ -717,6 +739,30 @@ class MemoryStore:
         )
         self._keys[key_id] = revoked
         self._audit_write(actor, "revoke_key", None)
+        return revoked
+
+    # --- tokens --------------------------------------------------------------------------
+
+    def put_token(self, token: TokenRecord, *, actor: str) -> None:
+        self._tokens[token.token_id] = upserted_token(self._tokens.get(token.token_id), token)
+        self._audit_write(actor, "put_token", None, related_id=token.token_id)
+
+    def get_token(self, token_id: str) -> TokenRecord | None:
+        return self._tokens.get(token_id)
+
+    def list_tokens(self, person_id: str) -> list[TokenRecord]:
+        return sorted(
+            (t for t in self._tokens.values() if person_id in (t.owner, t.person_id)),
+            key=lambda t: (t.issued_at, t.token_id),
+        )
+
+    def revoke_token(self, token_id: str, *, revoked_at: datetime, actor: str) -> TokenRecord:
+        stored = self._tokens.get(token_id)
+        if stored is None:
+            raise NotFound(token_id)
+        revoked = revoked_token(stored, revoked_at=revoked_at)
+        self._tokens[token_id] = revoked
+        self._audit_write(actor, "revoke_token", None, related_id=token_id)
         return revoked
 
     # --- disputes ------------------------------------------------------------------------

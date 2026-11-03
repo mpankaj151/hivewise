@@ -8,8 +8,8 @@ inside the block and no other connection can write between the check and the wri
 process waits on the connection's busy_timeout instead of racing; if the wait runs out, the
 BEGIN fails and `_tx()` raises StoreError naming only the exception type. Every write goes
 through a helper (`_write`, `_delete_rows`, `_audit_row`, `_put_tombstone_row`, and for the
-team records `_write_key`, `_write_dispute`, `_write_notice`) or a statement inside the
-mutator's own `_tx()`, and none of them commits on its own.
+team records `_write_key`, `_write_token`, `_write_dispute`, `_write_notice`) or a statement
+inside the mutator's own `_tx()`, and none of them commits on its own.
 
 Batches: `batch()` holds one real `_tx()` for its whole block and sets `_in_batch`, and while
 it is set `_tx()` yields without BEGIN or COMMIT, so every mutator called inside the block
@@ -62,6 +62,7 @@ from hivewise_core.records import (
     Notice,
     Person,
     Principal,
+    TokenRecord,
     Tombstone,
     TombstoneKind,
     Vote,
@@ -97,12 +98,15 @@ from hivewise_core.store import (
     SearchQuery,
     Store,
     closed_dispute,
+    insert_outcome,
     refuse_managed_collections,
     revoked_key,
+    revoked_token,
     still_superseded,
     superseded_predecessors,
     updated_dispute,
     upserted_key,
+    upserted_token,
 )
 from hivewise_sqlite.connection import apply_migrations, ensure_meta, open_connection
 from hivewise_sqlite.rows import dt_to_s, item_to_params, row_to_item, s_to_dt
@@ -165,9 +169,25 @@ class SqliteStore:
         self._embedder = embedder
         self._clock: Clock = clock or (lambda: datetime.now(UTC))
         self._in_batch = False
+        # The person every audit row is stamped as acting for, inside an acting_for block.
+        self._on_behalf_of: str | None = None
 
     def close(self) -> None:
         self._conn.close()
+
+    @contextmanager
+    def acting_for(self, person_id: str | None) -> Iterator[None]:
+        """Stamp every audit row written inside the block on_behalf_of=person_id; see Store."""
+        if self._on_behalf_of is not None:
+            raise StoreError("acting_for does not nest")
+        if person_id is None:
+            yield
+            return
+        self._on_behalf_of = person_id
+        try:
+            yield
+        finally:
+            self._on_behalf_of = None
 
     @contextmanager
     def batch(self) -> Iterator[None]:
@@ -215,7 +235,7 @@ class SqliteStore:
         return AuditEvent(
             time=self._now(),
             actor=actor,
-            on_behalf_of=None,
+            on_behalf_of=self._on_behalf_of,
             action=action,
             item_id=item_id,
             related_id=related_id,
@@ -479,22 +499,13 @@ class SqliteStore:
     def _insert_outcome(
         self, item: Item, staged: dict[str, Item]
     ) -> tuple[InsertOutcome, str | None]:
-        incoming = canonical_signed_json(item.core)
         earlier = staged.get(item.core.id)
         if earlier is not None:
-            if canonical_signed_json(earlier.core) == incoming:
+            if canonical_signed_json(earlier.core) == canonical_signed_json(item.core):
                 return InsertOutcome.NOOP, None
             return InsertOutcome.REJECTED, "id_conflict"
         row = self._fetch(item.core.id)
-        if row is None:
-            return InsertOutcome.CREATED, None
-        if bytes(row["canonical"]) != incoming:
-            return InsertOutcome.REJECTED, "id_conflict"
-        if row["status"] != Status.CANDIDATE.value:
-            return InsertOutcome.NOOP, None
-        if SignedCore.model_validate_json(row["core_json"]).approval is None:
-            return InsertOutcome.REJECTED, "unapproved_candidate"
-        return InsertOutcome.PROMOTED, None
+        return insert_outcome(None if row is None else self._load(row, None), item)
 
     # --- links and state -----------------------------------------------------------
 
@@ -890,6 +901,8 @@ class SqliteStore:
         return state
 
     def append_audit(self, event: AuditEvent) -> None:
+        if event.on_behalf_of is None and self._on_behalf_of is not None:
+            event = event.replace(on_behalf_of=self._on_behalf_of)
         with self._tx():
             self._audit_row(event)
 
@@ -1045,6 +1058,56 @@ class SqliteStore:
             )
             self._write_key(revoked)
             self._audit_write(actor, "revoke_key", None)
+        return revoked
+
+    # --- tokens ----------------------------------------------------------------------------
+
+    def _write_token(self, token: TokenRecord) -> None:
+        """Upsert one token record. Never commits."""
+        self._conn.execute(
+            "INSERT INTO tokens(token_id, person_id, owner, revoked_at, record_json) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(token_id) DO UPDATE SET person_id = excluded.person_id, "
+            "owner = excluded.owner, revoked_at = excluded.revoked_at, "
+            "record_json = excluded.record_json",
+            (
+                token.token_id,
+                token.person_id,
+                token.owner,
+                dt_to_s(token.revoked_at),
+                token.model_dump_json(),
+            ),
+        )
+
+    def put_token(self, token: TokenRecord, *, actor: str) -> None:
+        with self._tx():
+            self._write_token(upserted_token(self.get_token(token.token_id), token))
+            self._audit_write(actor, "put_token", None, related_id=token.token_id)
+
+    def get_token(self, token_id: str) -> TokenRecord | None:
+        row = self._conn.execute(
+            "SELECT record_json FROM tokens WHERE token_id = ?", (token_id,)
+        ).fetchone()
+        return None if row is None else TokenRecord.model_validate_json(row["record_json"])
+
+    def list_tokens(self, person_id: str) -> list[TokenRecord]:
+        rows = self._conn.execute(
+            "SELECT record_json FROM tokens WHERE owner = ? OR person_id = ?",
+            (person_id, person_id),
+        )
+        return sorted(
+            (TokenRecord.model_validate_json(r["record_json"]) for r in rows),
+            key=lambda t: (t.issued_at, t.token_id),
+        )
+
+    def revoke_token(self, token_id: str, *, revoked_at: datetime, actor: str) -> TokenRecord:
+        with self._tx():
+            stored = self.get_token(token_id)
+            if stored is None:
+                raise NotFound(token_id)
+            revoked = revoked_token(stored, revoked_at=revoked_at)
+            self._write_token(revoked)
+            self._audit_write(actor, "revoke_token", None, related_id=token_id)
         return revoked
 
     # --- disputes ------------------------------------------------------------------------

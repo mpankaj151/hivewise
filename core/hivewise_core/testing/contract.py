@@ -11,6 +11,7 @@ import pytest
 from hivewise_core.errors import CandidateError, NotFound, StoreError
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.records import (
+    AuditEvent,
     Identities,
     Notice,
     NoticeKind,
@@ -56,6 +57,7 @@ from hivewise_core.testing.factories import (
     make_dispute,
     make_item,
     make_key,
+    make_token,
 )
 
 
@@ -1279,6 +1281,63 @@ class StoreContract:
         assert store.get_key(key.key_id) == revoked and store.get_key("k-other") == other
         assert len(store.query_audit()) == audited
 
+    # --- tokens --------------------------------------------------------------------------------
+
+    def test_tokens_round_trip_list_and_revoke_once(self, store: Store, clock: FakeClock) -> None:
+        mine = make_token()
+        bot = make_token(
+            "bot", None, owner="p1", scopes=["team:platform"], issued_at=T0 + timedelta(hours=1)
+        )
+        other = make_token(person_id="p2")
+        for token in (bot, other, mine):
+            store.put_token(token, actor="t")
+        assert store.get_token(mine.token_id) == mine and store.get_token(bot.token_id) == bot
+        assert store.get_token(new_item_id()) is None
+        # Every token the person owns or is bound to, by issued_at then token_id; p2's is not.
+        assert [t.token_id for t in store.list_tokens("p1")] == [mine.token_id, bot.token_id]
+        assert store.list_tokens("p2") == [other] and store.list_tokens("p3") == []
+        # Tokens issued at one time list by token_id, whatever order they were put in.
+        ties = sorted([make_token(), make_token()], key=lambda t: t.token_id, reverse=True)
+        for token in ties:
+            store.put_token(token, actor="t")
+        at_t0 = sorted([mine, *ties], key=lambda t: t.token_id)
+        assert store.list_tokens("p1") == [*at_t0, bot]
+
+        first = store.revoke_token(mine.token_id, revoked_at=clock.now, actor="p1")
+        assert first == mine.replace(revoked_at=clock.now)
+        assert store.get_token(mine.token_id) == first
+        clock.tick(hours=1)
+        again = store.revoke_token(mine.token_id, revoked_at=clock.now, actor="p1")
+        assert again.revoked_at == first.revoked_at and store.get_token(mine.token_id) == first
+        # A revoked token is still listed.
+        assert first in store.list_tokens("p1")
+        # A re-put keeps the revocation and takes the label; a bot takes a new owner.
+        store.put_token(mine.replace(label="renamed"), actor="t")
+        assert store.get_token(mine.token_id) == first.replace(label="renamed")
+        store.put_token(bot.replace(owner="p2"), actor="admin")
+        assert store.get_token(bot.token_id) == bot.replace(owner="p2")
+        assert bot.replace(owner="p2") in store.list_tokens("p2")
+        assert bot.token_id not in {t.token_id for t in store.list_tokens("p1")}
+        # The binding and the secret never change; the refusals write nothing.
+        audited = len(store.query_audit())
+        with pytest.raises(StoreError):
+            store.put_token(mine.replace(secret_hash="1" * 64), actor="t")
+        with pytest.raises(StoreError):
+            store.put_token(bot.replace(scopes=["team:finance"]), actor="t")
+        assert store.get_token(mine.token_id) == first.replace(label="renamed")
+        assert store.get_token(bot.token_id) == bot.replace(owner="p2")
+        assert len(store.query_audit()) == audited
+        with pytest.raises(NotFound):
+            store.revoke_token("01NOSUCHTOKEN00000000000AA", revoked_at=clock.now, actor="t")
+
+        events = [e for e in store.query_audit() if e.related_id == mine.token_id]
+        assert [(e.actor, e.action, e.item_id) for e in events] == [
+            ("t", "put_token", None),
+            ("p1", "revoke_token", None),
+            ("p1", "revoke_token", None),
+            ("t", "put_token", None),
+        ]
+
     # --- disputes ----------------------------------------------------------------------------
 
     def test_disputes_open_update_close_and_list_by_scope_and_item(
@@ -1737,9 +1796,14 @@ class StoreContract:
         vote = store.record_vote(item.core.id, ALICE_HUMAN, "helpful", actor="p1")
         notice = _notice("p1", NoticeKind.HELD, item.core.id)
         store.put_notice(notice, actor="ingest")
+        token = make_token()
+        store.put_token(token, actor="p1")
         audit = store.query_audit()
         clock.tick(hours=1)
         with pytest.raises(RuntimeError), store.batch():
+            store.put_token(make_token(person_id="p2"), actor="p2")
+            store.put_token(token.replace(label="renamed"), actor="p1")
+            store.revoke_token(token.token_id, revoked_at=clock.now, actor="p1")
             store.put_person(BOB_PERSON, actor="admin")
             store.put_person(ALICE_PERSON.model_copy(update={"admin": True}), actor="admin")
             store.put_key(make_key("p2", key_id="k-bob"), actor="p2")
@@ -1769,4 +1833,69 @@ class StoreContract:
         assert store.links_to(item.core.id) == [(other.core.id, LinkType.RELATED)]
         hits = store.search(SearchQuery(text=item.core.claim), SOLO)
         assert hits and hits[0].item.core.id == item.core.id
+        assert store.list_tokens("p1") == [token] and store.list_tokens("p2") == []
         assert store.query_audit() == audit
+
+    # --- acting for a person, close and counts -------------------------------------------------
+
+    def test_acting_for_stamps_every_audit_row_in_the_block(self, store: Store) -> None:
+        item, other = make_item(), make_item(claim="Retention is 30 days.")
+        token = make_token()
+
+        def event(action: str, on_behalf_of: str | None = None) -> AuditEvent:
+            return AuditEvent(
+                time=T0,
+                actor="agent:t",
+                on_behalf_of=on_behalf_of,
+                action=action,
+                item_id=item.core.id,
+            )
+
+        with store.acting_for("p9"):
+            store.insert([item], actor="agent:t")
+            store.append_audit(event("x"))
+            store.append_audit(event("y", on_behalf_of="p8"))
+            store.put_token(token, actor="agent:t")
+        assert [(e.action, e.on_behalf_of) for e in store.query_audit(item_id=item.core.id)] == [
+            ("insert", "p9"),
+            ("x", "p9"),
+            ("y", "p8"),
+        ]
+        assert [
+            (e.action, e.on_behalf_of)
+            for e in store.query_audit()
+            if e.related_id == token.token_id
+        ] == [("put_token", "p9")]
+        # Outside the block nothing is stamped.
+        store.insert([other], actor="t")
+        store.link(item.core.id, LinkType.RELATED, other.core.id, actor="t")
+        store.append_audit(event("z"))
+        # Blocks do not nest, and a refused block leaves the store acting for no one.
+        nests = r"^acting_for does not nest$"
+        with pytest.raises(StoreError, match=nests), store.acting_for("p9"), store.acting_for("p7"):
+            pass  # pragma: no cover - never entered
+        # Inside a block for someone, even a block for no one is refused.
+        with pytest.raises(StoreError, match=nests), store.acting_for("p9"), store.acting_for(None):
+            pass  # pragma: no cover - never entered
+        store.revoke_token(token.token_id, revoked_at=T0, actor="t")
+        # A block for no one is a no-op.
+        with store.acting_for(None):
+            store.append_audit(event("w"))
+        after = store.query_audit()[-5:]
+        assert [(e.action, e.on_behalf_of) for e in after] == [
+            ("insert", None),
+            ("link:related", None),
+            ("z", None),
+            ("revoke_token", None),
+            ("w", None),
+        ]
+
+    def test_close_and_counts_by_status(self, store: Store) -> None:
+        assert store.counts_by_status() == {}
+        store.insert([make_item()], actor="ingest")
+        store.put_candidate(make_item(Status.CANDIDATE))
+        assert store.counts_by_status() == {"active": 1, "candidate": 1}
+        store.insert([make_item(), make_item(Status.SUPERSEDED)], actor="ingest")
+        assert store.counts_by_status() == {"active": 2, "candidate": 1, "superseded": 1}
+        # The fixture's store is not used after it is closed.
+        store.close()

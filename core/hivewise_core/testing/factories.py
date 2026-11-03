@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from hivewise_core.keys import key_id_for
-from hivewise_core.records import Dispute, KeyRecord, Person, Principal
+from hivewise_core.records import Dispute, KeyRecord, Person, Principal, TokenRecord
 from hivewise_core.schema import (
     SCHEMA_VERSION,
     Approval,
@@ -115,6 +115,28 @@ def make_key(person_id: str, **overrides: Any) -> KeyRecord:
     )
     base.update(overrides)
     return KeyRecord(**base)
+
+
+def make_token(
+    kind: Literal["person", "bot"] = "person", person_id: str | None = "p1", **overrides: Any
+) -> TokenRecord:
+    """A token issued at T0: a person token bound to person_id, or a bot bound to team:platform.
+
+    A bot takes person_id=None. The owner is person_id, or p1 for a bot; the secret hash is
+    synthetic.
+    """
+    base: dict[str, Any] = dict(
+        token_id=new_item_id(),
+        secret_hash="0" * 64,
+        kind=kind,
+        person_id=person_id,
+        scopes=[] if kind == "person" else ["team:platform"],
+        owner=person_id or "p1",
+        label="test",
+        issued_at=T0,
+    )
+    base.update(overrides)
+    return TokenRecord(**base)
 
 
 def make_dispute(item_ids: Sequence[str] | None = None, **overrides: Any) -> Dispute:
