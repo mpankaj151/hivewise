@@ -766,6 +766,15 @@ class StoreContract:
             assert hits and hits[0].item.core.id == target.core.id, text
             assert hits[0].keyword_rank == 1, text
 
+    def test_keyword_search_treats_percent_signs_as_text(self, store: Store) -> None:
+        # A query's words are data, never placeholders: "%s" binds nothing on any adapter. Two
+        # words, so an adapter that joins one keyword query per word joins two.
+        item = make_item(claim="Deploys reach 50% of hosts; the log prints %s.")
+        store.insert([item], actor="t")
+        hits = store.search(SearchQuery(text="50% %s"), SOLO)
+        assert [h.item.core.id for h in hits] == [item.core.id]
+        assert hits[0].keyword_rank == 1
+
     def test_k_limits_results(self, store: Store) -> None:
         self._seed(store)
         assert len(store.search(SearchQuery(text="the", k=4), SOLO)) <= 4

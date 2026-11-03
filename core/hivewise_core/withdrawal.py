@@ -62,6 +62,7 @@ from hivewise_core.records import (
     NoticeKind,
     TombstoneKind,
     author_keys,
+    forget_keys,
     keyed_hash,
 )
 from hivewise_core.schema import LIVE_STATUSES, Author, Item, MergedSource, Source, Status
@@ -457,9 +458,7 @@ def _forget_tombstones(
     at the content hash, and under the author-free one when `everyone`, as `store.forget`
     writes a row's; how many were written."""
     secret = store.get_meta().secret
-    keys: list[str | None] = [*author_keys(author)]
-    if everyone:
-        keys.append(None)
+    keys = forget_keys(author, everyone=everyone)
     for key in keys:
         store.put_tombstone(item_id, keyed_hash(secret, content_hash, key), TombstoneKind.FORGET)
     return len(keys)

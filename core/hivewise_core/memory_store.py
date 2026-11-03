@@ -29,7 +29,7 @@ from hivewise_core.records import (
     Tombstone,
     TombstoneKind,
     Vote,
-    author_keys,
+    forget_keys,
     keyed_hash,
 )
 from hivewise_core.schema import (
@@ -639,9 +639,7 @@ class MemoryStore(ActingFor):
             if not still_superseded(self, predecessor_id):
                 predecessor.item = predecessor.item.replace(status=Status.ACTIVE, valid_to=None)
                 restored.append(predecessor_id)
-        keys: list[str | None] = [*author_keys(item.core.author)]
-        if everyone:
-            keys.append(None)
+        keys = forget_keys(item.core.author, everyone=everyone)
         for key in keys:
             self.put_tombstone(
                 item_id, keyed_hash(self._meta.secret, item.content_hash, key), TombstoneKind.FORGET

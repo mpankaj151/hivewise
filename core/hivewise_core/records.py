@@ -206,6 +206,15 @@ def author_keys(author: Author) -> list[str]:
     return keys
 
 
+def forget_keys(author: Author, *, everyone: bool) -> list[str | None]:
+    """The keys a forget writes its tombstones under, for every adapter and for withdrawal:
+    the author's keys, and the author-free key (None) when the forget is for everyone."""
+    keys: list[str | None] = [*author_keys(author)]
+    if everyone:
+        keys.append(None)
+    return keys
+
+
 def keyed_hash(secret: str, content_hash: str, author_key: str | None) -> str:
     message = content_hash if author_key is None else f"{content_hash}|{author_key}"
     return hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()

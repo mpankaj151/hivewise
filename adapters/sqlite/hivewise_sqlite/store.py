@@ -66,7 +66,7 @@ from hivewise_core.records import (
     Tombstone,
     TombstoneKind,
     Vote,
-    author_keys,
+    forget_keys,
     keyed_hash,
 )
 from hivewise_core.schema import (
@@ -827,9 +827,7 @@ class SqliteStore(ActingFor):
         with self._tx():
             item = self._load(self._require(item_id), None)
             predecessors = superseded_predecessors(self, item)
-            keys: list[str | None] = [*author_keys(item.core.author)]
-            if everyone:
-                keys.append(None)
+            keys = forget_keys(item.core.author, everyone=everyone)
             outgoing = self._conn.execute("DELETE FROM links WHERE from_id = ?", (item_id,))
             incoming = self._conn.execute("DELETE FROM links WHERE to_id = ?", (item_id,))
             unlinked = outgoing.rowcount + incoming.rowcount

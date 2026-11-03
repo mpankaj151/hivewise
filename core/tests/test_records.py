@@ -20,6 +20,7 @@ from hivewise_core.records import (
     Vote,
     author_keys,
     bot_scopes_valid,
+    forget_keys,
     keyed_hash,
 )
 from hivewise_core.schema import EXCERPT_MAX, Author, new_item_id
@@ -41,6 +42,14 @@ def test_author_keys_linked_and_unlinked() -> None:
     unlinked = Author(person_id=None, display_name="Alice Smith.", harvester_id="h2")
     assert author_keys(linked) == ["person:p1", "name:alice smith"]
     assert author_keys(unlinked) == ["name:alice smith"]
+
+
+def test_forget_keys_are_the_author_keys_plus_the_author_free_key_for_everyone() -> None:
+    linked = Author(person_id="p1", display_name="Alice  Smith", harvester_id="h1")
+    unlinked = Author(person_id=None, display_name="Alice Smith.", harvester_id="h2")
+    assert forget_keys(linked, everyone=False) == ["person:p1", "name:alice smith"]
+    assert forget_keys(linked, everyone=True) == ["person:p1", "name:alice smith", None]
+    assert forget_keys(unlinked, everyone=True) == ["name:alice smith", None]
 
 
 def test_keyed_hash_is_secret_and_author_dependent() -> None:

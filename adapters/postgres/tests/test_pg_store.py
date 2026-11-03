@@ -1,0 +1,141 @@
+import threading
+import time
+from collections.abc import Iterator
+from typing import Any
+
+import psycopg
+import pytest
+from psycopg.rows import dict_row
+
+from hivewise_core.errors import StoreError
+from hivewise_core.models import FakeEmbedder
+from hivewise_core.schema import new_item_id
+from hivewise_core.store import SearchQuery, Store
+from hivewise_core.testing.contract import StoreContract
+from hivewise_core.testing.factories import SOLO, FakeClock, make_dispute, make_item
+from hivewise_postgres.store import PgStore
+from hivewise_postgres.testing import require_dsn
+
+
+class TestPgStore(StoreContract):
+    @pytest.fixture
+    def store(
+        self, embedder: FakeEmbedder, clock: FakeClock, pg_schema_dsn: str
+    ) -> Iterator[Store]:
+        store = PgStore(pg_schema_dsn, embedder, clock=clock)
+        yield store
+        store.close()
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    return FakeClock()
+
+
+def test_reopen_sees_the_same_items(pg_schema_dsn: str) -> None:
+    first = PgStore(pg_schema_dsn, FakeEmbedder(16))
+    item = make_item()
+    try:
+        first.insert([item], actor="ingest")
+        meta = first.get_meta()
+    finally:
+        first.close()
+    second = PgStore(pg_schema_dsn, FakeEmbedder(16))
+    try:
+        stored = second.get(item.core.id, SOLO)
+        assert stored is not None and stored.core == item.core
+        hits = second.search(SearchQuery(text=item.core.claim), SOLO)
+        assert [h.item.core.id for h in hits] == [item.core.id]
+        assert second.get_meta() == meta
+    finally:
+        second.close()
+
+
+def test_a_driver_error_names_only_its_type_and_rolls_back(pg_schema_dsn: str) -> None:
+    store = PgStore(pg_schema_dsn, FakeEmbedder(16))
+    try:
+        kept = make_item()
+        store.insert([kept], actor="ingest")
+        # A query vector of the wrong dimension fails inside the server, under a reader's
+        # scope setting: the message names the driver's exception type and nothing else.
+        wrong = SearchQuery(vector=[0.5] * 7)
+        with pytest.raises(StoreError, match=r"^postgres: DataException$") as refused:
+            store.search(wrong, SOLO)
+        assert refused.value.__cause__ is None and refused.value.__suppress_context__
+        dropped = make_item(claim="Backups run nightly.")
+        with pytest.raises(StoreError, match=r"^postgres: DataException$"), store.batch():
+            store.insert([dropped], actor="ingest")
+            store.search(wrong, SOLO)
+        # The batch rolled back whole, and the connection is usable again.
+        assert store.get(dropped.core.id, SOLO) is None
+        assert store.query_audit(item_id=dropped.core.id) == []
+        assert [h.item.core.id for h in store.search(SearchQuery(text=kept.core.claim), SOLO)] == [
+            kept.core.id
+        ]
+    finally:
+        store.close()
+
+
+def _waits_on_the_writer_lock(watcher: psycopg.Connection[dict[str, Any]], pid: int) -> bool:
+    """Whether the backend `pid` comes to wait for an advisory lock within ten seconds."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        row = watcher.execute(
+            "SELECT count(*) AS waiting FROM pg_locks "
+            "WHERE locktype = 'advisory' AND pid = %s AND NOT granted",
+            (pid,),
+        ).fetchone()
+        if row is not None and row["waiting"]:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_two_connections_closing_one_dispute_commit_exactly_once(
+    pg_schema_dsn: str, clock: FakeClock
+) -> None:
+    a = PgStore(pg_schema_dsn, FakeEmbedder(16), clock=clock)
+    b = PgStore(pg_schema_dsn, FakeEmbedder(16), clock=clock)
+    watcher = psycopg.connect(pg_schema_dsn, autocommit=True, row_factory=dict_row)
+    try:
+        dispute = make_dispute()
+        a.open_dispute(dispute, actor="ingest")
+        ruling_a, ruling_b = new_item_id(), new_item_id()
+        raised: list[BaseException] = []
+
+        def close_from_b() -> None:
+            try:
+                b.close_dispute(dispute.id, closed_at=clock.now, ruling_id=ruling_b, actor="p2")
+            except BaseException as exc:
+                raised.append(exc)
+
+        thread = threading.Thread(target=close_from_b, daemon=True)
+        with a.batch():
+            a.close_dispute(dispute.id, closed_at=clock.now, ruling_id=ruling_a, actor="p1")
+            thread.start()
+            # B blocks on the writer lock A's batch holds, before it reads the dispute.
+            assert _waits_on_the_writer_lock(watcher, b._conn.info.backend_pid)
+        thread.join(10)
+        assert not thread.is_alive()
+        # B read the dispute only once A had committed, found it closed and wrote nothing.
+        assert len(raised) == 1 and isinstance(raised[0], StoreError)
+        assert str(raised[0]) == f"dispute {dispute.id} is already closed"
+        stored = a.get_dispute(dispute.id)
+        assert stored is not None and stored.ruling_id == ruling_a
+        closes = [e for e in a.query_audit() if e.action == "close_dispute"]
+        assert [e.actor for e in closes] == ["p1"]
+    finally:
+        watcher.close()
+        a.close()
+        b.close()
+
+
+def test_every_postgres_test_skips_cleanly_without_a_dsn(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HIVEWISE_PG_DSN", raising=False)
+    with pytest.raises(pytest.skip.Exception) as skipped:
+        require_dsn()
+    assert skipped.value.msg == "HIVEWISE_PG_DSN is not set; see CONTRIBUTING.md"
+    # An empty value counts as unset.
+    monkeypatch.setenv("HIVEWISE_PG_DSN", "")
+    with pytest.raises(pytest.skip.Exception):
+        require_dsn()
