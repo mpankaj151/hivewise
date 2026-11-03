@@ -13,8 +13,12 @@ from hivewise_core.config import CONFIG_FILENAME, OidcConfig, ServerConfig, defa
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.records import Person
+from hivewise_core.store import Store
 from hivewise_core.testing.factories import FakeClock
 from hivewise_core.testing.oidc import FakeIssuer
+from hivewise_core.testing.scope_leaks import Seeded, seed_team
+from hivewise_postgres.store import PgStore
+from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_server.app import build_app
 from hivewise_server.context import ServerContext
 from hivewise_server.oidc import OidcClient
@@ -43,9 +47,31 @@ def oidc(issuer: FakeIssuer, oidc_config: OidcConfig, clock: FakeClock) -> Itera
         yield OidcClient(oidc_config, http=http, client_secret=None, now=clock)
 
 
+@pytest.fixture(params=["memory", "postgres"])
+def store(request: pytest.FixtureRequest, clock: FakeClock) -> Iterator[Store]:
+    """The server's store, once per adapter a server test runs on: every test over the store
+    runs on memory and on Postgres, which skips when HIVEWISE_PG_DSN is unset.
+
+    SQLite is not a parameter. Starlette's TestClient runs the app on its portal thread,
+    while SqliteStore's connection keeps sqlite3's default check_same_thread=True, so a store
+    opened on the test thread would raise sqlite3.ProgrammingError on the first request;
+    SQLite already passes both store contracts, and `kb server` refuses it.
+    """
+    if request.param == "memory":
+        yield MemoryStore(FakeEmbedder(16), clock=clock)
+        return
+    with fresh_schema(require_dsn()) as dsn:
+        pg = PgStore(dsn, FakeEmbedder(16), clock=clock)
+        try:
+            yield pg
+        finally:
+            pg.close()
+
+
 @pytest.fixture
-def store(clock: FakeClock) -> MemoryStore:
-    return MemoryStore(FakeEmbedder(16), clock=clock)
+def seeded(store: Store, clock: FakeClock) -> Seeded:
+    """The scope-leak contract's team, persons included, written to the server's store."""
+    return seed_team(store, clock)
 
 
 @pytest.fixture
@@ -82,7 +108,7 @@ def ctx(
     kb_dir: Path,
     issuer: FakeIssuer,
     clock: FakeClock,
-    store: MemoryStore,
+    store: Store,
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[ServerContext]:
     """The server context over the injected store, reaching only the fake issuer."""

@@ -44,7 +44,8 @@ from hivewise_server.routes import RouteSpec, ctx_of, envelope, run_handler
 PERSONS_API_TEXT = "persons API text"
 # The fields only an admin sets; a person also links their own Slack and git identities.
 ADMIN_FIELDS = frozenset({"display_name", "teams", "org", "admin"})
-# Every text a person record holds is one line of at most sign-in's display-name length.
+# Every text a person record holds is one line of at most sign-in's display-name length: a
+# display name longer is cut to it, an identifier longer refused.
 TEXT_LIMIT = DISPLAY_NAME_LIMIT
 # How many speaker names one person may hold: the push binding normalises every one of every
 # person on every push.
@@ -127,12 +128,53 @@ def _public(person: Person) -> PersonView:
 
 
 def _line(what: str, text: str) -> str:
-    """`text` as one safe line of at most TEXT_LIMIT characters; ValueError(`<what> is
-    empty`) when nothing is left."""
-    line = one_line_safe(text, limit=TEXT_LIMIT)
+    """`text` as one safe line; ValueError(`<what> is empty`) when nothing is left."""
+    line = one_line_safe(text)
     if not line:
         raise ValueError(f"{what} is empty")
     return line
+
+
+def _identifiers(body: UpdatePersonBody) -> list[tuple[str, str]]:
+    """The identifiers the body sets, each with the name its refusal gives it."""
+    named = [("a team", team) for team in body.teams or ()]
+    for name, value in (
+        ("org", body.org),
+        ("slack_user_id", body.slack_user_id),
+        ("git_email", body.git_email),
+    ):
+        if value is not None:
+            named.append((name, value))
+    return named
+
+
+def _refuse_overlong(
+    ctx: ServerContext,
+    caller: Caller,
+    person_id: str,
+    action: Action,
+    identifiers: Sequence[tuple[str, str]],
+) -> None:
+    """Refuse an identifier longer than TEXT_LIMIT characters once one safe line:
+    ValueError(`<name> is longer than ...`), audited `refused_<action>` on the person,
+    outside any batch.
+
+    An identifier is never cut: two team or org ids sharing their first TEXT_LIMIT
+    characters would become one scope, whose items each member would then read; a cut
+    speaker name would leave the full name unbound, so a push could author under it; and a
+    cut email or Slack id is another identifier.
+    """
+    for name, text in identifiers:
+        if len(one_line_safe(text)) > TEXT_LIMIT:
+            audit(
+                ctx.store,
+                action=f"refused_{action}",
+                item_id=None,
+                related_id=person_id,
+                actor=caller.actor,
+                now=ctx.clock(),
+            )
+            raise ValueError(f"{name} is longer than {TEXT_LIMIT} characters")
 
 
 def _humans_only(ctx: ServerContext, caller: Caller, action: Action, person_id: str | None) -> None:
@@ -178,13 +220,13 @@ def _fresh(ctx: ServerContext, person_id: str) -> tuple[Person, list[Person]]:
 
 
 def _updated(person: Person, body: UpdatePersonBody) -> Person:
-    """The person with the body's fields set, each text one safe non-empty line. Taking
-    `admin` away marks the person demoted, so no sign-in grants it back; granting it clears
-    the mark."""
+    """The person with the body's fields set, each text one safe non-empty line and the
+    display name cut to TEXT_LIMIT characters. Taking `admin` away marks the person demoted,
+    so no sign-in grants it back; granting it clears the mark."""
     given = body.model_fields_set
     fields: dict[str, object] = {}
     if body.display_name is not None:
-        fields["display_name"] = _line("display_name", body.display_name)
+        fields["display_name"] = _line("display_name", body.display_name)[:TEXT_LIMIT]
     if body.teams is not None:
         fields["teams"] = list(dict.fromkeys(_line("a team", team) for team in body.teams))
     if "org" in given:
@@ -232,6 +274,7 @@ def _update(
     )
     admin_only = bool(body.model_fields_set & ADMIN_FIELDS)
     _authorise(ctx, caller, person_id, "update_person", admin_only=admin_only)
+    _refuse_overlong(ctx, caller, person_id, "update_person", _identifiers(body))
     with ctx.store.batch():
         person, others = _fresh(ctx, person_id)
         new = _updated(person, body)
@@ -267,6 +310,7 @@ def _confirm(
     refuse_nul(PERSONS_API_TEXT, (person_id, body.name))
     _authorise(ctx, caller, person_id, "confirm_speaker_name", admin_only=False)
     name = _line("name", body.name)
+    _refuse_overlong(ctx, caller, person_id, "confirm_speaker_name", [("name", name)])
     wanted = normalise_claim(name)
     with ctx.store.batch():
         person, others = _fresh(ctx, person_id)
@@ -298,7 +342,9 @@ def _unlink(
     """DELETE's handler; see `unlink_speaker_name`."""
     refuse_nul(PERSONS_API_TEXT, (person_id, body.name))
     _authorise(ctx, caller, person_id, "unlink_speaker_name", admin_only=False)
-    wanted = normalise_claim(_line("name", body.name))
+    name = _line("name", body.name)
+    _refuse_overlong(ctx, caller, person_id, "unlink_speaker_name", [("name", name)])
+    wanted = normalise_claim(name)
     with ctx.store.batch():
         person, _ = _fresh(ctx, person_id)
         names = person.identities.speaker_names
@@ -345,12 +391,13 @@ async def update(request: Request) -> Response:
     """PATCH /v1/persons/{person_id}: `{"data": <the record as GET shows it>}`.
 
     `display_name`, `teams`, `org` and `admin` are an admin's to set; `slack_user_id` and
-    `git_email` the person's own too. Each text becomes one safe line of at most TEXT_LIMIT
-    characters, and must not be empty; teams and org are identifiers. Taking `admin` away
-    marks the person `admin_demoted`, so a listed email's sign-in does not grant it back. A
-    change that would put one team in two orgs, or leave no admin, as the store holds the
-    persons inside the write's batch, is refused with nothing written. A change of teams or
-    org routes every open dispute again, at once.
+    `git_email` the person's own too. Each text becomes one safe line, and must not be empty;
+    the display name is cut to TEXT_LIMIT characters, while an identifier (a team, the org,
+    `slack_user_id`, `git_email`) longer than that is refused (400, audited), never cut.
+    Taking `admin` away marks the person `admin_demoted`, so a listed email's sign-in does
+    not grant it back. A change that would put one team in two orgs, or leave no admin, as
+    the store holds the persons inside the write's batch, is refused with nothing written. A
+    change of teams or org routes every open dispute again, at once.
     """
     person_id = request.path_params["person_id"]
     return await run_handler(request, UpdatePersonBody, partial(_update, person_id=person_id))
@@ -358,10 +405,10 @@ async def update(request: Request) -> Response:
 
 async def confirm_speaker_name(request: Request) -> Response:
     """POST /v1/persons/{person_id}/speaker-names `{"name"}`: the person themself or an admin
-    links the name, as one safe line of at most TEXT_LIMIT characters, unless it is already
-    linked in a spelling that normalises alike (then nothing is written). A name another
-    stored person holds is refused (400, audited) unless an admin confirms it; so is a name
-    beyond SPEAKER_NAMES_MAX, from anyone.
+    links the name, as one safe line, unless it is already linked in a spelling that
+    normalises alike (then nothing is written). A name longer than TEXT_LIMIT characters is
+    refused (400, audited), never cut. A name another stored person holds is refused (400,
+    audited) unless an admin confirms it; so is a name beyond SPEAKER_NAMES_MAX, from anyone.
     """
     person_id = request.path_params["person_id"]
     return await run_handler(request, SpeakerNameBody, partial(_confirm, person_id=person_id))
@@ -370,7 +417,8 @@ async def confirm_speaker_name(request: Request) -> Response:
 async def unlink_speaker_name(request: Request) -> Response:
     """DELETE /v1/persons/{person_id}/speaker-names `{"name"}`: the person themself or an
     admin unlinks every linked spelling that normalises as the name does; a name not linked
-    writes nothing."""
+    writes nothing. A name longer than TEXT_LIMIT characters, as no linked name is, is
+    refused as the confirmation refuses it."""
     person_id = request.path_params["person_id"]
     return await run_handler(request, SpeakerNameBody, partial(_unlink, person_id=person_id))
 

@@ -692,8 +692,10 @@ def test_a_push_never_discards_a_queued_kb_add_candidate(
     unsigned = carol.approved("Deploys happen on Wednesday.", id=candidate_id)
     since = len(store.query_audit())
     for pushed in (unsigned, carol.sign(unsigned)):
+        # Refused id_conflict, and answered as any id held in a scope carol cannot read is
+        # (person:p1 here): noop, naming nothing.
         assert _results(carol.push(client, [pushed], sent_at=clock.now)) == [
-            (candidate_id, "rejected", "id_conflict")
+            (candidate_id, "noop", None)
         ]
     assert _rows(store, since) == [("reject_id_conflict", "p3", candidate_id, None)] * 2
     assert "discard_candidate" not in [e.action for e in store.query_audit()]

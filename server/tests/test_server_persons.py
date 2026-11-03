@@ -397,18 +397,19 @@ def test_speaker_names_compare_as_the_push_binding_normalises_them(
     assert ("unlink_speaker_name", "p1", None, "p1") in _rows(store, seen)
 
 
-def test_person_text_fields_are_cut_and_speaker_names_are_capped(
+def test_person_identifiers_over_the_limit_are_refused_and_speaker_names_are_capped(
     client: TestClient, issuer: FakeIssuer, store: MemoryStore
 ) -> None:
     persons(store)
     root, p4 = _as(issuer, "p0"), _as(issuer, "p4")
-    long = {
-        "teams": ["t" * 100],
-        "org": "o" * 100,
-        "slack_user_id": "U" * 100,
-        "git_email": "e" * 100,
+    # An identifier of TEXT_LIMIT characters once one safe line is taken whole.
+    whole = {
+        "teams": ["t" * TEXT_LIMIT],
+        "org": "o" * TEXT_LIMIT,
+        "slack_user_id": "U" * TEXT_LIMIT,
+        "git_email": " " + "e" * TEXT_LIMIT + "\n",
     }
-    patched = client.patch("/v1/persons/p4", json=long, headers=root)
+    patched = client.patch("/v1/persons/p4", json=whole, headers=root)
     assert patched.status_code == 200, patched.text
     dave = _stored(store, "p4")
     assert (dave.teams, dave.org) == (["t" * TEXT_LIMIT], "o" * TEXT_LIMIT)
@@ -416,8 +417,34 @@ def test_person_text_fields_are_cut_and_speaker_names_are_capped(
         "U" * TEXT_LIMIT,
         "e" * TEXT_LIMIT,
     )
-    cut = _speak(client, "POST", "p4", "N" * 100, p4)
-    assert cut.status_code == 200, cut.text
+    # One character more is refused, audited on the person, and nothing is written: an
+    # identifier is never cut, since two ids cut alike would be one (two teams one scope).
+    seen = len(store.query_audit())
+    for field, value, name in (
+        ("teams", ["platform", "t" * (TEXT_LIMIT + 1)], "a team"),
+        ("org", "o" * (TEXT_LIMIT + 1), "org"),
+        ("slack_user_id", "U" * (TEXT_LIMIT + 1), "slack_user_id"),
+        ("git_email", "e" * (TEXT_LIMIT + 1), "git_email"),
+    ):
+        refused = client.patch("/v1/persons/p4", json={field: value}, headers=root)
+        assert (refused.status_code, refused.json()) == (
+            400,
+            {"error": "ValueError", "detail": f"{name} is longer than {TEXT_LIMIT} characters"},
+        ), field
+    for method in ("POST", "DELETE"):
+        long = _speak(client, method, "p4", "N" * (TEXT_LIMIT + 1), p4)
+        assert (long.status_code, long.json()) == (
+            400,
+            {"error": "ValueError", "detail": f"name is longer than {TEXT_LIMIT} characters"},
+        ), method
+    assert _stored(store, "p4") == dave
+    assert _rows(store, seen) == [
+        *[("refused_update_person", "p0", None, "p4")] * 4,
+        ("refused_confirm_speaker_name", "p4", None, "p4"),
+        ("refused_unlink_speaker_name", "p4", None, "p4"),
+    ]
+    named = _speak(client, "POST", "p4", "N" * TEXT_LIMIT, p4)
+    assert named.status_code == 200, named.text
     assert _stored(store, "p4").identities.speaker_names == ["N" * TEXT_LIMIT]
 
     # A person holds at most SPEAKER_NAMES_MAX speaker names; one more is refused, audited,

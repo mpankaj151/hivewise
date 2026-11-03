@@ -186,8 +186,9 @@ async def push(request: Request) -> Response:
     (400, nothing audited). An unknown or revoked key, a sent_at more than an hour from the
     server's clock either way, and a signature that does not verify over the received body
     less its signature are 401 with that code, each audited `refused_push`. A result names
-    its target only when the key's person reads the target's scope: ingest answers an id any
-    item's merged sources record `noop`, naming that item whatever its scope.
+    its target, or says what holds its id, only when the key's person reads that scope (see
+    `_shown`): ingest answers an id any item's merged sources record `noop` naming that item,
+    and an id another row holds `id_conflict`, whatever the scope.
     """
     ctx = ctx_of(request)
     ctx.refresh_owners()  # as resolve_caller does, before any acting block
@@ -260,13 +261,24 @@ def _handle(
 def _shown(
     ctx: ServerContext, result: WriteResult, *, person_id: str, graph: ScopeGraph
 ) -> WriteResult:
-    """The result as the key's person may see it: its target id only when they read the
-    target's scope."""
-    if result.target_id is None:
+    """The result as the key's person may see it: what holds the item's id, and any target,
+    only when they read its scope.
+
+    An id already held (a `noop`, or an `id_conflict` rejection) is held by the target it was
+    merged into, else by its own row. Held in a scope the key's person cannot read, it is
+    answered `noop` naming nothing, whatever holds it: a live item, a queued candidate and a
+    merged duplicate answer alike, so a push says that an id is taken and nothing of what,
+    where or whose (the reason stays in the audit log). A push still tells a taken id from
+    one no record holds, which is written.
+    """
+    taken = result.outcome is WriteOutcome.NOOP or result.reason == "id_conflict"
+    if not taken and result.target_id is None:
         return result
-    target = ctx.store.get(result.target_id, INGEST_READER)
-    if target is not None and graph.can_read(person_id, str(target.core.scope)):
+    holder = ctx.store.get(result.target_id or result.id, INGEST_READER)
+    if holder is not None and graph.can_read(person_id, str(holder.core.scope)):
         return result
+    if taken:
+        return WriteResult(id=result.id, outcome=WriteOutcome.NOOP)
     return result.model_copy(update={"target_id": None})
 
 
