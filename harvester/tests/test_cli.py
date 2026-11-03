@@ -3244,6 +3244,8 @@ def test_kb_enrol_replaces_a_key_the_server_revoked(
 _PUSH_LEAVES = (
     "approved items (claims, excerpts, source links, projects) are pushed to kb.test by kb push"
 )
+_RETURNED = "returned {n} items for re-review (the server rejected them for now); run kb review"
+_WAITING = "returned for re-review: {n} items the server rejected for now; run kb review"
 
 
 def _team(directory: Path, *, enrolled: bool = True) -> str:
@@ -3369,19 +3371,39 @@ def test_team_mode_accept_and_add_queue_push_and_report(
     assert result.exit_code == 0, result.output
     assert result.stdout.splitlines() == [f"queued {candidate}", _pushed(written=1)]
 
-    # What the server rejects or blocks is reported, under its reason, by kb status.
+    # What the server rejects or blocks is reported, under its reason, by kb status. A
+    # rejection that can pass later (a scope the approver will read once an admin adds them)
+    # comes back to the local queue unapproved; a permanent one is dropped.
     server.answers(200, "rejected", reason="approver_cannot_read_scope")
     result = _invoke("add", "Releases are tagged.", "--dir", d)
-    assert result.exit_code == 0 and result.stdout.splitlines()[1] == _pushed(rejected=1)
+    assert result.exit_code == 0, result.output
+    queued_line, push_line, returned_line = result.stdout.splitlines()
+    unreadable = queued_line.removeprefix("queued ")
+    assert (push_line, returned_line) == (_pushed(rejected=1), _RETURNED.format(n=1))
+    listed = _invoke("review", "list", "--json", "--dir", d)
+    [document] = json.loads(listed.stdout)
+    [back] = document["items"]
+    assert (back["core"]["id"], back["core"]["approval"]) == (unreadable, None)
     lines = _status_lines(tmp_path)
     assert _under(lines, "server rejections:") == ["  approver_cannot_read_scope: 1"]
+    assert _WAITING.format(n=1) in lines
     assert _status_json(tmp_path)["server_rejections"] == {"approver_cannot_read_scope": 1}
+    assert _status_json(tmp_path)["returned_for_review"] == 1
+    server.answers(200, "rejected", reason="managed_fields")
+    result = _invoke("add", "Rollbacks need a ticket.", "--dir", d)
+    assert result.exit_code == 0 and result.stdout.splitlines()[1:] == [_pushed(rejected=1)]
+    listed = _invoke("review", "list", "--json", "--dir", d)
+    assert [i["core"]["id"] for doc in json.loads(listed.stdout) for i in doc["items"]] == [
+        unreadable
+    ]
+    assert _status_json(tmp_path)["returned_for_review"] == 1
     server.answers(200, "blocked", reason="tombstone")
     result = _invoke("add", "Hotfixes skip the queue.", "--dir", d)
     assert result.exit_code == 0 and result.stdout.splitlines()[1] == _pushed(blocked=1)
     lines = _status_lines(tmp_path)
     assert _under(lines, "server rejections:") == [
         "  approver_cannot_read_scope: 1",
+        "  managed_fields: 1",
         "  tombstone: 1",
     ]
     assert _status_json(tmp_path)["server_rejections"]["tombstone"] == 1
@@ -3472,10 +3494,7 @@ def test_items_the_server_rejects_revoked_key_come_back_for_re_review(
     assert result.exit_code == 0, result.output
     queued_line, push_line, returned_line = result.stdout.splitlines()
     added = queued_line.removeprefix("queued ")
-    assert push_line == _pushed(rejected=1)
-    assert (
-        returned_line == "returned 1 items for re-review (signed by a revoked key); run kb review"
-    )
+    assert (push_line, returned_line) == (_pushed(rejected=1), _RETURNED.format(n=1))
     assert not list((tmp_path / PUSH_QUEUE_DIR).glob("*.json"))
     # Back in the local queue, unapproved and unsigned, for a person to approve again.
     listed = _invoke("review", "list", "--json", "--dir", d)
@@ -3489,7 +3508,7 @@ def test_items_the_server_rejects_revoked_key_come_back_for_re_review(
         assert (back.core.approval, back.signature, back.signer_key_id) == (None, None, None)
     finally:
         solo.store.close()
-    waiting = "returned for re-review: 1 items signed by a revoked key; run kb review"
+    waiting = _WAITING.format(n=1)
     assert waiting in _status_lines(tmp_path)
     assert _status_json(tmp_path)["returned_for_review"] == 1
 

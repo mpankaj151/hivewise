@@ -7,10 +7,11 @@ pydantic would write a UTC time as `...Z` where the member wrote `+00:00`, and a
 adds `content_hash`. Then every item is an Item, or the request is a bad body, before any is
 handled. Each item is then bound to the key's person and refused, audited
 `reject_<reason>` and never ingested, when it carries U+0000, the kb-add or kb-rule marker,
-a ruling source, the open_question kind or a server-managed field other than as the member's
-accept path leaves it, or names another approver, author or author name than the key's
-person, or an id the server holds as a candidate. Every other item goes through ingest,
-whose step 1 verifies its own signature.
+a ruling source or a source type no member path writes (`MEMBER_SOURCE_TYPES`), the
+open_question kind or a server-managed field other than as the member's accept path leaves
+it, or no approval, or names another approver, author or author name than the key's person,
+or an id the server holds as a candidate. Every other item goes through ingest, whose step
+1 verifies its own signature.
 
 Every field outside the signed core is the server's (spec Item schema), so a pushed item
 carries the core, its signature and signer key id, and only the flags the member's own
@@ -33,7 +34,7 @@ from pydantic import BaseModel, ConfigDict
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from hivewise_core.errors import CandidateError
+from hivewise_core.errors import StoreError
 from hivewise_core.ingest import WriteOutcome, WriteResult, ingest
 from hivewise_core.ingest_context import (
     INGEST_READER,
@@ -43,7 +44,7 @@ from hivewise_core.ingest_context import (
     is_kb_rule,
 )
 from hivewise_core.keys import KEY_ID_PATTERN, verify_payload
-from hivewise_core.privacy.pipeline import PIPELINE_FLAGS
+from hivewise_core.privacy.pipeline import MEMBER_SOURCE_TYPES, PIPELINE_FLAGS
 from hivewise_core.records import KeyRecord, Person
 from hivewise_core.schema import Item, Kind, Status, normalise_claim
 from hivewise_core.scopes import ScopeGraph
@@ -157,11 +158,16 @@ class _Binding:
             return "kb_rule_marker"
         if any(source.type == "ruling" for source in core.sources):
             return "ruling_source"  # only kb rule writes one, at the ruling authority
+        if any(source.type not in MEMBER_SOURCE_TYPES for source in core.sources):
+            # Each type starts an item at its own authority; no member connector writes this.
+            return "source_type"
         if core.kind is Kind.OPEN_QUESTION:
             return "open_question"  # only kb_ask opens a question
         if not _as_accepted(item):
             return "managed_fields"  # only the server fills them, the pipeline flags aside
-        if core.approval is not None and core.approval.approver != self.person_id:
+        if core.approval is None:
+            return "unapproved"  # ingest takes approved candidates only
+        if core.approval.approver != self.person_id:
             return "approver_not_key_person"
         if core.author.person_id != self.person_id:
             return "author_not_key_person"
@@ -228,9 +234,12 @@ def _handle(
 
     An id the server holds as a candidate row (a kb_add candidate, or one the operator's CLI
     harvested on the team store; a pushed item never has one) is refused `id_conflict`, so a
-    push can never discard another person's queued candidate by naming its id. An
-    unapproved item is refused `unapproved`: ingest takes approved candidates only and
-    raises before it writes anything.
+    push can never discard another person's queued candidate by naming its id.
+
+    Any store failure inside ingest may be transient (a lost connection), so it answers 409
+    for the whole request, whatever its subclass: a CandidateError would otherwise be a 400
+    and a NotFound a 404, and either would make the member set its only copy aside. The
+    items written before it answer `noop` on the resend.
     """
     store = ctx.store
     if refusal is None:
@@ -240,10 +249,9 @@ def _handle(
     if refusal is None:
         try:
             [result] = ingest(store, [item], actor=person_id, context=context)
-        except CandidateError:
-            refusal = "unapproved"
-        else:
-            return result
+        except StoreError as exc:
+            raise StoreError(type(exc).__name__) from exc
+        return result
     item_id = None if "\x00" in item.core.id else item.core.id  # the audit log is Postgres too
     audit(store, action=f"reject_{refusal}", item_id=item_id, actor=person_id, now=ctx.clock())
     return WriteResult(id=item.core.id, outcome=WriteOutcome.REJECTED, reason=refusal)

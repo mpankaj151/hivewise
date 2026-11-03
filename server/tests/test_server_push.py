@@ -18,7 +18,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from starlette.testclient import TestClient
 from typer.testing import CliRunner
 
+from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import CONFIG_FILENAME, default_config_toml
+from hivewise_core.errors import CandidateError, StoreError
 from hivewise_core.ingest_context import INGEST_READER, KB_ADD_HARVESTER_ID, KB_RULE_HARVESTER_ID
 from hivewise_core.keys import (
     generate_private_key,
@@ -28,7 +30,7 @@ from hivewise_core.keys import (
     sign_payload,
 )
 from hivewise_core.memory_store import MemoryStore
-from hivewise_core.models import FakeEmbedder
+from hivewise_core.models import Completion, FakeEmbedder, TokenBudget, Usage
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, PIPELINE_FLAGS
 from hivewise_core.records import Person
 from hivewise_core.schema import (
@@ -52,6 +54,7 @@ from hivewise_harvester.cli import app as cli_app
 from hivewise_harvester.keys import ensure_device_key, record_enrolment
 from hivewise_harvester.push import PushBatch, payload
 from hivewise_harvester.solo import open_solo
+from hivewise_server import context as server_context
 from hivewise_server.testing import bearer, persons
 
 PLATFORM = Scope(kind="team", id="platform")
@@ -470,6 +473,108 @@ def test_push_refuses_every_managed_field_but_the_member_pipeline_flags(
     stored = store.get(flagged.core.id, INGEST_READER)
     assert stored is not None and stored.flags == sorted(PIPELINE_FLAGS)
     assert store.counts_by_status() == {"active": 2}
+
+
+def test_push_refuses_a_source_type_no_member_path_writes(
+    client: TestClient, store: MemoryStore, clock: FakeClock
+) -> None:
+    persons(store)
+    alice = _Member(store, clock, "p1", "Alice")
+
+    def sourced(claim: str, *types: str) -> Item:
+        sources = [
+            Source(type=kind, link=f"{kind}://{n}", excerpt=claim, captured_at=T0)
+            for n, kind in enumerate(types)
+        ]
+        return alice.signed(claim, sources=sources)
+
+    # A meeting source would start the item at 0.7, above a session's 0.5, with no meeting
+    # connector on any member's machine.
+    refused = [
+        sourced("Deploys happen on Monday.", "meeting"),
+        sourced("Deploys happen on Wednesday.", "session", "slack"),
+    ]
+    landed = [
+        sourced("Deploys happen on Tuesday.", "session"),
+        sourced("Builds run nightly.", "memory"),
+        sourced("Releases are tagged.", "manual", "session"),
+    ]
+    since = len(store.query_audit())
+    assert _results(alice.push(client, [*refused, *landed], sent_at=clock.now)) == [
+        *[(item.core.id, "rejected", "source_type") for item in refused],
+        *[(item.core.id, "written", None) for item in landed],
+    ]
+    assert _rows(store, since)[: len(refused)] == [
+        ("reject_source_type", "p1", item.core.id, None) for item in refused
+    ]
+    assert _absent(store, *refused) and store.counts_by_status() == {"active": 3}
+
+
+class _Billed:
+    """A classify completer that costs tokens, so a budget of none runs out on its first call."""
+
+    model_id = "billed"
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        return Completion(
+            data={"label": "unrelated"}, usage=Usage(prompt_tokens=10, completion_tokens=1)
+        )
+
+
+@pytest.mark.parametrize("failure", [StoreError, CandidateError])
+def test_a_store_failure_mid_batch_answers_409_and_a_resend_finishes_it(
+    client: TestClient,
+    store: MemoryStore,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: type[StoreError],
+) -> None:
+    persons(store)
+    alice = _Member(store, clock, "p1", "Alice")
+    first = alice.signed("Deploys happen on Tuesday.")
+    second = alice.signed("Builds run nightly.")
+    insert = store.insert
+
+    def failing(items: Sequence[Item], *, actor: str) -> Any:
+        if any(item.core.id == second.core.id for item in items):
+            raise failure("lost the connection")
+        return insert(items, actor=actor)
+
+    # Any store failure inside ingest may be transient: the whole request is 409, never a
+    # per-item rejection (a CandidateError included), so the member keeps its only copy.
+    monkeypatch.setattr(store, "insert", failing)
+    response = alice.push(client, [first, second], sent_at=clock.now)
+    assert (response.status_code, response.json()) == (409, {"error": "StoreError"})
+    assert "lost the connection" not in response.text
+    assert not any(e.action == "reject_unapproved" for e in store.query_audit())
+    monkeypatch.undo()
+    assert _results(alice.push(client, [first, second], sent_at=clock.now)) == [
+        (first.core.id, "noop", None),
+        (second.core.id, "written", None),
+    ]
+
+
+def test_a_spent_classify_budget_answers_503_and_a_resend_finishes_it(
+    client: TestClient, store: MemoryStore, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    persons(store)
+    alice = _Member(store, clock, "p1", "Alice")
+    first = alice.signed("Deploys happen on Tuesday.")
+    second = alice.signed("Deploys happen every Tuesday.")  # first is its neighbour
+    monkeypatch.setattr(
+        server_context,
+        "build_classifier",
+        lambda config: ClassifyRole(_Billed(), TokenBudget("classify", 0)),
+    )
+    response = alice.push(client, [first, second], sent_at=clock.now)
+    assert (response.status_code, response.json()) == (503, {"error": "BudgetExhausted"})
+    assert store.get(first.core.id, INGEST_READER) is not None  # written before the budget ran out
+    assert _absent(store, second)
+    monkeypatch.undo()
+    assert _results(alice.push(client, [first, second], sent_at=clock.now)) == [
+        (first.core.id, "noop", None),
+        (second.core.id, "written", None),
+    ]
 
 
 def test_a_member_push_from_kb_review_accept_lands(

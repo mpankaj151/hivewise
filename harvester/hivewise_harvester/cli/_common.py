@@ -158,8 +158,11 @@ def _returned_line(report: PushReport) -> str | None:
     """The line naming the items a push put back for review, when it put any back."""
     if not report.returned:
         return None
+    # A revoked key, a scope the approver does not read yet, an author name another person
+    # holds for now: kb status lists which under server rejections.
     return (
-        f"returned {report.returned} items for re-review (signed by a revoked key); run kb review"
+        f"returned {report.returned} items for re-review (the server rejected them for now); "
+        "run kb review"
     )
 
 
@@ -170,7 +173,7 @@ def _push_after_accept(solo: Solo, signer: tuple[Ed25519PrivateKey, KeyRecord]) 
     code."""
     try:
         report = _push(solo, signer[0], signer[1].key_id)
-    except HivewiseError as exc:  # a queued batch it cannot read: kb push names it
+    except (HivewiseError, OSError) as exc:  # a queued batch it cannot read: kb push names it
         typer.echo(f"push failed: {type(exc).__name__}; run kb push", err=True)
         return
     typer.echo(_push_line(report))

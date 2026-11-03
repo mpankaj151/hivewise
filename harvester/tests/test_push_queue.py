@@ -2,6 +2,7 @@
 that fills it, and push_all, which sends each batch, signed as a whole, to the team server."""
 
 import json
+import os
 import re
 from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime
@@ -21,6 +22,7 @@ from hivewise_core.keys import generate_private_key, public_key_text, verify_cor
 from hivewise_core.records import KeyRecord
 from hivewise_core.schema import ITEM_ID_PATTERN, Approval, Author, Item, Source, Status
 from hivewise_core.testing.factories import T0, make_item, make_key
+from hivewise_harvester import push as push_module
 from hivewise_harvester import team
 from hivewise_harvester.harvest import load_status
 from hivewise_harvester.keys import ensure_device_key
@@ -364,3 +366,161 @@ def test_push_all_returns_revoked_key_items_unapproved_and_keeps_the_batch_until
     )
     push_all(solo, key=key, key_id=record.key_id, client=client, now=_NOW)
     assert load_status(solo.directory).returned_for_review == []
+
+
+def test_push_all_returns_what_the_server_may_take_later_and_drops_the_rest(
+    solo: Solo,
+) -> None:
+    key, record = ensure_device_key(solo)
+    claims = {
+        "written": "Deploys happen on Tuesday.",
+        "approver_cannot_read_scope": "Builds run nightly.",  # until an admin adds the team
+        "author_name_not_key_person": "Releases are tagged.",  # until a rename resolves
+        "revoked_key": "Canaries run first.",
+        "managed_fields": "Hotfixes skip the queue.",  # never valid: dropped
+        "ruling_source": "Rollbacks need a ticket.",
+    }
+    items = {reason: _approved(solo, claim) for reason, claim in claims.items()}
+    enqueue(solo, list(items.values()), key_id=record.key_id)
+    answer = _results(
+        *(
+            {"id": item.core.id, "outcome": "written"}
+            if reason == "written"
+            else {"id": item.core.id, "outcome": "rejected", "reason": reason}
+            for reason, item in items.items()
+        )
+    )
+    client, _ = _client([answer])
+    report = push_all(solo, key=key, key_id=record.key_id, client=client, now=_NOW)
+    assert (report.sent_batches, report.written, report.returned, report.left) == (1, 1, 3, 0)
+    assert queued(solo) == []
+    returned = sorted(
+        items[reason].core.id
+        for reason in ("approver_cannot_read_scope", "author_name_not_key_person", "revoked_key")
+    )
+    back = solo.store.list_candidates(solo.reader.person_id)
+    assert sorted(item.core.id for item in back) == returned
+    assert all(item.core.approval is None and item.signature is None for item in back)
+    assert sorted(load_status(solo.directory).returned_for_review) == returned
+
+
+def test_push_all_keeps_a_batch_the_results_do_not_match(solo: Solo) -> None:
+    key, record = ensure_device_key(solo)
+    one, two = _approved(solo, "Deploys happen on Tuesday."), _approved(solo, "Builds nightly.")
+    batch = enqueue(solo, [one, two], key_id=record.key_id)
+    foreign = _approved(solo, "Releases are tagged.")
+    for results in (
+        [{"id": one.core.id, "outcome": "written"}],  # an item missing
+        [  # an id not in the batch, returned for review
+            {"id": one.core.id, "outcome": "written"},
+            {"id": two.core.id, "outcome": "written"},
+            {"id": foreign.core.id, "outcome": "rejected", "reason": "revoked_key"},
+        ],
+        [  # the batch's ids, out of order
+            {"id": two.core.id, "outcome": "written"},
+            {"id": one.core.id, "outcome": "written"},
+        ],
+    ):
+        client, _ = _client([_results(*results)])
+        report = push_all(solo, key=key, key_id=record.key_id, client=client, now=_NOW)
+        assert (report.sent_batches, report.written, report.left) == (0, 0, 1)
+        assert report.error == "HTTP 200 mismatched_results"
+        assert queued(solo) == [batch]
+    assert solo.store.list_candidates(solo.reader.person_id) == []
+    assert load_status(solo.directory).server_rejections == {}
+
+
+def test_push_all_survives_a_batch_another_push_handled(
+    solo: Solo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key, record = ensure_device_key(solo)
+    folder = solo.directory / PUSH_QUEUE_DIR
+
+    def handled_meanwhile(status: int) -> Answer:
+        """An answer given after another kb push or kb add sent and removed the batch."""
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            for path in folder.glob("*.json"):
+                path.unlink()
+            item = _body(request)["items"][0]
+            return httpx.Response(
+                status, json={"results": [{"id": item["core"]["id"], "outcome": "noop"}]}
+            )
+
+        return answer
+
+    for status in (200, 400):
+        enqueue(solo, [_approved(solo, f"Deploys happen on day {status}.")], key_id=record.key_id)
+        client, _ = _client([handled_meanwhile(status)])
+        report = push_all(solo, key=key, key_id=record.key_id, client=client, now=_NOW)
+        assert (report.left, report.error) == (0, None)
+        assert queued(solo) == [] and push_module.refused_count(solo) == 0
+    # A batch file that vanishes before it is read is one another push sent: it is skipped.
+    vanishing = enqueue(solo, [_approved(solo, "Builds run nightly.")], key_id=record.key_id)
+    real_read_bytes = Path.read_bytes
+
+    def read_bytes(path: Path) -> bytes:
+        if path.name == f"{vanishing.id}.json":
+            path.unlink()
+            raise FileNotFoundError(path.name)
+        return real_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    client, requests = _client([])
+    report = push_all(solo, key=key, key_id=record.key_id, client=client, now=_NOW)
+    assert (report.sent_batches, report.left, report.error, requests) == (0, 0, None, [])
+    monkeypatch.undo()
+
+    # Any other failure to remove or move the file is recorded by its type; the batch stays.
+    kept = enqueue(solo, [_approved(solo, "Releases are tagged.")], key_id=record.key_id)
+
+    def no_unlink(path: Path, missing_ok: bool = False) -> None:
+        raise PermissionError(path.name)
+
+    def no_replace(source: Any, target: Any) -> None:
+        raise PermissionError("replace")
+
+    for name, failing, answer in (
+        ("unlink", no_unlink, _results({"id": kept.items[0].core.id, "outcome": "written"})),
+        ("replace", no_replace, _status(400, {"error": "ValidationError"})),
+    ):
+        target = Path if name == "unlink" else push_module.os
+        monkeypatch.setattr(target, name, failing)
+        client, _ = _client([answer])
+        report = push_all(solo, key=key, key_id=record.key_id, client=client, now=_NOW)
+        monkeypatch.undo()
+        assert (report.sent_batches, report.refused, report.left) == (0, 0, 1)
+        assert report.error == "PermissionError"
+        assert queued(solo) == [kept]
+
+
+def test_enqueue_syncs_the_queue_directory_after_the_rename(
+    solo: Solo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    synced: list[int] = []
+    real_fsync = os.fsync
+
+    def fsync(fd: int) -> None:
+        synced.append(os.fstat(fd).st_ino)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    batch = enqueue(solo, [_approved(solo, "Deploys happen on Tuesday.")], key_id="0" * 16)
+    folder = solo.directory / PUSH_QUEUE_DIR
+    path = folder / f"{batch.id}.json"
+    # The file, then the directory holding its new name, so a crash keeps both.
+    assert synced == [path.stat().st_ino, folder.stat().st_ino]
+
+    # A platform that cannot open a directory skips that step silently.
+    real_open = os.open
+
+    def no_directories(file: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if Path(file).is_dir():
+            raise PermissionError(str(file))
+        return real_open(file, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", no_directories)
+    synced.clear()
+    later = enqueue(solo, [_approved(solo, "Builds run nightly.")], key_id="0" * 16)
+    assert synced == [(folder / f"{later.id}.json").stat().st_ino]
+    assert queued(solo) == [batch, later]

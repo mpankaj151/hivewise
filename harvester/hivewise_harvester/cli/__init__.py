@@ -32,6 +32,7 @@ from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError
 from hivewise_core.feedback import flagged_notes, unlisted_contested
 from hivewise_core.ingest import WriteOutcome, ingest
 from hivewise_core.ingest_context import tombstoned
+from hivewise_core.privacy.pipeline import MANUAL_SOURCE
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.project import normalise_project, project_for_cwd
 from hivewise_core.records import KeyRecord
@@ -201,7 +202,7 @@ def add(
             valid_from_explicit=explicit,
             sources=[
                 Source(
-                    type="manual",
+                    type=MANUAL_SOURCE,
                     link=link,
                     excerpt=redacted[:EXCERPT_MAX],
                     captured_at=now,
@@ -459,7 +460,8 @@ def status(
             typer.echo(f"push refused: {push_queue['refused']} batches in push-queue/refused")
         if returned:
             typer.echo(
-                f"returned for re-review: {returned} items signed by a revoked key; run kb review"
+                f"returned for re-review: {returned} items the server rejected for now; "
+                "run kb review"
             )
         if report["disputes_without_owner"]:
             unowned = " ".join(report["disputes_without_owner"])

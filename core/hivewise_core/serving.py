@@ -51,7 +51,7 @@ from hivewise_core.feedback import kb_feedback as kb_feedback
 from hivewise_core.ingest import check_person_input
 from hivewise_core.ingest_context import DISAGREEMENT, KB_ADD_HARVESTER_ID, servable, tombstoned
 from hivewise_core.models import DATA_CLOSE, DATA_OPEN, Completer, TokenBudget, data_block
-from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, KEY_COMPROMISED
+from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, KEY_COMPROMISED, MANUAL_SOURCE
 from hivewise_core.privacy.redact import MASK_PATTERN, redact_text
 from hivewise_core.privacy.screen import screen_chunk
 from hivewise_core.project import normalise_project
@@ -681,7 +681,7 @@ def kb_add(
         if project is None
         else one_line_safe(redact_text(normalise_project(project), blocklist=blocklist).text)
     )
-    source = Source(type="manual", link=link, excerpt=redacted[:EXCERPT_MAX], captured_at=now)
+    source = Source(type=MANUAL_SOURCE, link=link, excerpt=redacted[:EXCERPT_MAX], captured_at=now)
     core = SignedCore(
         id=new_item_id(),
         kind=kind,

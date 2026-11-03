@@ -10,19 +10,24 @@ by its owner only, and it is its items' only copy until the server has answered.
 by the device key over `payload`, the exact dict both sides sign and verify, and acts on the
 answer:
 
-- 200: the results are tallied and the file deleted. An item the server rejected
-  `revoked_key` (its own signature is by a key revoked since it was queued) is first put
-  back into the local review queue unapproved and unsigned, for a person to approve again:
-  nothing re-signs it, since a revoked key may have been compromised and approval stays
-  human.
+- 200: the results, one per item of the batch in its order (else the batch stays and the
+  push fails), are tallied and the file deleted. An item rejected for a reason that can
+  pass later (`RETURNED_REASONS`: its own signature is by a key revoked since it was
+  queued, its approver does not read its scope yet, or its author name is another
+  person's for now) is first put back into the local review queue unapproved and
+  unsigned, for a person to approve again: nothing re-signs it, since a revoked key may
+  have been compromised and approval stays human. Every other rejection is final and
+  dropped.
 - 400: the batch is invalid and never will be valid; it moves to `push-queue/refused/`.
 - 401: the device key was refused; the batch stays, its code is recorded and the loop stops.
 - any other status, or no answer: the batch stays, to be sent again (ingest is idempotent),
   and the loop stops.
 
-What the server rejected or blocked, and the ids put back for review, are added to
-harvest-status.json for `kb status`. Nothing here prints; an error names an exception type
-or an HTTP status, never a URL or a body.
+Two pushes may run at once (a kb add beside a kb push): a batch file the other already
+sent and removed counts as handled, and any other failure to read, move or remove a file is
+recorded by its type, never raised. What the server rejected or blocked, and the ids put
+back for review, are added to harvest-status.json for `kb status`. Nothing here prints; an
+error names an exception type or an HTTP status, never a URL or a body.
 """
 
 from __future__ import annotations
@@ -41,7 +46,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import AwareDatetime, BaseModel
 from ulid import ULID
 
-from hivewise_core.errors import ConfigError, HivewiseError, StoreError
+from hivewise_core.errors import CandidateError, ConfigError, HivewiseError, StoreError
 from hivewise_core.ingest import WriteOutcome, WriteResult
 from hivewise_core.ingest_context import INGEST_READER, is_kb_add
 from hivewise_core.keys import sign_payload
@@ -68,6 +73,13 @@ REFUSED_DIR = "refused"
 KB_ADD_SERVER_SIDE = "kb_add_server_side"
 # The codes a 401 from the push route names; any other 401 counts as "unauthorised".
 _AUTH_CODES = frozenset({"unknown_key", "revoked_key", "stale_push", "bad_signature"})
+# The per-item rejections that can pass later, once the item is approved again: its items
+# come back to the local review queue rather than being dropped with the batch.
+RETURNED_REASONS = frozenset(
+    {"revoked_key", "approver_cannot_read_scope", "author_name_not_key_person"}
+)
+# The error a 200 whose results are not the batch's items, one each in order, records.
+MISMATCHED = "HTTP 200 mismatched_results"
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +104,7 @@ class PushReport(BaseModel):
     rejected: dict[str, int] = {}
     blocked: int = 0
     refused: int = 0  # batches moved to push-queue/refused
-    returned: int = 0  # items put back into the local review queue (revoked_key)
+    returned: int = 0  # items put back into the local review queue (RETURNED_REASONS)
     left: int = 0  # batches still queued
     error: str | None = None
 
@@ -162,11 +174,14 @@ def enqueue(solo: Solo, items: Sequence[Item], *, key_id: str) -> PushBatch:
     return batch
 
 
-def _read(path: Path) -> PushBatch:
-    """The batch in `path`. StoreError naming only the error type when the file cannot be
-    read, and HivewiseError when it is not a batch: a validation error quotes the file."""
+def _read(path: Path) -> PushBatch | None:
+    """The batch in `path`; None when the file is gone, sent and removed by another push.
+    StoreError naming only the error type when the file cannot be read, and HivewiseError
+    when it is not a batch: a validation error quotes the file."""
     try:
         return PushBatch.model_validate_json(path.read_bytes())
+    except FileNotFoundError:
+        return None
     except OSError as exc:
         raise StoreError(f"push batch unreadable: {type(exc).__name__}") from None
     except ValueError as exc:
@@ -175,7 +190,7 @@ def _read(path: Path) -> PushBatch:
 
 def queued(solo: Solo) -> list[PushBatch]:
     """The queued batches, oldest first."""
-    return [_read(path) for path in _batch_paths(solo)]
+    return [batch for path in _batch_paths(solo) if (batch := _read(path)) is not None]
 
 
 def refused_count(solo: Solo) -> int:
@@ -266,9 +281,19 @@ class _Pusher:
     returned: list[str] = field(default_factory=list)
 
     def send(self, path: Path) -> bool:
-        """Send the batch in `path` and act on the answer; whether the loop goes on."""
+        """Send the batch in `path` and act on the answer; whether the loop goes on. A
+        failure to move or remove the file is recorded by its type and stops the loop."""
+        try:
+            return self._send(path)
+        except OSError as exc:  # never a traceback after an accept that succeeded
+            self.report.error = type(exc).__name__
+            return False
+
+    def _send(self, path: Path) -> bool:
         report = self.report
         batch = _read(path)
+        if batch is None:  # another push sent it and removed it
+            return True
         body = payload(batch, key_id=self.key_id, sent_at=self.now)
         try:
             response = self.client.post(
@@ -279,7 +304,11 @@ class _Pusher:
             return False
         status = response.status_code
         if status == 400:  # the batch itself is invalid and never will be valid
-            os.replace(path, _private_dir(_folder(self.solo) / REFUSED_DIR) / path.name)
+            refused = _private_dir(_folder(self.solo) / REFUSED_DIR)
+            try:
+                os.replace(path, refused / path.name)
+            except FileNotFoundError:  # another push moved it
+                return True
             report.refused += 1
             return True
         if status == 401:  # the device key was refused: every later batch would be too
@@ -295,18 +324,22 @@ class _Pusher:
         except ValueError as exc:  # not the results the push route answers
             report.error = type(exc).__name__
             return False
-        revoked = [
+        if [r.id for r in results] != [item.core.id for item in batch.items]:
+            # Not this batch's answer: deleting the file would lose an item it never named.
+            report.error = MISMATCHED
+            return False
+        later = [
             r.id
             for r in results
-            if r.outcome is WriteOutcome.REJECTED and r.reason == "revoked_key"
+            if r.outcome is WriteOutcome.REJECTED and r.reason in RETURNED_REASONS
         ]
         try:
-            report.returned += len(_return_for_review(self.solo, batch, revoked))
+            report.returned += len(_return_for_review(self.solo, batch, later))
         except HivewiseError as exc:  # the batch stays: it is these items' only copy
             report.error = type(exc).__name__
             return False
-        self.returned.extend(revoked)  # held ones too: a crash may have lost their record
-        path.unlink()
+        self.returned.extend(later)  # held ones too: a crash may have lost their record
+        path.unlink(missing_ok=True)  # another push may have handled it meanwhile
         report.sent_batches += 1
         for result in results:
             self._tally(result)
@@ -365,9 +398,14 @@ def _return_for_review(solo: Solo, batch: PushBatch, ids: Sequence[str]) -> list
         if item is None or solo.store.get(item_id, INGEST_READER) is not None:
             continue
         core = item.core.model_copy(update={"approval": None})
-        solo.store.put_candidate(
-            item.model_copy(update={"core": core, "signature": None, "signer_key_id": None})
-        )
+        try:
+            solo.store.put_candidate(
+                item.model_copy(update={"core": core, "signature": None, "signer_key_id": None})
+            )
+        except CandidateError:
+            if solo.store.get(item_id, INGEST_READER) is None:
+                raise
+            continue  # a push running beside this one put it back first
         stored.append(item_id)
     return stored
 
