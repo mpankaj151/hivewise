@@ -158,9 +158,11 @@ class ServerContext:
         then route again every open dispute without an eligible owner.
 
         The mtime is recorded only once the reroute returns, so a reroute that raises runs
-        again on the next refresh. A malformed file keeps the last good one, runs no reroute,
-        and is logged by type once: it is not read again until it changes. Called before any
-        acting block, never inside a batch.
+        again on the next refresh. A malformed or unreadable file (a ConfigError, or an
+        OSError such as a directory in its place or a file that vanished before its read)
+        keeps the last good one, runs no reroute, and is logged by type once: it is not read
+        again until it changes. `resolve_caller` runs this first on every request, before any
+        acting block and never inside a batch, so such a file fails no request.
         """
         path = self.directory / OWNERS_FILENAME
         mtime = _mtime(path)
@@ -168,7 +170,7 @@ class ServerContext:
             return
         try:
             owners = OwnersFile.load(path)
-        except ConfigError as exc:
+        except (ConfigError, OSError) as exc:
             logger.warning("owners.toml not reloaded: %s", type(exc).__name__)
             self._owners_mtime = mtime
             return

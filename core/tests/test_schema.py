@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -5,6 +6,7 @@ from pydantic import ValidationError
 
 from hivewise_core.schema import (
     EXCERPT_MAX,
+    ITEM_ID_PATTERN,
     SCHEMA_VERSION,
     Approval,
     Author,
@@ -57,6 +59,11 @@ def core(**overrides: object) -> SignedCore:
 def test_new_item_id_is_a_26_char_ulid() -> None:
     a, b = new_item_id(), new_item_id()
     assert len(a) == 26 and a != b
+    # The shape every id-checking site shares: 26 Crockford base32 characters, upper case.
+    assert re.fullmatch(ITEM_ID_PATTERN, a) and re.fullmatch(ITEM_ID_PATTERN, b)
+    lower = "01arz3ndektsv4rrffq69g5fav"
+    for bad in (lower, a[:25], a + "0", "I" + a[1:], "L" + a[1:], "O" + a[1:], "U" + a[1:]):
+        assert re.fullmatch(ITEM_ID_PATTERN, bad) is None, bad
 
 
 def test_scope_round_trips_through_string() -> None:

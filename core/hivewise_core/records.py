@@ -11,7 +11,7 @@ from typing import Any, Literal, Self
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from hivewise_core.errors import StoreError
-from hivewise_core.schema import EXCERPT_MAX, Author, Scope, normalise_claim
+from hivewise_core.schema import EXCERPT_MAX, ITEM_ID_PATTERN, Author, Scope, normalise_claim
 
 
 class _Record(BaseModel):
@@ -126,7 +126,7 @@ class TokenRecord(_Record):
     bound to a fixed list of team and org scopes, never a person, and has an owner.
     """
 
-    token_id: str = Field(min_length=26, max_length=26)
+    token_id: str = Field(pattern=ITEM_ID_PATTERN)
     secret_hash: str = Field(pattern=r"^[0-9a-f]{64}$", repr=False)
     kind: Literal["person", "bot"]
     person_id: str | None = None

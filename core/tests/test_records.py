@@ -246,6 +246,9 @@ def test_token_record_binds_a_person_or_team_and_org_scopes_never_both() -> None
         {"secret_hash": "0" * 65},
         {"secret_hash": "g" * 64},
         {"token_id": "short"},
+        # 26 characters, but not the Crockford shape new_item_id emits.
+        {"token_id": "01arz3ndektsv4rrffq69g5fav"},
+        {"token_id": "01NOSUCHTOKEN00000000000AA"},
         {"kind": "agent"},
         {"owner": "", "person_id": ""},
         {"label": ""},

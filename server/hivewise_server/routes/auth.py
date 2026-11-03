@@ -12,6 +12,7 @@ import re
 import secrets
 import shlex
 from datetime import timedelta
+from typing import Any
 from urllib.parse import urlsplit
 
 from starlette.requests import Request
@@ -21,7 +22,7 @@ from hivewise_core.ingest_context import audit
 from hivewise_server.context import ServerContext
 from hivewise_server.identity import sign_in
 from hivewise_server.oidc import OidcError, pkce_pair
-from hivewise_server.principals import Unauthenticated, session_person
+from hivewise_server.principals import Caller, Unauthenticated, resolve_caller, session_person
 from hivewise_server.routes import RouteSpec, ctx_of
 from hivewise_server.session import OIDC_COOKIE, SESSION_COOKIE, seal, unseal
 
@@ -175,30 +176,41 @@ async def logout(request: Request) -> Response:
 
 
 async def me(request: Request) -> Response:
-    """The signed-in person, the scopes they read, and the `kb enrol` line that makes a
-    member's approvals and pushed items name them."""
+    """Who the caller is and the scopes they read.
+
+    A person also sees whether they are an admin and the `kb enrol` line that makes a
+    member's approvals and pushed items name them; an agent sees the person it acts as, and
+    no admin rights; a bot sees its record, never a person, with or without on-behalf-of.
+    """
     ctx = ctx_of(request)
-    person = session_person(request, ctx)
+    caller = resolve_caller(request, ctx=ctx)
+    with caller.acting(ctx.store):
+        answer = _who(ctx, caller)
+    return JSONResponse(answer)
+
+
+def _who(ctx: ServerContext, caller: Caller) -> dict[str, Any]:
+    """/me's answer for `caller`."""
+    scopes = sorted(caller.reader.scopes or ())
+    if caller.is_bot and caller.token is not None:
+        bot = caller.token.model_dump(mode="json", exclude={"secret_hash"})
+        return {"person": None, "bot": bot, "scopes": scopes}
+    person = None if caller.person_id is None else ctx.store.get_person(caller.person_id)
     if person is None:
         raise Unauthenticated()
-    reader = ctx.graph().reader(person.person_id)
-    enrol_command = " ".join(
-        [
-            "kb enrol",
-            shlex.quote(ctx.public_url),
-            "--person-id",
-            shlex.quote(person.person_id),
-            "--display-name",
-            shlex.quote(person.display_name),
-        ]
-    )
-    return JSONResponse(
-        {
-            "person": person.model_dump(mode="json"),
-            "scopes": sorted(reader.scopes or ()),
-            "enrol_command": enrol_command,
-        }
-    )
+    answer = {"person": person.model_dump(mode="json"), "scopes": scopes, "admin": caller.admin}
+    if caller.is_human:
+        answer["enrol_command"] = " ".join(
+            [
+                "kb enrol",
+                shlex.quote(ctx.public_url),
+                "--person-id",
+                shlex.quote(person.person_id),
+                "--display-name",
+                shlex.quote(person.display_name),
+            ]
+        )
+    return answer
 
 
 ROUTES: list[RouteSpec] = [

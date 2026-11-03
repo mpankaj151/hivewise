@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -46,32 +46,25 @@ from hivewise_server.app import build_app, transport_security
 from hivewise_server.context import ServerContext
 from hivewise_server.errors import BodyInvalid, ContentTypeError, http_error, json_error, tool_error
 from hivewise_server.oidc import OidcError
-from hivewise_server.principals import Forbidden, Unauthenticated
+from hivewise_server.principals import Forbidden, OnBehalfOfRejected, Unauthenticated
 from hivewise_server.routes import json_body
 from hivewise_server.session import seal, unseal
+from hivewise_server.testing import (
+    SESSION_SECRET,
+    agent_token,
+    bearer,
+    s256_challenge,
+    token_form,
+)
 
-# The ctx fixture's synthetic session secret.
-SESSION_SECRET = "test-session-secret-0123456789abcdef"
 SECRET = b"s" * 32
 PURPOSES = ("session", "oidc", "enrol", "obo")
 CALLBACK = "http://testserver/auth/callback"
 
 
-def _challenge_of(verifier: str) -> str:
-    """The PKCE S256 challenge of `verifier`."""
-    digest = hashlib.sha256(verifier.encode()).digest()
-    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
-
-
 def _query(response: httpx.Response) -> dict[str, str]:
     """The single-valued query of a redirect's Location."""
     return {k: v for k, [v] in parse_qs(urlsplit(response.headers["location"]).query).items()}
-
-
-def _token_form(issuer: FakeIssuer) -> dict[str, str]:
-    """The form of the last request to the issuer's token endpoint."""
-    request = [r for r in issuer.requests if r.method == "POST"][-1]
-    return {k: v for k, [v] in parse_qs(request.content.decode()).items()}
 
 
 def _cookie(response: httpx.Response, name: str) -> str:
@@ -220,8 +213,8 @@ def test_login_redirects_to_the_issuer_with_pkce_and_callback_signs_in(
         "/auth/callback", params={"code": code, "state": query["state"]}, follow_redirects=False
     )
     assert (callback.status_code, callback.headers["location"]) == (303, "/me")
-    form = _token_form(issuer)
-    assert form["code"] == code and _challenge_of(form["code_verifier"]) == query["code_challenge"]
+    form = token_form(issuer)
+    assert form["code"] == code and s256_challenge(form["code_verifier"]) == query["code_challenge"]
     assert form["redirect_uri"] == CALLBACK
     session_cookie = _cookie(callback, "hw_session")
     for flag in ("HttpOnly", f"Max-Age={12 * 3600}", "Path=/", "SameSite=lax"):
@@ -286,8 +279,8 @@ def test_callback_refuses_a_wrong_state_a_bad_code_and_a_wrong_nonce(
     query = login()
     code = issuer.grant("sub-1", nonce="another-nonce")
     refused(callback(code, query["state"]), "oidc_nonce", code=code)
-    form = _token_form(issuer)
-    assert _challenge_of(form["code_verifier"]) == query["code_challenge"]
+    form = token_form(issuer)
+    assert s256_challenge(form["code_verifier"]) == query["code_challenge"]
     assert form["redirect_uri"] == CALLBACK
 
     assert store.list_persons() == []
@@ -422,6 +415,7 @@ def test_errors_map_to_status_codes_and_never_echo_values(caplog: pytest.LogCapt
         http_error(NotFound("x")) == http_error(NotAuthorised("y")) == (404, {"error": "not found"})
     )
     assert http_error(Unauthenticated()) == (401, {"error": "unauthenticated"})
+    assert http_error(OnBehalfOfRejected()) == (401, {"error": "on_behalf_of_rejected"})
     for reason in ("csrf", "token_suspended", "forbidden_scope", "humans_only", "admins_only"):
         assert http_error(Forbidden(reason)) == (403, {"error": reason})
     assert http_error(ContentTypeError()) == (415, {"error": "content_type"})
@@ -457,6 +451,16 @@ class _Body(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     k: int
+
+
+def test_a_validation_error_is_answered_without_the_input_it_quotes() -> None:
+    with pytest.raises(ValidationError) as caught:
+        _Body.model_validate({"k": "sk-ant-api03-FAKE"})
+    exc = caught.value
+    assert "sk-ant-api03-FAKE" in str(exc)  # pydantic's message quotes the input
+    assert isinstance(exc, ValueError)  # so without its own row it would be the ValueError one
+    assert http_error(exc) == (400, {"error": "ValidationError"})
+    assert tool_error(exc) == "ValidationError"
 
 
 async def _echo(request: Request) -> Response:
@@ -653,6 +657,33 @@ def test_owners_file_is_reloaded_when_it_changes(
     assert calls == ["server", "server"]  # recorded once the reroute returned
 
 
+def test_an_unreadable_owners_file_keeps_the_last_good_one(
+    ctx: ServerContext,
+    kb_dir: Path,
+    client: TestClient,
+    signed_in: Callable[..., Person],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    owners = kb_dir / "owners.toml"
+    owners.write_text('[[owners]]\ntopic = "deploy"\nexperts = ["p1"]\n')
+    ctx.refresh_owners()
+    good = ctx.owners()
+    assert good.experts_for(["deploy"]) == ["p1"]
+    # A directory where the file was: its read raises IsADirectoryError, an OSError.
+    owners.unlink()
+    owners.mkdir()
+    later = 1_900_000_000 * 10**9
+    os.utime(owners, ns=(later, later))
+    with caplog.at_level(logging.WARNING, logger="hivewise_server"):
+        ctx.refresh_owners()
+        ctx.refresh_owners()  # its mtime was recorded: not read, nor logged, again
+        # Every request refreshes the owners file first, and answers all the same.
+        assert signed_in("sub-1").identities.oidc_subject == "sub-1"
+    assert ctx.owners() == good
+    [record] = [r for r in caplog.records if r.name == "hivewise_server"]
+    assert "IsADirectoryError" in record.getMessage() and "deploy" not in caplog.text
+
+
 # --- kb server ----------------------------------------------------------------------------
 
 
@@ -689,3 +720,30 @@ def test_run_binds_the_resolved_address_once_and_closes_the_store(
         "testserver",
         "0.0.0.0:8787",
     ]
+
+
+def test_kb_server_serves_mcp_at_the_address_it_binds(
+    ctx: ServerContext,
+    client: TestClient,
+    signed_in: Callable[..., Person],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    text, _ = agent_token(client, signed_in, "sub-1")
+    bound: list[tuple[str, int]] = []
+    statuses: list[int] = []
+
+    def serve(app: Starlette, *, host: str, port: int, **options: Any) -> None:
+        """uvicorn.run's stand-in: the app it is handed answers /mcp under two Hosts."""
+        bound.append((host, port))
+        with TestClient(app) as direct:
+            for url in ("http://127.0.0.1:9/mcp", "http://127.0.0.1:8787/mcp"):
+                statuses.append(direct.post(url, json={}, headers=bearer(text)).status_code)
+
+    monkeypatch.setattr(main.ServerContext, "open", classmethod(lambda cls, directory: ctx))
+    monkeypatch.setattr(main.uvicorn, "run", serve)
+    main.run(ctx.directory, port=9)
+    assert bound == [("127.0.0.1", 9)]
+    # The bearer authenticates, so the transport's Host check answers: the bound port is a
+    # Host, and the config's port, replaced rather than added, is not.
+    first, second = statuses
+    assert first not in (401, 421) and second == 421

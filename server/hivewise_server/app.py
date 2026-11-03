@@ -6,6 +6,9 @@ authentication middleware.
 transport needs no event stream. No OAuth protected-resource metadata is published: an MCP
 client is never led to run OAuth and present the person's own access token; members register
 agents with tokens of their own.
+
+The middleware verifies a bearer on every route, /mcp and ours alike; a route resolves the
+verified bearer, or the session cookie, to its caller through `resolve_caller`.
 """
 
 from __future__ import annotations
@@ -21,18 +24,86 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import Response
 
+from hivewise_core.ingest_context import audit
 from hivewise_core.tool_args import INSTRUCTIONS
 from hivewise_server.context import ServerContext
 from hivewise_server.errors import json_error
-from hivewise_server.routes import Handler, auth
+from hivewise_server.identity import sign_in
+from hivewise_server.routes import Handler, auth, tokens
+from hivewise_server.tokens import TOKEN_PREFIX, authenticate_token, parse_token
 
 
-class _NoBearer:
-    """A token verifier that authenticates no bearer: so far a caller is the session cookie's
-    person only."""
+class HivewiseTokenVerifier:
+    """The bearer middleware's verifier: an agent or bot token, or a person's OIDC token.
+
+    A verified bearer's claims name its kind, which `resolve_caller` reads. A refused bearer
+    is audited first, naming at most a stored token's id, never any part of the presented
+    text; nothing is logged and nothing raises, and the middleware answers a refusal 401.
+    """
+
+    def __init__(self, ctx: ServerContext) -> None:
+        self._ctx = ctx
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        return None
+        try:
+            if token.startswith(TOKEN_PREFIX):
+                return self._agent_or_bot(token)
+            return self._person(token)
+        except Exception:  # a failing store read or audit write included: never a 500
+            return None
+
+    def _agent_or_bot(self, token: str) -> AccessToken | None:
+        ctx = self._ctx
+        record = authenticate_token(ctx.store, token, now=ctx.clock())
+        if record is None:
+            parsed = parse_token(token)
+            if parsed is not None and ctx.store.get_token(parsed[0]) is not None:
+                # Revoked, or a secret whose hash is not the stored one.
+                self._refuse("refused_token", actor=f"token:{parsed[0]}", token_id=parsed[0])
+            else:
+                self._refuse("refused_token", actor="anonymous", token_id=None)
+            return None
+        return AccessToken(
+            token=token,
+            client_id=f"token:{record.token_id}",
+            scopes=[],
+            subject=record.person_id,
+            claims={
+                "kind": "agent" if record.kind == "person" else "bot",
+                "token_id": record.token_id,
+            },
+        )
+
+    def _person(self, token: str) -> AccessToken | None:
+        ctx = self._ctx
+        try:
+            claims = ctx.oidc.verify(token)
+            # Outside any batch: sign_in runs its own.
+            person = sign_in(
+                ctx.store, claims, admin_emails=ctx.server.admin_emails, now=ctx.clock()
+            )
+        except Exception:  # refused by verify or by sign_in, alike
+            self._refuse("refused_bearer", actor="anonymous", token_id=None)
+            return None
+        return AccessToken(
+            token=token,
+            client_id=ctx.oidc.config.client_id,
+            scopes=[],
+            subject=person.person_id,
+            claims={"kind": "person", "person_id": person.person_id},
+        )
+
+    def _refuse(self, action: str, *, actor: str, token_id: str | None) -> None:
+        """Audit a refused bearer, outside any acting block, before it is answered 401."""
+        ctx = self._ctx
+        audit(
+            ctx.store,
+            action=action,
+            item_id=None,
+            related_id=token_id,
+            actor=actor,
+            now=ctx.clock(),
+        )
 
 
 def transport_security(
@@ -70,10 +141,10 @@ def build_app(ctx: ServerContext, *, host: str | None = None, port: int | None =
     mcp = MCPServer(
         "hivewise",
         instructions=INSTRUCTIONS,
-        token_verifier=_NoBearer(),
+        token_verifier=HivewiseTokenVerifier(ctx),
         auth=AuthSettings(issuer_url=AnyHttpUrl(ctx.oidc.config.issuer), resource_server_url=None),
     )
-    for path, methods, handler in auth.ROUTES:
+    for path, methods, handler in [*auth.ROUTES, *tokens.ROUTES]:
         mcp.custom_route(path, methods=methods)(_answering_errors(handler))
     app = mcp.streamable_http_app(
         streamable_http_path="/mcp",

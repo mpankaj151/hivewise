@@ -347,6 +347,11 @@ def canonical_signed_json(core: SignedCore) -> bytes:
     return data
 
 
+# The shape new_item_id emits: 26 Crockford base32 characters, upper case. Every check of an
+# id's shape, a token id's included, matches this one pattern.
+ITEM_ID_PATTERN = r"^[0-9A-HJKMNP-TV-Z]{26}$"
+
+
 def new_item_id() -> str:
     return str(ULID())
 

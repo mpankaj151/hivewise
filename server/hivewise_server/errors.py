@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 
+from pydantic import ValidationError
 from starlette.responses import JSONResponse
 
 from hivewise_core.errors import (
@@ -24,7 +25,7 @@ from hivewise_core.errors import (
     StoreError,
 )
 from hivewise_server.oidc import OidcError
-from hivewise_server.principals import Forbidden, Unauthenticated
+from hivewise_server.principals import Forbidden, OnBehalfOfRejected, Unauthenticated
 
 logger = logging.getLogger("hivewise_server")
 
@@ -52,13 +53,16 @@ def http_error(exc: Exception) -> tuple[int, dict[str, str]]:
     """The status and JSON body `exc` is answered with."""
     if isinstance(exc, NotFound | NotAuthorised):
         return 404, {"error": "not found"}
+    if isinstance(exc, OnBehalfOfRejected):
+        return 401, {"error": "on_behalf_of_rejected"}
     if isinstance(exc, Unauthenticated):
         return 401, {"error": "unauthenticated"}
     if isinstance(exc, Forbidden):
         return 403, {"error": exc.reason}
     if isinstance(exc, ContentTypeError):
         return 415, {"error": "content_type"}
-    if isinstance(exc, BodyInvalid):
+    # Ahead of the ValueError row it is a subclass of: pydantic's message quotes the input.
+    if isinstance(exc, BodyInvalid | ValidationError):
         return 400, {"error": "ValidationError"}
     if isinstance(exc, _REFUSED):
         return 400, {"error": type(exc).__name__, "detail": str(exc)}
@@ -77,6 +81,8 @@ def tool_error(exc: Exception) -> str:
     `Error executing tool <tool>: <text>`."""
     if isinstance(exc, NotFound | NotAuthorised):
         return "not found"
+    if isinstance(exc, ValidationError):
+        return "ValidationError"
     if isinstance(exc, _REFUSED):
         return str(exc)
     return type(exc).__name__

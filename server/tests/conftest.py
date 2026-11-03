@@ -1,5 +1,3 @@
-import base64
-import hashlib
 import json
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -20,9 +18,7 @@ from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_server.app import build_app
 from hivewise_server.context import ServerContext
 from hivewise_server.oidc import OidcClient
-
-# A synthetic 36-byte session secret: never a real one.
-SESSION_SECRET = "test-session-secret-0123456789abcdef"
+from hivewise_server.testing import SESSION_SECRET, s256_challenge, token_form
 
 
 @pytest.fixture
@@ -109,12 +105,6 @@ def client(app: Starlette) -> Iterator[TestClient]:
         yield client
 
 
-def _s256(verifier: str) -> str:
-    """The PKCE S256 challenge of `verifier`."""
-    digest = hashlib.sha256(verifier.encode()).digest()
-    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
-
-
 @pytest.fixture
 def signed_in(client: TestClient, issuer: FakeIssuer) -> Callable[..., Person]:
     """Sign `sub` in through the whole browser flow; the person GET /me then reports.
@@ -134,9 +124,8 @@ def signed_in(client: TestClient, issuer: FakeIssuer) -> Callable[..., Person]:
         )
         assert callback.status_code == 303, callback.text
         assert "hw_session" in client.cookies
-        token_request = [r for r in issuer.requests if r.method == "POST"][-1]
-        form = {k: v for k, [v] in parse_qs(token_request.content.decode()).items()}
-        assert form["code"] == code and _s256(form["code_verifier"]) == challenge
+        form = token_form(issuer)
+        assert form["code"] == code and s256_challenge(form["code_verifier"]) == challenge
         assert form["redirect_uri"] == "http://testserver/auth/callback"
         me = client.get("/me")
         assert me.status_code == 200, me.text
