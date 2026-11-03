@@ -37,10 +37,11 @@ from hivewise_core.errors import (
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.records import Dispute, Person
-from hivewise_core.schema import Author
+from hivewise_core.schema import Author, Link, LinkType, MergedSource, new_item_id
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import TEAM_PERSONS, FakeClock, make_dispute, make_item
 from hivewise_core.testing.oidc import FakeIssuer
+from hivewise_harvester.push import PushBatch, payload
 from hivewise_server import context as server_context
 from hivewise_server import main
 from hivewise_server.app import build_app, transport_security
@@ -48,12 +49,13 @@ from hivewise_server.context import ServerContext
 from hivewise_server.errors import BodyInvalid, ContentTypeError, http_error, json_error, tool_error
 from hivewise_server.oidc import OidcError
 from hivewise_server.principals import Forbidden, OnBehalfOfRejected, Unauthenticated
-from hivewise_server.routes import json_body
+from hivewise_server.routes import MAX_JSON_DEPTH, json_body, nesting_depth
 from hivewise_server.session import seal, unseal
 from hivewise_server.testing import (
     SESSION_SECRET,
     agent_token,
     bearer,
+    persons,
     s256_challenge,
     token_form,
 )
@@ -490,6 +492,76 @@ def test_json_body_needs_json_and_never_echoes_the_body() -> None:
                 "/echo", content=content, headers={"content-type": "application/json"}
             )
             assert (response.status_code, response.json()) == (400, {"error": "ValidationError"})
+
+
+class _Nested(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    v: Any
+
+
+async def _nested(request: Request) -> Response:
+    try:
+        await json_body(request, _Nested)
+    except Exception as exc:
+        return json_error(exc)
+    return JSONResponse({"ok": True})
+
+
+def _deep(depth: int) -> str:
+    """A JSON body `{"v": ...}` whose objects and arrays nest `depth` deep in all."""
+    return '{"v": ' + "[" * (depth - 1) + "]" * (depth - 1) + "}"
+
+
+def test_json_body_refuses_a_body_nested_past_the_limit(
+    client: TestClient, issuer: FakeIssuer, store: Store
+) -> None:
+    # The deepest body any route reads, a push batch whose item carries every nested field,
+    # nests far less deep than the limit.
+    item = make_item(author=Author(person_id="p1", display_name="Alice", harvester_id="h1"))
+    entry = MergedSource(
+        entry_id=new_item_id(),
+        item_id=new_item_id(),
+        author=item.core.author,
+        content_hash=item.content_hash,
+        signer_key_id=None,
+        ingested_at=item.core.valid_from,
+        source=item.core.sources[0],
+    )
+    full = item.replace(
+        links=[Link(type=LinkType.RELATED, to_id=new_item_id())], merged_sources=[entry]
+    )
+    batch = PushBatch(
+        id=new_item_id(), key_id="0" * 16, created_at=item.core.valid_from, items=[full]
+    )
+    pushed = {**payload(batch, key_id="0" * 16, sent_at=item.core.valid_from), "signature": "s"}
+    assert nesting_depth(pushed) <= MAX_JSON_DEPTH // 4
+
+    json_type = {"content-type": "application/json"}
+    with TestClient(Starlette(routes=[Route("/nested", _nested, methods=["POST"])])) as unit:
+        # The positive control: a body exactly at the limit is read.
+        at_limit = unit.post("/nested", content=_deep(MAX_JSON_DEPTH), headers=json_type)
+        assert (at_limit.status_code, at_limit.json()) == (200, {"ok": True})
+        # One level deeper, past RFC 8785's recursion, and past the parser's own: one answer.
+        for depth in (MAX_JSON_DEPTH + 1, 2000, 100_000):
+            refused = unit.post("/nested", content=_deep(depth), headers=json_type)
+            assert (refused.status_code, refused.json()) == (
+                400,
+                {"error": "ValidationError"},
+            ), depth
+
+    # Every route reads its body through json_body: a deep body is a bad body on search and
+    # on feedback too, never a 500.
+    persons(store)
+    alice = bearer(issuer.token("sub-p1"))
+    assert client.post("/v1/search", json={"query": "deploys"}, headers=alice).status_code == 200
+    for route in ("/v1/search", "/v1/feedback"):
+        for depth in (MAX_JSON_DEPTH + 1, 100_000):
+            refused = client.post(route, content=_deep(depth), headers={**alice, **json_type})
+            assert (refused.status_code, refused.json()) == (
+                400,
+                {"error": "ValidationError"},
+            ), (route, depth)
 
 
 # --- the server context -------------------------------------------------------------------

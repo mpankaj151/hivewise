@@ -89,15 +89,32 @@ def sign_payload(payload: Mapping[str, Any], key: Ed25519PrivateKey) -> str:
     return _encode(key.sign(rfc8785.dumps(dict(payload))))
 
 
+def canonical_payload(payload: Mapping[str, Any]) -> bytes | None:
+    """The payload's canonical JSON (RFC 8785), the bytes a batch signature covers; None for
+    a payload RFC 8785 cannot canonicalise: a number outside its domain, or one nested past
+    the interpreter's recursion limit."""
+    try:
+        return rfc8785.dumps(dict(payload))
+    except (ValueError, RecursionError):  # rfc8785's CanonicalizationError is a ValueError
+        return None
+
+
+def verify_canonical(canonical: bytes, signature: str, public_key_text: str) -> bool:
+    """Whether `signature` is the key's over `canonical`, a payload's canonical JSON. False,
+    never an error, for malformed input."""
+    try:
+        public = public_key_from_text(public_key_text)
+        public.verify(_decode(signature), canonical)
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
 def verify_payload(payload: Mapping[str, Any], signature: str, public_key_text: str) -> bool:
     """Whether `signature` is the key's over the payload's canonical JSON. False, never an
     error, for malformed input, a payload RFC 8785 cannot canonicalise included."""
-    try:
-        public = public_key_from_text(public_key_text)
-        public.verify(_decode(signature), rfc8785.dumps(dict(payload)))
-    except (InvalidSignature, ValueError):  # rfc8785's CanonicalizationError is a ValueError
-        return False
-    return True
+    canonical = canonical_payload(payload)
+    return canonical is not None and verify_canonical(canonical, signature, public_key_text)
 
 
 def sign_items(items: Sequence[Item], key: Ed25519PrivateKey, record: KeyRecord) -> list[Item]:

@@ -875,6 +875,36 @@ def test_a_push_tells_a_key_ids_state_only_to_the_keys_holder(
         ("refused_push", f"key:{key_id}", None, key_id) for key_id, _ in named
     ]
 
+    def raw(key_id: str, items: str) -> httpx.Response:
+        """POST /v1/push of a body whose items are the JSON text `items`, with a signature
+        no key made."""
+        text = (
+            f'{{"key_id": {json.dumps(key_id)}, "sent_at": {json.dumps(clock.now.isoformat())},'
+            f' "items": [{items}], "signature": {json.dumps("A" * 86)}}}'
+        )
+        return client.post("/v1/push", content=text, headers={"Content-Type": "application/json"})
+
+    def alike(responses: list[httpx.Response]) -> set[tuple[int, bytes, tuple[Any, ...]]]:
+        return {(r.status_code, r.content, tuple(sorted(r.headers.items()))) for r in responses}
+
+    # A body nested 2000 deep, past RFC 8785's recursion, is a bad body for an unknown key id
+    # and alice's live one alike, refused before any key is read: nothing is audited.
+    deep = '{"n": ' * 2000 + "1" + "}" * 2000
+    seen = len(store.query_audit())
+    nested = [raw(key_id, deep) for key_id in (unknown, alice.key_id, carol.key_id)]
+    assert alike(nested) == {
+        (400, b'{"error":"ValidationError"}', tuple(sorted(nested[0].headers.items())))
+    }
+    assert audit_rows(store, seen) == []
+    # A payload RFC 8785 cannot canonicalise (an integer outside its domain), canonicalised
+    # before the key is read, is answered as an unknown key whatever key it names.
+    seen = len(store.query_audit())
+    huge = [raw(key_id, '{"n": 18446744073709551616}') for key_id in (unknown, alice.key_id)]
+    assert alike(huge) == alike(answers[:1])
+    assert audit_rows(store, seen) == [
+        ("refused_push", f"key:{key_id}", None, key_id) for key_id in (unknown, alice.key_id)
+    ]
+
 
 # --- notices and disputes -------------------------------------------------------------------
 

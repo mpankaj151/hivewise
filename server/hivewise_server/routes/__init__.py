@@ -10,7 +10,7 @@ and `envelope`, the `data` envelope every serving answer is in.
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 
 from pydantic import BaseModel
 from starlette.requests import Request
@@ -25,6 +25,29 @@ Handler = Callable[[Request], Awaitable[Response]]
 RouteSpec = tuple[str, list[str], Handler]
 # What a `handlers` function returns: a serving model, or a list of models or of ids.
 Result = BaseModel | Sequence[BaseModel] | Sequence[str]
+# How deep a request body's objects and arrays may nest. A push batch, the deepest body any
+# route reads, nests six; a deeper body is refused before any route logic, so nothing that
+# recurses (validation, RFC 8785 canonicalisation) ever meets one, and its answer is the
+# same whatever it names.
+MAX_JSON_DEPTH = 32
+
+
+def nesting_depth(value: object) -> int:
+    """How deep `value`'s objects and arrays nest: 0 for a scalar, 1 for `{}` or `[]`.
+    Walked without recursion, so no depth makes it fail."""
+    deepest = 0
+    stack: list[tuple[object, int]] = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if isinstance(current, dict):
+            children: Iterable[object] = current.values()
+        elif isinstance(current, list):
+            children = current
+        else:
+            continue
+        deepest = max(deepest, depth)
+        stack.extend((child, depth + 1) for child in children)
+    return deepest
 
 
 def ctx_of(request: Request) -> ServerContext:
@@ -39,15 +62,22 @@ async def json_body[M: BaseModel](request: Request, model: type[M]) -> M:
     """The request's JSON body as `model`: the one body reader of every `/v1/*` POST and PATCH.
 
     A Content-Type other than `application/json` (parameters such as charset allowed) is
-    ContentTypeError; a body that is not JSON or does not validate is BodyInvalid, which
-    never carries the validator's message.
+    ContentTypeError; a body that is not JSON, nests deeper than MAX_JSON_DEPTH (the
+    parser's own limit included) or does not validate is BodyInvalid, which never carries
+    the validator's message.
     """
     media_type = request.headers.get("content-type", "").partition(";")[0]
     if media_type.strip().lower() != "application/json":
         raise ContentTypeError()
     try:
-        return model.model_validate(json.loads(await request.body()))
-    except ValueError:  # pydantic's ValidationError, JSONDecodeError and UnicodeDecodeError
+        data = json.loads(await request.body())
+    except (ValueError, RecursionError):  # JSONDecodeError and UnicodeDecodeError included
+        raise BodyInvalid() from None
+    if nesting_depth(data) > MAX_JSON_DEPTH:
+        raise BodyInvalid()
+    try:
+        return model.model_validate(data)
+    except ValueError:  # pydantic's ValidationError
         raise BodyInvalid() from None
 
 

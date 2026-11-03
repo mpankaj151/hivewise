@@ -43,7 +43,7 @@ from hivewise_core.ingest_context import (
     is_kb_add,
     is_kb_rule,
 )
-from hivewise_core.keys import KEY_ID_PATTERN, verify_payload
+from hivewise_core.keys import KEY_ID_PATTERN, canonical_payload, verify_canonical
 from hivewise_core.privacy.pipeline import MEMBER_SOURCE_TYPES, PIPELINE_FLAGS
 from hivewise_core.records import KeyRecord, Person
 from hivewise_core.schema import Item, Kind, Status, normalise_claim
@@ -201,11 +201,19 @@ async def push(request: Request) -> Response:
         raise BodyInvalid()
     store = ctx.store
     with store.acting_for(None):
-        key = store.get_key(body.key_id)
+        # Canonicalised before the key is read, so its cost, and any failure, are the same
+        # whatever key id the body names.
         received = {"key_id": body.key_id, "sent_at": body.sent_at, "items": body.items}
-        if key is None or not verify_payload(received, body.signature, key.public_key):
-            # A key whose signature does not verify is answered as an unknown one: only its
-            # holder learns that a key id is enrolled, or anything of its state.
+        canonical = canonical_payload(received)
+        key = store.get_key(body.key_id)
+        if (
+            key is None
+            or canonical is None
+            or not verify_canonical(canonical, body.signature, key.public_key)
+        ):
+            # A body whose signature does not verify under the key it names is answered as
+            # an unknown key: only its holder learns that a key id is enrolled, or anything
+            # of its state.
             return _refused(ctx, body.key_id, "unknown_key")
         if key.revoked_at is not None:
             return _refused(ctx, body.key_id, "revoked_key")

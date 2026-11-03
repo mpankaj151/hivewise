@@ -9,6 +9,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from hivewise_core.keys import (
+    canonical_payload,
     generate_private_key,
     key_id_for,
     load_private_key_pem,
@@ -17,6 +18,7 @@ from hivewise_core.keys import (
     sign_core,
     sign_items,
     sign_payload,
+    verify_canonical,
     verify_core,
     verify_payload,
 )
@@ -71,6 +73,18 @@ def test_sign_payload_and_verify_payload_round_trip_and_tamper() -> None:
     assert not verify_payload(payload, "not-base64!", pub)
     assert not verify_payload(payload, sig, "AAAA") and not verify_payload(payload, sig, "")
     assert not verify_payload({**payload, "items": [{"n": 2**60}]}, sig, pub)
+    # So is one nested past the interpreter's recursion limit, which RFC 8785 recurses on.
+    deep: dict[str, Any] = {}
+    for _ in range(2000):
+        deep = {"n": deep}
+    assert canonical_payload({**payload, "items": [deep]}) is None
+    assert not verify_payload({**payload, "items": [deep]}, sig, pub)
+    # The canonical bytes verify under the key, and only under it.
+    canonical = canonical_payload(payload)
+    assert canonical == rfc8785.dumps(payload)
+    assert verify_canonical(canonical, sig, pub)
+    assert not verify_canonical(canonical, sig, public_key_text(generate_private_key()))
+    assert not verify_canonical(canonical + b" ", sig, pub)
 
 
 def test_the_signature_covers_the_canonical_signed_json() -> None:
