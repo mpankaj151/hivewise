@@ -2,6 +2,7 @@ import secrets
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -12,7 +13,7 @@ from psycopg.rows import dict_row
 
 from hivewise_core.errors import EmbedderMismatch, StoreError
 from hivewise_core.models import FakeEmbedder
-from hivewise_core.testing.factories import SOLO, make_item
+from hivewise_core.testing.factories import SOLO, FakeClock, make_item
 from hivewise_postgres.connection import apply_migrations, open_connection
 from hivewise_postgres.store import PgStore
 
@@ -152,6 +153,36 @@ def test_ensure_meta_fixes_the_embedding_dimension(pg_schema_dsn: str) -> None:
         assert again.get_meta().embedding_dimension == 16
     finally:
         again.close()
+
+
+def test_timestamps_come_back_in_utc_whatever_the_server_zone(pg_schema_dsn: str) -> None:
+    # A session that starts an hour from UTC at the clock's time: the server's default zone,
+    # as far as this connection is concerned.
+    params = conninfo_to_dict(pg_schema_dsn)
+    params["options"] = f"{params.get('options', '')} -c TimeZone=Europe/London".strip()
+    london = make_conninfo("", **params)
+    noon = datetime(2026, 7, 1, 12, tzinfo=UTC)
+    plain = _plain(london)
+    try:
+        row = plain.execute("SELECT %s::timestamptz AS t", (noon,)).fetchone()
+        assert row is not None and row["t"] == noon
+        assert row["t"].utcoffset() == timedelta(hours=1)  # the driver follows the session
+    finally:
+        plain.close()
+    store = PgStore(london, FakeEmbedder(16), clock=FakeClock(noon))
+    try:
+        zone = store._conn.execute("SELECT current_setting('TimeZone') AS zone").fetchone()
+        assert zone is not None and zone["zone"] == "UTC"
+        item = make_item()
+        store.insert([item], actor="ingest")
+        stored = store.get(item.core.id, SOLO)
+        cursor = store.set_cursor("sessions", "person:p1", "c")
+        read = store.get_cursor("sessions", "person:p1")
+        assert stored is not None and read is not None and cursor.updated_at == noon
+        for when in (stored.ingested_at, store.query_audit()[0].time, read.updated_at):
+            assert when == noon and when.utcoffset() == timedelta(0)
+    finally:
+        store.close()
 
 
 def test_the_store_runs_as_hivewise_app(pg_schema_dsn: str) -> None:

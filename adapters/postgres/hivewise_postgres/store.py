@@ -91,7 +91,7 @@ from hivewise_core.schema import (
     SignedCore,
     Source,
     Status,
-    normalise_claim,
+    search_tokens,
 )
 from hivewise_core.store import (
     SUPERSEDE_CHAIN,
@@ -627,11 +627,11 @@ class PgStore(ActingFor):
         return self._conn.execute(statement, params).fetchall()
 
     def _keyword_ranking(self, text: str, allowed: dict[str, _Row]) -> list[str]:
-        tokens = [t.replace('"', "") for t in normalise_claim(text).split()]
-        tokens = [t for t in tokens if t]
+        # The words the index holds (rows.search_text), so the parser sees plain words only.
+        tokens = search_tokens(text)
         if not tokens:
             return []
-        # Any token matches, as SQLite's OR of quoted tokens does. The OR of the per-token
+        # Any word matches, as SQLite's OR of quoted tokens does. The OR of the per-word
         # queries sits in parentheses wherever it is used: @@ and || share one precedence and
         # associate left, so a bare `search_tsv @@ a || b` would parse as (search_tsv @@ a) || b.
         # Each token is a bound parameter, never sql.Literal, which does not double a %.

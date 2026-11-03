@@ -46,7 +46,7 @@ from hivewise_core.schema import (
     SignedCore,
     Source,
     Status,
-    normalise_claim,
+    search_tokens,
 )
 from hivewise_core.store import (
     SUPERSEDE_CHAIN,
@@ -377,11 +377,11 @@ class MemoryStore(ActingFor):
             ]
         keyword: list[str] = []
         if text is not None:
-            tokens = set(normalise_claim(text).split())
+            tokens = set(search_tokens(text))
             scored: list[tuple[float, int, str]] = []
             for row in rows:
-                words = set(normalise_claim(row.item.core.claim).split()) | {
-                    normalise_claim(t) for t in row.item.core.topics
+                words = set(search_tokens(row.item.core.claim)) | {
+                    word for topic in row.item.core.topics for word in search_tokens(topic)
                 }
                 overlap = len(tokens & words)
                 if overlap:

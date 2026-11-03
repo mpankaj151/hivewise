@@ -775,6 +775,16 @@ class StoreContract:
         assert [h.item.core.id for h in hits] == [item.core.id]
         assert hits[0].keyword_rank == 1
 
+    def test_keyword_search_splits_hostnames_and_folds_diacritics(self, store: Store) -> None:
+        # Keyword search follows FTS5's unicode61 tokenizer on every adapter: a hostname is
+        # its words, and a diacritic folds away.
+        item = make_item(claim="Deploys go through deploy.internal.example.com from the café")
+        store.insert([item], actor="t")
+        for text in ("example", "cafe"):
+            hits = store.search(SearchQuery(text=text), SOLO)
+            assert hits and hits[0].item.core.id == item.core.id, text
+            assert hits[0].keyword_rank == 1, text
+
     def test_k_limits_results(self, store: Store) -> None:
         self._seed(store)
         assert len(store.search(SearchQuery(text="the", k=4), SOLO)) <= 4

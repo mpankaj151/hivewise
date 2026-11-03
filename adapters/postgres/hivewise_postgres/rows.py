@@ -19,14 +19,20 @@ from hivewise_core.schema import (
     SignedCore,
     Status,
     canonical_signed_json,
-    normalise_claim,
+    search_tokens,
 )
 
 
 def search_text(core: SignedCore) -> str:
-    """The text the keyword index holds: the claim and the topics through normalise_claim, as
-    SQLite's items_fts holds them, so query text normalised the same way matches it."""
-    return normalise_claim(core.claim) + " " + " ".join(normalise_claim(t) for t in core.topics)
+    """The text the keyword index holds: the claim's and the topics' `search_tokens`, joined
+    by spaces, the words SQLite's unicode61 tokenizer would index. Postgres's own parser then
+    only ever sees plain words: left to itself it keeps a hostname, path, email or version as
+    one lexeme, and the `simple` configuration never folds a diacritic."""
+    words = [
+        *search_tokens(core.claim),
+        *(w for topic in core.topics for w in search_tokens(topic)),
+    ]
+    return " ".join(words)
 
 
 def item_to_params(item: Item) -> dict[str, Any]:

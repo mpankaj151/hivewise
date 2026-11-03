@@ -48,8 +48,10 @@ CREATE TABLE items (
   flags_json          JSONB NOT NULL,
   ingested_at         TIMESTAMPTZ,
   question_state_json JSONB,
-  -- The claim and topics through normalise_claim, casefolded and NFKC-normalised as SQLite's
-  -- items_fts holds them; to_tsvector alone does neither. search_tsv replaces items_fts.
+  -- The claim's and topics' search_tokens joined by spaces: the words SQLite's unicode61
+  -- tokenizer puts in items_fts, casefolded, NFKC-normalised, split at every character that is
+  -- not a letter or number and with diacritics folded, none of which to_tsvector does on its
+  -- own. search_tsv replaces items_fts.
   search_text         TEXT NOT NULL,
   search_tsv          TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple', search_text)) STORED
 );

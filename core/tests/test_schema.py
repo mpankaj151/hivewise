@@ -23,6 +23,7 @@ from hivewise_core.schema import (
     item_json_schema,
     new_item_id,
     normalise_claim,
+    search_tokens,
 )
 from hivewise_core.testing.factories import make_item
 
@@ -79,6 +80,27 @@ def test_normalise_claim_collapses_case_whitespace_and_trailing_punctuation(vari
 
 def test_normalise_claim_keeps_internal_punctuation() -> None:
     assert normalise_claim("Retention is 30 days, not 90.") == "retention is 30 days, not 90"
+
+
+@pytest.mark.parametrize(
+    ("text", "tokens"),
+    [
+        # Every character that is not a letter or a number separates, as in FTS5's unicode61:
+        # hostnames, paths, emails and versions split into their words.
+        ("Via deploy.internal.example.com", ["via", "deploy", "internal", "example", "com"]),
+        ("Run /usr/local/bin/kb", ["run", "usr", "local", "bin", "kb"]),
+        ("Mail alice@example.com.", ["mail", "alice", "example", "com"]),
+        ("Python 3.12.1 is pinned", ["python", "3", "12", "1", "is", "pinned"]),
+        ('Reach 50% of "hosts"; prints %s', ["reach", "50", "of", "hosts", "prints", "s"]),
+        # Diacritics fold away, precomposed or combining; normalise_claim's casefold and NFKC
+        # run first.
+        ("The café and the café", ["the", "cafe", "and", "the", "cafe"]),
+        ("Die Straße, the ﬁle", ["die", "strasse", "the", "file"]),
+        ("...", []),
+    ],
+)
+def test_search_tokens_follow_unicode61(text: str, tokens: list[str]) -> None:
+    assert search_tokens(text) == tokens
 
 
 def test_content_hash_depends_on_scope() -> None:

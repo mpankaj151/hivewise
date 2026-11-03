@@ -64,16 +64,19 @@ def _error(exc: psycopg.Error) -> StoreError:
 
 
 def open_connection(dsn: str) -> Connection:
-    """An autocommit connection with dict rows and the vector type registered.
+    """An autocommit connection with dict rows, in UTC, with the vector type registered.
 
-    The extension is created in public, never in the first schema on the search path: a test
-    schema's DROP ... CASCADE would take it from every other schema.
+    The session's zone is UTC whatever the server's default, so every timestamptz comes back
+    as a UTC datetime, as SQLite's ISO strings do. The extension is created in public, never
+    in the first schema on the search path: a test schema's DROP ... CASCADE would take it
+    from every other schema.
     """
     try:
         conn = psycopg.connect(dsn, autocommit=True, row_factory=dict_row)
     except psycopg.Error as exc:
         raise _error(exc) from None
     try:
+        conn.execute("SET TIME ZONE 'UTC'")
         conn.execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
         register_vector(conn)
     except psycopg.Error as exc:

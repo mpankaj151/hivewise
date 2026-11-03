@@ -262,6 +262,29 @@ def normalise_claim(claim: str) -> str:
     return text.rstrip(_TRAILING_PUNCTUATION).rstrip()
 
 
+def search_tokens(text: str) -> list[str]:
+    """The words keyword search indexes and matches, by the rules of SQLite FTS5's unicode61
+    tokenizer, the reference: `normalise_claim`, then NFD with every combining mark removed
+    (unicode61's default remove_diacritics), then a split at every character that is not a
+    Unicode letter or number. A hostname, path, email or version is its words, and "café"
+    is "cafe". An adapter whose own tokenizer differs indexes and queries these words only.
+    """
+    words: list[str] = []
+    word: list[str] = []
+    for char in unicodedata.normalize("NFD", normalise_claim(text)):
+        category = unicodedata.category(char)[0]
+        if category == "M":
+            continue
+        if category in ("L", "N"):
+            word.append(char)
+        elif word:
+            words.append("".join(word))
+            word = []
+    if word:
+        words.append("".join(word))
+    return words
+
+
 def content_hash(claim: str, scope: Scope) -> str:
     payload = f"{normalise_claim(claim)}\n{scope}".encode()
     return hashlib.sha256(payload).hexdigest()
