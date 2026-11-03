@@ -1,0 +1,241 @@
+"""A member's push: POST /v1/push, a batch of approved items signed as a whole by an enrolled
+device key (spec Data flows > Member harvest).
+
+It takes no bearer and no session: the device key is the credential. The batch signature is
+verified over the object as received, less its signature, and never over a re-dumped model:
+pydantic would write a UTC time as `...Z` where the member wrote `+00:00`, and an Item dump
+adds `content_hash`. Then every item is an Item, or the request is a bad body, before any is
+handled. Each item is then bound to the key's person and refused, audited
+`reject_<reason>` and never ingested, when it carries U+0000, the kb-add or kb-rule marker,
+a ruling source, the open_question kind or a field only the store fills, or names another
+approver, author or author name than the key's person, or an id the server holds as a
+candidate. Every other item goes through ingest, whose step 1 verifies its own signature.
+
+Every store call runs as the key's person under `acting_for(None)`: no on-behalf-of. A
+transient store failure answers 409 for the whole request, never a per-item rejection: the
+batch file is the member's only copy, and a rejection would make the member drop it.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator
+from datetime import datetime, timedelta
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+
+from hivewise_core.errors import CandidateError
+from hivewise_core.ingest import WriteOutcome, WriteResult, ingest
+from hivewise_core.ingest_context import (
+    INGEST_READER,
+    IngestContext,
+    audit,
+    is_kb_add,
+    is_kb_rule,
+)
+from hivewise_core.keys import KEY_ID_PATTERN, verify_payload
+from hivewise_core.records import KeyRecord, Person
+from hivewise_core.schema import Item, Kind, Status, normalise_claim
+from hivewise_core.scopes import ScopeGraph
+from hivewise_server.context import ServerContext
+from hivewise_server.errors import BodyInvalid
+from hivewise_server.handlers import holds_nul
+from hivewise_server.routes import RouteSpec, ctx_of, json_body
+
+# How far a batch's sent_at may be from the server's clock, either way.
+PUSH_WINDOW = timedelta(hours=1)
+
+
+class PushBody(BaseModel):
+    """The body as received: plain strings and dicts, so pydantic hands back the values the
+    member signed unchanged."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    key_id: str
+    sent_at: str
+    items: list[dict[str, Any]]
+    signature: str
+
+
+def _sent_at(text: str) -> datetime | None:
+    """The time `text` gives with a UTC offset; None for any other text."""
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return None if moment.utcoffset() is None else moment
+
+
+def _refused(ctx: ServerContext, key_id: str, code: str) -> Response:
+    """401 with the fixed code, audited `refused_push` first, outside any batch."""
+    audit(
+        ctx.store,
+        action="refused_push",
+        item_id=None,
+        related_id=key_id,
+        actor=f"key:{key_id}",
+        now=ctx.clock(),
+    )
+    return JSONResponse({"error": code}, status_code=401)
+
+
+def _items(received: list[dict[str, Any]]) -> list[Item]:
+    """Every item dict as an Item; BodyInvalid, which never carries pydantic's message (it
+    quotes each failing field's input), for any that is not one."""
+    try:
+        return [Item.model_validate(each) for each in received]
+    except ValueError:  # pydantic's ValidationError
+        raise BodyInvalid() from None
+
+
+def _strings(value: object) -> Iterator[str]:
+    """Every string anywhere in a JSON value, keys included."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, each in value.items():
+            yield from _strings(key)
+            yield from _strings(each)
+    elif isinstance(value, list):
+        for each in value:
+            yield from _strings(each)
+
+
+class _Binding:
+    """What binds a batch's items to its key's person: the person's own normalised display
+    name, and every name another stored person holds as a display or speaker name."""
+
+    def __init__(self, key: KeyRecord, persons: list[Person]) -> None:
+        self.person_id = key.person_id
+        own = next((p for p in persons if p.person_id == key.person_id), None)
+        self.own_name = None if own is None else normalise_claim(own.display_name)
+        self.others = {
+            normalise_claim(name)
+            for person in persons
+            if person.person_id != key.person_id
+            for name in (person.display_name, *person.identities.speaker_names)
+        }
+
+    def refusal(self, item: Item, received: dict[str, Any]) -> str | None:
+        """Why the item is refused before ingest, or None; see the module docstring."""
+        core = item.core
+        if holds_nul(_strings(received)):
+            return "nul_character"  # Postgres TEXT and JSONB cannot hold it
+        if is_kb_add(item):
+            return "kb_add_marker"  # a kb_add candidate is server-side in team mode
+        if is_kb_rule(item):
+            return "kb_rule_marker"
+        if any(source.type == "ruling" for source in core.sources):
+            return "ruling_source"  # only kb rule writes one, at the ruling authority
+        if core.kind is Kind.OPEN_QUESTION:
+            return "open_question"  # only kb_ask opens a question
+        if item.links or item.merged_sources or item.corroborated_by:
+            return "managed_fields"  # only the store fills them
+        if core.approval is not None and core.approval.approver != self.person_id:
+            return "approver_not_key_person"
+        if core.author.person_id != self.person_id:
+            return "author_not_key_person"
+        name = normalise_claim(core.author.display_name)
+        if name in self.others and name != self.own_name:
+            # Tombstones are keyed under the author's name too: a forged one would let a
+            # later forget block that person's own copies.
+            return "author_name_not_key_person"
+        return None
+
+
+async def push(request: Request) -> Response:
+    """POST /v1/push: `{"results": [WriteResult...]}`, one per item, in order.
+
+    A key id not of key_id_for's shape, or a sent_at without a UTC offset, is a bad body
+    (400, nothing audited). An unknown or revoked key, a sent_at more than an hour from the
+    server's clock either way, and a signature that does not verify over the received body
+    less its signature are 401 with that code, each audited `refused_push`. A result names
+    its target only when the key's person reads the target's scope: ingest answers an id any
+    item's merged sources record `noop`, naming that item whatever its scope.
+    """
+    ctx = ctx_of(request)
+    ctx.refresh_owners()  # as resolve_caller does, before any acting block
+    body = await json_body(request, PushBody)
+    sent_at = _sent_at(body.sent_at)
+    if re.fullmatch(KEY_ID_PATTERN, body.key_id) is None or sent_at is None:
+        raise BodyInvalid()
+    store = ctx.store
+    with store.acting_for(None):
+        key = store.get_key(body.key_id)
+        if key is None:
+            return _refused(ctx, body.key_id, "unknown_key")
+        if key.revoked_at is not None:
+            return _refused(ctx, body.key_id, "revoked_key")
+        if abs(ctx.clock() - sent_at) > PUSH_WINDOW:
+            return _refused(ctx, body.key_id, "stale_push")
+        received = {"key_id": body.key_id, "sent_at": body.sent_at, "items": body.items}
+        if not verify_payload(received, body.signature, key.public_key):
+            return _refused(ctx, body.key_id, "bad_signature")
+        items = _items(body.items)
+        binding = _Binding(key, store.list_persons())
+        context = ctx.ingest_context(server_side=False)
+        results = [
+            _handle(
+                ctx, item, binding.refusal(item, each), person_id=key.person_id, context=context
+            )
+            for item, each in zip(items, body.items, strict=True)
+        ]
+        graph = ctx.graph()
+        answered = [_shown(ctx, result, person_id=key.person_id, graph=graph) for result in results]
+    return JSONResponse({"results": [result.model_dump(mode="json") for result in answered]})
+
+
+def _handle(
+    ctx: ServerContext,
+    item: Item,
+    refusal: str | None,
+    *,
+    person_id: str,
+    context: IngestContext,
+) -> WriteResult:
+    """Refuse the item, audited `reject_<reason>` outside any batch, or ingest it as the
+    key's person.
+
+    An id the server holds as a candidate row (a kb_add candidate, or one the operator's CLI
+    harvested on the team store; a pushed item never has one) is refused `id_conflict`, so a
+    push can never discard another person's queued candidate by naming its id. An
+    unapproved item is refused `unapproved`: ingest takes approved candidates only and
+    raises before it writes anything.
+    """
+    store = ctx.store
+    if refusal is None:
+        row = store.get(item.core.id, INGEST_READER)
+        if row is not None and row.status is Status.CANDIDATE:
+            refusal = "id_conflict"
+    if refusal is None:
+        try:
+            [result] = ingest(store, [item], actor=person_id, context=context)
+        except CandidateError:
+            refusal = "unapproved"
+        else:
+            return result
+    item_id = None if "\x00" in item.core.id else item.core.id  # the audit log is Postgres too
+    audit(store, action=f"reject_{refusal}", item_id=item_id, actor=person_id, now=ctx.clock())
+    return WriteResult(id=item.core.id, outcome=WriteOutcome.REJECTED, reason=refusal)
+
+
+def _shown(
+    ctx: ServerContext, result: WriteResult, *, person_id: str, graph: ScopeGraph
+) -> WriteResult:
+    """The result as the key's person may see it: its target id only when they read the
+    target's scope."""
+    if result.target_id is None:
+        return result
+    target = ctx.store.get(result.target_id, INGEST_READER)
+    if target is not None and graph.can_read(person_id, str(target.core.scope)):
+        return result
+    return result.model_copy(update={"target_id": None})
+
+
+ROUTES: list[RouteSpec] = [
+    ("/v1/push", ["POST"], push),
+]

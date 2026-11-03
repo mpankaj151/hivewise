@@ -1,4 +1,4 @@
-"""The kb command line: init, add, search, status, forget, brief, serve, server, enrol,
+"""The kb command line: init, add, search, status, forget, brief, serve, server, enrol, push,
 harvest, review, hook, key, disputes, rule, feedback, confirm and retract."""
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import typer
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from hivewise_core import review
 from hivewise_core.config import (
@@ -51,12 +52,18 @@ from hivewise_core.withdrawal import forget_item
 from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
     _BLOCKED,
+    _ENROL_AGAIN,
     DirOption,
     JsonOption,
     _check_person_input,
     _classifier,
     _hit_dict,
     _merged_target,
+    _not_enrolled,
+    _push,
+    _push_after_accept,
+    _push_line,
+    _returned_line,
     _text_leaves_machine,
     _with_solo,
     _withdrawal_classifier,
@@ -80,6 +87,7 @@ from hivewise_harvester.keys import (
     record_enrolment,
     sign_items,
 )
+from hivewise_harvester.push import queue_sink, queued, refused_count, team_mode
 from hivewise_harvester.solo import Solo, rewrite_solo_identity, set_team_server_url
 
 __all__ = ["app", "write_line"]
@@ -141,12 +149,19 @@ def add(
 ) -> None:
     """Add one claim by hand. It is approved by you, signed with this device's key and
     written immediately, unless the classify budget is spent; then `kb review accept ID`
-    writes it. The claim, its topics, its source link and a project you give are stored as
-    the deterministic redaction rules and [privacy] blocklist leave them, the topics, link
-    and project each as one line."""
+    writes it. In team mode ([team] server_url set) it is queued instead and the queue
+    pushed to the server, which needs this device's key enrolled there (kb enrol). The
+    claim, its topics, its source link and a project you give are stored as the
+    deterministic redaction rules and [privacy] blocklist leave them, the topics, link and
+    project each as one line."""
     _check_person_input(claim, kind)
 
     def body(solo: Solo) -> int:
+        signer = None
+        if team_mode(solo):
+            signer = ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))
+            if _not_enrolled(solo, signer[1].key_id):
+                return 1  # before the candidate is even built
         blocklist = solo.config.privacy.blocklist
         # The classify model and the embedder read the claim: only its redacted text goes on.
         # Every other field typed here is cleaned the same way, and a reviewer's terminal
@@ -203,6 +218,8 @@ def add(
         if tombstoned(solo.store, item):
             typer.echo(_BLOCKED, err=True)
             return 2
+        if signer is not None:
+            return _add_to_team(solo, item, signer)
         key, record = ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))
         with _classifier(solo) as classifier:
             # graph_for upserts the [solo] person: the first add after an upgrade writes it.
@@ -240,6 +257,33 @@ def add(
         return 0
 
     _with_solo(directory, body)
+
+
+def _add_to_team(solo: Solo, item: Item, signer: tuple[Ed25519PrivateKey, KeyRecord]) -> int:
+    """kb add in team mode: the candidate is approved and signed through `accept`, its one
+    id the target, into the push queue, then the queue is pushed. A failed push leaves it
+    queued; the add still succeeded."""
+    with _classifier(solo) as classifier:
+        # graph_for upserts the [solo] person: the first add after an upgrade writes it.
+        context = team.ingest_context(solo, classifier)
+        solo.store.put_candidate(item)
+        report = review.accept(
+            solo.store,
+            [item.core.id],
+            reviewer=solo.reader.person_id,
+            approver=solo.person_id,
+            actor=solo.author.person_id or "solo",
+            include_flagged=False,
+            context=context,
+            signer=signer,
+            sink=queue_sink(solo, signer[1].key_id),
+        )
+    for result in report.written:
+        typer.echo(write_line(result))
+    if not any(result.outcome is WriteOutcome.QUEUED for result in report.written):
+        return 1
+    _push_after_accept(solo, signer)
+    return 0
 
 
 @app.command()
@@ -293,9 +337,10 @@ def status(
     directory: DirOption = Path("."),
 ) -> None:
     """Show item counts, source health, spend, the queue, where text leaves this machine, the
-    ingest rejections by reason, the disputes no one is eligible to own, for an admin the
-    contested items no listed expert is eligible for, the flagged feedback notes, how many
-    notices wait for you, and how many held items your keys signed."""
+    ingest rejections by reason, what the team server rejected of your pushes, the push
+    queue and the items it returned for re-review, the disputes no one is eligible to own,
+    for an admin the contested items no listed expert is eligible for, the flagged feedback
+    notes, how many notices wait for you, and how many held items your keys signed."""
 
     def body(solo: Solo) -> int:
         # The audit is read before this run writes anything, so the last activity it reports
@@ -326,6 +371,20 @@ def status(
             "pending_write": sum(len(doc.pending_write) for doc in documents),
             "expired": len(review.expired_documents(solo.store, reader=solo.reader)),
         }
+        batches = queued(solo)
+        push_queue = {
+            "items": sum(len(batch.items) for batch in batches),
+            "batches": len(batches),
+            "refused": refused_count(solo),
+        }
+        # Only the returned ids still waiting unapproved count: one approved or rejected
+        # since is handled. kb status writes nothing, so the list is pruned by kb push.
+        waiting = {
+            item.core.id
+            for item in solo.store.list_candidates(solo.reader.person_id)
+            if item.core.approval is None
+        }
+        returned = sum(1 for item_id in harvested.returned_for_review if item_id in waiting)
         # The team store is named by its adapter, and its DSN's variable on the text line:
         # never the DSN, which can carry a password.
         report: dict[str, Any] = {
@@ -343,6 +402,9 @@ def status(
             "text_leaves_machine": leaves,
             # The M3a sections start here, in their fixed order; each is always present.
             "rejections": _rejections([event.action for event in audit]),
+            "server_rejections": dict(sorted(harvested.server_rejections.items())),
+            "push_queue": push_queue,
+            "returned_for_review": returned,
             "disputes_without_owner": [
                 dispute.id for dispute in team.readable_disputes(solo) if dispute.owner is None
             ],
@@ -385,6 +447,20 @@ def status(
             typer.echo("rejections:")
             for reason, count in report["rejections"].items():
                 typer.echo(f"  {reason}: {count}")
+        if report["server_rejections"]:
+            typer.echo("server rejections:")
+            for reason, count in report["server_rejections"].items():
+                typer.echo(f"  {one_line_safe(reason)}: {count}")
+        if push_queue["batches"]:
+            typer.echo(
+                f"push queue: {push_queue['items']} items in {push_queue['batches']} batches"
+            )
+        if push_queue["refused"]:
+            typer.echo(f"push refused: {push_queue['refused']} batches in push-queue/refused")
+        if returned:
+            typer.echo(
+                f"returned for re-review: {returned} items signed by a revoked key; run kb review"
+            )
         if report["disputes_without_owner"]:
             unowned = " ".join(report["disputes_without_owner"])
             typer.echo(f"disputes without an eligible owner: {unowned}")
@@ -710,6 +786,40 @@ def enrol(
         except _Unanswered as exc:
             typer.echo(str(exc), err=True)
             return 1
+
+    _with_solo(directory, body)
+
+
+_NO_TEAM = "kb push needs [team] server_url"
+
+
+@app.command(name="push")
+def push_command(as_json: JsonOption = False, directory: DirOption = Path(".")) -> None:
+    """Send the push queue to the team server ([team] server_url), oldest batch first, each
+    signed as a whole by this device's key, and show what the server wrote, merged, rejected
+    and blocked. A batch stays queued until the server answers it; one the server refuses as
+    invalid moves to push-queue/refused. Exits 1 when a push fails."""
+
+    def body(solo: Solo) -> int:
+        if not team_mode(solo):
+            typer.echo(_NO_TEAM, err=True)
+            return 2
+        key, record = ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))
+        report = _push(solo, key, record.key_id)
+        if as_json:
+            typer.echo(report.model_dump_json(indent=2))
+        else:
+            typer.echo(_push_line(report))
+            for reason, count in sorted(report.rejected.items()):
+                typer.echo(f"rejected {one_line_safe(reason)}: {count}")
+            returned = _returned_line(report)
+            if returned is not None:
+                typer.echo(returned)
+        if report.error is None:
+            return 0
+        then = "; run kb enrol" if report.error in _ENROL_AGAIN else ""
+        typer.echo(f"push failed: {report.error}{then}", err=True)
+        return 1
 
     _with_solo(directory, body)
 

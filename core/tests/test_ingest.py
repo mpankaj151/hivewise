@@ -934,6 +934,32 @@ def test_a_signed_duplicate_merges_with_its_signer_key_recorded(
     assert all(c.signer_key_id == key_id for c in target.corroborated_by)
 
 
+@pytest.mark.parametrize(
+    ("claim", "label"),
+    [("deploys happen on TUESDAY", "unrelated"), ("Deploys happen every Tuesday.", "duplicate")],
+    ids=["exact-duplicate", "classified-duplicate"],
+)
+def test_an_exact_duplicate_without_a_candidate_row_merges(
+    store: Store, clock: FakeClock, claim: str, label: str
+) -> None:
+    live = _write_active(store, scope=ACME)  # by Alice
+    # Bob's copy as a member push carries it: approved and signed on his own machine, so this
+    # store holds no candidate row for it.
+    unapproved = make_item(Status.CANDIDATE, claim=claim, scope=ACME, author=BOB)
+    core = unapproved.core.model_copy(
+        update={"approval": Approval(approver="p2", approved_at=clock.now)}
+    )
+    pushed = _signed(store, unapproved.model_copy(update={"core": core}))
+    assert store.get(pushed.core.id, SOLO) is None
+    [r] = ingest(store, [pushed], actor="p2", context=_context(store, clock, label=label))
+    assert r == WriteResult(id=pushed.core.id, outcome=WriteOutcome.MERGED, target_id=live.core.id)
+    target = _got(store, live.core.id)
+    assert [m.item_id for m in target.merged_sources] == [pushed.core.id]
+    assert [c.person_id for c in target.corroborated_by] == ["p2"]
+    assert store.get(pushed.core.id, SOLO) is None
+    assert "discard_candidate" not in [event.action for event in store.query_audit()]
+
+
 def test_a_resent_merged_id_is_a_noop_naming_its_target(store: Store, clock: FakeClock) -> None:
     live = _write_active(store, scope=ACME)
     candidate = make_item(Status.CANDIDATE, scope=ACME, author=BOB)

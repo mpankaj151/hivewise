@@ -69,6 +69,12 @@ class HarvestStatus(BaseModel):
     sources: dict[str, SourceHealth] = {}
     spend: dict[str, int] = {}  # cumulative tokens per role
     needs_review: int = 0  # records in the needs-review directory
+    # What the team server rejected or blocked of this member's pushes, by reason, a refused
+    # device key under its code (kb push).
+    server_rejections: dict[str, int] = {}
+    # The ids kb push put back in the review queue (signed by a key revoked since), each
+    # once, pruned on each save to those still queued unapproved.
+    returned_for_review: list[str] = []
 
 
 class SourceRun(BaseModel):

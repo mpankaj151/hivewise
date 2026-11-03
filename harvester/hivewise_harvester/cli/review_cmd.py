@@ -23,10 +23,13 @@ from hivewise_harvester.cli._common import (
     JsonOption,
     _check_person_input,
     _classifier,
+    _not_enrolled,
+    _push_after_accept,
     _with_solo,
     _withdrawal_classifier,
 )
 from hivewise_harvester.keys import ensure_device_key
+from hivewise_harvester.push import queue_sink, team_mode
 from hivewise_harvester.solo import Solo
 
 review_app = typer.Typer(
@@ -57,12 +60,15 @@ def _header(doc: review.QueueDocument) -> str:
 
 
 def write_line(result: WriteResult) -> str:
-    """The line `kb review accept` prints for one write."""
+    """The line `kb review accept` prints for one write; `queued <id>` for one a team-mode
+    accept queued for kb push."""
     match result.outcome:
         case WriteOutcome.MERGED:
             return f"merged {result.id} into {result.target_id}"
         case WriteOutcome.REJECTED:
             return f"rejected {result.id}: {result.reason}"
+        case WriteOutcome.QUEUED:
+            return f"queued {result.id}"
         case _:
             return f"{result.outcome} {result.id}"
 
@@ -226,10 +232,15 @@ def review_accept(
     directory: DirOption = Path("."),
 ) -> None:
     """Approve, sign with this device's key and write each target's candidates;
-    injection-suspect ones need a flag. A rejected candidate prints `rejected ID: REASON`."""
+    injection-suspect ones need a flag. A rejected candidate prints `rejected ID: REASON`.
+    In team mode ([team] server_url set) each one is queued instead (`queued ID`) and the
+    queue pushed to the server, which needs this device's key enrolled there (kb enrol)."""
 
     def body(solo: Solo) -> int:
         signer = ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))
+        in_team = team_mode(solo)
+        if in_team and _not_enrolled(solo, signer[1].key_id):
+            return 1  # before anything is approved, signed, queued or discarded
         with _classifier(solo) as classifier:
             report = review.accept(
                 solo.store,
@@ -242,6 +253,7 @@ def review_accept(
                 # writes it.
                 context=team.ingest_context(solo, classifier),
                 signer=signer,
+                sink=queue_sink(solo, signer[1].key_id) if in_team else None,
             )
         for result in report.written:
             typer.echo(write_line(result))
@@ -255,6 +267,8 @@ def review_accept(
             typer.echo(f"stopped: {report.stopped}")
         for missing in report.not_found:
             typer.echo(f"not found: {missing}", err=True)
+        if any(result.outcome is WriteOutcome.QUEUED for result in report.written):
+            _push_after_accept(solo, signer)
         return 1 if report.not_found and not (report.written or skipped or report.stopped) else 0
 
     _with_solo(directory, body)

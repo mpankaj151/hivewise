@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlparse
 
+import httpx
 import typer
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from hivewise_connectors.sessions.facets import latest_facet_model, session_browser_present
 from hivewise_core.classify import ClassifyRole
@@ -16,8 +19,11 @@ from hivewise_core.config import Config, build_classifier
 from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound
 from hivewise_core.ingest import check_person_input
 from hivewise_core.ingest_context import INGEST_READER
+from hivewise_core.records import KeyRecord
 from hivewise_core.schema import Kind
 from hivewise_harvester.harvest import load_status, save_status
+from hivewise_harvester.keys import is_enrolled
+from hivewise_harvester.push import PushReport, push_all
 from hivewise_harvester.solo import Solo, open_solo
 
 DirOption = Annotated[
@@ -108,6 +114,74 @@ def _add_spend(solo: Solo, classifier: ClassifyRole) -> None:
     save_status(solo.directory, status)
 
 
+# Seconds each push request to the team server may take.
+_PUSH_TIMEOUT = 30
+# The push errors after which this device's key must be enrolled again.
+_ENROL_AGAIN = frozenset({"HTTP 401 revoked_key", "HTTP 401 unknown_key"})
+
+
+def _not_enrolled(solo: Solo, key_id: str) -> bool:
+    """Whether team mode refuses to sign with `key_id`: the server never reported it enrolled
+    for the `[solo]` person (`is_enrolled`). The stderr line says so and names kb enrol.
+
+    Checked before anything is approved, signed, stored, queued or discarded: an item signed
+    under an approver the server does not hold for this key is rejected there after the
+    queue has discarded its only local copy.
+    """
+    if is_enrolled(solo, key_id):
+        return False
+    server_url = (solo.config.team.server_url or "").rstrip("/")
+    typer.echo(
+        f"this device's key {key_id} is not enrolled on {server_url} for {solo.person_id}; "
+        "run kb enrol",
+        err=True,
+    )
+    return True
+
+
+def _push(solo: Solo, key: Ed25519PrivateKey, key_id: str) -> PushReport:
+    """Send the push queue to `[team] server_url` now, signed by this device's key."""
+    with httpx.Client(timeout=_PUSH_TIMEOUT) as client:
+        return push_all(solo, key=key, key_id=key_id, client=client, now=datetime.now(UTC))
+
+
+def _push_line(report: PushReport) -> str:
+    """The one line a push prints, every count in it."""
+    return (
+        f"pushed {report.sent_batches} batches: written {report.written}, merged "
+        f"{report.merged}, noop {report.noop}, rejected {sum(report.rejected.values())}, "
+        f"blocked {report.blocked}; {report.left} left"
+    )
+
+
+def _returned_line(report: PushReport) -> str | None:
+    """The line naming the items a push put back for review, when it put any back."""
+    if not report.returned:
+        return None
+    return (
+        f"returned {report.returned} items for re-review (signed by a revoked key); run kb review"
+    )
+
+
+def _push_after_accept(solo: Solo, signer: tuple[Ed25519PrivateKey, KeyRecord]) -> None:
+    """Push the queue a team-mode accept or add just added to, and print the push line (and
+    the returned line). A failed push leaves its batch queued and says to run kb push, or kb
+    enrol when the server refused the device key; the accept stands, so it changes no exit
+    code."""
+    try:
+        report = _push(solo, signer[0], signer[1].key_id)
+    except HivewiseError as exc:  # a queued batch it cannot read: kb push names it
+        typer.echo(f"push failed: {type(exc).__name__}; run kb push", err=True)
+        return
+    typer.echo(_push_line(report))
+    returned = _returned_line(report)
+    if returned is not None:
+        typer.echo(returned)
+    if report.error is not None:
+        then = "run kb enrol" if report.error in _ENROL_AGAIN else "run kb push"
+        typer.echo(f"push failed: {report.error}; {then}", err=True)
+
+
 def _check_person_input(claim: str | None, kind: Kind | None) -> None:
     """Exit 1 with a one-line message for a claim or kind a person may not give."""
     try:
@@ -135,6 +209,11 @@ def _text_leaves_machine(config: Config) -> list[str]:
         leaves.append(
             "items (claims, excerpts, source links, projects) are stored in the Postgres "
             f"database {config.store.dsn_env} names"
+        )
+    if config.team.server_url is not None:
+        leaves.append(
+            "approved items (claims, excerpts, source links, projects) are pushed to "
+            f"{_host(config.team.server_url)} by kb push"
         )
     if models.embed.provider != "fake":
         # `kb search` embeds its query text with the same model as the claims (295).

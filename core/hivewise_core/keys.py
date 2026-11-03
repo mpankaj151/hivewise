@@ -1,4 +1,5 @@
-"""Ed25519 device keys: key ids, and signatures over an item's canonical signed core.
+"""Ed25519 device keys: key ids, signatures over an item's canonical signed core, and the
+batch-level signature over a member push's payload.
 
 Key and signature texts are base64url without padding. A text decodes only in its canonical
 form, so one key or signature has exactly one text.
@@ -9,8 +10,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
+import rfc8785
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
@@ -76,6 +79,23 @@ def verify_core(core: SignedCore, signature: str, public_key_text: str) -> bool:
         public = Ed25519PublicKey.from_public_bytes(_decode(public_key_text))
         public.verify(_decode(signature), canonical_signed_json(core))
     except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+def sign_payload(payload: Mapping[str, Any], key: Ed25519PrivateKey) -> str:
+    """The base64url signature over the payload's canonical JSON (RFC 8785): a member push's
+    batch signature, over the whole body less the signature itself."""
+    return _encode(key.sign(rfc8785.dumps(dict(payload))))
+
+
+def verify_payload(payload: Mapping[str, Any], signature: str, public_key_text: str) -> bool:
+    """Whether `signature` is the key's over the payload's canonical JSON. False, never an
+    error, for malformed input, a payload RFC 8785 cannot canonicalise included."""
+    try:
+        public = public_key_from_text(public_key_text)
+        public.verify(_decode(signature), rfc8785.dumps(dict(payload)))
+    except (InvalidSignature, ValueError):  # rfc8785's CanonicalizationError is a ValueError
         return False
     return True
 

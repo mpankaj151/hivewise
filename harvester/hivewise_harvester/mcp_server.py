@@ -1,5 +1,5 @@
 """The MCP server `kb serve` runs: kb_search, kb_answer, kb_brief, kb_add and kb_feedback,
-solo only.
+solo only. In team mode (`[team] server_url` set) kb_add refuses: it is the team server's.
 
 A thin layer over `hivewise_core.serving`: each tool passes its JSON arguments to one
 serving function and returns that function's model, which the SDK serves as structured
@@ -183,8 +183,13 @@ def build_server(solo: Solo) -> MCPServer:
 
         Without a project, the claim is about the project of the directory the server runs
         in: Claude Code starts a stdio server in the project's directory, so a session's
-        claims land in that project's brief.
+        claims land in that project's brief. In team mode it is the team server's tool.
         """
+        server_url = config.team.server_url
+        if server_url is not None:
+            # A kb_add candidate is server-side in team mode: a push refuses its marker, so
+            # one queued here could never reach the team.
+            raise ToolError(f"kb_add is server-side in team mode; use {server_url.rstrip('/')}/mcp")
         with refusals():
             return serving.kb_add(
                 store,

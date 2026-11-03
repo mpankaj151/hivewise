@@ -17,7 +17,9 @@ whose scope the reviewer reads; the CLI never does.
 one unless `include_flagged`, then writes the document's approved candidates through
 `ingest`, one at a time. That includes candidates approved earlier whose write never
 happened (`pending_write`): their approval was the human's decision, so they are written
-without `include_flagged`. An unapproved candidate is never written.
+without `include_flagged`. An unapproved candidate is never written. Given a sink instead,
+a team-mode member's push queue, `accept` hands it each document's approved, signed
+candidates, and the team server ingests them when `kb push` sends them.
 
 With a signer, every item `accept` writes, freshly approved and pending write alike, is
 signed with the device key first, so the signature covers the core as approved. A candidate
@@ -202,6 +204,7 @@ def accept(
     context: IngestContext,
     signer: tuple[Ed25519PrivateKey, KeyRecord] | None = None,
     only: Callable[[Item], bool] | None = None,
+    sink: Callable[[Sequence[Item]], list[WriteResult]] | None = None,
 ) -> AcceptReport:
     """Approve and write what each target names in the queue `only` keeps through `ingest`
     with `context`; see the module docstring.
@@ -211,6 +214,10 @@ def accept(
     (`context.classifier.budget`) sets `stopped`; any other failure while writing raises.
     Either way the approved candidates not yet written stay pending write, to be retried by
     the next accept. An ingest rejection is reported in `written`.
+
+    With a `sink` (a team-mode member's push queue), each document's signed, approved items
+    go to the sink, in one call, instead of to `ingest`, and its results extend `written`; a
+    sink never sets `stopped`, and a document with nothing approved is not sent to it.
     """
     documents = queue(store, reviewer=reviewer, only=only)
     report = AcceptReport()
@@ -231,7 +238,10 @@ def accept(
                 report.skipped_flagged.append(item.core.id)
             else:
                 approved.append(store.approve(item.core.id, approver))
-        if report.stopped is None:
+        if sink is not None:
+            if approved:
+                report.written.extend(sink(_signed(approved, signer)))
+        elif report.stopped is None:
             _write(store, _signed(approved, signer), report, actor=actor, context=context)
     return report
 
