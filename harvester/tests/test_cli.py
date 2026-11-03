@@ -30,7 +30,7 @@ from hivewise_core.config import (
     default_config_toml,
     load_config,
 )
-from hivewise_core.errors import HivewiseError, RedactionError
+from hivewise_core.errors import ConfigError, HivewiseError, RedactionError, StoreError
 from hivewise_core.ingest import WriteOutcome, WriteResult, ingest
 from hivewise_core.ingest_context import DISAGREEMENT
 from hivewise_core.keys import key_id_for, load_private_key_pem, public_key_text, verify_core
@@ -53,7 +53,7 @@ from hivewise_harvester import cli, review, team
 from hivewise_harvester.cli import _common, app
 from hivewise_harvester.cli.review_cmd import _header
 from hivewise_harvester.harvest import HarvestStatus, build_roles, load_status, save_status
-from hivewise_harvester.keys import DEVICE_KEY_FILENAME, ENROLMENT_FILE
+from hivewise_harvester.keys import DEVICE_KEY_FILENAME, ENROLMENT_FILE, is_enrolled
 from hivewise_harvester.solo import Solo, open_solo, rewrite_solo_identity
 from hivewise_postgres.store import PgStore
 from hivewise_postgres.testing import fresh_schema, require_dsn
@@ -2924,6 +2924,7 @@ def test_kb_enrol_prints_the_link_and_polls_the_status(
 ) -> None:
     d = str(tmp_path)
     assert run("init", "--dir", d)[0] == 0
+    before = (tmp_path / "kb.toml").read_text().splitlines()
     answers = iter([_NOT_ENROLLED, {"enrolled": True, "revoked": False}])
     requests = _server(monkeypatch, lambda request: httpx.Response(200, json=next(answers)))
     sleeps = _sleeps(monkeypatch)
@@ -2962,6 +2963,17 @@ def test_kb_enrol_prints_the_link_and_polls_the_status(
         "person_id": _PERSON,
         "key_id": key_id,
     }
+    # The server it was enrolled on is the one kb.toml pushes to: the commented line is
+    # replaced in place, in the one [team] table.
+    after = (tmp_path / "kb.toml").read_text().splitlines()
+    assert len(after) == len(before) and after.count("[team]") == 1
+    assert after[before.index(_TEAM_LINE)] == 'server_url = "http://kb.test"'
+    assert load_config(tmp_path).team.server_url == "http://kb.test"
+    solo = open_solo(tmp_path)
+    try:
+        assert is_enrolled(solo, key_id)
+    finally:
+        solo.store.close()
 
 
 def test_kb_enrol_without_a_server_url_or_with_an_unreachable_one(
@@ -3125,6 +3137,52 @@ def test_kb_enrol_person_id_rewrites_the_solo_identity_first(
     assert result.exit_code == 0, result.output
     solo = load_config(team_dir).solo
     assert (solo.person_id, solo.display_name, solo.scope) == (_PERSON, "Alice", "team:platform")
+
+    # A store failure while the install is checked is one line, never a traceback.
+    def failing(*args: Any) -> None:
+        raise StoreError("store unavailable")
+
+    monkeypatch.setattr(cli, "rewrite_solo_identity", failing)
+    result = enrol(team_dir, "--person-id", _PERSON, "--display-name", "Someone Else")
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", "store unavailable\n")
+
+
+def test_rewrite_solo_identity_refuses_a_kb_toml_it_cannot_rewrite_in_place(
+    tmp_path: Path,
+) -> None:
+    # A quoted key is the same TOML key, which the line rewrite does not read as one: the
+    # text it would write is checked first, and kb.toml is left as it was.
+    assert run("init", "--dir", str(tmp_path))[0] == 0
+    _rewrite_config(tmp_path, 'display_name = "Me"', '"display_name" = "Me"')
+    path = tmp_path / "kb.toml"
+    before = path.read_bytes()
+    assert load_config(tmp_path).solo.display_name == "Me"
+    refusal = (
+        f"{path}: [solo] cannot be rewritten in place; set person_id, display_name, scope by hand"
+    )
+    with pytest.raises(ConfigError) as info:
+        rewrite_solo_identity(tmp_path, _PERSON, "Alice")
+    assert str(info.value) == refusal
+    assert path.read_bytes() == before
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".kb.toml")] == []
+    # Text that parses but holds a [solo] block inside a multi-line string, ahead of the real
+    # one: rewriting the string's lines would leave [solo] as it was.
+    _rewrite_config(tmp_path, '"display_name" = "Me"', 'display_name = "Me"')
+    model = 'model = "offline-rules-v1"  # model name sent to the server\n'
+    embedded = 'model = """\n[solo]\nperson_id = "solo"\n"""\n'
+    path.write_text(path.read_text().replace(model, embedded, 1))
+    assert load_config(tmp_path).models.extract.model == '[solo]\nperson_id = "solo"\n'
+    nested = path.read_bytes()
+    with pytest.raises(ConfigError) as info:
+        rewrite_solo_identity(tmp_path, _PERSON, "Alice")
+    assert str(info.value) == refusal
+    assert path.read_bytes() == nested
+    # The positive control: with the plain key and no such string the same rewrite is made.
+    path.write_text(path.read_text().replace(embedded, model, 1))
+    rewrite_solo_identity(tmp_path, _PERSON, "Alice")
+    solo = load_config(tmp_path).solo
+    rewritten = (solo.person_id, solo.display_name, solo.scope)
+    assert rewritten == (_PERSON, "Alice", f"person:{_PERSON}")
 
 
 def test_kb_enrol_replaces_a_key_the_server_revoked(

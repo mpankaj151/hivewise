@@ -5,8 +5,8 @@ status a device polls, GET /v1/keys/{key_id}/status.
 be enrolled for. That person opens it signed in, sees the label and the first 12 of the key
 id's 16 characters, types the last 4 their terminal printed, and confirms; the server enrols
 the key for them. Nothing secret travels. The page never shows the 4 characters it asks for,
-so a link someone else sends names the sender's own key, whose last 4 characters only the
-sender's terminal printed.
+not even inside the link's label, so a link someone else sends names the sender's own key,
+whose last 4 characters only the sender's terminal printed.
 
 A bearer is not a sign-in: both /enrol routes read the session cookie alone, and refuse a
 request carrying an Authorization header without reading the cookie. Each refusal they
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 from datetime import timedelta
 from urllib.parse import parse_qs, urlencode
 
@@ -51,6 +52,43 @@ _HEADERS = {
 # The fields the link names, and those the form posts beside them.
 _LINK_FIELDS = ("key", "label", "person_id")
 _FORM_FIELDS = (*_LINK_FIELDS, "csrf", "confirm")
+# Characters a label may use to pass for the hex digits a person would type for them, after
+# NFKC has folded fullwidth, mathematical, superscript and circled forms: Cyrillic and Greek
+# letters drawn alike, and the O and I or l read as 0 and 1.
+_HEX_LOOKALIKES = str.maketrans(
+    {
+        "А": "a",  # Cyrillic A
+        "а": "a",  # Cyrillic a
+        "Α": "a",  # Greek Alpha
+        "α": "a",  # Greek alpha
+        "ɑ": "a",  # Latin alpha
+        "В": "b",  # Cyrillic Ve
+        "Β": "b",  # Greek Beta
+        "Ь": "b",  # Cyrillic soft sign
+        "ь": "b",
+        "С": "c",  # Cyrillic Es
+        "с": "c",
+        "Ϲ": "c",  # Greek lunate sigma
+        "ϲ": "c",
+        "ԁ": "d",  # Cyrillic komi de
+        "Е": "e",  # Cyrillic Ie
+        "е": "e",
+        "Ε": "e",  # Greek Epsilon
+        "З": "3",  # Cyrillic Ze
+        "з": "3",
+        "О": "0",  # Cyrillic O
+        "о": "0",
+        "Ο": "0",  # Greek Omicron
+        "ο": "0",
+        "O": "0",
+        "o": "0",
+        "І": "1",  # Cyrillic I
+        "і": "1",
+        "I": "1",
+        "i": "1",
+        "l": "1",
+    }
+)
 
 _ENROL_PAGE = """<!doctype html>
 <html lang="en">
@@ -89,6 +127,17 @@ _ENROLLED_PAGE = """<!doctype html>
 
 def _escape(text: str) -> str:
     return html.escape(text, quote=True)
+
+
+def _shows_last_four(label: str, key_id: str) -> bool:
+    """Whether the label could show the key id's last 4 characters, which the page asks for
+    and must never show: the link's label is anyone's text, so "code 3F9A" in it would let
+    the signed-in person confirm a key without its terminal. Its letters and digits, folded
+    as a person reads them and lower-cased, with every other character dropped (so "3-F-9-A"
+    counts too), must not hold them."""
+    folded = unicodedata.normalize("NFKC", label).translate(_HEX_LOOKALIKES).lower()
+    letters = "".join(char for char in folded if char.isalnum())
+    return key_id[-4:].lower() in letters
 
 
 def _key_id(key: str) -> str | None:
@@ -164,7 +213,8 @@ async def enrol_page(request: Request) -> Response:
     Without a session it sends the browser to sign in and come back. A session of a person
     other than the link names (an absent one included) is `person_mismatch`, with no form:
     the key is never enrolled for whoever else opens the link. A key that is not an Ed25519
-    public key, and text holding U+0000, are `ValueError`.
+    public key, and text holding U+0000, are `ValueError`; a label that could show the key
+    id's last 4 characters is `label_shows_key_id`.
     """
     ctx = ctx_of(request)
     key, label, person_id = (request.query_params.get(name, "") for name in _LINK_FIELDS)
@@ -183,6 +233,8 @@ async def enrol_page(request: Request) -> Response:
         return _refused(ctx, actor, key_id, "person_mismatch")
     if key_id is None:
         return _refused(ctx, actor, None, "ValueError")
+    if _shows_last_four(label, key_id):
+        return _refused(ctx, actor, key_id, "label_shows_key_id")
     return HTMLResponse(_page(ctx, person, key, key_id, label), headers=_HEADERS)
 
 
@@ -193,8 +245,9 @@ async def enrol_key(request: Request) -> Response:
     `csrf` (403) as any cookie write is. Then, in order: text holding U+0000 is `ValueError`;
     a `csrf` field that is not an unexpired enrol value sealed for this person and this key
     is `csrf`; a `person_id` field naming anyone else is `person_mismatch`; a key that is not
-    an Ed25519 public key is `ValueError`; and a `confirm` that is not the key id's last 4
-    characters (stripped, any case) is `key_id_mismatch`. Each writes nothing but its audit
+    an Ed25519 public key is `ValueError`; a label that could show the key id's last 4
+    characters is `label_shows_key_id`; and a `confirm` that is not those characters
+    (stripped, any case) is `key_id_mismatch`. Each writes nothing but its audit
     row. A key id enrolled for another person is 409 `StoreError`; the same person posting
     again is an upsert that changes nothing they confirmed.
     """
@@ -219,6 +272,8 @@ async def enrol_key(request: Request) -> Response:
         return _refused(ctx, actor, key_id, "person_mismatch")
     if key_id is None:
         return _refused(ctx, actor, None, "ValueError")
+    if _shows_last_four(form["label"], key_id):
+        return _refused(ctx, actor, key_id, "label_shows_key_id")
     if form["confirm"].strip().upper() != key_id[-4:].upper():
         return _refused(ctx, actor, key_id, "key_id_mismatch")
     record = KeyRecord(

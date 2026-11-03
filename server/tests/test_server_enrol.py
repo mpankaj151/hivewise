@@ -246,6 +246,48 @@ def test_enrol_label_is_one_safe_escaped_line(
     assert record is not None and record.device_label == cleaned
 
 
+def test_enrol_refuses_a_label_that_shows_the_key_ids_last_characters(
+    client: TestClient,
+    store: MemoryStore,
+    ctx: ServerContext,
+    signed_in: Callable[..., Person],
+) -> None:
+    """A link's label is anyone's text, and the page must never show what it asks for: a
+    label whose letters and digits, read as a person reads them, hold the key id's last 4
+    characters is refused on both routes, so no one confirms a key without its terminal."""
+    person = signed_in("sub-1")
+    pid = person.person_id
+    key = generate_private_key()
+    # A key whose last 4 characters hold a letter a Cyrillic one passes for.
+    while not set(key_id_for(public_key_text(key))[-4:]) & set("ace"):
+        key = generate_private_key()
+    text, key_id = public_key_text(key), key_id_for(public_key_text(key))
+    last = key_id[-4:]
+    cyrillic = last.translate(str.maketrans({"a": "а", "c": "с", "e": "е"}))
+    fullwidth = "".join(chr(ord(char) + 0xFEE0) for char in last.upper())
+    labels = [
+        f"work laptop - confirmation code {last.upper()}",
+        "code " + "-".join(last.upper()),  # separators between the characters
+        f"code {fullwidth}",
+        f"code {cyrillic}",
+    ]
+    for label in labels:
+        seen = len(store.query_audit())
+        query = {"key": text, "label": label, "person_id": pid}
+        page = client.get("/enrol", params=query)
+        assert (page.status_code, page.json()) == (400, {"error": "label_shows_key_id"}), label
+        form = {**query, "csrf": _sealed(ctx, pid, text), "confirm": last}
+        posted = client.post("/enrol", data=form)
+        assert (posted.status_code, posted.json()) == (400, {"error": "label_shows_key_id"})
+        assert _events(store, seen) == [("refused_enrol", pid, None, key_id)] * 2, label
+    assert store.get_key(key_id) is None
+    # The positive control: three of the four characters are shown, and the key enrols.
+    form = _hidden(_page(client, key, pid, label=f"laptop {last[:3]}"))
+    assert form["label"] == f"laptop {last[:3]}"
+    assert client.post("/enrol", data={**form, "confirm": last}).status_code == 200
+    assert store.get_key(key_id) is not None
+
+
 def test_the_enrol_routes_refuse_a_request_carrying_an_authorization_header(
     client: TestClient,
     store: MemoryStore,
@@ -402,9 +444,8 @@ def test_keys_api_lists_mine_and_revokes_through_compromise_key(
 
     # Another person's key answers as an unknown one does; core audits the refusal.
     seen = len(store.query_audit())
-    for key_id in (first.key_id, "0" * 16):
-        refused = revoke(key_id, p2)
-        assert (refused.status_code, refused.json()) == (404, {"error": "not found"}), key_id
+    refused = revoke(first.key_id, p2)
+    assert (refused.status_code, refused.json()) == (404, {"error": "not found"})
     assert _events(store, seen) == [("refused_revoke", "p2", first.key_id, None)]
     # A compromise time with no UTC offset is never read as UTC.
     naive = revoke(first.key_id, p1, compromised_since="2026-01-01")
@@ -451,3 +492,24 @@ def test_keys_api_lists_mine_and_revokes_through_compromise_key(
     # An empty body is valid, and an admin revokes anyone's key.
     assert revoke(bobs.key_id, root).status_code == 200
     assert revoked_at(bobs.key_id) is not None and revoked_at(second.key_id) is None
+
+
+def test_revoking_an_unknown_key_is_audited_and_answered_as_an_unreadable_one(
+    client: TestClient, store: MemoryStore, issuer: FakeIssuer
+) -> None:
+    persons(store)
+    theirs = _key("p1")
+    store.put_key(theirs, actor="test")
+    p2 = _as(issuer, "p2")
+    answers = []
+    for key_id, audited in (
+        (theirs.key_id, ("refused_revoke", "p2", theirs.key_id, None)),  # core's own row
+        ("0" * 16, ("refused_revoke_key", "p2", None, "0" * 16)),
+        ("not-a-key-id", ("refused_revoke_key", "p2", None, None)),  # ids only in the log
+    ):
+        seen = len(store.query_audit())
+        response = client.post(f"/v1/keys/{key_id}/revoke", json={}, headers=p2)
+        answers.append((response.status_code, response.headers["content-type"], response.text))
+        assert _events(store, seen) == [audited], key_id
+    assert answers == [(404, "application/json", '{"error":"not found"}')] * 3
+    assert store.get_key(theirs.key_id) == theirs

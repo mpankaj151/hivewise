@@ -27,7 +27,7 @@ from hivewise_core.config import (
     load_config,
 )
 from hivewise_core.disputes import reroute_open_disputes
-from hivewise_core.errors import BudgetExhausted, ConfigError
+from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError
 from hivewise_core.feedback import flagged_notes, unlisted_contested
 from hivewise_core.ingest import WriteOutcome, ingest
 from hivewise_core.ingest_context import tombstoned
@@ -80,7 +80,7 @@ from hivewise_harvester.keys import (
     record_enrolment,
     sign_items,
 )
-from hivewise_harvester.solo import Solo, rewrite_solo_identity
+from hivewise_harvester.solo import Solo, rewrite_solo_identity, set_team_server_url
 
 __all__ = ["app", "write_line"]
 
@@ -623,6 +623,10 @@ def _enrol_device_key(
 
 
 def _enrolled(solo: Solo, server_url: str, record: KeyRecord) -> int:
+    """Record the enrolment, and make the server it is on the one kb.toml pushes to, so
+    `is_enrolled` holds for a member who named the server only on the command line."""
+    if (solo.config.team.server_url or "").rstrip("/") != server_url:
+        set_team_server_url(solo.directory, server_url)
     record_enrolment(solo, server_url=server_url, key_id=record.key_id)
     typer.echo(f"enrolled {record.key_id}")
     return 0
@@ -685,7 +689,7 @@ def enrol(
         ):
             rewrite_solo_identity(directory, person_id, display_name)
             config = load_config(directory)
-    except ConfigError as exc:  # it names the option or the file, never a value
+    except HivewiseError as exc:  # as _with_solo reports one: a store failure included
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     # sign_in mints every server person id so: kb init's "solo", or "", is no server person,

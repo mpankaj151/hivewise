@@ -4,6 +4,7 @@ and the rewrite of its `[solo]` identity to the person a team server minted."""
 from __future__ import annotations
 
 import re
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,9 +36,11 @@ _EMPTY_ON_TEAM_STORE = (
 PUSH_QUEUE_DIR = "push-queue"
 # The longest display name `rewrite_solo_identity` writes, as sign-in cuts one.
 DISPLAY_NAME_LIMIT = 80
-# A TOML table header (`[name]` or `[[name]]`), and a `key =` line: its indent and its key.
+# A TOML table header (`[name]` or `[[name]]`), a `key =` line and a commented-out one, each
+# with its indent and its key.
 _TABLE = re.compile(r"\s*\[\[?\s*([^\[\]]+?)\s*\]\]?\s*(?:#.*)?")
 _KEY = re.compile(r"(\s*)([A-Za-z0-9_-]+)\s*=")
+_COMMENTED_KEY = re.compile(r"(\s*)#\s*([A-Za-z0-9_-]+)\s*=")
 
 
 @dataclass
@@ -157,7 +160,8 @@ def rewrite_solo_identity(directory: Path, person_id: str, display_name: str) ->
     nothing; and, when the person changes, while candidates are queued for the current one
     (they are keyed on the old author id, so `kb review` would stop listing them) or batches
     wait in the push queue (their approvals are signed for the old person, so the server would
-    reject every item).
+    reject every item). kb.toml is written as `_write_table` writes it, which refuses a
+    `[solo]` it cannot rewrite in place, naming the table and keys.
     """
     if re.fullmatch(ITEM_ID_PATTERN, person_id) is None:
         raise ConfigError("--person-id is not a person id")
@@ -168,12 +172,44 @@ def rewrite_solo_identity(directory: Path, person_id: str, display_name: str) ->
     current = config.solo.person_id or config.solo.harvester_id  # Solo.person_id's rule
     if person_id != current:
         _refuse_pending(directory, current)
-    values = {"person_id": _toml_string(person_id), "display_name": _toml_string(name)}
+    values = {"person_id": person_id, "display_name": name}
     if config.solo.scope == f"person:{current}":
-        values["scope"] = _toml_string(f"person:{person_id}")
+        values["scope"] = f"person:{person_id}"
+    _write_table(directory, "solo", values)
+
+
+def set_team_server_url(directory: Path, server_url: str) -> None:
+    """Make kb.toml's `[team] server_url` the given URL: its line, else the commented
+    `# server_url = ...` line `kb init` writes, is rewritten in place, and a kb.toml with no
+    `[team]` table gets one; never a second. ConfigError as `rewrite_solo_identity` raises it,
+    kb.toml unchanged."""
+    _write_table(directory, "team", {"server_url": server_url})
+
+
+def _write_table(directory: Path, table: str, values: dict[str, str]) -> None:
+    """Rewrite kb.toml's `[table]` so each key in `values` holds that string, every other
+    line kept as written, through a temporary file renamed over kb.toml.
+
+    The new text must parse as TOML and differ from the old only in those values: the line
+    rewrite does not read a quoted key or a key inside a multi-line value as TOML does, so
+    any other result is a ConfigError naming the table and keys, and kb.toml is unchanged.
+    """
+    from hivewise_harvester.harvest import _write_atomically  # harvest imports this module
+
     path = directory / CONFIG_FILENAME
     text = path.read_bytes().decode("utf-8")
-    path.write_bytes(_rewrite_table(text, "solo", values).encode("utf-8"))
+    updated = _rewrite_table(text, table, {key: _toml_string(v) for key, v in values.items()})
+    refusal = ConfigError(
+        f"{path}: [{table}] cannot be rewritten in place; set {', '.join(values)} by hand"
+    )
+    try:
+        before, after = tomllib.loads(text), tomllib.loads(updated)
+    except tomllib.TOMLDecodeError:
+        raise refusal from None
+    section = before.get(table, {})
+    if not isinstance(section, dict) or after != {**before, table: {**section, **values}}:
+        raise refusal
+    _write_atomically(path, updated)
 
 
 def _refuse_pending(directory: Path, current: str) -> None:
@@ -205,13 +241,15 @@ def _toml_string(value: str) -> str:
 
 
 def _rewrite_table(text: str, table: str, values: dict[str, str]) -> str:
-    """`text` with each line of `[table]` setting a key `values` names replaced by
-    `key = <its value>`, each key it lacks added after the header (or in a new table at the
-    end), and every other line exactly as it was."""
+    """`text` with the line of `[table]` setting each key `values` names, else the first
+    commented-out `# key = ...` line there, replaced by `key = <its TOML value>`; each key
+    with neither added after the header, or in a new table at the end when there is none;
+    and every other line exactly as it was. `_write_table` checks the result."""
     lines = text.splitlines(keepends=True)
     current: str | None = None
     header: int | None = None
-    seen: set[str] = set()
+    live: dict[str, int] = {}
+    commented: dict[str, int] = {}
     for index, line in enumerate(lines):
         body = line.rstrip("\r\n")
         heading = _TABLE.fullmatch(body)
@@ -220,16 +258,26 @@ def _rewrite_table(text: str, table: str, values: dict[str, str]) -> str:
             if current == table and header is None:
                 header = index
             continue
-        key = _KEY.match(body)
-        if current == table and key is not None and key.group(2) in values:
-            name = key.group(2)
-            lines[index] = f"{key.group(1)}{name} = {values[name]}{line[len(body) :]}"
-            seen.add(name)
-    missing = [f"{key} = {value}\n" for key, value in values.items() if key not in seen]
-    if not missing:
+        if current != table:
+            continue
+        for pattern, found in ((_KEY, live), (_COMMENTED_KEY, commented)):
+            match = pattern.match(body)
+            if match is not None and match.group(2) in values:
+                found.setdefault(match.group(2), index)
+    added: list[str] = []
+    for name, value in values.items():
+        at = live.get(name, commented.get(name))
+        if at is None:
+            added.append(f"{name} = {value}\n")
+            continue
+        line = lines[at]
+        body = line.rstrip("\r\n")
+        indent = body[: len(body) - len(body.lstrip())]
+        lines[at] = f"{indent}{name} = {value}{line[len(body) :]}"
+    if not added:
         return "".join(lines)
     if header is None:
         if lines and not lines[-1].endswith("\n"):
             lines[-1] += "\n"
-        return "".join([*lines, f"\n[{table}]\n", *missing])
-    return "".join([*lines[: header + 1], *missing, *lines[header + 1 :]])
+        return "".join([*lines, f"\n[{table}]\n", *added])
+    return "".join([*lines[: header + 1], *added, *lines[header + 1 :]])
