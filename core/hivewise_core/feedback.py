@@ -35,6 +35,7 @@ from hivewise_core.ingest_context import (
     dismiss_item_notices,
     has_open_notice,
     notice_for_item,
+    post_notice,
 )
 from hivewise_core.models import Completer, TokenBudget
 from hivewise_core.owners import OwnersFile, Routing, route
@@ -129,7 +130,7 @@ def set_contested(
     if owner is None or has_open_notice(store, item.core.id, NoticeKind.CONTESTED, recipient=owner):
         return
     notice = notice_for_item(item, kind=NoticeKind.CONTESTED, recipient=owner, now=context.now())
-    store.put_notice(notice, actor=actor)
+    post_notice(store, notice, graph=context.graph, scope=str(item.core.scope), actor=actor)
 
 
 def settle_live(
@@ -218,17 +219,20 @@ def kb_feedback(
     item's trust from the record.
 
     An item `reader` cannot read raises `NotFound`, as an absent one does, so the refusal
-    reveals nothing; one that exists is audited `refused_feedback` first. A readable item
-    that is not live (superseded, held, retracted, a candidate) raises `StoreError` before
-    any write. A note is redacted, cut to NOTE_MAX and screened before any write and outside
-    any batch, since the screen may be a model call; a flagged note is stored with its vote
-    as injection_suspect, and the vote still counts. The vote, the trust and, for a human's
-    "wrong" vote that brings an active item's distinct human "wrong" votes to the threshold,
-    the contest and its notice are then written in one batch.
+    reveals nothing; one that exists is audited `refused_feedback` first. So does a
+    candidate in a scope the reader reads: a review queue is its reviewer's alone, and no
+    vote may tell a co-member that an id waits in one. A readable item that is not live
+    (superseded, held, retracted) raises `StoreError` before any write. A note is redacted,
+    cut to NOTE_MAX and screened before any write and outside any batch, since the screen
+    may be a model call; a flagged note is stored with its vote as injection_suspect, and
+    the vote still counts. The vote, the trust and, for a human's "wrong" vote that brings
+    an active item's distinct human "wrong" votes to the threshold, the contest and its
+    notice are then written in one batch.
     """
     item = store.get(item_id, reader)
-    if item is None:
-        if store.get(item_id, Reader(person_id=actor, scopes=None)) is not None:
+    if item is None or item.status is Status.CANDIDATE:
+        unrestricted = Reader(person_id=actor, scopes=None)
+        if item is not None or store.get(item_id, unrestricted) is not None:
             # Before the raise and outside any batch, so the refusal's audit stands.
             audit(store, action="refused_feedback", item_id=item_id, actor=actor, now=context.now())
         raise NotFound(item_id)

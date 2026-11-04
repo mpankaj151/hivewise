@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import secrets
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -24,10 +25,11 @@ from hivewise_core.records import (
     Notice,
     Person,
     Principal,
+    TokenRecord,
     Tombstone,
     TombstoneKind,
     Vote,
-    author_keys,
+    forget_keys,
     keyed_hash,
 )
 from hivewise_core.schema import (
@@ -44,11 +46,12 @@ from hivewise_core.schema import (
     SignedCore,
     Source,
     Status,
-    canonical_signed_json,
-    normalise_claim,
+    search_phrases,
+    search_tokens,
 )
 from hivewise_core.store import (
     SUPERSEDE_CHAIN,
+    ActingFor,
     Capabilities,
     Clock,
     ErasureReport,
@@ -60,17 +63,29 @@ from hivewise_core.store import (
     SearchQuery,
     Store,
     closed_dispute,
+    insert_outcome,
     refuse_managed_collections,
     revoked_key,
+    revoked_token,
     still_superseded,
     superseded_predecessors,
     updated_dispute,
     upserted_key,
+    upserted_token,
 )
 
 # Attributes that configure the store rather than hold its state. batch() snapshots every
 # other attribute, so a container added later is covered without being listed.
 _NOT_STATE = frozenset({"_embedder", "_clock", "_meta", "_in_batch"})
+
+
+def _holds(words: Sequence[str], phrase: Sequence[str]) -> bool:
+    """Whether `phrase` occurs in `words` as a contiguous run."""
+    size = len(phrase)
+    return any(
+        tuple(words[start : start + size]) == tuple(phrase)
+        for start in range(len(words) - size + 1)
+    )
 
 
 def _in_notice_order(notices: Iterable[Notice]) -> list[Notice]:
@@ -84,7 +99,7 @@ class _Row:
     vector: list[float]
 
 
-class MemoryStore:
+class MemoryStore(ActingFor):
     def __init__(self, embedder: Embedder, *, clock: Clock | None = None) -> None:
         self._embedder = embedder
         self._clock: Clock = clock or (lambda: datetime.now(UTC))
@@ -94,6 +109,7 @@ class MemoryStore:
         self._cursors: dict[tuple[str, str], ConnectorState] = {}
         self._persons: dict[str, Person] = {}
         self._keys: dict[str, KeyRecord] = {}
+        self._tokens: dict[str, TokenRecord] = {}
         self._disputes: dict[str, Dispute] = {}
         self._votes: dict[str, dict[str, Vote]] = {}  # item_id -> principal id -> vote
         self._notices: dict[str, Notice] = {}
@@ -107,6 +123,12 @@ class MemoryStore:
             secret=secrets.token_hex(32),
         )
         self._in_batch = False
+        # The person an acting_for block acts for (see ActingFor). Store state: batch()
+        # snapshots it with the rest.
+        self._on_behalf_of = None
+
+    def close(self) -> None:
+        """Nothing to release."""
 
     @contextmanager
     def batch(self) -> Iterator[None]:
@@ -136,13 +158,15 @@ class MemoryStore:
     def _audit_event(
         self, actor: str, action: str, item_id: str | None, related_id: str | None = None
     ) -> AuditEvent:
-        return AuditEvent(
-            time=self._clock(),
-            actor=actor,
-            on_behalf_of=None,
-            action=action,
-            item_id=item_id,
-            related_id=related_id,
+        return self._stamped(
+            AuditEvent(
+                time=self._clock(),
+                actor=actor,
+                on_behalf_of=None,
+                action=action,
+                item_id=item_id,
+                related_id=related_id,
+            )
         )
 
     def _audit_write(
@@ -281,22 +305,10 @@ class MemoryStore:
     def _insert_outcome(
         self, item: Item, staged: dict[str, Item]
     ) -> tuple[InsertOutcome, str | None]:
-        incoming = canonical_signed_json(item.core)
-        earlier = staged.get(item.core.id)
-        if earlier is not None:
-            if canonical_signed_json(earlier.core) == incoming:
-                return InsertOutcome.NOOP, None
-            return InsertOutcome.REJECTED, "id_conflict"
         existing = self._rows.get(item.core.id)
-        if existing is None:
-            return InsertOutcome.CREATED, None
-        if canonical_signed_json(existing.item.core) != incoming:
-            return InsertOutcome.REJECTED, "id_conflict"
-        if existing.item.status != Status.CANDIDATE:
-            return InsertOutcome.NOOP, None
-        if existing.item.core.approval is None:
-            return InsertOutcome.REJECTED, "unapproved_candidate"
-        return InsertOutcome.PROMOTED, None
+        return insert_outcome(
+            None if existing is None else existing.item, item, earlier=staged.get(item.core.id)
+        )
 
     # --- reads ---------------------------------------------------------------------
 
@@ -375,13 +387,14 @@ class MemoryStore:
             ]
         keyword: list[str] = []
         if text is not None:
-            tokens = set(normalise_claim(text).split())
+            # Any phrase matches, as a contiguous run of the claim's or of one topic's words.
+            phrases = {tuple(phrase) for phrase in search_phrases(text)}
             scored: list[tuple[float, int, str]] = []
             for row in rows:
-                words = set(normalise_claim(row.item.core.claim).split()) | {
-                    normalise_claim(t) for t in row.item.core.topics
-                }
-                overlap = len(tokens & words)
+                runs = [search_tokens(row.item.core.claim)]
+                runs.extend(search_tokens(topic) for topic in row.item.core.topics)
+                words = {word for run in runs for word in run}
+                overlap = sum(1 for phrase in phrases if any(_holds(run, phrase) for run in runs))
                 if overlap:
                     scored.append((overlap / max(len(words), 1), overlap, row.item.core.id))
             # Best first; exact ties fall back to ascending id, matching the final hit order.
@@ -535,7 +548,7 @@ class MemoryStore:
     # --- supporting records --------------------------------------------------------
 
     def append_audit(self, event: AuditEvent) -> None:
-        self._audit.append(event)
+        self._audit.append(self._stamped(event))
 
     def query_audit(
         self, *, item_id: str | None = None, since: datetime | None = None
@@ -548,6 +561,10 @@ class MemoryStore:
 
     def get_meta(self) -> KBMeta:
         return self._meta
+
+    def counts_by_status(self) -> dict[str, int]:
+        counts = Counter(row.item.status.value for row in self._rows.values())
+        return dict(sorted(counts.items()))
 
     @property
     def capabilities(self) -> Capabilities:
@@ -633,9 +650,7 @@ class MemoryStore:
             if not still_superseded(self, predecessor_id):
                 predecessor.item = predecessor.item.replace(status=Status.ACTIVE, valid_to=None)
                 restored.append(predecessor_id)
-        keys: list[str | None] = [*author_keys(item.core.author)]
-        if everyone:
-            keys.append(None)
+        keys = forget_keys(item.core.author, everyone=everyone)
         for key in keys:
             self.put_tombstone(
                 item_id, keyed_hash(self._meta.secret, item.content_hash, key), TombstoneKind.FORGET
@@ -689,7 +704,7 @@ class MemoryStore:
 
     def put_key(self, key: KeyRecord, *, actor: str) -> None:
         self._keys[key.key_id] = upserted_key(self._keys.get(key.key_id), key)
-        self._audit_write(actor, "put_key", None)
+        self._audit_write(actor, "put_key", None, related_id=key.key_id)
 
     def get_key(self, key_id: str) -> KeyRecord | None:
         return self._keys.get(key_id)
@@ -716,7 +731,31 @@ class MemoryStore:
             stored, revoked_at=revoked_at, compromised_since=compromised_since, reason=reason
         )
         self._keys[key_id] = revoked
-        self._audit_write(actor, "revoke_key", None)
+        self._audit_write(actor, "revoke_key", None, related_id=key_id)
+        return revoked
+
+    # --- tokens --------------------------------------------------------------------------
+
+    def put_token(self, token: TokenRecord, *, actor: str) -> None:
+        self._tokens[token.token_id] = upserted_token(self._tokens.get(token.token_id), token)
+        self._audit_write(actor, "put_token", None, related_id=token.token_id)
+
+    def get_token(self, token_id: str) -> TokenRecord | None:
+        return self._tokens.get(token_id)
+
+    def list_tokens(self, person_id: str) -> list[TokenRecord]:
+        return sorted(
+            (t for t in self._tokens.values() if person_id in (t.owner, t.person_id)),
+            key=lambda t: (t.issued_at, t.token_id),
+        )
+
+    def revoke_token(self, token_id: str, *, revoked_at: datetime, actor: str) -> TokenRecord:
+        stored = self._tokens.get(token_id)
+        if stored is None:
+            raise NotFound(token_id)
+        revoked = revoked_token(stored, revoked_at=revoked_at)
+        self._tokens[token_id] = revoked
+        self._audit_write(actor, "revoke_token", None, related_id=token_id)
         return revoked
 
     # --- disputes ------------------------------------------------------------------------

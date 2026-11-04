@@ -50,6 +50,7 @@ from hivewise_core.ingest_context import DISAGREEMENT
 from hivewise_core.models import Completion, TokenBudget, Usage, data_payload
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.records import Person
+from hivewise_core.review import AcceptReport, accept, queue
 from hivewise_core.schema import (
     LIVE_STATUSES,
     Approval,
@@ -72,7 +73,6 @@ from hivewise_core.testing.factories import T0, make_item
 from hivewise_harvester import team
 from hivewise_harvester.harvest import build_connectors, build_roles, harvest
 from hivewise_harvester.keys import ensure_device_key
-from hivewise_harvester.review import AcceptReport, accept, queue
 from hivewise_harvester.solo import Solo, open_solo
 
 CORPUS_DIR = Path(__file__).parent / "corpus"

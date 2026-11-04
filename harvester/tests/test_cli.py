@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 import re
@@ -5,23 +6,40 @@ import shutil
 import socket
 import sqlite3
 import subprocess
-from collections.abc import Sequence
+import sys
+import time
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 from typer.testing import CliRunner
 from ulid import ULID
 
+import hivewise_server.main
 from hivewise_core.classify import ClassifyRole
-from hivewise_core.config import Config, build_classifier, default_config_toml
-from hivewise_core.errors import HivewiseError, RedactionError
+from hivewise_core.config import (
+    Config,
+    build_classifier,
+    build_embedder,
+    default_config_toml,
+    load_config,
+)
+from hivewise_core.errors import ConfigError, HivewiseError, RedactionError, StoreError
 from hivewise_core.ingest import WriteOutcome, WriteResult, ingest
 from hivewise_core.ingest_context import DISAGREEMENT
-from hivewise_core.keys import load_private_key_pem, public_key_text, verify_core
+from hivewise_core.keys import (
+    key_id_for,
+    load_private_key_pem,
+    public_key_text,
+    verify_core,
+    verify_payload,
+)
 from hivewise_core.models import Completion, OfflineCompleter, TokenBudget, Usage
 from hivewise_core.owners import OwnersFile
 from hivewise_core.privacy.pipeline import Roles
@@ -34,15 +52,32 @@ from hivewise_core.records import (
     TombstoneKind,
     keyed_hash,
 )
-from hivewise_core.schema import Author, Item, Kind, LinkType, Scope, Source, Status, new_item_id
+from hivewise_core.schema import (
+    ITEM_ID_PATTERN,
+    Author,
+    Item,
+    Kind,
+    LinkType,
+    Scope,
+    Source,
+    Status,
+    new_item_id,
+)
 from hivewise_core.store import Reader, SearchHit, SearchQuery
-from hivewise_core.testing.factories import make_item, make_key
+from hivewise_core.testing.factories import ALICE, BOB, T0, TEAM_PERSONS, make_item, make_key
 from hivewise_harvester import cli, review, team
 from hivewise_harvester.cli import _common, app
 from hivewise_harvester.cli.review_cmd import _header
 from hivewise_harvester.harvest import HarvestStatus, build_roles, load_status, save_status
-from hivewise_harvester.keys import DEVICE_KEY_FILENAME
-from hivewise_harvester.solo import Solo, open_solo
+from hivewise_harvester.keys import (
+    DEVICE_KEY_FILENAME,
+    ENROLMENT_FILE,
+    is_enrolled,
+    record_enrolment,
+)
+from hivewise_harvester.solo import PUSH_QUEUE_DIR, Solo, open_solo, rewrite_solo_identity
+from hivewise_postgres.store import PgStore
+from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_sqlite.store import SqliteStore
 
 runner = CliRunner()
@@ -2275,6 +2310,56 @@ def test_kb_retract_and_forget_print_notices_and_review_list_shows_them(tmp_path
     assert code == 1 and out.startswith("not found: ")
 
 
+def test_kb_forget_and_retract_on_a_merged_id(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    t1 = _added("Deploys are Tuesday.", "--dir", d)
+    t2 = _added("Releases are Friday.", "--dir", d)
+    bob = Author(person_id="p2", display_name="Bob", harvester_id="h2")
+    # Through the store: the CLI's exact-duplicate pre-check never merges a second person's
+    # entry. Bob's copies merge with no row of their own.
+    merged: dict[str, str] = {}
+    solo = open_solo(tmp_path)
+    try:
+        for target_id in (t1, t2):
+            target = solo.store.get(target_id, solo.reader)
+            assert target is not None
+            merged[target_id] = new_item_id()
+            source = Source(
+                type="session",
+                link=f"https://example.test/{merged[target_id]}",
+                excerpt="Bob said so.",
+                captured_at=datetime.now(UTC),
+            )
+            solo.store.merge(
+                target_id,
+                merged[target_id],
+                [source],
+                "p2",
+                author=bob,
+                content_hash=target.content_hash,
+                actor="t",
+            )
+    finally:
+        solo.store.close()
+    m1, m2 = merged[t1], merged[t2]
+    _rewrite_config(tmp_path, 'person_id = "solo"', 'person_id = "p2"')
+
+    code, out = run("retract", m1, "--dir", d)
+    assert (code, out) == (0, f"retracted {m1} (merged into {t1}): 2 tombstones\n")
+    code, out = run("forget", m2, "--dir", d)
+    assert (code, out) == (0, f"forgot {m2} (merged into {t2}): 2 tombstones\n")
+    for target_id in (t1, t2):
+        target = _stored(tmp_path, target_id)
+        assert (target.status, target.merged_sources, target.corroborated_by) == (
+            Status.ACTIVE,
+            [],
+            [],
+        )
+    code, out = run("forget", m1, "--dir", d)  # the retract removed M1's entry
+    assert (code, out) == (1, f"not found: {m1}\n")
+
+
 @pytest.mark.parametrize("command", ["forget", "retract"])
 def test_kb_forget_erases_when_the_status_file_is_unreadable(tmp_path: Path, command: str) -> None:
     d = str(tmp_path)
@@ -2572,3 +2657,1114 @@ def test_kb_key_revoke_reports_deferred_rechecks_and_still_exits_0(
     )
     assert _stored(tmp_path, first).status is Status.HELD  # the hold stands
     assert _stored(tmp_path, second).status is Status.ACTIVE
+
+
+# --- the team store ----------------------------------------------------------------------
+
+STORED_IN_POSTGRES = (
+    "items (claims, excerpts, source links, projects) are stored in the Postgres database "
+    "HIVEWISE_PG_DSN names"
+)
+_NOT_A_PERSON = "[solo] person_id is not a person on the team store; sign in to kb server first"
+_NO_TEAM_SERVE = "kb serve is the solo stdio server; on the team store agents use kb server's /mcp"
+
+
+def _team_store(directory: Path) -> PgStore:
+    """The team store HIVEWISE_PG_DSN names, opened with the embedder kb.toml builds, as kb
+    opens it: the schema's first open fixes its embedder, so the CLI must find the same one."""
+    embedder = build_embedder(load_config(directory).models.embed)
+    return PgStore(os.environ["HIVEWISE_PG_DSN"], embedder)
+
+
+def _init_on_the_team_store(directory: Path, monkeypatch: pytest.MonkeyPatch, dsn: str) -> None:
+    """kb init in `directory`, then kb.toml pointed at the schema `dsn` selects."""
+    monkeypatch.setenv("HIVEWISE_PG_DSN", dsn)
+    assert run("init", "--dir", str(directory))[0] == 0
+    _rewrite_config(directory, 'adapter = "sqlite"', 'adapter = "postgres"')
+
+
+def test_a_postgres_kb_toml_opens_the_team_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dsn = require_dsn()
+    d = str(tmp_path)
+    with fresh_schema(dsn) as schema_dsn:
+        _init_on_the_team_store(tmp_path, monkeypatch, schema_dsn)
+        # The [solo] person's sign-in, as adapter_dir stands in for it.
+        with closing(_team_store(tmp_path)) as store:
+            person = Person.build(person_id="solo", display_name="Me", admin=True)
+            store.put_person(person, actor="solo")
+
+        code, out = run("add", "Deploys are Tuesday.", "--dir", d)
+        assert code == 0 and out.startswith("added "), out
+        item_id = out.split()[1]
+        code, out = run("search", "Deploys are Tuesday.", "--json", "--dir", d)
+        assert code == 0 and [hit["id"] for hit in json.loads(out)] == [item_id]
+
+        text = runner.invoke(app, ["status", "--dir", d])
+        machine = runner.invoke(app, ["status", "--json", "--dir", d])
+        # The variable is named, never the DSN it holds. Checked first, by name only, so no
+        # failure below prints an output that holds a DSN, and none here prints a DSN.
+        secrets = {"HIVEWISE_PG_DSN": os.environ["HIVEWISE_PG_DSN"], "the base DSN": dsn}
+        for label, output in (("kb status", text.output), ("kb status --json", machine.output)):
+            assert [name for name, value in secrets.items() if value in output] == [], label
+        assert text.exit_code == 0, text.output
+        lines = text.stdout.splitlines()
+        assert lines[0] == "store: postgres (HIVEWISE_PG_DSN)"
+        [leaves] = [line for line in lines if line.startswith("text leaves this machine: ")]
+        assert leaves == f"text leaves this machine: {STORED_IN_POSTGRES}"
+        assert machine.exit_code == 0, machine.output
+        report = json.loads(machine.stdout)
+        assert report["store"] == "postgres"
+        assert report["text_leaves_machine"] == [STORED_IN_POSTGRES]
+
+        # The SQLite file kb init created holds nothing: the add went to the team store.
+        _rewrite_config(tmp_path, 'adapter = "postgres"', 'adapter = "sqlite"')
+        code, out = run("search", "Deploys are Tuesday.", "--json", "--dir", d)
+        assert code == 0 and json.loads(out) == []
+
+
+def test_a_postgres_kb_toml_without_the_dsn_names_the_variable_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, 'adapter = "sqlite"', 'adapter = "postgres"')
+    monkeypatch.delenv("HIVEWISE_PG_DSN", raising=False)
+    result = runner.invoke(app, ["status", "--dir", d])
+    assert (result.exit_code, result.stderr) == (1, "HIVEWISE_PG_DSN is not set\n")
+    # An empty value is unset too: libpq would read "" as its own defaults, another database.
+    monkeypatch.setenv("HIVEWISE_PG_DSN", "")
+    result = runner.invoke(app, ["status", "--dir", d])
+    assert (result.exit_code, result.stderr) == (1, "HIVEWISE_PG_DSN is not set\n")
+
+
+def test_a_postgres_kb_toml_without_the_postgres_extra_says_how_to_install_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, 'adapter = "sqlite"', 'adapter = "postgres"')
+    monkeypatch.setitem(sys.modules, "hivewise_postgres", None)  # the extra is not installed
+    result = runner.invoke(app, ["status", "--dir", d])
+    assert (result.exit_code, result.stderr) == (
+        1,
+        '[store] adapter = "postgres" needs the postgres extra: '
+        "uv pip install 'hivewise-harvester[postgres]'\n",
+    )
+
+
+def test_a_postgres_kb_toml_reads_only_the_operators_scopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dsn = require_dsn()
+    d = str(tmp_path)
+    finance_scope = Scope(kind="team", id="finance")
+    bobs_scope = Scope(kind="person", id="p2")
+    platform = [
+        make_item(claim="Platform deploys run on Tuesday.", author=ALICE),
+        make_item(claim="Platform deploys run on Thursday.", author=ALICE),
+    ]
+    finance = [
+        make_item(claim="Finance deploys run on Monday.", author=BOB, scope=finance_scope),
+        make_item(claim="Finance deploys run on Friday.", author=BOB, scope=finance_scope),
+    ]
+    bobs = make_item(claim="Bob deploys from his laptop.", author=BOB, scope=bobs_scope)
+    platform_dispute = Dispute(
+        id=new_item_id(),
+        scope="team:platform",
+        item_ids=[item.core.id for item in platform],
+        owner="p3",
+        opened_at=T0,
+    )
+    finance_dispute = Dispute(
+        id=new_item_id(),
+        scope="team:finance",
+        item_ids=[item.core.id for item in finance],
+        owner="p2",
+        opened_at=T0,
+    )
+    # A candidate waiting for p2's own review, a kb_add one say.
+    waiting = make_item(
+        Status.CANDIDATE, claim="Bob reviews deploys on Friday.", author=BOB, scope=bobs_scope
+    )
+    hidden = [finance_dispute.id, *(item.core.id for item in finance), bobs.core.id]
+    with fresh_schema(dsn) as schema_dsn:
+        _init_on_the_team_store(tmp_path, monkeypatch, schema_dsn)
+        _rewrite_config(tmp_path, 'person_id = "solo"', 'person_id = "p1"')
+        _rewrite_config(tmp_path, 'scope = "person:solo"', 'scope = "person:p1"')
+        with closing(_team_store(tmp_path)) as store:
+            for person in TEAM_PERSONS:
+                store.put_person(person, actor="seed")
+            store.insert([*platform, *finance, bobs], actor="seed")
+            # Each owner reads its scope, so the reroute kb disputes runs first keeps both.
+            store.open_dispute(platform_dispute, actor="seed")
+            store.open_dispute(finance_dispute, actor="seed")
+            store.put_candidate(waiting)
+            persons = store.list_persons()
+            candidates = store.list_candidates("p2")
+
+        code, out = run("search", "deploys", "--dir", d)
+        assert code == 0, out
+        assert {item.core.id for item in platform} & set(out.split())
+        assert [item_id for item_id in hidden if item_id in out] == []
+
+        result = runner.invoke(app, ["disputes", "--dir", d])
+        assert result.exit_code == 0, result.output
+        header, *members = result.stdout.splitlines()
+        assert header == f"dispute {platform_dispute.id}  scope team:platform  owner p3"
+        assert len(members) == len(platform_dispute.item_ids)
+        for line, member_id in zip(members, platform_dispute.item_ids, strict=True):
+            assert line.startswith(f"  {member_id}  active  "), line
+        assert [item_id for item_id in hidden if item_id in result.output] == []
+
+        # p2's candidate is not p1's to discard or rewrite: it answers as an absent id does.
+        code, lines, err = _review("reject", waiting.core.id, "--dir", d)
+        assert (code, lines, err.splitlines()) == (1, [], [f"not found: {waiting.core.id}"])
+        code, lines, err = _review("edit", waiting.core.id, "--claim", "x", "--dir", d)
+        assert (code, lines, err.splitlines()) == (1, [], [f"not found: {waiting.core.id}"])
+
+        result = runner.invoke(app, ["serve", "--dir", d])
+        assert (result.exit_code, result.stdout, result.stderr) == (1, "", f"{_NO_TEAM_SERVE}\n")
+
+        # No command changed a person record or p2's queue.
+        with closing(_team_store(tmp_path)) as store:
+            assert store.list_persons() == persons
+            assert store.list_candidates("p2") == candidates
+
+        # A [solo] scope grants nothing without membership on the team store.
+        _rewrite_config(tmp_path, 'scope = "person:p1"', 'scope = "team:finance"')
+        solo = open_solo(tmp_path)
+        try:
+            p1_scopes = frozenset({"person:p1", "team:platform", "org:acme"})
+            assert solo.reader == Reader(person_id="p1", scopes=p1_scopes)
+            assert team.graph_for(solo).reader("p1") == solo.reader
+            assert solo.store.list_persons() == persons
+        finally:
+            solo.store.close()
+
+        # The [solo] person must be a person on the team store, before any command reads:
+        # kb search builds no ingest context, so only open_solo can refuse it.
+        _rewrite_config(tmp_path, 'person_id = "p1"', 'person_id = "nobody"')
+        for command in (["search", "deploys"], ["status"]):
+            result = runner.invoke(app, [*command, "--dir", d])
+            assert (result.exit_code, result.stdout, result.stderr) == (
+                1,
+                "",
+                f"{_NOT_A_PERSON}\n",
+            ), command
+
+
+def test_review_reject_and_edit_find_candidates_under_an_empty_solo_person_id(
+    tmp_path: Path,
+) -> None:
+    # Under [solo] person_id = "" the queue is listed under "", the candidates' author
+    # person id, while the solo person is the harvester id.
+    d = str(tmp_path)
+    config = default_config_toml().replace('person_id = "solo"', 'person_id = ""')
+    (tmp_path / "kb.toml").write_text(config)
+    first = _put(tmp_path, "Deploys run on Tuesday.", link="file:///notes/deploys.md")
+    second = _put(tmp_path, "Releases ship from main.", link="file:///notes/releases.md")
+
+    code, lines, _ = _review("edit", first, "--claim", "Deploys run on Wednesday.", "--dir", d)
+    assert (code, lines) == (0, [f"edited {first}"])
+    code, lines, err = _review("reject", second, "--dir", d)
+    assert (code, lines, err) == (0, [f"rejected {second}"], "")
+    solo = open_solo(tmp_path)
+    try:
+        [kept] = solo.store.list_candidates("")
+    finally:
+        solo.store.close()
+    assert (kept.core.id, kept.core.claim) == (first, "Deploys run on Wednesday.")
+
+
+def test_the_team_store_refuses_an_empty_solo_person_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # On the team store the reader is a stored person while candidates would be authored
+    # under "", so the queue would list none of them: refused before the store is opened.
+    d = str(tmp_path)
+    assert run("init", "--dir", d)[0] == 0
+    _rewrite_config(tmp_path, 'adapter = "sqlite"', 'adapter = "postgres"')
+    _rewrite_config(tmp_path, 'person_id = "solo"', 'person_id = ""')
+    monkeypatch.delenv("HIVEWISE_PG_DSN", raising=False)
+    message = (
+        f"{tmp_path / 'kb.toml'}: [solo] person_id is empty; on the team store it must be "
+        "your person id, as kb server's /me shows it\n"
+    )
+    for command in (["status"], ["review", "list"], ["search", "deploys"]):
+        result = runner.invoke(app, [*command, "--dir", d])
+        assert (result.exit_code, result.stdout, result.stderr) == (1, "", message), command
+    # The positive control: a person id passes this check and meets the store's own.
+    _rewrite_config(tmp_path, 'person_id = ""', 'person_id = "p1"')
+    result = runner.invoke(app, ["status", "--dir", d])
+    assert (result.exit_code, result.stderr) == (1, "HIVEWISE_PG_DSN is not set\n")
+
+
+# --- kb enrol -----------------------------------------------------------------------------
+
+# A person id of the shape kb server's sign_in mints.
+_PERSON = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+_TEAM_LINE = '# server_url = "https://kb.example.com"  # set to push to a team server'
+_NOT_ENROLLED = {"enrolled": False, "revoked": False}
+_HTTPX_CLIENT = httpx.Client
+
+
+def _server(
+    monkeypatch: pytest.MonkeyPatch, answer: Callable[[httpx.Request], httpx.Response]
+) -> list[httpx.Request]:
+    """Send every request of every httpx.Client the CLI opens to `answer`: the requests."""
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return answer(request)
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kwargs: _HTTPX_CLIENT(transport=transport, **kwargs)
+    )
+    return requests
+
+
+def _sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record each time.sleep instead of sleeping: the seconds asked for."""
+    calls: list[float] = []
+    monkeypatch.setattr(time, "sleep", calls.append)
+    return calls
+
+
+def _device_key_id(directory: Path) -> tuple[str, str]:
+    """The device key's public text and key id."""
+    text = public_key_text(load_private_key_pem((directory / DEVICE_KEY_FILENAME).read_bytes()))
+    return text, key_id_for(text)
+
+
+def test_kb_enrol_prints_the_link_and_polls_the_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    assert run("init", "--dir", d)[0] == 0
+    before = (tmp_path / "kb.toml").read_text().splitlines()
+    answers = iter([_NOT_ENROLLED, {"enrolled": True, "revoked": False}])
+    requests = _server(monkeypatch, lambda request: httpx.Response(200, json=next(answers)))
+    sleeps = _sleeps(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "enrol",
+            "http://kb.test",
+            "--person-id",
+            _PERSON,
+            "--display-name",
+            "Alice",
+            "--wait",
+            "10",
+            "--dir",
+            d,
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    public, key_id = _device_key_id(tmp_path)
+    heading, url, *rest = result.stdout.splitlines()
+    assert heading == f"open this link signed in to enrol key {key_id} (kb-cli):"
+    assert url.startswith("http://kb.test/enrol?key=")
+    assert parse_qs(urlsplit(url).query) == {
+        "key": [public],
+        "label": ["kb-cli"],
+        "person_id": [_PERSON],
+    }
+    assert rest == [f"enrolled {key_id}"]
+    assert "PRIVATE" not in result.output
+    assert sleeps == [2]
+    assert [request.url.path for request in requests] == [f"/v1/keys/{key_id}/status"] * 2
+    assert [dict(request.url.params) for request in requests] == [{"person_id": _PERSON}] * 2
+    assert json.loads((tmp_path / ENROLMENT_FILE).read_text()) == {
+        "server_url": "http://kb.test",
+        "person_id": _PERSON,
+        "key_id": key_id,
+    }
+    # The server it was enrolled on is the one kb.toml pushes to: the commented line is
+    # replaced in place, in the one [team] table.
+    after = (tmp_path / "kb.toml").read_text().splitlines()
+    assert len(after) == len(before) and after.count("[team]") == 1
+    assert after[before.index(_TEAM_LINE)] == 'server_url = "http://kb.test"'
+    assert load_config(tmp_path).team.server_url == "http://kb.test"
+    solo = open_solo(tmp_path)
+    try:
+        assert is_enrolled(solo, key_id)
+    finally:
+        solo.store.close()
+
+
+def test_kb_enrol_without_a_server_url_or_with_an_unreachable_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    assert run("init", "--dir", d)[0] == 0
+    who = ["--person-id", _PERSON, "--display-name", "Alice"]
+    result = runner.invoke(app, ["enrol", *who, "--dir", d])
+    assert (result.exit_code, result.stderr) == (2, "server url required\n")
+    result = runner.invoke(app, ["enrol", "http://kb.test", "--person-id", _PERSON, "--dir", d])
+    assert (result.exit_code, result.stderr) == (2, "--person-id needs --display-name\n")
+    config = (tmp_path / "kb.toml").read_bytes()
+    for bad in ("kb.test", "ftp://kb.test", "http://[::1"):
+        result = runner.invoke(app, ["enrol", bad, *who, "--dir", d])
+        assert (result.exit_code, result.stderr) == (
+            2,
+            "server url must be an http:// or https:// URL\n",
+        ), bad
+    assert (tmp_path / "kb.toml").read_bytes() == config  # refused before any rewrite
+
+    def unreachable(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    _server(monkeypatch, unreachable)
+    result = runner.invoke(app, ["enrol", "http://kb.test", *who, "--dir", d])
+    assert (result.exit_code, result.stderr.splitlines()[-1]) == (
+        1,
+        "server unreachable (ConnectError)",
+    )
+    assert not (tmp_path / ENROLMENT_FILE).exists()
+    # Team mode began before the server was asked, so kb add refuses until it answers.
+    assert load_config(tmp_path).team.server_url == "http://kb.test"
+
+    # [team] server_url when no SERVER_URL is given, a trailing "/" kept as written; --wait 0
+    # asks once and never sleeps.
+    _rewrite_config(tmp_path, 'server_url = "http://kb.test"', 'server_url = "http://kb.test/"')
+    requests = _server(monkeypatch, lambda request: httpx.Response(200, json=_NOT_ENROLLED))
+    sleeps = _sleeps(monkeypatch)
+    result = runner.invoke(app, ["enrol", "--wait", "0", "--dir", d])
+    assert result.exit_code == 0, result.output
+    _, key_id = _device_key_id(tmp_path)
+    assert result.stdout.splitlines()[1].startswith("http://kb.test/enrol?key=")
+    assert [str(request.url) for request in requests] == [
+        f"http://kb.test/v1/keys/{key_id}/status?person_id={_PERSON}"
+    ]
+    assert sleeps == [] and not (tmp_path / ENROLMENT_FILE).exists()
+    assert load_config(tmp_path).team.server_url == "http://kb.test/"
+
+
+def test_kb_enrol_sets_team_mode_before_the_link_so_kb_add_refuses_until_enrolled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    assert run("init", "--dir", d)[0] == 0
+    enrolled = {"enrolled": False, "revoked": False}
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/push":
+            return httpx.Response(503)
+        return httpx.Response(200, json=enrolled)
+
+    requests = _server(monkeypatch, answer)
+    enrol = ["enrol", "http://kb.test", "--person-id", _PERSON, "--display-name", "Alice"]
+    result = runner.invoke(app, [*enrol, "--wait", "0", "--dir", d])
+    assert result.exit_code == 0, result.output
+    _, key_id = _device_key_id(tmp_path)
+    assert result.stdout.splitlines()[0] == (
+        f"open this link signed in to enrol key {key_id} (kb-cli):"
+    )
+    # Team mode from the link on, though the server has not reported the key enrolled:
+    # [team] server_url is set in place, in the one [team] table.
+    lines = (tmp_path / "kb.toml").read_text().splitlines()
+    assert lines.count("[team]") == 1 and _TEAM_LINE not in lines
+    assert 'server_url = "http://kb.test"' in lines
+    assert load_config(tmp_path).team.server_url == "http://kb.test"
+    assert not (tmp_path / ENROLMENT_FILE).exists()
+    # So kb add refuses, writing and sending nothing, rather than writing a signed item into
+    # the local store as the server person.
+    before = _snapshot(tmp_path)
+    result = runner.invoke(app, ["add", "Deploys are Tuesday.", "--project", "", "--dir", d])
+    refusal = (
+        f"this device's key {key_id} is not enrolled on http://kb.test for {_PERSON}; "
+        "run kb enrol\n"
+    )
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", refusal)
+    assert _snapshot(tmp_path) == before and len(requests) == 1
+    assert not (tmp_path / PUSH_QUEUE_DIR).exists()
+    # The positive control: once the server reports the key enrolled, kb enrol records it
+    # and kb add queues the claim for the server; the push fails, and that is all.
+    enrolled["enrolled"] = True
+    result = runner.invoke(app, [*enrol, "--wait", "0", "--dir", d])
+    assert (result.exit_code, result.stdout) == (0, f"enrolled {key_id}\n"), result.output
+    result = runner.invoke(app, ["add", "Deploys are Tuesday.", "--project", "", "--dir", d])
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[0].startswith("queued ")
+    assert result.stderr == "push failed: HTTP 503; run kb push\n"
+    assert _snapshot(tmp_path)[0] == {}
+    assert len(list((tmp_path / PUSH_QUEUE_DIR).glob("*.json"))) == 1
+
+
+def test_kb_enrol_refuses_a_solo_person_the_server_never_minted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    assert run("init", "--dir", d)[0] == 0
+    requests = _server(monkeypatch, lambda request: httpx.Response(200, json=_NOT_ENROLLED))
+    device_key = (tmp_path / DEVICE_KEY_FILENAME).read_bytes()
+    message = "kb enrol needs --person-id: [solo] person_id is not a server person id\n"
+    for person in ("solo", ""):
+        if not person:
+            _rewrite_config(tmp_path, 'person_id = "solo"', 'person_id = ""')
+        result = runner.invoke(app, ["enrol", "http://kb.test", "--wait", "0", "--dir", d])
+        assert (result.exit_code, result.stdout, result.stderr) == (2, "", message), person
+        assert requests == [] and not (tmp_path / ENROLMENT_FILE).exists()
+        # No key was made or retired either.
+        assert (tmp_path / DEVICE_KEY_FILENAME).read_bytes() == device_key
+        assert [p.name for p in tmp_path.glob(f"{DEVICE_KEY_FILENAME}.*")] == []
+
+
+def test_kb_enrol_person_id_rewrites_the_solo_identity_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    assert run("init", "--dir", d)[0] == 0
+    _server(monkeypatch, lambda request: httpx.Response(200, json=_NOT_ENROLLED))
+    path = tmp_path / "kb.toml"
+    before = path.read_bytes()
+
+    def enrol(directory: Path, *options: str) -> Any:
+        return runner.invoke(
+            app, ["enrol", "http://kb.test", *options, "--wait", "0", "--dir", str(directory)]
+        )
+
+    who = ["--person-id", _PERSON, "--display-name", 'Alice "A" W']
+    queued = _put(tmp_path, "Deploys run on Tuesday.", link="file:///notes/deploys.md")
+    result = enrol(tmp_path, *who)
+    assert (result.exit_code, result.stderr) == (
+        1,
+        "--person-id: 1 candidates are queued for solo; accept or reject them first\n",
+    )
+    assert path.read_bytes() == before
+    assert _review("reject", queued, "--dir", d)[0] == 0
+    batch = tmp_path / "push-queue" / f"{_PERSON}.json"
+    batch.parent.mkdir()
+    batch.write_text("{}")
+    result = enrol(tmp_path, *who)
+    assert (result.exit_code, result.stderr) == (
+        1,
+        "--person-id: 1 batches wait in push-queue for solo; run kb push first\n",
+    )
+    assert path.read_bytes() == before
+    batch.unlink()
+
+    _, old_id = _device_key_id(tmp_path)
+    result = enrol(tmp_path, *who)
+    assert result.exit_code == 0, result.output
+    solo = load_config(tmp_path).solo
+    assert (solo.person_id, solo.scope, solo.display_name) == (
+        _PERSON,
+        f"person:{_PERSON}",
+        'Alice "A" W',
+    )
+    after = path.read_bytes()
+    changed = [
+        (old, new)
+        for old, new in zip(before.splitlines(), after.splitlines(), strict=True)
+        if old != new
+    ]
+    assert changed == [
+        (b'person_id = "solo"', f'person_id = "{_PERSON}"'.encode()),
+        (b'display_name = "Me"', b'display_name = "Alice \\"A\\" W"'),
+        (b'scope = "person:solo"', f'scope = "person:{_PERSON}"'.encode()),
+        # Then team mode, before the link is printed.
+        (_TEAM_LINE.encode(), b'server_url = "http://kb.test"'),
+    ]
+    public, key_id = _device_key_id(tmp_path)
+    heading, url = result.stdout.splitlines()
+    assert heading == f"open this link signed in to enrol key {key_id} (kb-cli):"
+    assert parse_qs(urlsplit(url).query)["key"] == [public]
+    assert result.stderr == f"enrolled a new device key {key_id}; {old_id} belongs to solo\n"
+    assert (tmp_path / f"{DEVICE_KEY_FILENAME}.revoked-{old_id}").exists()
+    opened = open_solo(tmp_path)
+    try:
+        record = opened.store.get_key(key_id)
+        assert record is not None and record.person_id == _PERSON
+    finally:
+        opened.store.close()
+
+    # Each refusal names its option and leaves kb.toml as it was.
+    for options, message in (
+        (["--person-id", "bad id", "--display-name", "Alice"], "--person-id is not a person id"),
+        (["--person-id", _PERSON, "--display-name", "\n"], "--display-name is empty"),
+    ):
+        result = enrol(tmp_path, *options)
+        assert (result.exit_code, result.stderr) == (1, f"{message}\n"), options
+    result = enrol(tmp_path, "--person-id", _PERSON)
+    assert result.exit_code == 2
+    assert path.read_bytes() == after
+
+    # Under [solo] person_id = "" the queue is listed under "", the candidates' author, and
+    # named by the solo person, the harvester id.
+    empty = tmp_path / "empty"
+    assert run("init", "--dir", str(empty))[0] == 0
+    _rewrite_config(empty, 'person_id = "solo"', 'person_id = ""')
+    _put(empty, "Deploys run on Tuesday.", link="file:///notes/deploys.md")
+    result = enrol(empty, "--person-id", _PERSON, "--display-name", "Alice")
+    assert (result.exit_code, result.stderr) == (
+        1,
+        "--person-id: 1 candidates are queued for kb-cli; accept or reject them first\n",
+    )
+
+    # A team [solo] scope is where team-mode kb add writes: it stays as written.
+    team_dir = tmp_path / "team"
+    assert run("init", "--dir", str(team_dir))[0] == 0
+    _rewrite_config(team_dir, 'scope = "person:solo"', 'scope = "team:platform"')
+    result = enrol(team_dir, "--person-id", _PERSON, "--display-name", "Alice")
+    assert result.exit_code == 0, result.output
+    solo = load_config(team_dir).solo
+    assert (solo.person_id, solo.display_name, solo.scope) == (_PERSON, "Alice", "team:platform")
+
+    # A store failure while the install is checked is one line, never a traceback.
+    def failing(*args: Any) -> None:
+        raise StoreError("store unavailable")
+
+    monkeypatch.setattr(cli, "rewrite_solo_identity", failing)
+    result = enrol(team_dir, "--person-id", _PERSON, "--display-name", "Someone Else")
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", "store unavailable\n")
+
+
+def test_rewrite_solo_identity_refuses_a_kb_toml_it_cannot_rewrite_in_place(
+    tmp_path: Path,
+) -> None:
+    # A quoted key is the same TOML key, which the line rewrite does not read as one: the
+    # text it would write is checked first, and kb.toml is left as it was.
+    assert run("init", "--dir", str(tmp_path))[0] == 0
+    _rewrite_config(tmp_path, 'display_name = "Me"', '"display_name" = "Me"')
+    path = tmp_path / "kb.toml"
+    before = path.read_bytes()
+    assert load_config(tmp_path).solo.display_name == "Me"
+    refusal = (
+        f"{path}: [solo] cannot be rewritten in place; set person_id, display_name, scope by hand"
+    )
+    with pytest.raises(ConfigError) as info:
+        rewrite_solo_identity(tmp_path, _PERSON, "Alice")
+    assert str(info.value) == refusal
+    assert path.read_bytes() == before
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".kb.toml")] == []
+    # Text that parses but holds a [solo] block inside a multi-line string, ahead of the real
+    # one: rewriting the string's lines would leave [solo] as it was.
+    _rewrite_config(tmp_path, '"display_name" = "Me"', 'display_name = "Me"')
+    model = 'model = "offline-rules-v1"  # model name sent to the server\n'
+    embedded = 'model = """\n[solo]\nperson_id = "solo"\n"""\n'
+    path.write_text(path.read_text().replace(model, embedded, 1))
+    assert load_config(tmp_path).models.extract.model == '[solo]\nperson_id = "solo"\n'
+    nested = path.read_bytes()
+    with pytest.raises(ConfigError) as info:
+        rewrite_solo_identity(tmp_path, _PERSON, "Alice")
+    assert str(info.value) == refusal
+    assert path.read_bytes() == nested
+    # The positive control: with the plain key and no such string the same rewrite is made.
+    path.write_text(path.read_text().replace(embedded, model, 1))
+    rewrite_solo_identity(tmp_path, _PERSON, "Alice")
+    solo = load_config(tmp_path).solo
+    rewritten = (solo.person_id, solo.display_name, solo.scope)
+    assert rewritten == (_PERSON, "Alice", f"person:{_PERSON}")
+
+
+def test_kb_enrol_replaces_a_key_the_server_revoked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    assert run("init", "--dir", d)[0] == 0
+    rewrite_solo_identity(tmp_path, _PERSON, "Alice")
+    assert run("key", "list", "--dir", d)[0] == 0  # makes and records K for that person
+    _, revoked_id = _device_key_id(tmp_path)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/v1/keys/{revoked_id}/status":
+            return httpx.Response(200, json={"enrolled": True, "revoked": True})
+        return httpx.Response(200, json=_NOT_ENROLLED)
+
+    requests = _server(monkeypatch, answer)
+    result = runner.invoke(app, ["enrol", "http://kb.test", "--wait", "0", "--dir", d])
+    assert result.exit_code == 0, result.output
+    public, fresh_id = _device_key_id(tmp_path)
+    assert fresh_id != revoked_id
+    assert result.stderr == f"enrolled a new device key {fresh_id}; {revoked_id} stays revoked\n"
+    heading, url = result.stdout.splitlines()
+    assert heading == f"open this link signed in to enrol key {fresh_id} (kb-cli):"
+    assert parse_qs(urlsplit(url).query)["key"] == [public]
+    assert len(requests) == 1 and not (tmp_path / ENROLMENT_FILE).exists()
+    assert (tmp_path / f"{DEVICE_KEY_FILENAME}.revoked-{revoked_id}").exists()
+    solo = open_solo(tmp_path)
+    try:
+        record = solo.store.get_key(revoked_id)
+        assert record is not None and record.revoked_at is not None
+    finally:
+        solo.store.close()
+
+
+# --- team mode: the push queue and kb push ------------------------------------------------
+
+_PUSH_LEAVES = (
+    "approved items (claims, excerpts, source links, projects) are pushed to kb.test by kb push"
+)
+_RETURNED = "returned {n} items for re-review (the server rejected them for now); run kb review"
+_WAITING = "returned for re-review: {n} items the server rejected for now; run kb review"
+
+
+def _team(directory: Path, *, enrolled: bool = True) -> str:
+    """`kb init` in `directory`, then `[team] server_url = "http://kb.test"` and, unless not
+    `enrolled`, the local record that the server enrolled the device key; the key id."""
+    assert run("init", "--dir", str(directory))[0] == 0
+    _rewrite_config(directory, _TEAM_LINE, 'server_url = "http://kb.test"')
+    _, key_id = _device_key_id(directory)
+    if enrolled:
+        solo = open_solo(directory)
+        try:
+            record_enrolment(solo, server_url="http://kb.test", key_id=key_id)
+        finally:
+            solo.store.close()
+    return key_id
+
+
+class _PushServer:
+    """The team server's push route, answering each posted item with `outcome` (and `reason`),
+    or the whole request with `status` when it is not 200."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.status, self.outcome, self.reason = 200, "written", None
+        self.body: dict[str, Any] | None = None
+        self.requests = _server(monkeypatch, self.answer)
+
+    def answer(self, request: httpx.Request) -> httpx.Response:
+        if self.status != 200:
+            return httpx.Response(self.status, json=self.body)
+        items = json.loads(request.content)["items"]
+        results = [
+            {"id": item["core"]["id"], "outcome": self.outcome, "reason": self.reason}
+            for item in items
+        ]
+        return httpx.Response(200, json={"results": results})
+
+    def answers(self, status: int = 200, outcome: str = "written", **rest: Any) -> None:
+        self.status, self.outcome = status, outcome
+        self.reason, self.body = rest.get("reason"), rest.get("body")
+
+
+def _pushed(
+    written: int = 0, rejected: int = 0, blocked: int = 0, *, batches: int = 1, left: int = 0
+) -> str:
+    """The line kb push, and a team-mode accept or add, prints."""
+    return (
+        f"pushed {batches} batches: written {written}, merged 0, noop 0, rejected {rejected}, "
+        f"blocked {blocked}; {left} left"
+    )
+
+
+def _invoke(*args: str) -> Any:
+    return runner.invoke(app, list(args))
+
+
+def _status_lines(directory: Path) -> list[str]:
+    result = _invoke("status", "--dir", str(directory))
+    assert result.exit_code == 0, result.output
+    lines: list[str] = result.stdout.splitlines()
+    return lines
+
+
+def _status_json(directory: Path) -> dict[str, Any]:
+    result = _invoke("status", "--json", "--dir", str(directory))
+    assert result.exit_code == 0, result.output
+    data: dict[str, Any] = json.loads(result.stdout)
+    return data
+
+
+def _under(lines: list[str], heading: str) -> list[str]:
+    """The indented lines under `heading`."""
+    start = lines.index(heading) + 1
+    end = next((i for i in range(start, len(lines)) if not lines[i].startswith("  ")), len(lines))
+    return lines[start:end]
+
+
+def test_team_mode_accept_and_add_queue_push_and_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    key_id = _team(tmp_path)
+    public, _ = _device_key_id(tmp_path)
+    server = _PushServer(monkeypatch)
+    result = _invoke("add", "Deploys are Tuesday.", "--dir", d)
+    assert result.exit_code == 0, result.output
+    queued_line, push_line = result.stdout.splitlines()
+    added = queued_line.removeprefix("queued ")
+    assert re.fullmatch(ITEM_ID_PATTERN, added) and push_line == _pushed(written=1)
+    assert result.stderr == ""
+    # Signed by the device key and posted to the server; nothing is written locally.
+    [request] = server.requests
+    assert str(request.url) == "http://kb.test/v1/push"
+    body = json.loads(request.content)
+    signature = body.pop("signature")
+    assert body["key_id"] == key_id and verify_payload(body, signature, public)
+    [item] = body["items"]
+    assert item["core"]["id"] == added and item["signer_key_id"] == key_id
+    solo = open_solo(tmp_path)
+    try:
+        assert solo.store.counts_by_status() == {}
+        assert solo.store.list_candidates(solo.reader.person_id) == []
+    finally:
+        solo.store.close()
+    assert not list((tmp_path / PUSH_QUEUE_DIR).glob("*.json"))
+
+    # A failed push leaves the batch queued and the accept done; kb push sends it later.
+    server.answers(503)
+    result = _invoke("add", "Builds run nightly.", "--dir", d)
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[1] == _pushed(batches=0, left=1)
+    assert result.stderr == "push failed: HTTP 503; run kb push\n"
+    assert "push queue: 1 items in 1 batches" in _status_lines(tmp_path)
+    assert _status_json(tmp_path)["push_queue"] == {
+        "items": 1,
+        "batches": 1,
+        "refused": 0,
+        "rejected_ids": [],
+    }
+    server.answers(200)
+    result = _invoke("push", "--dir", d)
+    assert (result.exit_code, result.stdout, result.stderr) == (0, _pushed(written=1) + "\n", "")
+    assert not any(line.startswith("push queue:") for line in _status_lines(tmp_path))
+    assert _status_json(tmp_path)["push_queue"] == {
+        "items": 0,
+        "batches": 0,
+        "refused": 0,
+        "rejected_ids": [],
+    }
+
+    # kb review accept queues and pushes the same way.
+    candidate = _put(tmp_path, "Deploys need a green build.", link="file:///notes/deploys.md")
+    result = _invoke("review", "accept", candidate, "--dir", d)
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [f"queued {candidate}", _pushed(written=1)]
+
+    # What the server rejects or blocks is reported, under its reason, by kb status. A
+    # rejection that can pass later (a scope the approver will read once an admin adds them)
+    # comes back to the local queue unapproved; a permanent one is kept in
+    # push-queue/rejected, which kb status counts by id.
+    server.answers(200, "rejected", reason="approver_cannot_read_scope")
+    result = _invoke("add", "Releases are tagged.", "--dir", d)
+    assert result.exit_code == 0, result.output
+    queued_line, push_line, returned_line = result.stdout.splitlines()
+    unreadable = queued_line.removeprefix("queued ")
+    assert (push_line, returned_line) == (_pushed(rejected=1), _RETURNED.format(n=1))
+    listed = _invoke("review", "list", "--json", "--dir", d)
+    [document] = json.loads(listed.stdout)
+    [back] = document["items"]
+    assert (back["core"]["id"], back["core"]["approval"]) == (unreadable, None)
+    lines = _status_lines(tmp_path)
+    assert _under(lines, "server rejections:") == ["  approver_cannot_read_scope: 1"]
+    assert _WAITING.format(n=1) in lines
+    assert _status_json(tmp_path)["server_rejections"] == {"approver_cannot_read_scope": 1}
+    assert _status_json(tmp_path)["returned_for_review"] == 1
+    assert not any(line.startswith("push rejected:") for line in lines)
+    server.answers(200, "rejected", reason="managed_fields")
+    result = _invoke("add", "Rollbacks need a ticket.", "--dir", d)
+    assert result.exit_code == 0 and result.stdout.splitlines()[1:] == [_pushed(rejected=1)]
+    kept = result.stdout.splitlines()[0].removeprefix("queued ")
+    assert f"push rejected: 1 items kept in push-queue/rejected: {kept}" in _status_lines(tmp_path)
+    assert _status_json(tmp_path)["push_queue"]["rejected_ids"] == [kept]
+    listed = _invoke("review", "list", "--json", "--dir", d)
+    assert [i["core"]["id"] for doc in json.loads(listed.stdout) for i in doc["items"]] == [
+        unreadable
+    ]
+    assert _status_json(tmp_path)["returned_for_review"] == 1
+    server.answers(200, "blocked", reason="tombstone")
+    result = _invoke("add", "Hotfixes skip the queue.", "--dir", d)
+    assert result.exit_code == 0 and result.stdout.splitlines()[1] == _pushed(blocked=1)
+    lines = _status_lines(tmp_path)
+    assert _under(lines, "server rejections:") == [
+        "  approver_cannot_read_scope: 1",
+        "  managed_fields: 1",
+        "  tombstone: 1",
+    ]
+    assert _status_json(tmp_path)["server_rejections"]["tombstone"] == 1
+    # The push is where text leaves this machine, named by its host only.
+    [leaves] = [line for line in lines if line.startswith("text leaves this machine: ")]
+    assert _PUSH_LEAVES in leaves and "http://" not in leaves
+    assert _PUSH_LEAVES in _status_json(tmp_path)["text_leaves_machine"]
+
+    # A refused device key keeps the batch and names kb enrol.
+    server.answers(401, body={"error": "revoked_key"})
+    result = _invoke("add", "Canaries run first.", "--dir", d)
+    assert result.exit_code == 0, result.output
+    assert result.stderr == "push failed: HTTP 401 revoked_key; run kb enrol\n"
+    assert "  revoked_key: 1" in _under(_status_lines(tmp_path), "server rejections:")
+    # kb push itself exits 1, the refused key counted among the rejections under its code.
+    result = _invoke("push", "--dir", d)
+    assert result.exit_code == 1
+    refused = _pushed(rejected=1, batches=0, left=1)
+    assert result.stdout.splitlines() == [refused, "rejected revoked_key: 1"]
+    assert result.stderr == "push failed: HTTP 401 revoked_key; run kb enrol\n"
+    lines = _status_lines(tmp_path)
+    assert "  revoked_key: 2" in _under(lines, "server rejections:")
+    assert "push queue: 1 items in 1 batches" in lines
+
+    # A batch the server refuses as invalid leaves the queue for push-queue/refused.
+    server.answers(400, body={"error": "ValidationError"})
+    result = _invoke("push", "--dir", d)
+    assert (result.exit_code, result.stdout) == (0, _pushed(batches=0) + "\n")
+    lines = _status_lines(tmp_path)
+    assert "push refused: 1 batches in push-queue/refused" in lines
+    assert not any(line.startswith("push queue:") for line in lines)
+    assert _status_json(tmp_path)["push_queue"] == {
+        "items": 0,
+        "batches": 0,
+        "refused": 1,
+        "rejected_ids": [kept],
+    }
+
+
+def test_a_push_whose_key_is_enrolled_says_the_signature_failed_not_to_enrol_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    key_id = _team(tmp_path)
+    solo = open_solo(tmp_path)
+    person_id = solo.person_id
+    solo.store.close()
+    status: dict[str, Any] = {
+        "push": "unknown_key",  # a known key whose batch did not verify answers this too
+        "code": 200,
+        "body": {"enrolled": True, "revoked": False},
+    }
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/push":
+            return httpx.Response(401, json={"error": status["push"]})
+        return httpx.Response(status["code"], json=status["body"])
+
+    requests = _server(monkeypatch, answer)
+    unverified = "push failed: the server could not verify this batch's signature\n"
+    enrol_again = "push failed: HTTP 401 unknown_key; run kb enrol\n"
+    # Enrolled and live on the server: only the signature failed, and kb enrol would change
+    # nothing. The batch stays queued, after a team-mode add and a kb push alike.
+    result = _invoke("add", "Deploys are Tuesday.", "--dir", d)
+    assert (result.exit_code, result.stderr) == (0, unverified), result.output
+    result = _invoke("push", "--dir", d)
+    assert (result.exit_code, result.stderr) == (1, unverified)
+    assert "push queue: 1 items in 1 batches" in _status_lines(tmp_path)
+    asked = [r for r in requests if r.url.path != "/v1/push"]
+    assert len(asked) == 2 and {str(r.url) for r in asked} == {
+        f"http://kb.test/v1/keys/{key_id}/status?person_id={person_id}"
+    }
+    assert all(r.method == "GET" for r in asked)
+    # Not enrolled, revoked, or no status answered: the key must be enrolled again.
+    for code, body in (
+        (200, {"enrolled": False, "revoked": False}),
+        (200, {"enrolled": True, "revoked": True}),
+        (503, None),
+        (200, {"enrolled": "yes"}),
+    ):
+        status.update(code=code, body=body)
+        result = _invoke("push", "--dir", d)
+        assert (result.exit_code, result.stderr) == (1, enrol_again), (code, body)
+    # Any other refusal never asks.
+    status.update(push="revoked_key", code=200, body={"enrolled": True, "revoked": False})
+    seen = len(requests)
+    result = _invoke("push", "--dir", d)
+    revoked = "push failed: HTTP 401 revoked_key; run kb enrol\n"
+    assert (result.exit_code, result.stderr) == (1, revoked)
+    assert [r.url.path for r in requests[seen:]] == ["/v1/push"]
+
+
+def test_team_mode_accept_and_add_refuse_until_the_device_is_enrolled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    key_id = _team(tmp_path, enrolled=False)
+    server = _PushServer(monkeypatch)
+    server.answers(500)
+    candidate = _put(tmp_path, "Deploys run on Tuesday.", link="file:///notes/deploys.md")
+    message = (
+        f"this device's key {key_id} is not enrolled on http://kb.test for solo; run kb enrol\n"
+    )
+
+    def refuses() -> None:
+        before = _snapshot(tmp_path)
+        for args in (["review", "accept", candidate], ["add", "Deploys are Tuesday."]):
+            result = _invoke(*args, "--dir", d)
+            assert (result.exit_code, result.stdout, result.stderr) == (1, "", message), args
+        # Nothing approved, signed, queued, stored or discarded, and no request sent.
+        assert _snapshot(tmp_path) == before
+        solo = open_solo(tmp_path)
+        try:
+            [kept] = solo.store.list_candidates(solo.reader.person_id)
+            assert kept.core.id == candidate and kept.core.approval is None
+        finally:
+            solo.store.close()
+        assert not list(tmp_path.glob(f"{PUSH_QUEUE_DIR}/*.json")) and server.requests == []
+
+    refuses()  # no enrolment.json
+    for record in (
+        {"server_url": "http://kb.test", "person_id": _PERSON, "key_id": key_id},
+        {"server_url": "http://kb.test", "person_id": "solo", "key_id": "0" * 16},
+    ):
+        (tmp_path / ENROLMENT_FILE).write_text(json.dumps(record))
+        refuses()
+    # The positive control: enrolled, the accept queues; the push fails, and that is all.
+    (tmp_path / ENROLMENT_FILE).write_text(
+        json.dumps({"server_url": "http://kb.test", "person_id": "solo", "key_id": key_id})
+    )
+    result = _invoke("review", "accept", candidate, "--dir", d)
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[0] == f"queued {candidate}"
+    assert result.stderr == "push failed: HTTP 500; run kb push\n"
+    assert len(server.requests) == 1
+
+
+def test_items_the_server_rejects_revoked_key_come_back_for_re_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    _team(tmp_path)
+    server = _PushServer(monkeypatch)
+    server.answers(200, "rejected", reason="revoked_key")
+    result = _invoke("add", "Deploys are Tuesday.", "--dir", d)
+    assert result.exit_code == 0, result.output
+    queued_line, push_line, returned_line = result.stdout.splitlines()
+    added = queued_line.removeprefix("queued ")
+    assert (push_line, returned_line) == (_pushed(rejected=1), _RETURNED.format(n=1))
+    assert not list((tmp_path / PUSH_QUEUE_DIR).glob("*.json"))
+    # Back in the local queue, unapproved and unsigned, for a person to approve again.
+    listed = _invoke("review", "list", "--json", "--dir", d)
+    assert [i["core"]["claim"] for doc in json.loads(listed.stdout) for i in doc["items"]] == [
+        "Deploys are Tuesday."
+    ]
+    solo = open_solo(tmp_path)
+    try:
+        [back] = solo.store.list_candidates(solo.reader.person_id)
+        assert back.core.id == added
+        assert (back.core.approval, back.signature, back.signer_key_id) == (None, None, None)
+    finally:
+        solo.store.close()
+    waiting = _WAITING.format(n=1)
+    assert waiting in _status_lines(tmp_path)
+    assert _status_json(tmp_path)["returned_for_review"] == 1
+
+    # Approved again, it is signed with the current key and pushed; the line goes.
+    server.answers(200)
+    result = _invoke("review", "accept", added, "--dir", d)
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [f"queued {added}", _pushed(written=1)]
+    assert waiting not in _status_lines(tmp_path)
+    assert _status_json(tmp_path)["returned_for_review"] == 0
+
+
+def test_kb_push_without_team_mode_exits_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    d = str(tmp_path)
+    assert run("init", "--dir", d)[0] == 0
+    server = _PushServer(monkeypatch)
+    keys = sorted(path.name for path in tmp_path.glob(f"{DEVICE_KEY_FILENAME}*"))
+    for args in (["push"], ["push", "--json"]):
+        result = _invoke(*args, "--dir", d)
+        assert (result.exit_code, result.stdout, result.stderr) == (
+            2,
+            "",
+            "kb push needs [team] server_url\n",
+        )
+    assert server.requests == [] and not (tmp_path / PUSH_QUEUE_DIR).exists()
+    assert sorted(path.name for path in tmp_path.glob(f"{DEVICE_KEY_FILENAME}*")) == keys
+    # The positive control: in team mode an empty queue sends nothing and reports so.
+    _rewrite_config(tmp_path, _TEAM_LINE, 'server_url = "http://kb.test"')
+    result = _invoke("push", "--dir", d)
+    assert (result.exit_code, result.stdout) == (0, _pushed(batches=0) + "\n")
+    result = _invoke("push", "--json", "--dir", d)
+    assert result.exit_code == 0 and json.loads(result.stdout) == {
+        "sent_batches": 0,
+        "written": 0,
+        "merged": 0,
+        "noop": 0,
+        "rejected": {},
+        "blocked": 0,
+        "refused": 0,
+        "returned": 0,
+        "left": 0,
+        "error": None,
+    }
+    assert server.requests == []
+
+
+def test_team_mode_key_revoke_refuses_and_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = str(tmp_path)
+    assert run("init", "--dir", d)[0] == 0
+    code, out = run("key", "list", "--dir", d)
+    assert code == 0
+    key_id = out.split()[0]
+    _rewrite_config(tmp_path, _TEAM_LINE, 'server_url = "http://kb.test/"')
+    server = _PushServer(monkeypatch)
+    keys = sorted(path.name for path in tmp_path.glob(f"{DEVICE_KEY_FILENAME}*"))
+    opened: list[Path] = []
+
+    def no_store(directory: Path) -> Solo:
+        opened.append(directory)
+        raise AssertionError("kb key revoke opened the store")
+
+    before = _snapshot(tmp_path)
+    monkeypatch.setattr(_common, "open_solo", no_store)
+    for args in (["--compromised-since", "2026-10-27T09:00:00+00:00"], []):
+        result = _invoke("key", "revoke", key_id, *args, "--dir", d)
+        assert (result.exit_code, result.stdout) == (1, ""), result.output
+        assert isinstance(result.exception, SystemExit)
+        assert result.stderr.startswith("kb key revoke does not reach http://kb.test from")
+        assert f"POST http://kb.test/v1/keys/{key_id}/revoke" in result.stderr
+        assert f"kb key revoke {key_id} [--compromised-since TIME]" in result.stderr
+        assert '[store] adapter = "postgres"' in result.stderr
+        assert result.stderr.endswith("then run kb enrol\n")
+    assert opened == [] and server.requests == []
+    monkeypatch.undo()
+    assert _snapshot(tmp_path) == before
+    solo = open_solo(tmp_path)
+    try:
+        record = solo.store.get_key(key_id)
+        assert record is not None and (record.revoked_at, record.compromised_since) == (None, None)
+    finally:
+        solo.store.close()
+    assert sorted(path.name for path in tmp_path.glob(f"{DEVICE_KEY_FILENAME}*")) == keys
+    # A malformed --compromised-since is still refused first, and a broken kb.toml is named.
+    result = _invoke("key", "revoke", key_id, "--compromised-since", "2026-10-27", "--dir", d)
+    assert result.exit_code == 2
+    (tmp_path / "kb.toml").write_text("[store\n")
+    result = _invoke("key", "revoke", key_id, "--dir", d)
+    assert result.exit_code == 1 and "kb.toml" in result.stderr
+
+
+# --- kb server ----------------------------------------------------------------------------
+
+_NO_SERVER_EXTRA = "kb server needs the server extra: uv pip install 'hivewise-harvester[server]'"
+
+
+def test_kb_server_without_the_extra_names_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_find_spec = importlib.util.find_spec
+
+    def find_spec(name: str, *args: Any, **kwargs: Any) -> Any:
+        return None if name == "hivewise_server" else real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    result = runner.invoke(app, ["server", "--dir", str(tmp_path)])
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", f"{_NO_SERVER_EXTRA}\n")
+
+
+def test_kb_server_runs_the_server_entry_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The real entry point refuses a kb.toml without [server] and [oidc], naming them only.
+    (tmp_path / "kb.toml").write_text(default_config_toml())
+    result = runner.invoke(app, ["server", "--dir", str(tmp_path)])
+    message = f"{tmp_path / 'kb.toml'}: [server] and [oidc] are required by kb server\n"
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", message)
+
+    calls: list[tuple[Path, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        hivewise_server.main, "run", lambda directory, **kw: calls.append((directory, kw))
+    )
+    result = runner.invoke(app, ["server", "--dir", str(tmp_path), "--port", "9"])
+    assert result.exit_code == 0, result.output
+    assert calls == [(tmp_path, {"host": None, "port": 9})]
+    result = runner.invoke(app, ["server", "--dir", str(tmp_path), "--host", "0.0.0.0"])
+    assert result.exit_code == 0, result.output
+    assert calls[-1] == (tmp_path, {"host": "0.0.0.0", "port": None})

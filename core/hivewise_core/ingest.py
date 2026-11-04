@@ -21,7 +21,9 @@
   role how the candidate relates to each, one pair at a time.
 
 A rejection (steps 1 and 2, and the pre-step's id conflict) is audited as
-`reject_<reason>`, its candidate row is discarded, and it is reported in the result.
+`reject_<reason>`, its candidate row is discarded, and it is reported in the result. Every
+discard here, a merge's included, is of a candidate row only when there is one: an item
+pushed to the server arrives without one.
 
 A same-scope `duplicate` label is terminal: the candidate merges into that neighbour and is
 discarded, and no later pair is classified. Otherwise the candidate is written once, with
@@ -89,6 +91,7 @@ from hivewise_core.ingest_context import (
     has_open_notice,
     is_kb_add,
     notice_for_item,
+    post_notice,
     tombstoned,
 )
 from hivewise_core.keys import verify_core
@@ -114,6 +117,7 @@ class WriteOutcome(StrEnum):
     BLOCKED = "blocked"
     REJECTED = "rejected"
     NOOP = "noop"
+    QUEUED = "queued"  # a team-mode accept's sink queued it for kb push; nothing written here
 
 
 class WriteResult(BaseModel):
@@ -213,7 +217,8 @@ def _write_one(
     """Settle the candidate, else insert it with `status`, `valid_to` and `trust` (the
     candidate's own when None); a merge recomputes its target's trust under `authority`.
 
-    An insert rejection is final: insert audits it, and the candidate is discarded.
+    An insert rejection is final: insert audits it, and the candidate row, when there is one,
+    is discarded.
     """
     settled = _settle(store, item, actor=actor, now=now, authority=authority)
     if settled is not None:
@@ -225,7 +230,7 @@ def _write_one(
     [result] = store.insert([written], actor=actor)
     outcome = _INSERT_OUTCOMES[result.outcome]
     if outcome == WriteOutcome.REJECTED:
-        store.discard_candidate(item.core.id, actor=actor)
+        _discard_if_candidate(store, item.core.id, actor=actor)
         return WriteResult(id=item.core.id, outcome=outcome, reason=result.reason)
     return WriteResult(id=item.core.id, outcome=outcome)
 
@@ -264,9 +269,10 @@ def _merge(
     actor: str,
     authority: Mapping[str, float] = DEFAULT_SOURCE_AUTHORITY,
 ) -> WriteResult:
-    """Merge the candidate into `target` as a source, corroborating it, and discard it;
-    then recompute the target's trust from its record, its new corroborator and its votes
-    included, under `authority`.
+    """Merge the candidate into `target` as a source, corroborating it, and discard its
+    candidate row, when there is one (a pushed item has none on the server, so a second
+    member's exact duplicate merges); then recompute the target's trust from its record, its
+    new corroborator and its votes included, under `authority`.
 
     A signed item's merged entry and corroboration record its key.
     """
@@ -282,7 +288,7 @@ def _merge(
         signer_key_id=item.signer_key_id,
         actor=actor,
     )
-    store.discard_candidate(item.core.id, actor=actor)
+    _discard_if_candidate(store, item.core.id, actor=actor)
     merged = store.get(target.core.id, INGEST_READER)
     if merged is None:
         raise NotFound(target.core.id)
@@ -360,18 +366,24 @@ def _reject(
     now: datetime | None,
 ) -> WriteResult:
     """Reject the item: audit `reject_<reason>` at `now` (the current time when None), then
-    discard its candidate row, when there is one.
+    discard its candidate row, when there is one (`_discard_if_candidate`).
 
-    An item pushed without `put_candidate` has no row, and an id conflict's row is no
-    candidate. It opens no batch: inside the caller's, the audit and the discard land
-    together or not at all.
+    It opens no batch: inside the caller's, the audit and the discard land together or not
+    at all.
     """
     when = datetime.now(UTC) if now is None else now
     audit(store, action=f"reject_{reason}", item_id=item.core.id, actor=actor, now=when)
-    row = store.get(item.core.id, INGEST_READER)
-    if row is not None and row.status is Status.CANDIDATE:
-        store.discard_candidate(item.core.id, actor=actor)
+    _discard_if_candidate(store, item.core.id, actor=actor)
     return WriteResult(id=item.core.id, outcome=outcome, reason=reason)
+
+
+def _discard_if_candidate(store: Store, item_id: str, *, actor: str) -> None:
+    """Discard the id's row only when it is a candidate: an item pushed without
+    `put_candidate` has no row, and an id conflict's row is no candidate. It opens no
+    batch."""
+    row = store.get(item_id, INGEST_READER)
+    if row is not None and row.status is Status.CANDIDATE:
+        store.discard_candidate(item_id, actor=actor)
 
 
 def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext) -> WriteResult:
@@ -622,19 +634,17 @@ def _act_across_scopes(
 def _notify_wider_conflict(store: Store, item: Item, *, context: IngestContext, actor: str) -> None:
     """Ask the narrower item's author, by one notice, to share a wider-scoped copy.
 
-    Only an author who reads the item's scope is asked: notices go only to readers of the
-    item they change, and a linked author of a team item need not be one. None is written
-    while an undismissed one about the item waits.
+    Only an author who reads the item's scope is asked (`post_notice`): notices go only to
+    readers of the item they change, and a linked author of a team item need not be one.
+    None is written while an undismissed one about the item waits.
     """
     person_id = item.core.author.person_id
-    if person_id is None or not context.graph.can_read(person_id, str(item.core.scope)):
-        return
-    if has_open_notice(store, item.core.id, NoticeKind.WIDER_CONFLICT):
+    if person_id is None or has_open_notice(store, item.core.id, NoticeKind.WIDER_CONFLICT):
         return
     notice = notice_for_item(
         item, kind=NoticeKind.WIDER_CONFLICT, recipient=person_id, now=context.now()
     )
-    store.put_notice(notice, actor=actor)
+    post_notice(store, notice, graph=context.graph, scope=str(item.core.scope), actor=actor)
 
 
 def _add_flag(store: Store, item_id: str, flag: str, *, actor: str) -> None:

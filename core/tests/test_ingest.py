@@ -22,7 +22,13 @@ from hivewise_core.ingest import (
     recheck,
     write_approved,
 )
-from hivewise_core.ingest_context import DISAGREEMENT, IngestContext, notice_for_item, tombstoned
+from hivewise_core.ingest_context import (
+    DISAGREEMENT,
+    IngestContext,
+    notice_for_item,
+    post_notice,
+    tombstoned,
+)
 from hivewise_core.keys import (
     generate_private_key,
     public_key_text,
@@ -35,6 +41,7 @@ from hivewise_core.models import Completion, FakeEmbedder, TokenBudget, Usage, d
 from hivewise_core.owners import OwnersFile
 from hivewise_core.records import (
     KeyRecord,
+    Notice,
     NoticeKind,
     Person,
     Principal,
@@ -927,6 +934,32 @@ def test_a_signed_duplicate_merges_with_its_signer_key_recorded(
     assert all(c.signer_key_id == key_id for c in target.corroborated_by)
 
 
+@pytest.mark.parametrize(
+    ("claim", "label"),
+    [("deploys happen on TUESDAY", "unrelated"), ("Deploys happen every Tuesday.", "duplicate")],
+    ids=["exact-duplicate", "classified-duplicate"],
+)
+def test_an_exact_duplicate_without_a_candidate_row_merges(
+    store: Store, clock: FakeClock, claim: str, label: str
+) -> None:
+    live = _write_active(store, scope=ACME)  # by Alice
+    # Bob's copy as a member push carries it: approved and signed on his own machine, so this
+    # store holds no candidate row for it.
+    unapproved = make_item(Status.CANDIDATE, claim=claim, scope=ACME, author=BOB)
+    core = unapproved.core.model_copy(
+        update={"approval": Approval(approver="p2", approved_at=clock.now)}
+    )
+    pushed = _signed(store, unapproved.model_copy(update={"core": core}))
+    assert store.get(pushed.core.id, SOLO) is None
+    [r] = ingest(store, [pushed], actor="p2", context=_context(store, clock, label=label))
+    assert r == WriteResult(id=pushed.core.id, outcome=WriteOutcome.MERGED, target_id=live.core.id)
+    target = _got(store, live.core.id)
+    assert [m.item_id for m in target.merged_sources] == [pushed.core.id]
+    assert [c.person_id for c in target.corroborated_by] == ["p2"]
+    assert store.get(pushed.core.id, SOLO) is None
+    assert "discard_candidate" not in [event.action for event in store.query_audit()]
+
+
 def test_a_resent_merged_id_is_a_noop_naming_its_target(store: Store, clock: FakeClock) -> None:
     live = _write_active(store, scope=ACME)
     candidate = make_item(Status.CANDIDATE, scope=ACME, author=BOB)
@@ -1171,6 +1204,52 @@ def test_no_wider_conflict_notice_for_an_author_who_cannot_read_the_scope(
     assert store.list_notices("p1") == store.list_notices("p2") == []
     got = _got(store, cand.core.id)  # the wider candidate is written as it came
     assert (got.status, got.flags, got.links) == (Status.ACTIVE, [], [])
+
+
+def test_post_notice_is_the_one_reader_guard(
+    store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, NoticeKind, bool]] = []
+
+    def recording(
+        store: Store, notice: Notice, *, graph: ScopeGraph, scope: str, actor: str
+    ) -> bool:
+        written = post_notice(store, notice, graph=graph, scope=scope, actor=actor)
+        calls.append((notice.recipient, notice.kind, written))
+        return written
+
+    # ingest imports post_notice by name, so its own name is the one to patch.
+    monkeypatch.setattr("hivewise_core.ingest.post_notice", recording)
+    context = dataclasses.replace(
+        _context(store, clock, label="contradicts"),
+        graph=ScopeGraph.from_persons([ALICE_PERSON, BOB_PERSON, DAVE]),
+    )
+    # Dave reads no team: ingest hands his notice to the guard, which writes nothing.
+    team = _write_active(
+        store, author=Author(person_id="p4", display_name="dave", harvester_id="h4")
+    )
+    cand = _signed(store, approved(store, scope=ORG, author=BOB, valid_from=T0 + timedelta(days=1)))
+    [r] = ingest(store, [cand], actor="t", context=context)
+
+    assert r.outcome is WriteOutcome.WRITTEN
+    assert _got(store, team.core.id).flags == ["wider_conflict"]
+    assert calls == [("p4", NoticeKind.WIDER_CONFLICT, False)]
+    assert store.list_notices("p4", include_dismissed=True) == []
+
+    # The positive control: Alice reads her own team item, so the guard writes her notice.
+    calls.clear()
+    org = _write_active(store, scope=ORG, author=BOB, claim="Retention is 90 days.")
+    mine = _signed(
+        store, approved(store, claim="Retention is 30 days.", valid_from=T0 + timedelta(days=2))
+    )
+    labels = {org.core.claim: "contradicts", team.core.claim: "unrelated"}
+    context = dataclasses.replace(context, classifier=_by_claim(labels))
+    [r] = ingest(store, [mine], actor="t", context=context)
+
+    assert r.outcome is WriteOutcome.WRITTEN
+    assert calls == [("p1", NoticeKind.WIDER_CONFLICT, True)]
+    [notice] = store.list_notices("p1")
+    assert (notice.kind, notice.item_id) == (NoticeKind.WIDER_CONFLICT, mine.core.id)
 
 
 @pytest.mark.parametrize("candidate", ["narrower", "wider"])

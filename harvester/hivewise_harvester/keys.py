@@ -1,15 +1,19 @@
-"""This device's signing key: `<kb dir>/device.key`, enrolled as a KeyRecord.
+"""This device's signing key: `<kb dir>/device.key`, enrolled as a KeyRecord, and the local
+record that a team server enrolled it for the `[solo]` person.
 
 The private key lives only in that file (PEM PKCS8, mode 0600). It is never printed, logged
-or stored in the database; only its key id and public key are.
+or stored in the database; only its key id and public key are. Enrolling it on a server sends
+the public key only, in the link `enrolment_url` makes.
 """
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlencode
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -23,11 +27,57 @@ from hivewise_core.keys import (
     sign_items,
 )
 from hivewise_core.records import KeyRecord
+from hivewise_harvester.harvest import _write_atomically
 from hivewise_harvester.solo import Solo
 
-__all__ = ["DEVICE_KEY_FILENAME", "ensure_device_key", "sign_items"]
+__all__ = [
+    "DEVICE_KEY_FILENAME",
+    "ENROLMENT_FILE",
+    "enrolment_url",
+    "ensure_device_key",
+    "is_enrolled",
+    "record_enrolment",
+    "sign_items",
+]
 
 DEVICE_KEY_FILENAME = "device.key"
+# The server, person and key a team server reported enrolled, beside kb.toml.
+ENROLMENT_FILE = "enrolment.json"
+_ENROLMENT_FIELDS = ("server_url", "person_id", "key_id")
+
+
+def enrolment_url(server_url: str, key: Ed25519PrivateKey, *, label: str, person_id: str) -> str:
+    """The server's enrol page for this key: the public key, the device label and the
+    `[solo]` person it is to be enrolled for (the server refuses any other). Nothing secret
+    is in it."""
+    query = urlencode({"key": public_key_text(key), "label": label, "person_id": person_id})
+    return f"{server_url.rstrip('/')}/enrol?{query}"
+
+
+def record_enrolment(solo: Solo, *, server_url: str, key_id: str) -> None:
+    """Record that `server_url` reported `key_id` enrolled for the `[solo]` person."""
+    record = {"server_url": server_url.rstrip("/"), "person_id": solo.person_id, "key_id": key_id}
+    _write_atomically(solo.directory / ENROLMENT_FILE, json.dumps(record, indent=2) + "\n")
+
+
+def is_enrolled(solo: Solo, key_id: str) -> bool:
+    """Whether the local record names `[team] server_url`, the `[solo]` person and `key_id`.
+
+    False with no `server_url`, and for a record that is absent, unreadable or malformed, or
+    names another server, another person (after the identity was rewritten) or another key
+    (after a rotation).
+    """
+    server_url = solo.config.team.server_url
+    if not server_url:
+        return False
+    try:
+        record = json.loads((solo.directory / ENROLMENT_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # JSONDecodeError and UnicodeDecodeError included
+        return False
+    if not isinstance(record, dict):
+        return False
+    expected = (server_url.rstrip("/"), solo.person_id, key_id)
+    return tuple(record.get(field) for field in _ENROLMENT_FIELDS) == expected
 
 
 def ensure_device_key(

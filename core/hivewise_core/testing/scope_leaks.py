@@ -4,11 +4,12 @@ Every way an item, a dispute or a notice could cross a scope boundary, written o
 `Store` protocol and the core functions (spec Evaluation and testing: zero scope leaks; the
 note on dispute threads), so every adapter, Postgres in M3b too, passes the same pins.
 
-Each test reads as a person of `team_graph()`, over the team the `seeded` fixture writes. A
-leak test that passed on an empty result would prove nothing, so each first shows that a
-reader who should see the item does. A member push is built as review leaves it,
-`put_candidate`, `approve` and `sign_items`, so a step-1 rejection has a candidate row to
-discard. A failure here is a leak: it is fixed in the module that owns the rule, never here.
+Each test reads as a person of `team_graph()`, over the team `seed_team` writes (the `seeded`
+fixture; the server's scope-leak suite seeds the same team). A leak test that passed on an
+empty result would prove nothing, so each first shows that a reader who should see the item
+does. A member push is built as review leaves it, `put_candidate`, `approve` and
+`sign_items`, so a step-1 rejection has a candidate row to discard. A failure here is a
+leak: it is fixed in the module that owns the rule, never here.
 """
 
 from __future__ import annotations
@@ -177,6 +178,99 @@ def _served(store: Store, reader: Reader, question: str, *, now: datetime) -> se
     return {citation.id for citation in cited} | _hit_ids(hits)
 
 
+def seed_team(store: Store, clock: FakeClock) -> Seeded:
+    """Write the team every scope-leak test reads: TEAM_PERSONS, then one decision per scope,
+    a second in each team scope, a dispute over each team's two (all four members disputed),
+    a notice each for p1 and p2, and a key per person.
+
+    Each person is stored with the OIDC subject `sub-<person_id>`, so a server test's
+    `issuer.token(f"sub-{person_id}")` is that person's bearer; the contract's own
+    assertions read `team_graph()`, never the stored persons. The platform dispute's members
+    are alice's item and one dave wrote and alice approved: a linked author who reads no
+    team. The finance dispute's are bob's two.
+    """
+    for person in TEAM_PERSONS:
+        subject = f"sub-{person.person_id}"
+        identities = person.identities.replace(oidc_subject=subject)
+        store.put_person(person.replace(identities=identities), actor="seed")
+
+    def kept(scope: Scope, claim: str, author: Author, approver: str, status: Status) -> Item:
+        approval = Approval(approver=approver, approved_at=clock.now)
+        item = make_item(
+            status,
+            kind=Kind.DECISION,
+            claim=claim,
+            scope=scope,
+            author=author,
+            approval=approval,
+        )
+        store.insert([item], actor="seed")
+        return _stored(store, item.core.id)
+
+    active, disputed = Status.ACTIVE, Status.DISPUTED
+    mine = kept(
+        Scope(kind="person", id="p1"),
+        "Alice deploys from the release branch.",
+        ALICE,
+        "p1",
+        active,
+    )
+    members = {
+        "platform": [
+            kept(PLATFORM, "Platform deploys happen on Tuesday.", ALICE, "p1", disputed),
+            kept(PLATFORM, "Platform deploys happen on Thursday.", DAVE, "p1", disputed),
+        ],
+        "finance": [
+            kept(FINANCE, "Finance deploys happen on Monday.", BOB, "p2", disputed),
+            kept(FINANCE, "Finance deploys happen on Friday.", BOB, "p2", disputed),
+        ],
+    }
+    org = kept(ACME, "Acme deploys need a change ticket.", CAROL, "p3", active)
+    disputes = {
+        "platform": make_dispute(
+            _ids(members["platform"]), scope=str(PLATFORM), owner="p1", opened_at=clock.now
+        ),
+        "finance": make_dispute(
+            _ids(members["finance"]), scope=str(FINANCE), owner="p2", opened_at=clock.now
+        ),
+    }
+    for dispute in disputes.values():
+        store.open_dispute(dispute, actor="seed")
+    bobs_entry = Source(
+        type="session", link="session://bob", excerpt="finance deploys", captured_at=clock.now
+    )
+    notices = {
+        "p1": notice_for_item(mine, kind=NoticeKind.WIDER_CONFLICT, recipient="p1", now=clock.now),
+        "p2": notice_for_source(
+            bobs_entry,
+            kind=NoticeKind.CO_CONTRIBUTOR,
+            recipient="p2",
+            item_id=None,
+            now=clock.now,
+        ),
+    }
+    for notice in notices.values():
+        store.put_notice(notice, actor="seed")
+    keys: dict[str, tuple[Ed25519PrivateKey, KeyRecord]] = {}
+    for person in TEAM_PERSONS:
+        key = generate_private_key()
+        record = make_key(person.person_id, public_key=public_key_text(key))
+        store.put_key(record, actor="seed")
+        keys[person.person_id] = (key, record)
+    return Seeded(
+        items={
+            str(mine.core.scope): mine,
+            str(PLATFORM): members["platform"][0],
+            str(FINANCE): members["finance"][0],
+            str(ACME): org,
+        },
+        disputes=disputes,
+        members=members,
+        keys=keys,
+        notices=notices,
+    )
+
+
 class ScopeLeakContract:
     @pytest.fixture
     def embedder(self) -> FakeEmbedder:
@@ -194,90 +288,8 @@ class ScopeLeakContract:
 
     @pytest.fixture
     def seeded(self, store: Store, clock: FakeClock) -> Seeded:
-        """One decision per scope, a second in each team scope, a dispute over each team's
-        two (all four members disputed), a notice each for p1 and p2, and a key per person.
-
-        The platform dispute's members are alice's item and one dave wrote and alice
-        approved: a linked author who reads no team. The finance dispute's are bob's two.
-        """
-
-        def kept(scope: Scope, claim: str, author: Author, approver: str, status: Status) -> Item:
-            approval = Approval(approver=approver, approved_at=clock.now)
-            item = make_item(
-                status,
-                kind=Kind.DECISION,
-                claim=claim,
-                scope=scope,
-                author=author,
-                approval=approval,
-            )
-            store.insert([item], actor="seed")
-            return _stored(store, item.core.id)
-
-        active, disputed = Status.ACTIVE, Status.DISPUTED
-        mine = kept(
-            Scope(kind="person", id="p1"),
-            "Alice deploys from the release branch.",
-            ALICE,
-            "p1",
-            active,
-        )
-        members = {
-            "platform": [
-                kept(PLATFORM, "Platform deploys happen on Tuesday.", ALICE, "p1", disputed),
-                kept(PLATFORM, "Platform deploys happen on Thursday.", DAVE, "p1", disputed),
-            ],
-            "finance": [
-                kept(FINANCE, "Finance deploys happen on Monday.", BOB, "p2", disputed),
-                kept(FINANCE, "Finance deploys happen on Friday.", BOB, "p2", disputed),
-            ],
-        }
-        org = kept(ACME, "Acme deploys need a change ticket.", CAROL, "p3", active)
-        disputes = {
-            "platform": make_dispute(
-                _ids(members["platform"]), scope=str(PLATFORM), owner="p1", opened_at=clock.now
-            ),
-            "finance": make_dispute(
-                _ids(members["finance"]), scope=str(FINANCE), owner="p2", opened_at=clock.now
-            ),
-        }
-        for dispute in disputes.values():
-            store.open_dispute(dispute, actor="seed")
-        bobs_entry = Source(
-            type="session", link="session://bob", excerpt="finance deploys", captured_at=clock.now
-        )
-        notices = {
-            "p1": notice_for_item(
-                mine, kind=NoticeKind.WIDER_CONFLICT, recipient="p1", now=clock.now
-            ),
-            "p2": notice_for_source(
-                bobs_entry,
-                kind=NoticeKind.CO_CONTRIBUTOR,
-                recipient="p2",
-                item_id=None,
-                now=clock.now,
-            ),
-        }
-        for notice in notices.values():
-            store.put_notice(notice, actor="seed")
-        keys: dict[str, tuple[Ed25519PrivateKey, KeyRecord]] = {}
-        for person in TEAM_PERSONS:
-            key = generate_private_key()
-            record = make_key(person.person_id, public_key=public_key_text(key))
-            store.put_key(record, actor="seed")
-            keys[person.person_id] = (key, record)
-        return Seeded(
-            items={
-                str(mine.core.scope): mine,
-                str(PLATFORM): members["platform"][0],
-                str(FINANCE): members["finance"][0],
-                str(ACME): org,
-            },
-            disputes=disputes,
-            members=members,
-            keys=keys,
-            notices=notices,
-        )
+        """The team `seed_team` writes."""
+        return seed_team(store, clock)
 
     # --- reads ---------------------------------------------------------------------------
 

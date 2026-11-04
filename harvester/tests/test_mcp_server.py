@@ -224,6 +224,30 @@ def test_kb_add_tool_reports_a_refused_claim(solo: Solo) -> None:
     assert solo.store.list_candidates(solo.reader.person_id) == []
 
 
+def test_kb_add_refuses_in_team_mode(tmp_path: Path) -> None:
+    toml = default_config_toml()
+    team_line = '# server_url = "https://kb.example.com"  # set to push to a team server'
+    assert team_line in toml
+    (tmp_path / CONFIG_FILENAME).write_text(
+        toml.replace(team_line, 'server_url = "http://kb.test"')
+    )
+    solo = open_solo(tmp_path)
+    try:
+        server = build_server(solo)
+        args = {"claim": "Deploys happen on Tuesday.", "source_link": "manual://"}
+        refused = _result(server, "kb_add", args)
+        assert refused.is_error
+        [content] = refused.content
+        assert isinstance(content, TextContent)
+        assert content.text.endswith("kb_add is server-side in team mode; use http://kb.test/mcp")
+        assert solo.store.list_candidates(solo.reader.person_id) == []
+        assert solo.store.query_audit() == []
+        # The other tools still serve the local store.
+        assert _call(server, "kb_search", {"query": "deploys"}) == {"result": []}
+    finally:
+        solo.store.close()
+
+
 def test_kb_feedback_tool_votes_as_an_agent_and_the_cli_as_a_human(
     solo: Solo, monkeypatch: pytest.MonkeyPatch
 ) -> None:

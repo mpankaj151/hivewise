@@ -49,6 +49,7 @@ from hivewise_sqlite.store import SqliteStore
 NOW = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
 ME = Author(person_id="solo", display_name="Me", harvester_id="kb-cli")
 SCOPE = Scope(kind="person", id="solo")
+BOB_SCOPE = Scope(kind="person", id="p2")
 READER = Reader(person_id="solo", scopes=None)
 WINDOW = timedelta(days=14)
 NOTES = "file:///notes/deploys.md"
@@ -573,7 +574,7 @@ def test_reject_discards_and_edit_revalidates(store: SqliteStore) -> None:
     live = make_item(Status.ACTIVE, author=ME, scope=SCOPE)
     store.insert([live], actor="solo")
 
-    assert reject(store, [gone, "nope", live.core.id], actor="solo") == [gone]
+    assert reject(store, [gone, "nope", live.core.id], reviewer="solo", actor="solo") == [gone]
     assert store.get(gone, READER) is None
     assert status_of(store, live.core.id) == Status.ACTIVE
     assert ("discard_candidate", gone, "solo") in [
@@ -582,7 +583,14 @@ def test_reject_discards_and_edit_revalidates(store: SqliteStore) -> None:
 
     before = store.get(kept, READER)
     assert before is not None
-    edited = edit(store, kept, claim="We deploy on Wednesday.", kind=Kind.DECISION, topics=["ops"])
+    edited = edit(
+        store,
+        kept,
+        reviewer="solo",
+        claim="We deploy on Wednesday.",
+        kind=Kind.DECISION,
+        topics=["ops"],
+    )
     assert (edited.core.claim, edited.core.kind, edited.core.topics) == (
         "We deploy on Wednesday.",
         Kind.DECISION,
@@ -592,7 +600,7 @@ def test_reject_discards_and_edit_revalidates(store: SqliteStore) -> None:
     assert edited.flags == ["injection_suspect"] and edited.status == Status.CANDIDATE
     assert store.get(kept, READER) == edited
     # Only what is given changes.
-    edited = edit(store, kept, claim=None, kind=None, topics=["ops", "deploys"])
+    edited = edit(store, kept, reviewer="solo", claim=None, kind=None, topics=["ops", "deploys"])
     assert (edited.core.claim, edited.core.kind, edited.core.topics) == (
         "We deploy on Wednesday.",
         Kind.DECISION,
@@ -601,14 +609,37 @@ def test_reject_discards_and_edit_revalidates(store: SqliteStore) -> None:
 
     audit = store.query_audit()
     with pytest.raises(ValueError, match="^open_question is not a kind a person can add$"):
-        edit(store, kept, claim=None, kind=Kind.OPEN_QUESTION, topics=None)
+        edit(store, kept, reviewer="solo", claim=None, kind=Kind.OPEN_QUESTION, topics=None)
     with pytest.raises(ValueError, match="^claim must not be empty$"):
-        edit(store, kept, claim="  \n ", kind=None, topics=None)
+        edit(store, kept, reviewer="solo", claim="  \n ", kind=None, topics=None)
     assert store.query_audit() == audit  # refused before the store is touched
     with pytest.raises(NotFound):
-        edit(store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", claim="x", kind=None, topics=None)
+        edit(
+            store, "01ARZ3NDEKTSV4RRFFQ69G5FAV", reviewer="solo", claim="x", kind=None, topics=None
+        )
     with pytest.raises(CandidateError):
-        edit(store, pending, claim="Releases ship from a tag.", kind=None, topics=None)
+        edit(
+            store,
+            pending,
+            reviewer="solo",
+            claim="Releases ship from a tag.",
+            kind=None,
+            topics=None,
+        )
+
+    # Another person's candidate is outside the reviewer's queue: neither discarded nor
+    # rewritten, exactly as an absent id is not.
+    bobs = make_item(
+        Status.CANDIDATE, claim="Finance closes on Fridays.", author=BOB, scope=BOB_SCOPE
+    )
+    store.put_candidate(bobs)
+    unchanged = store.get(bobs.core.id, READER)
+    assert unchanged is not None
+    assert reject(store, [bobs.core.id], reviewer="solo", actor="solo") == []
+    with pytest.raises(NotFound):
+        edit(store, bobs.core.id, reviewer="solo", claim="x", kind=None, topics=None)
+    assert store.get(bobs.core.id, READER) == unchanged
+    assert store.list_candidates("p2") == [unchanged]
 
 
 def test_held_lists_the_held_items_signed_by_the_persons_keys(store: SqliteStore) -> None:

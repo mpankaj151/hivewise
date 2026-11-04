@@ -23,6 +23,7 @@ source text, a claim or a secret.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import tempfile
@@ -69,6 +70,13 @@ class HarvestStatus(BaseModel):
     sources: dict[str, SourceHealth] = {}
     spend: dict[str, int] = {}  # cumulative tokens per role
     needs_review: int = 0  # records in the needs-review directory
+    # What the team server rejected or blocked of this member's pushes, by reason, a refused
+    # device key under its code (kb push).
+    server_rejections: dict[str, int] = {}
+    # The ids kb push put back in the review queue (rejected for a reason that can pass
+    # later, push.RETURNED_REASONS), each once, pruned on each save to those still queued
+    # unapproved.
+    returned_for_review: list[str] = []
 
 
 class SourceRun(BaseModel):
@@ -112,10 +120,11 @@ def save_status(directory: Path, status: HarvestStatus) -> None:
 
 
 def _write_atomically(path: Path, text: str) -> None:
-    """Write a temporary file beside `path`, flush it to disk, then rename it over `path`.
+    """Write a temporary file beside `path`, flush it to disk, rename it over `path`, then
+    flush the directory, so the new name survives a crash too.
 
     A reader sees the old file or the new one, never part of either. The file is created
-    readable by its owner only.
+    readable by its owner only. A push batch is its items' only copy once it is written.
     """
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
@@ -127,6 +136,23 @@ def _write_atomically(path: Path, text: str) -> None:
     except BaseException:
         Path(temp).unlink(missing_ok=True)
         raise
+    _fsync_directory(path.parent)
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Flush a directory's entries to disk (POSIX); skipped where the platform cannot open a
+    directory or sync one."""
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:  # Windows opens no directory
+        return
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EBADF):
+            raise
+    finally:
+        os.close(fd)
 
 
 def _needs_review_count(directory: Path) -> int:

@@ -4,7 +4,7 @@ Branch `worktree-m3-team`, plan `docs/superpowers/plans/2026-10-26-hivewise-m3a-
 
 ## M3 exit measurements
 
-- Zero scope leaks: the `ScopeLeakContract` passes on the memory store and on SQLite (on disk and in memory), and `--suite corpus` reports `cross_scope_leaks: 0`. The server and RLS layer of the leak suite is M3b.
+- Zero scope leaks: the `ScopeLeakContract` passes on the memory store and on SQLite (on disk and in memory), and `--suite corpus` reports `cross_scope_leaks: 0`. The server and RLS layer of the leak suite is M3b. (done M3b-1)
 - No corpus disagreement silently superseded: `disagreements_preserved: true` and `conflict_outcomes_ok: true`, gated by `--suite corpus` in CI.
 - Conflict-classification accuracy of at least 85% with a real classify model: **not measured (no key)**. Neither `HIVEWISE_MODEL_API_KEY` nor `ANTHROPIC_API_KEY` was set in the build environment. The scripted classifier scores 1.0 by construction (`"accuracy_classifier": "scripted"`). Measure it with `python -m hivewise_evals --suite corpus --classify <dir>`, where `<dir>` holds a `kb.toml` whose `[models.classify]` names a real provider, and record the figure here.
 - Other corpus figures at the branch head: recall@5 1.0 on exact queries, recall@5 1.0 on paraphrased queries, redaction recall 1.0, prescreen recall 1.0, screen false positives 0, dedupe precision 1.0, followed injections 0.
@@ -15,7 +15,7 @@ M3a built the team semantics on the existing adapters. M3b (next) builds the tea
 
 ## Plan review loop
 
-- Round 1: 22 findings (0 B, 8 M, 14 m) -> commit 1169247. Rulings: 85% exit measured by --classify at finish or recorded "not measured"; no kb key rotate before M3b, revoked device key self-enrols a fresh one; step-1/2 rejection discards the candidate.
+- Round 1: 22 findings (0 B, 8 M, 14 m) -> commit 1169247. Rulings: 85% exit measured by --classify at finish or recorded "not measured"; no kb key rotate before M3b, revoked device key self-enrols a fresh one (decided M3b: no kb key rotate; kb enrol replaces a key the server revoked, Task 9); step-1/2 rejection discards the candidate.
 - Round 2: 17 (0 B, 5 M, 12 m) -> 7b80917. Ruling: --classify real model only measures conflict_accuracy; outcome gates stay scripted.
 - Round 3: 13 (1 B, 3 M, 9 m), 12 applied -> 1aec183. Ruling: write phase in one batch, re-checks after commit one batch each, failures audited recheck_deferred.
 - Round 4: 17 (0 B, 4 M, 13 m), 16 applied, 1 rejected -> 50a8c85. Ruling: ingest_context.py leaf module breaks the ingest/disputes cycle.
@@ -83,14 +83,14 @@ M3a built the team semantics on the existing adapters. M3b (next) builds the tea
 - Ruling: an item moving CONTESTED -> DISPUTED (open_or_join) keeps its open CONTESTED notice; when the dispute closes _settle_member contests it again and that notice suppresses a duplicate — costs a prompt the owner cannot act on while the dispute is open (confirm refuses a non-CONTESTED item); flagged for the final review.
 - Task 12: implementer DONE_WITH_CONCERNS at ddeebf2 (1354 passed, gates clean; 8 mutations caught). Ruling: compromise_key selects items and merged entries by the key record's stored compromised_since (kept at the earliest time by revoked_key), not the argument — otherwise a rerun after a failed hold batch with a later time leaves items signed between the two times live — costs one re-read and a test. Accepted: revoke_key commits before the hold batch (revocation durable when holds fail; a rerun completes them); refused_revoke audits the key id as item_id; _co_contributor_notices takes runner: str | None; kb review held builds no context; ruling 7 already held in revoked_key.
 - Ruling: the final fix wave takes the Important, the three triaged deferred minors, final Minors 1 (reroute per-dispute batch), 4 (notice lines print the item id), 8 (README upgrade facts: db_version 2 no downgrade, read-only commands upsert the person on adoption, M2b trust stays 0.5 until recomputed), 9 (cap the brief's dispute list), and the Task 15 doc minors (README:110 wording, m2b-deferred:94, m2a-deferred:183/:187 marks) — each is cheap and either a correctness/atomicity rule, a user-visible gap, or a record that would mislead — costs one fix dispatch.
-- Ruling: final Minors 2 (adopt_legacy_disagreements concurrent-run re-check), 3 (undoing a KEEP ruling writes tombstones over the kept claim), 5 (a hold dismisses only CONTESTED notices, not WIDER_CONFLICT), 6 (one post_notice reader guard instead of four checks) and 7 (route wrapper and dispute-scope computation each written twice) stay deferred to the M3a followups doc, with 3, 5 and 6 named for the M3b plan — they need a design decision or matter only under M3b's concurrent server and real team graphs — costs a possible M3b rework.
+- Ruling: final Minors 2 (adopt_legacy_disagreements concurrent-run re-check) (decided M3b, see the plan's Global Constraints), 3 (undoing a KEEP ruling writes tombstones over the kept claim) (decided M3b, see the plan's Global Constraints), 5 (a hold dismisses only CONTESTED notices, not WIDER_CONFLICT) (done M3b), 6 (one post_notice reader guard instead of four checks) (done M3b) and 7 (route wrapper and dispute-scope computation each written twice) stay deferred to the M3a followups doc, with 3, 5 and 6 named for the M3b plan — they need a design decision or matter only under M3b's concurrent server and real team graphs — costs a possible M3b rework.
 
 ## Carried to M3b
 
-- The M3b push endpoint refuses any pushed item whose `author.harvester_id` is the `kb-add` marker (recorded in the plan's Scope split).
-- The core keeps precise `NotAuthorised` errors; the M3b server maps `NotAuthorised` to the same response as `NotFound` at the transport boundary, so a remote caller cannot learn whether an id exists (recorded in the plan's Scope split).
-- Carry to M3b (followups doc): under a restricted reader, a held item whose key person cannot read its scope is neither listed nor counted by review.held, and only that person may decline it — make it discoverable to an admin; a re-approved item keeps the revoked key's signature, signer_key_id and original approval, its new provenance recorded only by the reapprove audit — decide how a server re-verification treats it.
-- Carry to M3b (followups doc): can_erase lets an author retract/forget their own item in a scope they can no longer read (the spec erase list allows the author), which can close a team dispute; decide whether the author needs current read access.
+- The M3b push endpoint refuses any pushed item whose `author.harvester_id` is the `kb-add` marker (recorded in the plan's Scope split). (done M3b)
+- The core keeps precise `NotAuthorised` errors; the M3b server maps `NotAuthorised` to the same response as `NotFound` at the transport boundary, so a remote caller cannot learn whether an id exists (recorded in the plan's Scope split). (done M3b-1 for every route this part serves; the M3b-2 endpoints apply the same mapping)
+- Carry to M3b (followups doc): under a restricted reader, a held item whose key person cannot read its scope is neither listed nor counted by review.held, and only that person may decline it — make it discoverable to an admin (carried to M3b-2); a re-approved item keeps the revoked key's signature, signer_key_id and original approval, its new provenance recorded only by the reapprove audit — decide how a server re-verification treats it. (decided M3b, see the plan's Global Constraints)
+- Carry to M3b (followups doc): can_erase lets an author retract/forget their own item in a scope they can no longer read (the spec erase list allows the author), which can close a team dispute; decide whether the author needs current read access. (decided M3b, see the plan's Global Constraints)
 
 ## Deferred minors from the task reviews
 
@@ -143,9 +143,9 @@ The whole-branch reviewer triaged these. The fix wave took the ones it named (th
 - Task 8: minor (deferred): test_cli.py ~1809 lines, test_serving.py ~1156.
 - Task 9: minor (deferred): kb rule catches any ValueError around rule (team_cmd.py:172); a dedicated argument-refusal exception would narrow it.
 - Task 9: minor (deferred): the blank-claim check duplicates check_person_input's claim half (disputes.py:310-311 vs ingest.py:135-136); move it to the ingest_context leaf.
-- Task 9: minor (deferred, M3b): rule reads the open dispute and members before its batch; under a concurrent server re-read inside the batch.
+- Task 9: minor (deferred, M3b): rule reads the open dispute and members before its batch; under a concurrent server re-read inside the batch. (decided M3b, see the plan's Global Constraints)
 - Task 9: minor (deferred): no CLI test of a successful --contexts ruling; test_cli.py ~2041 lines with untyped helpers (_dispute, _solo_disputes).
-- Task 10: minor (deferred, plan round 23 / M3b): confirm reveals existence (NotFound vs NotAuthorised); M3b maps it at the transport.
+- Task 10: minor (deferred, plan round 23 / M3b): confirm reveals existence (NotFound vs NotAuthorised); M3b maps it at the transport. (carried to M3b-2: the confirm endpoint applies the http_error mapping of Task 6)
 - Task 10: minor (deferred): _row duplicated verbatim in feedback.py:61-66 and disputes.py:61-66 (and inline at ingest.py:280-282); move to the ingest_context leaf.
 - Task 10: minor (deferred): MCP test pins only record_vote's actor as the agent principal, not refused_feedback's.
 - Task 10: minor (deferred, spec consequence): confirm's clear_votes deletes flagged notes; the audit log keeps ids only.

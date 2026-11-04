@@ -1,11 +1,15 @@
 import base64
 import hashlib
+from types import MappingProxyType
+from typing import Any
 
 import pytest
+import rfc8785
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from hivewise_core.keys import (
+    canonical_payload,
     generate_private_key,
     key_id_for,
     load_private_key_pem,
@@ -13,7 +17,10 @@ from hivewise_core.keys import (
     public_key_text,
     sign_core,
     sign_items,
+    sign_payload,
+    verify_canonical,
     verify_core,
+    verify_payload,
 )
 from hivewise_core.schema import canonical_signed_json
 from hivewise_core.testing.factories import make_core, make_item, make_key
@@ -29,6 +36,55 @@ def test_sign_and_verify_round_trip_and_tamper() -> None:
     assert verify_core(core, sig, pub) and len(key_id_for(pub)) == 16
     assert not verify_core(core.model_copy(update={"claim": "x"}), sig, pub)
     assert not verify_core(core, "not-base64!", pub) and not verify_core(core, sig, "AAAA")
+
+
+def test_sign_payload_and_verify_payload_round_trip_and_tamper() -> None:
+    key = generate_private_key()
+    pub = public_key_text(key)
+    items = [{"core": {"claim": "Deploys happen on Tuesday.", "topics": ["deploys"]}, "trust": 0.5}]
+    payload: dict[str, Any] = {
+        "key_id": key_id_for(pub),
+        "sent_at": "2026-10-01T09:00:00+00:00",
+        "items": items,
+    }
+    sig = sign_payload(payload, key)
+    assert verify_payload(payload, sig, pub) and "=" not in sig
+    # The signature is over the payload's RFC 8785 canonical JSON, so key order is not signed
+    # and any Mapping reads as the dict it holds.
+    key.public_key().verify(base64.urlsafe_b64decode(sig + "=="), rfc8785.dumps(payload))
+    assert verify_payload(dict(reversed(payload.items())), sig, pub)
+    assert verify_payload(MappingProxyType(payload), sig, pub)
+    # Any change to any value, nested or not, and any key added or dropped, breaks it.
+    changed_items = [{**items[0], "core": {**items[0]["core"], "claim": "Deploys are Monday."}}]
+    for tampered in (
+        {**payload, "sent_at": "2026-10-01T09:00:00Z"},  # the same time, other text
+        {**payload, "key_id": key_id_for(public_key_text(generate_private_key()))},
+        {**payload, "items": changed_items},
+        {**payload, "items": [{**items[0], "trust": 0.9}]},
+        {**payload, "items": []},
+        {**payload, "signature": sig},
+        {k: v for k, v in payload.items() if k != "items"},
+    ):
+        assert not verify_payload(tampered, sig, pub), tampered
+    # Another key's public half, a malformed signature or key, and a payload outside RFC
+    # 8785's domain are False, never an error.
+    assert not verify_payload(payload, sig, public_key_text(generate_private_key()))
+    assert not verify_payload(payload, sig[:-4], pub) and not verify_payload(payload, "", pub)
+    assert not verify_payload(payload, "not-base64!", pub)
+    assert not verify_payload(payload, sig, "AAAA") and not verify_payload(payload, sig, "")
+    assert not verify_payload({**payload, "items": [{"n": 2**60}]}, sig, pub)
+    # So is one nested past the interpreter's recursion limit, which RFC 8785 recurses on.
+    deep: dict[str, Any] = {}
+    for _ in range(2000):
+        deep = {"n": deep}
+    assert canonical_payload({**payload, "items": [deep]}) is None
+    assert not verify_payload({**payload, "items": [deep]}, sig, pub)
+    # The canonical bytes verify under the key, and only under it.
+    canonical = canonical_payload(payload)
+    assert canonical == rfc8785.dumps(payload)
+    assert verify_canonical(canonical, sig, pub)
+    assert not verify_canonical(canonical, sig, public_key_text(generate_private_key()))
+    assert not verify_canonical(canonical + b" ", sig, pub)
 
 
 def test_the_signature_covers_the_canonical_signed_json() -> None:

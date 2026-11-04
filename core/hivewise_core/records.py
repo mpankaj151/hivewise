@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+from collections.abc import Sequence
 from enum import StrEnum
 from typing import Any, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from hivewise_core.errors import StoreError
-from hivewise_core.schema import EXCERPT_MAX, Author, normalise_claim
+from hivewise_core.schema import EXCERPT_MAX, ITEM_ID_PATTERN, Author, Scope, normalise_claim
 
 
 class _Record(BaseModel):
@@ -79,12 +80,16 @@ class Identities(_Record):
 
 
 class Person(_Record):
+    """A person. `admin_demoted` records that an admin took `admin` away, so a sign-in with
+    an email `[server] admin_emails` lists never grants it back; granting it clears it."""
+
     person_id: str = Field(min_length=1)
     display_name: str = Field(min_length=1)
     identities: Identities = Field(default_factory=Identities)
     teams: list[str] = Field(default_factory=list)
     org: str | None = None
     admin: bool = False
+    admin_demoted: bool = False
 
 
 class KeyRecord(_Record):
@@ -98,6 +103,51 @@ class KeyRecord(_Record):
     revoked_at: AwareDatetime | None = None
     compromised_since: AwareDatetime | None = None
     reason: str | None = None
+
+
+def bot_scopes_valid(scopes: Sequence[str]) -> bool:
+    """Whether scopes may bind a bot token: at least one, and each a team or org scope.
+
+    A bot never reads a person scope, so neither a person scope nor `*` nor any text that is
+    not a scope may bind one.
+    """
+    if not scopes:
+        return False
+    for text in scopes:
+        try:
+            scope = Scope.parse(text)
+        except ValueError:
+            return False
+        if scope.kind not in ("team", "org"):
+            return False
+    return True
+
+
+class TokenRecord(_Record):
+    """An issued agent or bot token. The secret itself is never stored, only its SHA-256.
+
+    A person token is bound to its person, who owns it, and carries no scopes. A bot token is
+    bound to a fixed list of team and org scopes, never a person, and has an owner.
+    """
+
+    token_id: str = Field(pattern=ITEM_ID_PATTERN)
+    secret_hash: str = Field(pattern=r"^[0-9a-f]{64}$", repr=False)
+    kind: Literal["person", "bot"]
+    person_id: str | None = None
+    scopes: list[str] = Field(default_factory=list)
+    owner: str = Field(min_length=1)
+    label: str = Field(min_length=1)
+    issued_at: AwareDatetime
+    revoked_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def _bound_to_a_person_or_scopes(self) -> TokenRecord:
+        if self.kind == "person":
+            if self.person_id is None or self.scopes or self.owner != self.person_id:
+                raise ValueError("a person token is bound to its owner and carries no scopes")
+        elif self.person_id is not None or not bot_scopes_valid(self.scopes):
+            raise ValueError("a bot token is bound to team or org scopes and no person")
+        return self
 
 
 class Dispute(_Record):
@@ -157,6 +207,15 @@ def author_keys(author: Author) -> list[str]:
     if author.person_id is not None:
         keys.append(f"person:{author.person_id}")
     keys.append(f"name:{normalise_claim(author.display_name)}")
+    return keys
+
+
+def forget_keys(author: Author, *, everyone: bool) -> list[str | None]:
+    """The keys a forget writes its tombstones under, for every adapter and for withdrawal:
+    the author's keys, and the author-free key (None) when the forget is for everyone."""
+    keys: list[str | None] = [*author_keys(author)]
+    if everyone:
+        keys.append(None)
     return keys
 
 

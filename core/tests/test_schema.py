@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -5,6 +6,7 @@ from pydantic import ValidationError
 
 from hivewise_core.schema import (
     EXCERPT_MAX,
+    ITEM_ID_PATTERN,
     SCHEMA_VERSION,
     Approval,
     Author,
@@ -23,6 +25,8 @@ from hivewise_core.schema import (
     item_json_schema,
     new_item_id,
     normalise_claim,
+    search_phrases,
+    search_tokens,
 )
 from hivewise_core.testing.factories import make_item
 
@@ -55,6 +59,11 @@ def core(**overrides: object) -> SignedCore:
 def test_new_item_id_is_a_26_char_ulid() -> None:
     a, b = new_item_id(), new_item_id()
     assert len(a) == 26 and a != b
+    # The shape every id-checking site shares: 26 Crockford base32 characters, upper case.
+    assert re.fullmatch(ITEM_ID_PATTERN, a) and re.fullmatch(ITEM_ID_PATTERN, b)
+    lower = "01arz3ndektsv4rrffq69g5fav"
+    for bad in (lower, a[:25], a + "0", "I" + a[1:], "L" + a[1:], "O" + a[1:], "U" + a[1:]):
+        assert re.fullmatch(ITEM_ID_PATTERN, bad) is None, bad
 
 
 def test_scope_round_trips_through_string() -> None:
@@ -79,6 +88,43 @@ def test_normalise_claim_collapses_case_whitespace_and_trailing_punctuation(vari
 
 def test_normalise_claim_keeps_internal_punctuation() -> None:
     assert normalise_claim("Retention is 30 days, not 90.") == "retention is 30 days, not 90"
+
+
+@pytest.mark.parametrize(
+    ("text", "tokens"),
+    [
+        # Every character that is not a letter, a number or a private-use character separates,
+        # as in FTS5's unicode61: hostnames, paths, emails and versions split into their words.
+        ("Via deploy.internal.example.com", ["via", "deploy", "internal", "example", "com"]),
+        ("Run /usr/local/bin/kb", ["run", "usr", "local", "bin", "kb"]),
+        ("Mail alice@example.com.", ["mail", "alice", "example", "com"]),
+        ("Python 3.12.1 is pinned", ["python", "3", "12", "1", "is", "pinned"]),
+        ('Reach 50% of "hosts"; prints %s', ["reach", "50", "of", "hosts", "prints", "s"]),
+        ("Glyph ab\ue000cd here", ["glyph", "ab\ue000cd", "here"]),
+        # A Latin letter with one diacritic folds to its ASCII letter, precomposed or
+        # combining; normalise_claim's casefold and NFKC run first.
+        ("The caf\u00e9 and the cafe\u0301", ["the", "cafe", "and", "the", "cafe"]),
+        ("Die Stra\u00dfe, the \ufb01le", ["die", "strasse", "the", "file"]),
+        # A letter with two diacritics, and every letter of another script, is kept.
+        ("Vi\u1ec7t Nam", ["vi\u1ec7t", "nam"]),
+        ("\u043c\u043e\u0439", ["\u043c\u043e\u0439"]),
+        ("\u304c\u3063\u3053\u3046", ["\u304c\u3063\u3053\u3046"]),
+        ("\u03ac\u03b4\u03b5\u03b9\u03b1", ["\u03ac\u03b4\u03b5\u03b9\u03b1"]),
+        ("...", []),
+    ],
+)
+def test_search_tokens_follow_unicode61(text: str, tokens: list[str]) -> None:
+    assert search_tokens(text) == tokens
+
+
+def test_search_phrases_are_each_query_words_tokens() -> None:
+    # One phrase per space-separated word of the query, as SQLite quotes each word.
+    assert search_phrases('Mail "alice@example.com", 3.12 ...') == [
+        ["mail"],
+        ["alice", "example", "com"],
+        ["3", "12"],
+    ]
+    assert search_phrases("...") == []
 
 
 def test_content_hash_depends_on_scope() -> None:

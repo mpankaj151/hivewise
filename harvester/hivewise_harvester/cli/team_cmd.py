@@ -10,9 +10,9 @@ from typing import Annotated, Any, Literal
 import typer
 
 from hivewise_core import serving
-from hivewise_core.config import build_classifier, build_completer
+from hivewise_core.config import build_classifier, build_completer, load_config
 from hivewise_core.disputes import RulingOutcome, reroute_open_disputes, rule
-from hivewise_core.errors import RulingBlocked
+from hivewise_core.errors import HivewiseError, RulingBlocked
 from hivewise_core.feedback import confirm
 from hivewise_core.models import TokenBudget
 from hivewise_core.privacy.redact import redact_text
@@ -24,6 +24,7 @@ from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
     DirOption,
     JsonOption,
+    _merged_target,
     _with_solo,
     _withdrawal_classifier,
 )
@@ -74,6 +75,18 @@ def key_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -> N
     _with_solo(directory, body)
 
 
+def _revoke_on_the_server(server_url: str, key_id: str) -> str:
+    """Why kb key revoke refuses on a member machine in team mode, and the two ways to revoke
+    the key where it is live: the server (the remote kb key revoke is M3b-2)."""
+    url, key = server_url.rstrip("/"), one_line_safe(key_id)
+    return (
+        f"kb key revoke does not reach {url} from this machine: sign in and call POST "
+        f"{url}/v1/keys/{key}/revoke (with compromised_since when the device was "
+        f"compromised), or ask an admin to run kb key revoke {key} [--compromised-since TIME] "
+        'on the team store ([store] adapter = "postgres"); then run kb enrol'
+    )
+
+
 def _compromise_time(text: str) -> datetime | None:
     """The time `text` gives in ISO 8601 with a UTC offset; None for any other text, since a
     key-compromise time is never given an assumed zone."""
@@ -105,13 +118,26 @@ def key_revoke(
     time, or after an earlier one given before, is held, out of serving until you re-approve
     or decline it in kb review, and its merged entries since then are removed. A rerun
     completes holds an earlier run left undone. A reason is stored as the deterministic
-    redaction rules and kb.toml's privacy blocklist leave it, as one line."""
+    redaction rules and kb.toml's privacy blocklist leave it, as one line. On a member
+    machine in team mode ([team] server_url set, the store not Postgres) it refuses and
+    changes nothing; revoke the key on the server instead."""
     since: datetime | None = None
     if compromised_since is not None:
         since = _compromise_time(compromised_since)
         if since is None:  # refused before the store is opened, so nothing is written
             typer.echo(_NEEDS_OFFSET, err=True)
             raise typer.Exit(2)
+    try:
+        config = load_config(directory)
+    except HivewiseError as exc:  # as _with_solo reports it
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    server_url = config.team.server_url
+    if server_url is not None and config.store.adapter != "postgres":
+        # A local revoke would report success while the key stays live on the server, and the
+        # next kb add would mint and enrol a fresh key beside it. No store is opened.
+        typer.echo(_revoke_on_the_server(server_url, key_id), err=True)
+        raise typer.Exit(1)
 
     def body(solo: Solo) -> int:
         cleaned = None
@@ -326,14 +352,21 @@ def kb_retract(item_id: str, directory: DirOption = Path(".")) -> None:
     now cannot be added again. You may if you wrote it, are a listed expert for its topics
     who reads its scope, are the person of its person scope, or are an admin. What it
     superseded is restored, what it was linked to is re-checked, and co-contributors who
-    read it are notified."""
+    read it are notified. An item merged into another is retracted from it, its merged
+    entry's author counting as its author."""
 
     def body(solo: Solo) -> int:
+        target_id = _merged_target(solo, item_id)
         with _withdrawal_classifier(solo) as classifier:
             context = team.ingest_context(solo, classifier)
             report = retract(
                 solo.store, item_id, person_id=solo.person_id, context=context, actor=solo.person_id
             )
+        if target_id is not None:
+            typer.echo(
+                f"retracted {item_id} (merged into {target_id}): {report.tombstones} tombstones"
+            )
+            return 0
         typer.echo(
             f"retracted {item_id}: {report.unlinked} links removed, "
             f"restored {report.restored or 'nothing'}, rechecked {len(report.rechecked)}, "

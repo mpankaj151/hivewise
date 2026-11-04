@@ -47,6 +47,16 @@ from hivewise_core.schema import Author, Item, Scope, SignedCore, Source, Status
 INJECTION_SUSPECT = "injection_suspect"
 LOW_CONFIDENCE = "low_confidence"
 REDACTION_UNVERIFIED = "redaction_unverified"
+# The flags run_document sets on a candidate before review, the one managed field a member's
+# own pipeline fills: a member push may carry these and no other (spec Item schema).
+PIPELINE_FLAGS = frozenset({INJECTION_SUSPECT, LOW_CONFIDENCE, REDACTION_UNVERIFIED})
+# The source types a member's own machine writes: a harvested session or agent-memory
+# document (build_candidate) and a claim added by hand (kb add, kb serve's kb_add). A member
+# push may carry no other, since each type starts an item at its own authority (trust.py).
+SESSION_SOURCE = "session"
+MEMORY_SOURCE = "memory"
+MANUAL_SOURCE = "manual"
+MEMBER_SOURCE_TYPES = frozenset({SESSION_SOURCE, MEMORY_SOURCE, MANUAL_SOURCE})
 # M3 sets it on items ingested from a key after its reported compromise time. Nothing writes
 # it yet; kb_brief excludes it.
 KEY_COMPROMISED = "key_compromised"
@@ -136,7 +146,7 @@ def build_candidate(
     else:
         valid_from, explicit = datetime.combine(extracted.valid_from, time.min, tzinfo=UTC), True
     source = Source(
-        type="session" if doc.kind in ("session_facets", "session_native") else "memory",
+        type=SESSION_SOURCE if doc.kind in ("session_facets", "session_native") else MEMORY_SOURCE,
         link=doc.link,
         excerpt=extracted.excerpt,
         captured_at=doc.captured_at,

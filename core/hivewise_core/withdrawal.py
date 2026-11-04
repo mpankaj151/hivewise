@@ -19,8 +19,12 @@ in two phases with a hard boundary between them:
 that need more in the write batch call `_withdraw_writes` inside their own and `recheck_all`
 after it, as `compromise_key`, `reapprove` and `decline` do. Who may forget or retract is
 `can_erase`'s, never routing's. Co-contributors are notified by notices built only from their
-own merged entries, and only those who read the item. A notice is dismissed by its recipient,
-or by the solo person.
+own merged entries, and only those who read the item (`post_notice`). A notice is dismissed by
+its recipient, or by the solo person.
+
+An item merged into another has no row, so `kb forget` and `kb retract` on its id erase it from
+its target (spec Erasure > A merged id): its merged entries go, its claim is tombstoned under
+the entry's recorded author, and the target's trust is recomputed. Nothing is withdrawn.
 
 A key revoked with a compromise time holds every item it signed that was ingested after
 then, and removes its later merged entries; ingested_at decides, never the signed
@@ -47,6 +51,7 @@ from hivewise_core.ingest_context import (
     dismiss_item_notices,
     notice_for_item,
     notice_for_source,
+    post_notice,
     tombstoned,
 )
 from hivewise_core.owners import OwnersFile
@@ -57,11 +62,18 @@ from hivewise_core.records import (
     NoticeKind,
     TombstoneKind,
     author_keys,
+    forget_keys,
     keyed_hash,
 )
-from hivewise_core.schema import LIVE_STATUSES, Item, Source, Status
+from hivewise_core.schema import LIVE_STATUSES, Author, Item, MergedSource, Source, Status
 from hivewise_core.scopes import ScopeGraph
-from hivewise_core.store import ErasureReport, Store, still_superseded, superseded_predecessors
+from hivewise_core.store import (
+    ErasureReport,
+    Reader,
+    Store,
+    still_superseded,
+    superseded_predecessors,
+)
 from hivewise_core.trust import compute_trust
 
 _NOT_ON_THE_LIST = (
@@ -83,7 +95,8 @@ class WithdrawalReport(BaseModel):
     call drops them itself); `restored` the other ends that were superseded and are active or
     contested again; `rechecked` and `deferred` the re-checks that ran and those that raised;
     `notified` the co-contributors sent a notice, in write order. `reject_reason` is set only
-    when a re-approval failed its checks and declined the held item instead.
+    when a re-approval failed its checks and declined the held item instead. `tombstones` is
+    set only by an erasure on a merged id, to the stones it wrote; every other path leaves 0.
     """
 
     item_id: str
@@ -95,6 +108,7 @@ class WithdrawalReport(BaseModel):
     deferred: list[str] = []
     notified: list[str]
     reject_reason: str | None = None
+    tombstones: int = 0
 
 
 class CompromiseReport(BaseModel):
@@ -333,12 +347,27 @@ def forget_item(
 ) -> tuple[ErasureReport, WithdrawalReport]:
     """Erase the item (`kb forget <id>`, `--everyone` when `everyone`) and withdraw it.
 
-    `NotFound` for an absent item; `NotAuthorised` unless `can_erase`, audited
-    `refused_forget`. The erasure, the deletion of every notice naming the item (so none
-    keeps its id, link or excerpt) and the co-contributor notices land in the withdrawal's
-    one batch, before any re-check.
+    An id with no row but a merged entry is erased from its target instead (`_erase_merged`),
+    with an empty withdrawal carrying its tombstones; `NotFound` when it has neither.
+    `NotAuthorised` unless `can_erase`, audited `refused_forget`. The erasure, the deletion
+    of every notice naming the item (so none keeps its id, link or excerpt) and the
+    co-contributor notices land in the withdrawal's one batch, before any re-check.
     """
-    item = _row(store, item_id)  # read before the erasure: its merged entries go with it
+    item = store.get(item_id, INGEST_READER)  # read before the erasure: its entries go with it
+    if item is None:
+        target_id, entry = _merged_entry(store, item_id)
+        erasure = _erase_merged(
+            store,
+            item_id,
+            target_id,
+            entry,
+            person_id=person_id,
+            everyone=everyone,
+            kind=TombstoneKind.FORGET,
+            context=context,
+            actor=actor,
+        )
+        return erasure, _merged_withdrawal(item_id, erasure)
     if not can_erase(
         store,
         item,
@@ -369,14 +398,31 @@ def retract(
 ) -> WithdrawalReport:
     """Retract a live item (`kb retract <id>`) and withdraw it.
 
-    `NotFound` for an absent item; `NotAuthorised` unless `can_erase` (not for everyone),
-    audited `refused_retract`; `StoreError` for an item that is not live. In the
-    withdrawal's one batch the item becomes retracted, a retraction tombstone is written
-    under each of its author keys (never the author-free one, so co-contributors can re-add
-    their own copies), every notice naming it is deleted and its co-contributors are
-    notified. A tombstone never weakens: a key that already has a forget stone keeps it.
+    An id with no row but a merged entry is retracted from its target instead
+    (`_erase_merged`; liveness is not checked, since every merge target is live), with an
+    empty withdrawal carrying its tombstones; `NotFound` when it has neither.
+    `NotAuthorised` unless `can_erase` (not for everyone), audited `refused_retract`;
+    `StoreError` for an item that is not live. In the withdrawal's one batch the item
+    becomes retracted, a retraction tombstone is written under each of its author keys
+    (never the author-free one, so co-contributors can re-add their own copies), every
+    notice naming it is deleted and its co-contributors are notified. A tombstone never
+    weakens: a key that already has a forget stone keeps it.
     """
-    item = _row(store, item_id)
+    item = store.get(item_id, INGEST_READER)
+    if item is None:
+        target_id, entry = _merged_entry(store, item_id)
+        erasure = _erase_merged(
+            store,
+            item_id,
+            target_id,
+            entry,
+            person_id=person_id,
+            everyone=False,
+            kind=TombstoneKind.RETRACTION,
+            context=context,
+            actor=actor,
+        )
+        return _merged_withdrawal(item_id, erasure)
     if not can_erase(
         store, item, person_id=person_id, owners=context.owners, graph=context.graph, everyone=False
     ):
@@ -388,7 +434,7 @@ def retract(
 
     def _remove() -> list[str]:
         store.update_state(item_id, status=Status.RETRACTED, audit_action="retract", actor=actor)
-        _retraction_tombstones(store, item)
+        _retraction_tombstones(store, item_id, item.content_hash, item.core.author)
         store.delete_notices_for(item_id, actor=actor)
         return _co_contributor_notices(store, item, runner=person_id, context=context, actor=actor)
 
@@ -396,15 +442,128 @@ def retract(
     return withdrawal.model_copy(update={"notified": notified})
 
 
-def _retraction_tombstones(store: Store, item: Item) -> None:
-    """A retraction tombstone, at the store's time, under each of the item's author keys
-    whose stone is absent or a retraction; a forget stone is never replaced."""
+def _retraction_tombstones(store: Store, item_id: str, content_hash: str, author: Author) -> int:
+    """A retraction tombstone for the item, at the store's time, under each of the author's
+    keys at the content hash whose stone is absent or a retraction; how many were written.
+    A forget stone is never replaced."""
     secret = store.get_meta().secret
-    for key in author_keys(item.core.author):
-        hashed = keyed_hash(secret, item.content_hash, key)
+    written = 0
+    for key in author_keys(author):
+        hashed = keyed_hash(secret, content_hash, key)
         stone = store.has_tombstone(hashed)
         if stone is None or stone.kind is TombstoneKind.RETRACTION:
-            store.put_tombstone(item.core.id, hashed, TombstoneKind.RETRACTION)
+            store.put_tombstone(item_id, hashed, TombstoneKind.RETRACTION)
+            written += 1
+    return written
+
+
+def _forget_tombstones(
+    store: Store, item_id: str, content_hash: str, author: Author, *, everyone: bool
+) -> int:
+    """A forget tombstone for the item, at the store's time, under each of the author's keys
+    at the content hash, and under the author-free one when `everyone`, as `store.forget`
+    writes a row's; how many were written."""
+    secret = store.get_meta().secret
+    keys = forget_keys(author, everyone=everyone)
+    for key in keys:
+        store.put_tombstone(item_id, keyed_hash(secret, content_hash, key), TombstoneKind.FORGET)
+    return len(keys)
+
+
+def _merged_entry(store: Store, item_id: str) -> tuple[str, MergedSource]:
+    """The target id and first merged entry of an id with no row; NotFound when it has none."""
+    found = store.merged_entry(item_id)
+    if found is None:
+        raise NotFound(item_id)
+    return found
+
+
+def _merged_withdrawal(item_id: str, erasure: ErasureReport) -> WithdrawalReport:
+    """The withdrawal of an erasure on a merged id: none ran, and it carries the stones."""
+    return WithdrawalReport(
+        item_id=item_id,
+        unlinked=0,
+        disputes_left=[],
+        disputes_closed=[],
+        restored=[],
+        rechecked=[],
+        notified=[],
+        tombstones=erasure.tombstones,
+    )
+
+
+def _erase_merged(
+    store: Store,
+    item_id: str,
+    target_id: str,
+    entry: MergedSource,
+    *,
+    person_id: str,
+    everyone: bool,
+    kind: TombstoneKind,
+    context: IngestContext,
+    actor: str,
+) -> ErasureReport:
+    """Forget (`kind` FORGET) or retract (RETRACTION) the item merged into `target_id`, by
+    its id, which has no row; `entry` is its first merged entry there. What it wrote.
+
+    Authority is `can_erase` over the target with the entry's recorded author as its
+    author: the target's scope is the entry's, since `content_hash` includes it, so a listed
+    expert must read it. Anyone else gets `NotAuthorised`, audited `refused_forget` or
+    `refused_retract` with the id, outside any batch. Then one batch removes the id's merged
+    entries from the target, and every corroboration by the entry's author once no other
+    merged entry of theirs remains there (each merge mints its own, and trust counts
+    distinct persons), recomputing the target's trust from the record (`_unmerge`); writes
+    its stones at the entry's content hash, under the entry author's keys and, for
+    everyone, the author-free one, a retraction never replacing a forget stone; and audits
+    `forget_merged` or `retract_merged` with the target as related id. Nothing is withdrawn
+    (an entry has no links, dispute or answer) and no one is notified: the entry's author
+    is the one erased, not a co-contributor of a removed row.
+    """
+    action = "forget" if kind is TombstoneKind.FORGET else "retract"
+    target = _row(store, target_id)
+    as_authored = target.model_copy(
+        update={"core": target.core.model_copy(update={"author": entry.author})}
+    )
+    if not can_erase(
+        store,
+        as_authored,
+        person_id=person_id,
+        owners=context.owners,
+        graph=context.graph,
+        everyone=everyone,
+    ):
+        reason = _NOT_FOR_EVERYONE if everyone else _NOT_ON_THE_LIST
+        raise _refuse(store, item_id, action=action, reason=reason, context=context, actor=actor)
+    author_id = entry.author.person_id
+    entry_ids = [m.entry_id for m in target.merged_sources if m.item_id == item_id]
+    remaining = [m for m in target.merged_sources if m.item_id != item_id]
+    if author_id is not None and all(m.author.person_id != author_id for m in remaining):
+        entry_ids += [c.entry_id for c in target.corroborated_by if c.person_id == author_id]
+    with store.batch():
+        _unmerge(store, [(target_id, e) for e in entry_ids], context=context, actor=actor)
+        if kind is TombstoneKind.FORGET:
+            tombstones = _forget_tombstones(
+                store, item_id, entry.content_hash, entry.author, everyone=everyone
+            )
+        else:
+            tombstones = _retraction_tombstones(store, item_id, entry.content_hash, entry.author)
+        audit(
+            store,
+            action=f"{action}_merged",
+            item_id=item_id,
+            related_id=target_id,
+            actor=actor,
+            now=context.now(),
+        )
+    return ErasureReport(
+        item_id=item_id,
+        removed=False,
+        tombstones=tombstones,
+        unlinked=0,
+        restored=[],
+        co_contributors=[],
+    )
 
 
 def _co_contributor_notices(
@@ -417,7 +576,7 @@ def _co_contributor_notices(
     the item's claim; and one, with no source, per corroborator without a merged entry. A
     self-restatement by the item's author is no co-contribution, and the person who runs
     the command is not notified of their own action. Each goes only to a person who reads
-    the item's scope. Called only inside a batch.
+    the item's scope (`post_notice`). Called only inside a batch.
     """
     scope = str(item.core.scope)
     excluded = {item.core.author.person_id, runner}
@@ -425,13 +584,13 @@ def _co_contributor_notices(
     recipients: list[str] = []
 
     def notify(person_id: str, source: Source | None) -> None:
-        if person_id in excluded or not context.graph.can_read(person_id, scope):
+        if person_id in excluded:
             return
         notice = notice_for_source(
             source, kind=NoticeKind.CO_CONTRIBUTOR, recipient=person_id, item_id=None, now=now
         )
-        store.put_notice(notice, actor=actor)
-        recipients.append(person_id)
+        if post_notice(store, notice, graph=context.graph, scope=scope, actor=actor):
+            recipients.append(person_id)
 
     for entry in item.merged_sources:
         if entry.author.person_id is not None:
@@ -479,6 +638,7 @@ def compromise_key(
     person_id: str,
     context: IngestContext,
     actor: str,
+    reader: Reader | None = None,
 ) -> CompromiseReport:
     """Revoke the key (`kb key revoke`) and, given the time it was compromised since, hold
     and withdraw what it signed after then; what was done.
@@ -495,6 +655,12 @@ def compromise_key(
     again), each through `_withdraw_writes`, and removes each of the key's merged entries
     ingested after it, recomputing its target's trust. After that batch commits, everything
     the holds unlinked is re-checked once; the holds stand whatever the re-checks do.
+
+    `reader` is whom the report is for. Given one (the server's answer to a remote caller),
+    the report names only items it can read: `held`, `rechecked` and `deferred` are filtered
+    to them, `unmerged` to the pairs whose target it can read, and `notified` lists only the
+    notices about the held items it keeps, so nothing about an item it cannot read appears,
+    not even as a count. None reports everything done, as `kb key revoke` prints it.
     """
     key = store.get_key(key_id)
     if key is None:
@@ -522,7 +688,9 @@ def compromise_key(
     # The earliest compromise time ever given; revoked_key never stores a later one or None.
     since = compromised_since if revoked.compromised_since is None else revoked.compromised_since
     held: list[str] = []
-    notified: list[str] = []
+    # Each held item's notice recipient, by held id, so a report for a reader keeps only
+    # the notices about the items it keeps.
+    notice_to: dict[str, str] = {}
     to_recheck: set[str] = set()
     with store.batch():
         for signed in store.items_signed_by(key_id, ingested_after=since):
@@ -534,17 +702,26 @@ def compromise_key(
             held.append(item.core.id)
             to_recheck.update(ids)
             if recipient is not None:
-                notified.append(recipient)
+                notice_to[item.core.id] = recipient
         unmerged = store.merged_entries_by_key(key_id, ingested_after=since)
         _unmerge(store, unmerged, context=context, actor=actor)
     rechecked, deferred = recheck_all(store, sorted(to_recheck), context=context, actor=actor)
+    if reader is not None:
+
+        def readable(item_id: str) -> bool:
+            return store.get(item_id, reader) is not None
+
+        held = [item_id for item_id in held if readable(item_id)]
+        unmerged = [(target, entry) for target, entry in unmerged if readable(target)]
+        rechecked = [item_id for item_id in rechecked if readable(item_id)]
+        deferred = [item_id for item_id in deferred if readable(item_id)]
     return CompromiseReport(
         key_id=key_id,
         held=held,
         unmerged=unmerged,
         rechecked=rechecked,
         deferred=deferred,
-        notified=notified,
+        notified=[notice_to[item_id] for item_id in held if item_id in notice_to],
     )
 
 
@@ -560,9 +737,11 @@ def _hold_writes(
     ids to re-check. Called only inside a batch.
 
     The item becomes held, flagged key_compromised and audited `hold`; held, it is no
-    longer contested, so its open `contested` notices are dismissed. Its key's person gets a
-    `held` notice only when they can read its scope, since a notice names only items its
-    recipient reads; otherwise it stays held and is only counted.
+    longer contested and no longer served, so its open `contested` notices are dismissed,
+    and its open `wider_conflict` ones too, since a prompt to share a wider copy of an item
+    not served is stale. Its key's person gets a `held` notice only when they can read its
+    scope (`post_notice`), since a notice names only items its recipient reads; otherwise
+    it stays held and is only counted.
     """
     item_id = item.core.id
 
@@ -572,12 +751,15 @@ def _hold_writes(
             item_id, status=Status.HELD, flags=flags, audit_action="hold", actor=actor
         )
         dismiss_item_notices(store, item_id, NoticeKind.CONTESTED, now=context.now(), actor=actor)
-        if not context.graph.can_read(key.person_id, str(item.core.scope)):
-            return None
+        dismiss_item_notices(
+            store, item_id, NoticeKind.WIDER_CONFLICT, now=context.now(), actor=actor
+        )
         notice = notice_for_item(
             item, kind=NoticeKind.HELD, recipient=key.person_id, now=context.now()
         )
-        store.put_notice(notice, actor=actor)
+        scope = str(item.core.scope)
+        if not post_notice(store, notice, graph=context.graph, scope=scope, actor=actor):
+            return None
         return key.person_id
 
     recipient, _, ids = _withdraw_writes(

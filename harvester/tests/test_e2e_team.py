@@ -1,23 +1,27 @@
 """The M3a exit, end to end and offline through the kb CLI: two contradicting claims are
 disputed and ruled, the ruling is served, voted on and retracted, and the two claims fall
 back into a dispute; the device key signs what `kb add` writes and never leaves device.key.
+It runs on each store kb.toml can name: the SQLite file and the Postgres team store.
 """
 
 from __future__ import annotations
 
 import base64
+import os
 import re
 import socket
 import stat
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pytest
+from psycopg import sql
 from typer.testing import CliRunner
 
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import load_config
-from hivewise_core.keys import load_private_key_pem, verify_core
+from hivewise_core.keys import key_id_for, load_private_key_pem, public_key_text, verify_core
 from hivewise_core.models import Completion, TokenBudget, Usage
 from hivewise_core.records import Dispute
 from hivewise_core.schema import Item, Kind, LinkType, Status
@@ -113,9 +117,30 @@ def _key_forms(path: Path) -> dict[str, bytes]:
     }
 
 
+def _team_store_rows() -> dict[str, list[str]]:
+    """Every row of items, keys and audit as text, read on the schema DSN adapter_dir set as
+    the DSN's user, with no SET ROLE, under the store's own '*' setting: through the store's
+    role without it every table reads empty, and a check over the rows would pass on none."""
+    tables = ("items", "keys", "audit")
+    conn = psycopg.connect(os.environ["HIVEWISE_PG_DSN"], autocommit=True)
+    with conn, conn.transaction():
+        conn.execute("SELECT set_config('hivewise.scopes', '*', true)")
+        return {
+            table: [
+                str(row[0])
+                for row in conn.execute(
+                    sql.SQL("SELECT t::text FROM {} t").format(sql.Identifier(table))
+                )
+            ]
+            for table in tables
+        }
+
+
+@pytest.mark.parametrize("adapter_dir", ["sqlite", "postgres"], indirect=True)
 def test_two_contradicting_claims_are_disputed_ruled_and_the_ruling_is_served(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    adapter_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    directory = adapter_dir
     monkeypatch.setattr(socket.socket, "connect", _no_network)
     # The binding `_classifier` and `_withdrawal_classifier` read, so `kb add` and `kb retract`
     # classify through it; `kb rule` and `kb feedback` classify nothing.
@@ -124,16 +149,15 @@ def test_two_contradicting_claims_are_disputed_ruled_and_the_ruling_is_served(
         "build_classifier",
         lambda config: ClassifyRole(_Contradicts(), TokenBudget("classify", None)),
     )
-    kb = _Kb(tmp_path)
+    kb = _Kb(directory)
 
-    # kb init writes a kb.toml whose classify role is the offline one, and the device key.
-    key_path = tmp_path / DEVICE_KEY_FILENAME
-    initialised, enrolled = kb("init")
-    key_id = enrolled.split()[2]
-    assert initialised == f"initialised {tmp_path / 'kb.toml'} and {tmp_path / 'kb.sqlite'}"
-    assert enrolled == f"device key {key_id} in {key_path}"
+    # kb init (adapter_dir ran it) wrote a kb.toml whose classify role is the offline one,
+    # and the device key.
+    key_path = directory / DEVICE_KEY_FILENAME
+    key_id = key_id_for(public_key_text(load_private_key_pem(key_path.read_bytes())))
     assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
-    assert load_config(tmp_path).models.classify.provider == "fake"
+    config = load_config(directory)
+    assert config.models.classify.provider == "fake"
 
     # Two claims that contradict: both disputed, in one dispute the solo person owns.
     [added] = kb("add", FIRST)
@@ -179,7 +203,7 @@ def test_two_contradicting_claims_are_disputed_ruled_and_the_ruling_is_served(
     assert kb("feedback", ruling_id, "wrong") == [f"voted {ruling_id}: wrong, trust 0.75, active"]
     voted = kb.item(ruling_id)
     assert (voted.status, voted.trust) == (Status.ACTIVE, 0.75)
-    solo = open_solo(tmp_path)
+    solo = open_solo(directory)
     try:
         [vote] = solo.store.list_votes(ruling_id)
     finally:
@@ -204,8 +228,9 @@ def test_two_contradicting_claims_are_disputed_ruled_and_the_ruling_is_served(
         [("disputed", first, FIRST), ("disputed", second, SECOND)]
     )
 
-    # One key, enrolled by kb init: it signed both claims kb add wrote, and not the ruling.
-    solo = open_solo(tmp_path)
+    # One key, this device's (kb init enrolled it in kb.sqlite, the first kb add on the team
+    # store): it signed both claims kb add wrote, and not the ruling.
+    solo = open_solo(directory)
     try:
         [record] = solo.store.list_keys("solo")
     finally:
@@ -223,14 +248,20 @@ def test_two_contradicting_claims_are_disputed_ruled_and_the_ruling_is_served(
     retracted = kb.item(ruling_id)
     assert (retracted.signature, retracted.signer_key_id) == (None, None)
 
-    # The private key never left device.key: no output and no other file holds it. A
-    # failure names the form and the file, never the key.
+    # The private key never left device.key: no output, no other file and no store row holds
+    # it. A failure names the form and the file or table, never the key.
     forms = _key_forms(key_path)
     printed = "".join(kb.printed).encode()
     assert printed.strip()
     assert [name for name, form in forms.items() if form in printed] == []
-    stored = [path for path in tmp_path.iterdir() if path.is_file() and path != key_path]
-    assert tmp_path / "kb.sqlite" in stored
+    stored = [path for path in directory.iterdir() if path.is_file() and path != key_path]
     for path in stored:
         content = path.read_bytes()
         assert [name for name, form in forms.items() if form in content] == [], path.name
+    if config.store.adapter == "sqlite":
+        assert directory / "kb.sqlite" in stored
+    else:
+        for table, rows in _team_store_rows().items():
+            assert rows, table  # each table holds rows, so the check reads something
+            content = "\n".join(rows).encode()
+            assert [name for name, form in forms.items() if form in content] == [], table

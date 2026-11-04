@@ -908,6 +908,36 @@ def test_holding_a_contested_item_dismisses_its_contested_notice(
     assert store.get_notice(contested.id) == contested.replace(dismissed_at=clock.now)
 
 
+def test_a_hold_dismisses_the_items_wider_conflict_and_contested_notices(
+    store: Store, clock: FakeClock
+) -> None:
+    # A held item is not served: a prompt to share a wider copy of it is as stale as a
+    # contest of it. Another item's prompt to the same person stays open.
+    context = _context(clock)
+    key = _enrolled(store)
+    item = _signed(store, "Deploys freeze on Fridays.", key, status=Status.CONTESTED)
+    other = _kept(store, "Deploys need two approvals.")  # unsigned: never held
+    wider = notice_for_item(item, kind=NoticeKind.WIDER_CONFLICT, recipient="p1", now=T0)
+    contested = notice_for_item(item, kind=NoticeKind.CONTESTED, recipient="p3", now=T0)
+    elsewhere = notice_for_item(other, kind=NoticeKind.WIDER_CONFLICT, recipient="p1", now=T0)
+    for notice in (wider, contested, elsewhere):
+        store.put_notice(notice, actor="t")
+    clock.tick(hours=1)
+
+    report = _compromise(store, key, T0 - timedelta(days=1), context)
+
+    assert report.held == [item.core.id]
+    for notice in (wider, contested):
+        assert store.get_notice(notice.id) == notice.replace(dismissed_at=clock.now)
+    assert store.get_notice(elsewhere.id) == elsewhere
+    open_to_alice = store.list_notices("p1")
+    assert len(open_to_alice) == 2 and {(n.kind, n.item_id) for n in open_to_alice} == {
+        (NoticeKind.HELD, item.core.id),
+        (NoticeKind.WIDER_CONFLICT, other.core.id),
+    }
+    assert store.list_notices("p3") == []
+
+
 def test_compromise_key_needs_the_keys_person_or_an_admin(store: Store, clock: FakeClock) -> None:
     context = _context(clock, persons=(*PERSONS, EVE_PERSON))
     key = _enrolled(store)

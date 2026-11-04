@@ -42,7 +42,7 @@ from hivewise_core.owners import OwnersEntry, OwnersFile
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, KEY_COMPROMISED
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.records import Notice, NoticeKind, Person, Principal
-from hivewise_core.schema import Item, LinkType, Scope, Status, new_item_id
+from hivewise_core.schema import Author, Item, LinkType, Scope, Status, new_item_id
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import (
@@ -464,13 +464,10 @@ def test_feedback_on_an_item_that_is_not_live_is_refused_before_any_write(
     store: Store, clock: FakeClock
 ) -> None:
     context = _context(clock)
-    candidate = make_item(Status.CANDIDATE, claim="Deploys run on Mondays.")
-    store.put_candidate(candidate)
     for item in (
         _kept(store, "Deploys freeze on Fridays.", status=Status.SUPERSEDED),
         _kept(store, "Deploys need two reviewers.", status=Status.HELD),
         _kept(store, "Deploys page the on-call.", status=Status.RETRACTED),
-        candidate,
     ):
         audit_before = store.query_audit()
         screen = _Screen(store)
@@ -479,6 +476,27 @@ def test_feedback_on_an_item_that_is_not_live_is_refused_before_any_write(
         assert not isinstance(refused.value, NotFound)
         assert store.list_votes(item.core.id) == [] and screen.texts == []
         assert store.query_audit() == audit_before
+
+    # A candidate in a scope the voter reads (carol's, in team:platform) waits in its
+    # reviewer's private queue: refused as an unreadable item is, NotFound and audited, so a
+    # vote tells no co-member that the id is queued.
+    candidate = make_item(
+        Status.CANDIDATE,
+        claim="Deploys run on Mondays.",
+        author=Author(person_id="p3", display_name="Carol", harvester_id="h3"),
+    )
+    store.put_candidate(candidate)
+    audit_before = store.query_audit()
+    screen = _Screen(store)
+    with pytest.raises(NotFound) as hidden:
+        _feedback(store, context, candidate.core.id, ALICE_HUMAN, note="Wrong.", screen=screen)
+    assert str(hidden.value) == candidate.core.id
+    assert store.list_votes(candidate.core.id) == [] and screen.texts == []
+    after = store.query_audit()
+    assert after[: len(audit_before)] == audit_before
+    assert [(e.action, e.actor, e.item_id) for e in after[len(audit_before) :]] == [
+        ("refused_feedback", ALICE_HUMAN.id, candidate.core.id)
+    ]
 
 
 def test_a_flagged_note_is_stored_flagged_and_still_counts(

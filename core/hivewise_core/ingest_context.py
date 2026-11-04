@@ -84,13 +84,17 @@ def audit(
     actor: str,
     now: datetime,
     related_id: str | None = None,
+    on_behalf_of: str | None = None,
 ) -> None:
-    """Append one audit event that a core function writes itself (ids only, never text)."""
+    """Append one audit event that a core function writes itself (ids only, never text).
+
+    Inside a store.acting_for block, an event that names no on_behalf_of takes the block's.
+    """
     store.append_audit(
         AuditEvent(
             time=now,
             actor=actor,
-            on_behalf_of=None,
+            on_behalf_of=on_behalf_of,
             action=action,
             item_id=item_id,
             related_id=related_id,
@@ -180,6 +184,19 @@ def notice_for_item(item: Item, *, kind: NoticeKind, recipient: str, now: dateti
     return notice_for_source(
         item.core.sources[0], kind=kind, recipient=recipient, item_id=item.core.id, now=now
     )
+
+
+def post_notice(store: Store, notice: Notice, *, graph: ScopeGraph, scope: str, actor: str) -> bool:
+    """Write the notice when its recipient reads `scope`, the scope of the item it is about;
+    whether it was written.
+
+    The one reader guard: a notice names only items its recipient can read, so every notice
+    core writes goes through here and none of its writers checks `can_read` itself.
+    """
+    if not graph.can_read(notice.recipient, scope):
+        return False
+    store.put_notice(notice, actor=actor)
+    return True
 
 
 def _open_notices(

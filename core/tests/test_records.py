@@ -16,8 +16,11 @@ from hivewise_core.records import (
     NoticeKind,
     Person,
     Principal,
+    TokenRecord,
     Vote,
     author_keys,
+    bot_scopes_valid,
+    forget_keys,
     keyed_hash,
 )
 from hivewise_core.schema import EXCERPT_MAX, Author, new_item_id
@@ -30,6 +33,7 @@ from hivewise_core.testing.factories import (
     agent_for,
     make_dispute,
     make_key,
+    make_token,
 )
 
 
@@ -38,6 +42,14 @@ def test_author_keys_linked_and_unlinked() -> None:
     unlinked = Author(person_id=None, display_name="Alice Smith.", harvester_id="h2")
     assert author_keys(linked) == ["person:p1", "name:alice smith"]
     assert author_keys(unlinked) == ["name:alice smith"]
+
+
+def test_forget_keys_are_the_author_keys_plus_the_author_free_key_for_everyone() -> None:
+    linked = Author(person_id="p1", display_name="Alice  Smith", harvester_id="h1")
+    unlinked = Author(person_id=None, display_name="Alice Smith.", harvester_id="h2")
+    assert forget_keys(linked, everyone=False) == ["person:p1", "name:alice smith"]
+    assert forget_keys(linked, everyone=True) == ["person:p1", "name:alice smith", None]
+    assert forget_keys(unlinked, everyone=True) == ["name:alice smith", None]
 
 
 def test_keyed_hash_is_secret_and_author_dependent() -> None:
@@ -172,6 +184,80 @@ def test_dispute_needs_a_ulid_and_at_least_one_item() -> None:
     with pytest.raises(StoreError) as refused:
         dispute.replace(item_ids=[], scope="team:secret-scope")
     assert str(refused.value) == "invalid Dispute: ValidationError"
+
+
+def test_token_record_binds_a_person_or_team_and_org_scopes_never_both() -> None:
+    person = make_token()
+    assert (person.kind, person.person_id, person.scopes, person.owner) == (
+        "person",
+        "p1",
+        [],
+        "p1",
+    )
+    assert (len(person.token_id), person.label, person.issued_at, person.revoked_at) == (
+        26,
+        "test",
+        T0,
+        None,
+    )
+    assert TokenRecord.model_validate_json(person.model_dump_json()) == person
+    # The stored hash stays out of the record's repr, so a logged record never carries it.
+    assert person.secret_hash == "0" * 64 and "0" * 64 not in repr(person)
+    bot = make_token("bot", None)
+    assert (bot.kind, bot.person_id, bot.scopes, bot.owner) == (
+        "bot",
+        None,
+        ["team:platform"],
+        "p1",
+    )
+    assert make_token("bot", None, scopes=["team:platform", "org:acme"]).scopes == [
+        "team:platform",
+        "org:acme",
+    ]
+
+    # A bot bound to a person as well is refused; build names only the type.
+    bot_fields = bot.model_dump()
+    with pytest.raises(StoreError) as refused:
+        TokenRecord.build(**{**bot_fields, "person_id": "p1"})
+    assert str(refused.value) == "invalid TokenRecord: ValidationError"
+    with pytest.raises(ValidationError):
+        make_token("bot", "p1")
+    # A bot reads team and org scopes only: never a person scope, `*` or any non-scope.
+    for scopes in (
+        ["person:p1"],
+        ["team:platform", "person:p1"],
+        ["*"],
+        ["platform"],
+        ["team:"],
+        [],
+    ):
+        assert not bot_scopes_valid(scopes)
+        with pytest.raises(ValidationError):
+            TokenRecord.model_validate({**bot_fields, "scopes": scopes})
+    assert bot_scopes_valid(["team:platform"]) and bot_scopes_valid(["org:acme", "team:finance"])
+
+    # A person token is owned by its person and carries no scopes.
+    person_fields = person.model_dump()
+    for bad in (
+        {"owner": "p2"},
+        {"person_id": None},
+        {"scopes": ["team:platform"]},
+        {"secret_hash": "0" * 63},
+        {"secret_hash": "0" * 65},
+        {"secret_hash": "g" * 64},
+        {"token_id": "short"},
+        # 26 characters, but not the Crockford shape new_item_id emits.
+        {"token_id": "01arz3ndektsv4rrffq69g5fav"},
+        {"token_id": "01NOSUCHTOKEN00000000000AA"},
+        {"kind": "agent"},
+        {"owner": "", "person_id": ""},
+        {"label": ""},
+        {"issued_at": datetime(2026, 1, 1)},
+        {"revoked_at": datetime(2026, 1, 1)},
+        {"secret": "x"},
+    ):
+        with pytest.raises(ValidationError):
+            TokenRecord.model_validate({**person_fields, **bad})
 
 
 def test_principal_is_a_human_or_an_agent() -> None:

@@ -1,0 +1,296 @@
+"""The five tools and the review of the kb_add queue, as the resolved caller: the one set of
+handlers the MCP tools at /mcp and the JSON routes both call.
+
+Every function takes the context and the caller first and returns the serving model. It runs
+inside the one `caller.acting(ctx.store)` block its route or tool entered, never enters one
+itself (acting_for does not nest) and awaits nothing. Its arguments are a pydantic model, so
+both transports validate alike.
+
+Review is a human step: the queue holds claims and excerpts no person has reviewed yet,
+injection-suspect ones among them, so listing, accepting and rejecting need the person in
+person. The server reviews only `kb_add` candidates in scopes the reviewer reads now; any
+other candidate on the team store is reviewed through the CLI that holds its author's key.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from hivewise_core import serving
+from hivewise_core.feedback import FeedbackResult, kb_feedback
+from hivewise_core.ingest_context import is_kb_add
+from hivewise_core.records import Principal
+from hivewise_core.review import AcceptReport, QueueDocument, accept, queue, reject
+from hivewise_core.schema import Author, Item, Kind, Scope
+from hivewise_core.serving import ANSWER_K_MAX, AddResult, Answer, Brief, Citation
+from hivewise_core.store import SEARCH_MAX
+from hivewise_core.tool_args import utc
+from hivewise_server.context import ServerContext
+from hivewise_server.principals import Caller, Unauthenticated, forbid
+
+# The harvester id of a kb_add candidate's author, until kb_add marks it as one.
+SERVER_HARVESTER_ID = "server"
+
+
+class _Args(BaseModel):
+    """A handler's arguments: a body naming any other field is refused."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class SearchArgs(_Args):
+    query: str
+    scope: str | None = None
+    kinds: list[Kind] | None = None
+    project: str | None = None
+    topics: list[str] | None = None
+    as_of: datetime | None = None
+    k: int = Field(10, ge=1, le=SEARCH_MAX)
+
+
+class AnswerArgs(_Args):
+    question: str
+    scope: str | None = None
+    as_of: datetime | None = None
+    k: int = Field(5, ge=1, le=ANSWER_K_MAX)
+
+
+class BriefArgs(_Args):
+    project: str | None = None
+    scope: str | None = None
+    since: datetime | None = None
+
+
+class AddArgs(_Args):
+    claim: str
+    source_link: str
+    kind: Kind = Kind.FACT
+    project: str | None = None
+    scope: str | None = None
+
+
+class FeedbackArgs(_Args):
+    item_id: str
+    value: Literal["helpful", "wrong"]
+    note: str | None = None
+
+
+class AcceptArgs(_Args):
+    targets: list[str]
+    include_flagged: bool = False
+
+
+class RejectArgs(_Args):
+    item_ids: list[str]
+
+
+def holds_nul(texts: Iterable[str | None]) -> bool:
+    """Whether any text holds U+0000, which Postgres TEXT and JSONB can neither store nor
+    query with. Every route and tool refuses such caller text before it reaches the store."""
+    return any(text is not None and "\x00" in text for text in texts)
+
+
+def refuse_nul(what: str, texts: Iterable[str | None]) -> None:
+    """ValueError(`<what> must not contain U+0000`) when `holds_nul(texts)`."""
+    if holds_nul(texts):
+        raise ValueError(f"{what} must not contain U+0000")
+
+
+def search(ctx: ServerContext, caller: Caller, args: SearchArgs) -> list[Citation]:
+    """The items matching the query that the caller can read, best first; text holding
+    U+0000 is refused first (`ValueError`)."""
+    texts = (args.query, args.scope, args.project, *(args.topics or ()))
+    refuse_nul("kb_search text", texts)
+    return serving.kb_search(
+        ctx.store,
+        reader=caller.reader,
+        query=args.query,
+        scope=args.scope,
+        kinds=args.kinds,
+        project=args.project,
+        topics=args.topics,
+        as_of=utc(args.as_of),
+        k=args.k,
+        blocklist=ctx.config.privacy.blocklist,
+    )
+
+
+def answer(ctx: ServerContext, caller: Caller, args: AnswerArgs) -> Answer:
+    """An answer from the items the caller can read; an outage is reported, never raised.
+    Text holding U+0000 is refused first (`ValueError`)."""
+    refuse_nul("kb_answer text", (args.question, args.scope))
+    return serving.kb_answer(
+        ctx.store,
+        reader=caller.reader,
+        question=args.question,
+        answer_completer=ctx.answerer,
+        scope=args.scope,
+        as_of=utc(args.as_of),
+        k=args.k,
+        blocklist=ctx.config.privacy.blocklist,
+        source_authority=ctx.config.ingest.source_authority,
+    )
+
+
+def brief(ctx: ServerContext, caller: Caller, args: BriefArgs) -> Brief:
+    """The caller's brief as of the server's clock. A scope the caller cannot read (a bot's
+    outside its binding among them) is simply empty: no error, so no oracle. Text holding
+    U+0000 is refused first (`ValueError`)."""
+    refuse_nul("kb_brief text", (args.project, args.scope))
+    return serving.kb_brief(
+        ctx.store,
+        reader=caller.reader,
+        project=args.project,
+        scope=args.scope,
+        since=utc(args.since),
+        now=ctx.clock(),
+        source_authority=ctx.config.ingest.source_authority,
+    )
+
+
+def add(ctx: ServerContext, caller: Caller, args: AddArgs) -> AddResult:
+    """Queue the claim in the review queue of the person behind the caller.
+
+    Text holding U+0000 is refused first (`ValueError`): Postgres TEXT and JSONB cannot store
+    it. The scope is the one given, else a bot's one bound scope (several are a `ValueError`),
+    else the caller's person scope; one the caller cannot read, or a bot with no bound scope
+    to read, is `Forbidden("forbidden_scope")`, audited `refused_add`. The candidate waits for
+    a bot's owner under the bot's label, else for the person the caller is, is bound to or
+    acts for. The project is as given: the server has no working directory.
+    """
+    refuse_nul("kb_add text", (args.claim, args.source_link, args.project, args.scope))
+    scope = _add_scope(ctx, caller, args.scope)
+    return serving.kb_add(
+        ctx.store,
+        claim=args.claim,
+        kind=args.kind,
+        source_link=args.source_link,
+        scope=Scope.parse(scope),
+        author=_author(ctx, caller),
+        screen_completer=ctx.screener,
+        screen_budget=ctx.screen_budget,
+        blocklist=ctx.config.privacy.blocklist,
+        project=args.project,
+    )
+
+
+def _add_scope(ctx: ServerContext, caller: Caller, scope: str | None) -> str:
+    """The scope a kb_add queues into; see `add`."""
+    if scope is None:
+        if caller.is_bot:
+            # A bot's reader holds its bound scopes (those its on-behalf-of person reads).
+            bound = sorted(caller.reader.scopes or ())
+            if len(bound) > 1:
+                raise ValueError("scope is required for a bot bound to several scopes")
+            scope = bound[0] if bound else None
+        else:
+            scope = f"person:{caller.person_id}"
+    if scope is None or not caller.reader.can_read(scope):
+        forbid(ctx, caller, "forbidden_scope", action="add")
+    return scope
+
+
+def _author(ctx: ServerContext, caller: Caller) -> Author:
+    """The candidate's author, whose queue it waits in; kb_add marks it as its own."""
+    token = caller.token
+    if caller.is_bot and token is not None:
+        return Author(
+            person_id=token.owner, display_name=token.label, harvester_id=SERVER_HARVESTER_ID
+        )
+    if caller.person_id is None:  # only a bot has no person, and a bot was answered above
+        raise Unauthenticated()
+    person = ctx.person(caller.person_id)
+    return Author(
+        person_id=person.person_id,
+        display_name=person.display_name,
+        harvester_id=SERVER_HARVESTER_ID,
+    )
+
+
+def feedback(
+    ctx: ServerContext, caller: Caller, args: FeedbackArgs, *, as_agent: bool = False
+) -> FeedbackResult:
+    """Record the caller's vote. With `as_agent`, a person in person votes as their agent
+    (`agent:<person>`), whose vote never counts toward the contested threshold: the MCP
+    tool passes it, since whatever calls /mcp is an agent client. Agents and bots vote as
+    themselves either way. Text holding U+0000 is refused first (`ValueError`), before the
+    note's screen spends anything."""
+    refuse_nul("kb_feedback text", (args.item_id, args.note))
+    principal = caller.principal
+    if as_agent and caller.is_human:
+        principal = Principal(
+            id=f"agent:{caller.person_id}", person_id=caller.person_id, kind="agent"
+        )
+    return kb_feedback(
+        ctx.store,
+        item_id=args.item_id,
+        principal=principal,
+        value=args.value,
+        note=args.note,
+        reader=caller.reader,
+        screen_completer=ctx.screener,
+        screen_budget=ctx.screen_budget,
+        blocklist=ctx.config.privacy.blocklist,
+        context=ctx.ingest_context(),
+        actor=caller.actor,
+    )
+
+
+def reviewable(caller: Caller) -> Callable[[Item], bool]:
+    """Whether a candidate is one the caller reviews on the server: a kb_add candidate in a
+    scope the caller reads now. Read access is checked when the queue is read, since it can
+    be lost after the candidate was queued; such a candidate is answered as an absent one."""
+
+    def passes(item: Item) -> bool:
+        return is_kb_add(item) and caller.reader.can_read(item.core.scope)
+
+    return passes
+
+
+def _reviewer(
+    ctx: ServerContext,
+    caller: Caller,
+    action: Literal["review_list", "review_accept", "review_reject"],
+) -> str:
+    """The person reviewing: the caller in person, else `humans_only`, audited
+    `refused_<action>`, with nothing listed, approved or discarded."""
+    if not caller.is_human or caller.person_id is None:
+        forbid(ctx, caller, "humans_only", action=action)
+    return caller.person_id
+
+
+def review_list(ctx: ServerContext, caller: Caller) -> list[QueueDocument]:
+    """The caller's reviewable candidates, one entry per document, oldest first."""
+    reviewer = _reviewer(ctx, caller, "review_list")
+    return queue(ctx.store, reviewer=reviewer, only=reviewable(caller))
+
+
+def review_accept(ctx: ServerContext, caller: Caller, args: AcceptArgs) -> AcceptReport:
+    """Approve and write what each target names in the caller's reviewable queue. A kb_add
+    candidate is verified by its approval, so nothing is signed; a target outside that queue
+    is listed in `not_found`, as an absent one is."""
+    reviewer = _reviewer(ctx, caller, "review_accept")
+    return accept(
+        ctx.store,
+        args.targets,
+        reviewer=reviewer,
+        approver=reviewer,
+        actor=caller.actor,
+        include_flagged=args.include_flagged,
+        context=ctx.ingest_context(),
+        signer=None,
+        only=reviewable(caller),
+    )
+
+
+def review_reject(ctx: ServerContext, caller: Caller, args: RejectArgs) -> list[str]:
+    """Discard each named candidate in the caller's reviewable queue; the ids discarded. Any
+    other id is skipped, as an absent one is."""
+    reviewer = _reviewer(ctx, caller, "review_reject")
+    return reject(
+        ctx.store, args.item_ids, reviewer=reviewer, actor=caller.actor, only=reviewable(caller)
+    )

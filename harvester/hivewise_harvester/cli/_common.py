@@ -4,19 +4,26 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlparse
 
+import httpx
 import typer
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from hivewise_connectors.sessions.facets import latest_facet_model, session_browser_present
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import Config, build_classifier
 from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound
 from hivewise_core.ingest import check_person_input
+from hivewise_core.ingest_context import INGEST_READER
+from hivewise_core.records import KeyRecord
 from hivewise_core.schema import Kind
 from hivewise_harvester.harvest import load_status, save_status
+from hivewise_harvester.keys import is_enrolled
+from hivewise_harvester.push import PushReport, push_all
 from hivewise_harvester.solo import Solo, open_solo
 
 DirOption = Annotated[
@@ -49,6 +56,16 @@ def _with_solo(directory: Path, body: Callable[[Solo], int]) -> None:
         solo.store.close()
     if code:
         raise typer.Exit(code)
+
+
+def _merged_target(solo: Solo, item_id: str) -> str | None:
+    """The target an id with no row was merged into, which `kb forget` and `kb retract` erase
+    it from; None when the id has a row or no merged entry. Read before the command runs:
+    neither report carries it, and the erasure removes the entry."""
+    if solo.store.get(item_id, INGEST_READER) is not None:
+        return None
+    found = solo.store.merged_entry(item_id)
+    return None if found is None else found[0]
 
 
 @contextmanager
@@ -97,6 +114,133 @@ def _add_spend(solo: Solo, classifier: ClassifyRole) -> None:
     save_status(solo.directory, status)
 
 
+# Seconds each push request to the team server may take.
+_PUSH_TIMEOUT = 30
+# The push errors after which this device's key must be enrolled again.
+_UNKNOWN_KEY = "HTTP 401 unknown_key"
+_ENROL_AGAIN = frozenset({"HTTP 401 revoked_key", _UNKNOWN_KEY})
+# What a push answered `unknown_key` prints when the server reports the key enrolled.
+_UNVERIFIED = "push failed: the server could not verify this batch's signature"
+
+
+def _not_enrolled(solo: Solo, key_id: str) -> bool:
+    """Whether team mode refuses to sign with `key_id`: the server never reported it enrolled
+    for the `[solo]` person (`is_enrolled`). The stderr line says so and names kb enrol.
+
+    Checked before anything is approved, signed, stored, queued or discarded: an item signed
+    under an approver the server does not hold for this key is rejected there after the
+    queue has discarded its only local copy.
+    """
+    if is_enrolled(solo, key_id):
+        return False
+    server_url = (solo.config.team.server_url or "").rstrip("/")
+    typer.echo(
+        f"this device's key {key_id} is not enrolled on {server_url} for {solo.person_id}; "
+        "run kb enrol",
+        err=True,
+    )
+    return True
+
+
+def _push(solo: Solo, key: Ed25519PrivateKey, key_id: str) -> PushReport:
+    """Send the push queue to `[team] server_url` now, signed by this device's key."""
+    with httpx.Client(timeout=_PUSH_TIMEOUT) as client:
+        return push_all(solo, key=key, key_id=key_id, client=client, now=datetime.now(UTC))
+
+
+def _push_line(report: PushReport) -> str:
+    """The one line a push prints, every count in it."""
+    return (
+        f"pushed {report.sent_batches} batches: written {report.written}, merged "
+        f"{report.merged}, noop {report.noop}, rejected {sum(report.rejected.values())}, "
+        f"blocked {report.blocked}; {report.left} left"
+    )
+
+
+def _returned_line(report: PushReport) -> str | None:
+    """The line naming the items a push put back for review, when it put any back."""
+    if not report.returned:
+        return None
+    # A revoked key, a scope the approver does not read yet, an author name another person
+    # holds for now: kb status lists which under server rejections.
+    return (
+        f"returned {report.returned} items for re-review (the server rejected them for now); "
+        "run kb review"
+    )
+
+
+def _push_after_accept(solo: Solo, signer: tuple[Ed25519PrivateKey, KeyRecord]) -> None:
+    """Push the queue a team-mode accept or add just added to, and print the push line (and
+    the returned line). A failed push leaves its batch queued and says to run kb push, or kb
+    enrol when the server refused the device key, or that the batch's signature failed
+    (`_push_failure`); the accept stands, so it changes no exit code."""
+    try:
+        report = _push(solo, signer[0], signer[1].key_id)
+    except (HivewiseError, OSError) as exc:  # a queued batch it cannot read: kb push names it
+        typer.echo(f"push failed: {type(exc).__name__}; run kb push", err=True)
+        return
+    typer.echo(_push_line(report))
+    returned = _returned_line(report)
+    if returned is not None:
+        typer.echo(returned)
+    if report.error is not None:
+        line = _push_failure(solo, signer[1].key_id, report.error, otherwise="run kb push")
+        typer.echo(line, err=True)
+
+
+class _Unanswered(Exception):
+    """The server did not answer a key status; the message is the line to print."""
+
+
+def _key_status(
+    http: httpx.Client, server_url: str, key_id: str, person_id: str
+) -> tuple[bool, bool]:
+    """(enrolled, revoked) as the server reports `key_id` for `person_id`."""
+    try:
+        response = http.get(
+            f"{server_url}/v1/keys/{key_id}/status", params={"person_id": person_id}
+        )
+    except (httpx.TransportError, httpx.InvalidURL) as exc:
+        raise _Unanswered(f"server unreachable ({type(exc).__name__})") from None
+    try:
+        body = response.json() if response.status_code == 200 else None
+    except ValueError:  # not JSON
+        body = None
+    if isinstance(body, dict):
+        enrolled, revoked = body.get("enrolled"), body.get("revoked")
+        if isinstance(enrolled, bool) and isinstance(revoked, bool):
+            return enrolled, revoked
+    raise _Unanswered(f"server answered {response.status_code} without a key status")
+
+
+def _signature_failed(solo: Solo, key_id: str) -> bool:
+    """Whether a push the server answered `unknown_key` failed only on its batch signature:
+    the server reports this device's key enrolled, and not revoked, for the `[solo]` person
+    (`GET /v1/keys/{key_id}/status`, the pair the key status route answers truthfully). An
+    unanswered status counts as no, so the line falls back to kb enrol."""
+    server_url = (solo.config.team.server_url or "").rstrip("/")
+    try:
+        with httpx.Client(timeout=_PUSH_TIMEOUT) as http:
+            enrolled, revoked = _key_status(http, server_url, key_id, solo.person_id)
+    except _Unanswered:
+        return False
+    return enrolled and not revoked
+
+
+def _push_failure(solo: Solo, key_id: str, error: str, *, otherwise: str | None) -> str:
+    """The stderr line for a push that failed with `error`, the batch still queued.
+
+    Since the server answers a known key whose batch signature does not verify exactly as
+    an unknown key, `unknown_key` from a key the server reports enrolled says the signature
+    failed: `kb enrol` would report `enrolled` and change nothing. Any other refused key
+    names kb enrol; every other failure names `otherwise`, when given.
+    """
+    if error == _UNKNOWN_KEY and _signature_failed(solo, key_id):
+        return _UNVERIFIED
+    then = "run kb enrol" if error in _ENROL_AGAIN else otherwise
+    return f"push failed: {error}" + ("" if then is None else f"; {then}")
+
+
 def _check_person_input(claim: str | None, kind: Kind | None) -> None:
     """Exit 1 with a one-line message for a claim or kind a person may not give."""
     try:
@@ -119,6 +263,17 @@ def _text_leaves_machine(config: Config) -> list[str]:
     """Every path by which text leaves this machine, naming hosts only."""
     models = config.models
     leaves: list[str] = []
+    if config.store.adapter == "postgres":
+        # The database may be on another host. The variable is named, never the DSN it holds.
+        leaves.append(
+            "items (claims, excerpts, source links, projects) are stored in the Postgres "
+            f"database {config.store.dsn_env} names"
+        )
+    if config.team.server_url is not None:
+        leaves.append(
+            "approved items (claims, excerpts, source links, projects) are pushed to "
+            f"{_host(config.team.server_url)} by kb push"
+        )
     if models.embed.provider != "fake":
         # `kb search` embeds its query text with the same model as the claims (295).
         host = _host(models.embed.base_url)
