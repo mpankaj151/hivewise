@@ -331,7 +331,7 @@ This decides final review M4: disambiguate at sign-in. Tombstones are keyed unde
   - `unique_display_name(name: str, person_id: str, others: Sequence[Person]) -> str`. It returns `name` when `not name_held(others, normalise_claim(name))`. Otherwise it returns `f"{one_line_safe(name, limit=DISPLAY_NAME_LIMIT - 9)} ({person_id[-6:]})"`, and when that is held too, `f"{one_line_safe(name, limit=DISPLAY_NAME_LIMIT - 29)} ({person_id})"`. The result is always at most 80 characters.
 - Produces: `sign_in` creates a new person with `display_name=unique_display_name(display_name_from(claims), person_id, store.list_persons())`, inside its existing batch. On Postgres the writer lock then serialises two concurrent namesakes. A later sign-in still changes nothing but `admin`.
 - Produces: `PATCH /v1/persons/{id}` with `display_name` set raises `ValueError("display name is held by another person")` → 400, writing nothing, when `name_held(others, normalise_claim(new.display_name))`. The check runs inside the batch after `_fresh`. It is admin-only already (`ADMIN_FIELDS`).
-- Speaker-name confirmation already refuses a name another person holds (M3b-1 Task 11), and is unchanged.
+- A non-admin's speaker-name confirmation refuses a name another person holds (M3b-1 Task 11, now through `name_held`); an admin's is unchanged and may link one. A confirmed speaker name is not a tombstone key in M3 (`author_keys` keys only `person:<id>` and the item author's display name; `kb forget --person` is out of scope), so this does not reopen the final-review M4 collision.
 
 - [ ] **Step 1: Failing tests**
 
@@ -500,6 +500,7 @@ The credential every later task uses (Global Constraints > Remote mode and the C
 - Produces, CLI:
   - **`kb login [--code CODE] [--dir]`**:
     - Without `[team] server_url`: exit 2 with `kb login needs [team] server_url`.
+    - `server_url` below is `config.team.server_url.rstrip("/")`, the form `open_remote` compares: the link is built from it, `PendingLogin.server_url` and `CliSession.server_url` store it, and `login.json` is compared against it.
     - Without `--code`: it writes `login.json` (`PendingLogin` with `verifier = secrets.token_urlsafe(32)`), prints `open this link signed in, then run kb login --code <the code it shows>:` and, on its own line, `f"{server_url}/auth/cli?challenge={challenge_for(verifier)}"`, and exits 0. `remote.challenge_for(verifier: str) -> str` is the S256 (base64url without padding of SHA-256), computed in `remote.py` and never imported from the server.
     - With `--code`: a missing `login.json`, one older than `LOGIN_WAIT`, or one for another server URL → exit 1 `no sign-in in progress; run kb login`. Otherwise it POSTs `/auth/cli/token`:
       - A 400 removes `login.json` and exits 1 with `the code was not accepted; run kb login again`.
@@ -543,6 +544,7 @@ def test_session_files_are_private_and_never_shown(tmp_path) -> None:
 def test_open_remote_refuses_before_any_request(tmp_path, monkeypatch) -> None:
     # kb init; [team] server_url = "http://kb.test"; a MockTransport recording requests:
     # no session -> RemoteError "not_signed_in"; a session for "http://other.test" -> "other_server"; for another person -> "other_person"; no request recorded in any case
+    # positive control: [team] server_url = "http://kb.test/" (trailing slash) with a session saved for "http://kb.test" opens a Remote
 def test_remote_maps_answers_to_errors_and_lines(tmp_path, monkeypatch) -> None:
     # 404 {"error": "not found"} -> _remote_failure(..., not_found="01X") == ("not found: 01X", 1); 403 {"error": "humans_only"} -> ("not allowed: humans_only", 1);
     # 400 {"error": "ValueError", "detail": "give exactly one"} -> ("give exactly one", 2); 401 -> ("your sign-in to kb.test is no longer valid; run kb login", 1);
@@ -557,6 +559,7 @@ def test_kb_login_keeps_the_session_private_and_bound(client, store, signed_in, 
     # alice = signed_in("sub-1", name="Alice"); directory = member_directory(tmp_path, alice); kb = MemberKb(directory, client); httpx.Client patched to UnclosedClient(client);
     # member_directory for the seeded p1 (persons(store)) loads with [solo] person_id "p1" and scope "person:p1";
     # kb("login", "--code", "x", code=1) prints "no sign-in in progress; run kb login";
+    # set_team_server_url(directory, "http://testserver/") first: the link line starts "http://testserver/auth/cli?" (one slash) and load_session(directory).server_url == "http://testserver";
     # cli_login(kb, client, signed_in, "sub-1"); session.json mode 0o600; its session value appears in no kb.printed text; login.json is gone; the last line starts "signed in to testserver as <alice id> until ";
     # kb("status") prints "signed in: testserver as <alice id> until "; with remote.open_remote, Remote.get("/me")["person"]["person_id"] == alice id;
     # a second member directory for bob logging in through alice's browser session (cli_login with sub-1, code=1) -> exit 1 "signed in as <alice id>, but [solo] person_id is <bob id>; ..." and no session.json;
@@ -591,7 +594,7 @@ These four already have routes (M3b-1 Task 8). In remote mode each command calls
     - Text output: `no results`, or one line per `Citation` as `f"{c.status.value:<10} {c.id}  {one_line_safe(c.claim)}"`. Citations carry no score.
     - `--json`: the citation list dumps.
   - **`kb brief [--project] [--json]`** in remote mode POSTs `/v1/brief {"project": <redacted project>}`, with the project as today's default, and prints `render_brief(brief)` or its JSON.
-  - **`hook.session_start(stdin, *, directory)`** keeps its signature. When `remote_mode(load_config(directory))`, it gets the brief from `POST /v1/brief {"project": redact_text(<the cwd's project>, blocklist=solo.config.privacy.blocklist).text}` through `open_remote(solo, timeout=HOOK_TIMEOUT)` instead of `kb_brief`. A `RedactionError` sends nothing and reaches the CLI wrapper as a `RemoteError` does. Every other rule of the function is unchanged. A `RemoteError` propagates to the CLI wrapper, which already prints `kb hook session-start: no brief (<type>)` to stderr and exits 0.
+  - **`hook.session_start(stdin, *, directory)`** keeps its signature. When `remote_mode(load_config(directory))`, it gets the brief from `POST /v1/brief {"project": redact_text(<the cwd's project>, blocklist=solo.config.privacy.blocklist).text}` through `open_remote(solo, timeout=HOOK_TIMEOUT)` instead of `kb_brief`. A `RedactionError` sends nothing and reaches the CLI wrapper as a `RemoteError` does. A `HivewiseError` from `load_config` or `open_solo` returns "" as before; only a `RemoteError` or a `RedactionError` reaches the wrapper. Every other rule of the function is unchanged. A `RemoteError` propagates to the CLI wrapper, which already prints `kb hook session-start: no brief (<type>)` to stderr and exits 0.
   - **`kb feedback ITEM VALUE [--note]`** in remote mode POSTs `/v1/feedback {"item_id", "value", "note": <redacted note or null>}`. It prints `voted <id>: <value>, trust <t>, <status>`, with `not_found=ITEM`. A vote through the session is a human vote, as the local CLI's is.
 
 - [ ] **Step 1: Failing tests**
@@ -614,6 +617,7 @@ def test_hook_session_start_never_fails_in_remote_mode(tmp_path, monkeypatch) ->
     #   (the cwd's project name holds a blocklisted word: the /v1/brief body the MockTransport saw never holds it)
     # the first four: kb hook session-start exits 0, stdout "", stderr starts "kb hook session-start: no brief ("; the last prints the SessionStart JSON whose additionalContext holds the decision's claim;
     # the client was built with timeout 5.0 (record httpx.Client's kwargs); without session.json -> exit 0, stdout "", no request
+    # a kb.toml that does not parse -> exit 0, stdout "", stderr "", no request
 ```
 
 - [ ] **Step 2:** Run → FAIL.
@@ -718,12 +722,12 @@ This task also folds in one deferred minor (M3b-1 Task 9: "the revocation-reason
 - Consumes: `forget_item(store, item_id, *, person_id, everyone, context, actor) -> tuple[ErasureReport, WithdrawalReport]`, `retract(store, item_id, *, person_id, context, actor) -> WithdrawalReport`, `Store.merged_entry`, `Store.get(..., INGEST_READER)`, `CompromiseReport`, the routes `GET /v1/keys` and `POST /v1/keys/{key_id}/revoke`, `_compromise_time`, `_NEEDS_OFFSET`, `KeyRecord`, `ENROLMENT_FILE`, and `run_path_handler` / `human_person` (Task 7).
 - Produces:
   - `redact_line(text: str | None, *, blocklist: Sequence[str]) -> str | None`: `None` for `None`, else `one_line_safe(redact_text(text, blocklist=blocklist).text) or None`. `team_cmd.key_revoke`'s local path and `routes/keys.revoke` both call it.
-  - `class WithdrawalSummary(BaseModel): item_id: str; merged: bool; merged_into: str | None; tombstones: int; unlinked: int; restored: list[str]; rechecked: int; notified: int; deferred: int`. It holds only ids and counts. `restored` keeps only the ids whose rows the caller reads, and `rechecked`, `notified` and `deferred` count only over readable ids. `notified` counts persons.
+  - `class WithdrawalSummary(BaseModel): item_id: str; merged: bool; merged_into: str | None; tombstones: int; unlinked: int; restored: list[str]; rechecked: int; notified: int; deferred: int`. It holds only ids and counts. `restored` keeps only the ids whose rows the caller reads, and `rechecked` and `deferred` count only over readable ids. `notified = len(report.notified)`, unfiltered: core notifies only co-contributors who read the item (`post_notice`), so the count names no scope the caller cannot see.
 - Produces, in `routes/items.py`:
   - **`POST /v1/items/{item_id}/forget`** takes `class ForgetArgs(_Args): everyone: bool = False` and is human-only (`action="forget"`).
     - `merged_into` is computed before the call, as the CLI's `_merged_target` computes it: the target id when `store.get(item_id, INGEST_READER) is None` and `store.merged_entry(item_id)` is not None. It is answered as that id only when `store.get(target, caller.reader)` is not None, else `None`: an author who left the team, or an admin, may erase an entry merged into a scope they do not read. `merged` is true on the merged path whether or not the target is named.
-    - Then `forget_item(..., person_id=<person>, everyone=args.everyone, context=ctx.ingest_context(), actor=caller.actor)` → `{"data": WithdrawalSummary}`, with `tombstones` from the erasure report.
-  - **`POST /v1/items/{item_id}/retract`** takes `EmptyArgs` and is human-only (`action="retract"`). `retract(...)` → `{"data": WithdrawalSummary}`, with `tombstones` from the withdrawal report.
+    - Then `forget_item(..., person_id=<person>, everyone=args.everyone, context=ctx.ingest_context(), actor=caller.actor)` → `{"data": WithdrawalSummary}`. `tombstones` and `unlinked` come from the `ErasureReport` (the `WithdrawalReport`'s `unlinked` is always 0 after a forget, since the store call drops the links itself); `restored`, `rechecked`, `notified` and `deferred` come from the `WithdrawalReport`, as the local `kb forget` prints them.
+  - **`POST /v1/items/{item_id}/retract`** takes `EmptyArgs` and is human-only (`action="retract"`). `retract(...)` → `{"data": WithdrawalSummary}`, with every field from the `WithdrawalReport`.
   - `merged_into` is answered only on success, since core refuses an unauthorised runner first, and a refusal is 404.
 - Produces: `enrolled_key_id(solo: Solo) -> str | None` is the `key_id` in `enrolment.json` when it parses, else None.
 - Produces, CLI in remote mode:
@@ -781,7 +785,7 @@ Spec Withdrawal: a held item goes back to its key's person, to re-approve or dec
 - Consumes: `review.held(store, *, person_id, reader)`, `orphaned_held` (Task 2), `reapprove -> ReapproveResult | WithdrawalReport`, `decline -> WithdrawalReport`, `dismiss -> Notice`, `Store.list_notices(recipient)`, `flagged_notes(store, *, reader) -> list[tuple[Item, Vote]]`, `serving._citation`, `human_person`, `run_handler`, `run_path_handler`, `_with_remote`, and the local `review_list` sections.
 - Produces, in `wire.py`:
   - `class HeldView(BaseModel): held: list[Citation]; orphaned: list[Citation]`.
-  - `class HeldOutcome(BaseModel): item_id: str; outcome: Literal["reapproved", "declined"]; status: Status | None; reason: str | None; notified: int; deferred: int` (`notified` counts readable recipients only).
+  - `class HeldOutcome(BaseModel): item_id: str; outcome: Literal["reapproved", "declined"]; status: Status | None; reason: str | None; notified: int; deferred: int` (`notified = len(report.notified)`, unfiltered, as in `WithdrawalSummary`).
   - `class FlaggedNote(BaseModel): item_id: str; principal_id: str; value: Literal["helpful", "wrong"]; note: str | None`.
 - Produces, in `routes/held.py`:
   - **`GET /v1/review/held`** is human-only (`action="review_held"`). It answers `{"data": HeldView}`: `held` is `review.held(store, person_id=P, reader=caller.reader)`. `orphaned` is `orphaned_held(store, graph=ctx.graph(), reader=caller.reader)` when `caller.admin`, else `[]`.
@@ -1280,3 +1284,4 @@ No function body is transcribed.
 - Round 0: written 2026-11-12 by the M3b-2 planner (Opus 5.5) from the planner brief. One plan, fifteen tasks, no split.
 - Round 1: 22 findings; applied 22, declined 0, rejected 0. No session.json is now a normal state for kb status, kb review list and tombstone sync, so the M3b-1 team-mode tests stay green; member_directory writes [solo] itself so seeded ids work, and the queue tests run on a wall-clock FakeClock.
 - Round 2: 12 findings; applied 12, declined 0, rejected 0. Tombstone sync now names an id only through P's own `insert`, `forget` or `retract` rows (no `supersede` or `reject_*` row), and the human check runs before any path id or body is read, through `human_action` on the route helpers.
+- Round 3: 5 findings; applied 5, declined 0, rejected 0. `kb login` stores and compares `server_url.rstrip("/")`, so a kb.toml with a trailing slash no longer reads as another server; the remote forget summary takes `unlinked` from the erasure report.
