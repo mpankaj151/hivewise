@@ -280,7 +280,7 @@ This task makes such an item discoverable to an admin who reads its scope, and l
     - the item is HELD;
     - its `key_person` is `None` or cannot read the scope now.
 
-    Every other refusal and its order are unchanged. The decline itself is `_decline` as today: withdrawn, row removed, no tombstone, co-contributors notified, audited `decline` with the admin as actor. `reapprove` never passes `admin_orphan`.
+    Every other refusal and its order are unchanged. The decline itself is `_decline` as today: withdrawn, row removed, no tombstone, co-contributors notified, audited `delete_item` with the admin as actor, as `_decline_writes` writes it through `store.delete_item` (no action named `decline` is written). `reapprove` never passes `admin_orphan`.
 - Produces, CLI (local and team store):
   - `kb review held`, when `team.ingest_context(...).graph.is_admin(solo.person_id)`, prints after its own lines `held whose key's person cannot read them:` and one `  <id>  <claim>` line per `orphaned_held(...)` item. The section is omitted when empty.
   - `kb status` gains `"held_orphaned": [ids]` in `--json`. It is `[]` for a non-admin, and is always present after `"held"`. The text line `held without a reader to re-approve: <ids>` is omitted when empty.
@@ -291,11 +291,11 @@ This task makes such an item discoverable to an admin who reads its scope, and l
 # core/tests/test_withdrawal.py
 def test_orphaned_held_lists_held_items_whose_key_person_cannot_read_them(store, clock) -> None:
     # bob (p2) signs and pushes a team:platform item, then is moved out of team platform (graph without it); his key is revoked compromised_since before it -> HELD
-    # orphaned_held(store, graph=<new graph, root in team platform>, reader=<root's reader in it>) == [the item]; for alice (platform, not admin) reading it the call still lists it
+    # orphaned_held(store, graph=<new graph, root's Person with teams=["platform"], org="acme">, reader=<root's reader in it>) == [the item]; for alice (platform, not admin) reading it the call still lists it
     # (orphaned_held is the listing; the admin gate is the CLI's and the route's); an item whose key person reads its scope is absent;
     # an item whose key record is gone (store has no key) is listed
 def test_an_admin_declines_an_orphaned_held_item_but_not_one_its_key_person_reads(store, clock) -> None:
-    # root (admin, reads platform) declines the orphaned item -> WithdrawalReport; the row is gone, no tombstone written (has_tombstone for every key is None), audit "decline" with actor root;
+    # root (admin, reads platform) declines the orphaned item -> WithdrawalReport; the row is gone, no tombstone written (has_tombstone for every key is None), an audit row action "delete_item" with actor root and item_id the held id;
     # root declining a held item whose key's person still reads the scope -> NotAuthorised, audited refused_decline;
     # an admin who cannot read the scope -> NotAuthorised; root's reapprove of the orphaned item -> NotAuthorised (reapprove stays the key person's)
 
@@ -407,9 +407,9 @@ def test_two_deployments_with_their_own_roles_cannot_read_each_other(pg_dsn) -> 
     #   SET ROLE hw_app_<hex>b raises InsufficientPrivilege; after RESET ROLE (now hw_owner_<hex>a) the B select still raises InsufficientPrivilege;
     # the same three assertions through store B's connection against A
     # has_table_privilege('hivewise_app', '<A schema>.items', 'SELECT') is false; has_schema_privilege('hivewise_app', '<A schema>', 'USAGE') is false
-def test_the_default_role_is_unchanged_and_a_reopen_keeps_the_configured_role(pg_schema_dsn) -> None:
-    # PgStore(dsn, FakeEmbedder(16)) runs as hivewise_app (as test_the_store_runs_as_hivewise_app);
-    # PgStore(dsn2, ..., app_role="hw_app_<hex>"): its connection is broken (pg_terminate_backend from an admin connection), the next call raises StoreError, the call after succeeds and SELECT current_user == "hw_app_<hex>"
+def test_the_default_role_is_unchanged_and_a_reopen_keeps_the_configured_role(pg_dsn, pg_schema_dsn) -> None:
+    # PgStore(pg_schema_dsn, FakeEmbedder(16)) runs as hivewise_app (as test_the_store_runs_as_hivewise_app);
+    # with fresh_schema(pg_dsn) as dsn2: PgStore(dsn2, ..., app_role="hw_app_<hex>"): its connection is broken (pg_terminate_backend from an admin connection on pg_dsn), the next call raises StoreError, the call after succeeds and SELECT current_user == "hw_app_<hex>"
 def test_a_role_that_bypasses_row_security_is_refused(pg_schema_dsn) -> None:
     # superuser DSN only (skip otherwise): CREATE ROLE hw_app_<hex> NOLOGIN BYPASSRLS; PgStore(..., app_role=...) raises StoreError("postgres: hw_app_<hex> bypasses row security")
 # core/tests/test_config.py
@@ -461,7 +461,7 @@ The credential every later task uses (Global Constraints > Remote mode and the C
   - **Constants:** `SESSION_FILE = "session.json"`, `LOGIN_FILE = "login.json"`, `LOGIN_WAIT = timedelta(minutes=10)`, `REMOTE_TIMEOUT = 30.0`, `HOOK_TIMEOUT = 5.0`.
   - **Models:** `class CliSession(BaseModel): server_url: str; person_id: str; origin: str; expires_at: AwareDatetime; session: str = Field(repr=False)` and `class PendingLogin(BaseModel): server_url: str; created_at: AwareDatetime; verifier: str = Field(repr=False)`.
   - `remote_mode(config: Config) -> bool`, as Global Constraints define it.
-  - **The session file:** `load_session(directory: Path) -> CliSession | None` returns None for no file or a malformed one. `save_session(directory: Path, session: CliSession) -> None` writes through `_write_atomically`. `forget_session(directory: Path) -> bool` unlinks and reports whether a file was there.
+  - **The session file:** `load_session(directory: Path) -> CliSession | None` returns None for no file or a malformed one. `save_session(directory: Path, session: CliSession) -> None` writes through `_write_atomically`. `forget_session(directory: Path) -> bool` unlinks and reports whether a file was there. `load_pending(directory: Path) -> PendingLogin | None` reads `login.json` and returns None for no file or a malformed one, exactly as `load_session` does, so no pydantic `ValidationError` (whose message quotes the input, verifier included) escapes.
   - **`class RemoteError(Exception)`**, built as `RemoteError(code: str, *, status: int | None = None, detail: str | None = None)` with attributes `code`, `status` and `detail`. `str(exc) == code`. The codes are:
     - `"not_signed_in"`, `"other_server"` and `"other_person"`, raised before any request;
     - `"unauthenticated"` (401);
@@ -502,7 +502,7 @@ The credential every later task uses (Global Constraints > Remote mode and the C
     - Without `[team] server_url`: exit 2 with `kb login needs [team] server_url`.
     - `server_url` below is `config.team.server_url.rstrip("/")`, the form `open_remote` compares: the link is built from it, `PendingLogin.server_url` and `CliSession.server_url` store it, and `login.json` is compared against it.
     - Without `--code`: it writes `login.json` (`PendingLogin` with `verifier = secrets.token_urlsafe(32)`), prints `open this link signed in, then run kb login --code <the code it shows>:` and, on its own line, `f"{server_url}/auth/cli?challenge={challenge_for(verifier)}"`, and exits 0. `remote.challenge_for(verifier: str) -> str` is the S256 (base64url without padding of SHA-256), computed in `remote.py` and never imported from the server.
-    - With `--code`: a missing `login.json`, one older than `LOGIN_WAIT`, or one for another server URL → exit 1 `no sign-in in progress; run kb login`. Otherwise it POSTs `/auth/cli/token`:
+    - With `--code`: a missing or malformed `login.json` (`load_pending` is None), one older than `LOGIN_WAIT`, or one for another server URL → exit 1 `no sign-in in progress; run kb login`. Otherwise it POSTs `/auth/cli/token`:
       - A 400 removes `login.json` and exits 1 with `the code was not accepted; run kb login again`.
       - A 200 whose `person_id` is not `solo.person_id` exits 1 with `signed in as <P>, but [solo] person_id is <Q>; run the kb enrol line /me shows, then kb login`, and writes no session.
       - Otherwise `save_session`, remove `login.json`, print `signed in to <host> as <P> until <expires_at>`, exit 0.
@@ -558,7 +558,7 @@ def test_remote_mode_needs_a_server_url_and_a_store_that_is_not_postgres(tmp_pat
 def test_kb_login_keeps_the_session_private_and_bound(client, store, signed_in, tmp_path, monkeypatch) -> None:  # Review Focus 1
     # alice = signed_in("sub-1", name="Alice"); directory = member_directory(tmp_path, alice); kb = MemberKb(directory, client); httpx.Client patched to UnclosedClient(client);
     # member_directory for the seeded p1 (persons(store)) loads with [solo] person_id "p1" and scope "person:p1";
-    # kb("login", "--code", "x", code=1) prints "no sign-in in progress; run kb login";
+    # kb("login", "--code", "x", code=1) prints "no sign-in in progress; run kb login"; so does a login.json written as {"server_url": "http://testserver", "verifier": "PLANTEDVERIFIER"} (no created_at), and "PLANTEDVERIFIER" appears in no kb.printed text;
     # set_team_server_url(directory, "http://testserver/") first: the link line starts "http://testserver/auth/cli?" (one slash) and load_session(directory).server_url == "http://testserver";
     # cli_login(kb, client, signed_in, "sub-1"); session.json mode 0o600; its session value appears in no kb.printed text; login.json is gone; the last line starts "signed in to testserver as <alice id> until ";
     # kb("status") prints "signed in: testserver as <alice id> until "; with remote.open_remote, Remote.get("/me")["person"]["person_id"] == alice id;
@@ -566,7 +566,8 @@ def test_kb_login_keeps_the_session_private_and_bound(client, store, signed_in, 
     # a stale code -> exit 1 "the code was not accepted; run kb login again" and login.json removed; kb("logout") -> "signed out of testserver", session.json gone, kb("logout") again -> "not signed in"
 # harvester/tests/test_cli.py
 def test_text_leaves_machine_names_the_remote_commands_in_remote_mode(tmp_path) -> None:
-    # [team] server_url = "https://kb.example.com" -> kb status --json text_leaves_machine holds "kb's remote commands send their arguments (search queries, projects, feedback notes, ruling claims, revocation reasons) to kb.example.com"; absent without server_url and on a postgres store
+    # kb init (SQLite); [team] server_url = "https://kb.example.com" -> kb status --json text_leaves_machine holds "kb's remote commands send their arguments (search queries, projects, feedback notes, ruling claims, revocation reasons) to kb.example.com"; absent without server_url;
+    # the postgres case on the pure function, with no store opened: kb.toml's [store] adapter rewritten to "postgres" with server_url still set -> no line of _text_leaves_machine(load_config(tmp_path)) starts "kb's remote commands"
 ```
 
 - [ ] **Step 2:** Run → FAIL.
@@ -812,7 +813,7 @@ def test_the_key_person_lists_reapproves_and_declines_held_items_over_http(clien
     # reapprove the first -> {"outcome": "reapproved", "status": "active"}; the second held item declined -> {"outcome": "declined", "reason": None}, row gone;
     # p2 reapproving p1's held platform item -> 404, refused_reapprove audited; an agent token of p1 -> 403 humans_only audited refused_review_held / refused_reapprove
 def test_an_admin_sees_and_declines_orphaned_held_items(client, store, seeded) -> None:
-    # root PATCHed into team platform first (root reads no team in TEAM_PERSONS); a p1-signed platform item held as above;
+    # root PATCHed to {"teams": ["platform"], "org": "acme"} first (root reads no team in TEAM_PERSONS, and team platform is in org acme); a p1-signed platform item held as above;
     # p1 removed from team platform (root PATCH) after the hold: p1's GET held -> held []; root's -> orphaned == [it]; a non-admin platform reader's (p3) orphaned == [];
     # root's decline -> 200 declined; root's reapprove -> 404
 def test_notices_and_flagged_notes_are_the_callers_own(client, store, seeded) -> None:
@@ -951,7 +952,7 @@ def test_status_counts_only_what_the_caller_reads(client, store, seeded) -> None
     # as p2: data["counts"] == store.counts_by_status(team_graph().reader("p2"));
     # as p3 (Carol, reads team:platform, not the candidate's author): no "candidate" or "expired" key although p1 holds a kb_add candidate in team:platform;
     # positive control: p1's counts include the platform items; p1's queue.candidates == 1, p2's == 0;
-    # root PATCHed into team platform first (root reads no team in TEAM_PERSONS); seed a contested platform item with no listed expert and an orphaned held platform item (as Task 9's test builds one):
+    # root PATCHed to {"teams": ["platform"], "org": "acme"} first (root reads no team in TEAM_PERSONS, and team platform is in org acme); seed a contested platform item with no listed expert and an orphaned held platform item (as Task 9's test builds one):
     # root (admin): contested_unlisted == [the contested id] and held_orphaned == [the held id]; p2's are []; disputes_without_owner names only a readable dispute (set one owner None via update_dispute)
     # an agent token -> 403 humans_only audited refused_status; no audit row is added by a human's GET
 def test_remote_kb_status_prints_the_server_block(client, store, seeded, signed_in, tmp_path, monkeypatch) -> None:
@@ -1285,3 +1286,4 @@ No function body is transcribed.
 - Round 1: 22 findings; applied 22, declined 0, rejected 0. No session.json is now a normal state for kb status, kb review list and tombstone sync, so the M3b-1 team-mode tests stay green; member_directory writes [solo] itself so seeded ids work, and the queue tests run on a wall-clock FakeClock.
 - Round 2: 12 findings; applied 12, declined 0, rejected 0. Tombstone sync now names an id only through P's own `insert`, `forget` or `retract` rows (no `supersede` or `reject_*` row), and the human check runs before any path id or body is read, through `human_action` on the route helpers.
 - Round 3: 5 findings; applied 5, declined 0, rejected 0. `kb login` stores and compares `server_url.rstrip("/")`, so a kb.toml with a trailing slash no longer reads as another server; the remote forget summary takes `unlinked` from the erasure report.
+- Round 4: 5 findings; applied 5, declined 0, rejected 0. An admin's decline of an orphaned hold is pinned to the `delete_item` audit row `_decline` really writes (no `decline` action exists), and the Postgres remote-line check runs on `_text_leaves_machine(load_config(...))` without opening a store.
