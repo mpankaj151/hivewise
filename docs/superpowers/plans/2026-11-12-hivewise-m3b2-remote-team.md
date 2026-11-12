@@ -376,7 +376,7 @@ Final review I4. Every deployment's store runs as the one cluster-wide role `hiv
 - Consumes: `open_connection`, `apply_migrations`, `ensure_meta`, `_PIN_SEARCH_PATH`, `_error`, `require_dsn`, `fresh_schema`, and `psycopg.sql.Identifier`.
 - Produces:
   - `APP_ROLE = "hivewise_app"` in `connection.py`.
-  - `StoreConfig.app_role: str = Field(default="hivewise_app", pattern=r"^(?!pg_)[a-z_][a-z0-9_]{0,62}$")`. Any other value is a `ConfigError` naming `[store] app_role`, through config validation.
+  - `StoreConfig.app_role: str = Field(default="hivewise_app", pattern=r"^[a-z_][a-z0-9_]{0,62}$")`, plus a `@field_validator("app_role")` classmethod that raises `ValueError` for a value starting `pg_`. Pydantic's default Rust regex engine has no look-around, so the `pg_` refusal cannot live in the pattern. Any other value is a `ConfigError` naming `store.app_role`, through config validation.
 - Produces, in `connection.py`:
   - `grant_app_role(conn: Connection, role: str) -> None` runs as the DSN user in one transaction that first sets `hivewise.scopes` to `*`. It does, in order:
     1. `CREATE ROLE <role> NOLOGIN` when `pg_roles` has none.
@@ -473,7 +473,7 @@ The credential every later task uses (Global Constraints > Remote mode and the C
     - the server's `error` value for any other non-2xx answer, `"bad_response"` when the body is not the expected JSON, and the transport exception's type name.
   - **`class Remote`**: `__init__(self, *, server_url: str, session: CliSession, client: httpx.Client) -> None`, `get(self, path: str, *, params: Mapping[str, str] | None = None) -> Any` and `post(self, path: str, body: Mapping[str, Any]) -> Any`.
     - Each call is `client.request(method, server_url + path, params=..., json=..., headers={"Cookie": f"hw_session={session.session}", "Origin": session.origin})` (the POST adds `"Content-Type": "application/json"`).
-    - It returns `response.json()["data"]` when the body is a dict holding `"data"`, else the JSON body. An `httpx.HTTPError` raises `RemoteError(type(exc).__name__)`, and a non-2xx answer raises `RemoteError(body["error"] or f"HTTP {status}", status=status, detail=body.get("detail"))`. A non-2xx answer whose body is not a JSON object (Starlette's own plain-text 404 or 405) raises `RemoteError(f"HTTP {status}", status=status)`.
+    - It returns `response.json()["data"]` when the body is a dict holding `"data"`, else the JSON body. An `httpx.HTTPError` raises `RemoteError(type(exc).__name__)`, and a non-2xx answer raises `RemoteError(code, status=status, detail=detail)`, where `code` is `body.get("error")` when that is a non-empty `str`, else `f"HTTP {status}"`, and `detail` is `body.get("detail")` only when that is a `str`, else `None`. A non-2xx answer whose body is not a JSON object (Starlette's own plain-text 404 or 405) raises `RemoteError(f"HTTP {status}", status=status)`.
     - Every caller-given path segment (an ITEM, KEY, DISPUTE or NOTICE argument) goes into the path through `remote.segment(value: str) -> str`, which is `urllib.parse.quote(value, safe="")`, so a `/` never retargets the request. httpx removes dot segments, so `segment` raises `RemoteError("not found", status=404)` for a value equal to `.` or `..`, before any request: the command prints `not found: <arg>` and exits 1.
   - **`open_remote(solo: Solo, *, timeout: float = REMOTE_TIMEOUT) -> Iterator[Remote]`** (a contextmanager):
     - `server_url = solo.config.team.server_url.rstrip("/")`;
@@ -558,7 +558,7 @@ def test_remote_maps_answers_to_errors_and_lines(tmp_path, monkeypatch) -> None:
     # 400 {"error": "ValueError", "detail": "give exactly one"} -> ("give exactly one", 2); 401 -> ("your sign-in to kb.test is no longer valid; run kb login", 1);
     # 409 -> ("server refused: StoreError", 1); 503 -> ("server unavailable: BudgetExhausted", 1); httpx.ConnectError -> ("server unreachable (ConnectError)", 1);
     # a 200 {"data": [1]} parsed with model(..., Brief) -> RemoteError "bad_response"; models(None, Citation), models(3, Citation) and models([{}], Citation) -> RemoteError "bad_response" (never TypeError); every request carried Cookie "hw_session=..." and Origin "http://kb.test";
-    # a 405 text/plain body -> RemoteError "HTTP 405" with status 405 -> ("server answered 405", 1);
+    # a 405 text/plain body -> RemoteError "HTTP 405" with status 405 -> ("server answered 405", 1); a 502 {"detail": "x"} (no "error" key) -> RemoteError "HTTP 502" with status 502 -> ("server answered 502", 1);
     # Remote.post(f"/v1/items/{segment('../x')}/confirm", {}) sends the raw path "/v1/items/..%2Fx/confirm";
     # segment(".") and segment("..") each raise RemoteError with status 404, and _remote_failure(that, ..., not_found="..") == ("not found: ..", 1); no request recorded for either
 def test_remote_mode_needs_a_server_url_and_a_store_that_is_not_postgres(tmp_path) -> None: ...
@@ -862,6 +862,7 @@ The server now sweeps every person's unapproved `kb_add` candidates. A member re
 - Produces, in `review.py`: `expire_candidates(store, *, reviewer, now, window, actor, only: Callable[[Item], bool] | None = None)` considers only the candidates `only` passes. The CLI never passes it.
 - Produces, in `context.py`:
   - `EXPIRY_SWEEP_EVERY = timedelta(minutes=10)`, and the field `_swept_at: datetime | None = field(default=None, init=False, repr=False)`.
+  - `context.py` imports the sweep by name, `from hivewise_core.review import expire_candidates`, so a test can wrap `hivewise_server.context.expire_candidates`.
   - `ServerContext.expire_review_queue(self) -> list[str]` returns `[]` when `_swept_at` is within `EXPIRY_SWEEP_EVERY` of `self.clock()`. Otherwise, for each `store.list_persons()` person, it runs `expire_candidates(store, reviewer=person.person_id, now=self.clock(), window=timedelta(days=self.config.harvest.review_expiry_days), actor="server", only=is_kb_add)`, sets `_swept_at`, and returns the ids.
   - A `HivewiseError` is logged by type once and leaves `_swept_at` unset, so the next request retries. It fails no request, as `refresh_owners` fails soft.
   - `resolve_caller` calls it right after `ctx.refresh_owners()`, outside any acting block and never in a batch.
@@ -892,7 +893,8 @@ def test_the_sweep_expires_only_stale_unapproved_kb_add_candidates(client, store
     # p1 POST /v1/add twice (A, B) and approves nothing; an operator-harvested non-kb_add candidate C of p1 put on the server store; B approved in place (store.approve) -> pending write;
     # clock.tick(days=15); any request (GET /me) -> A is EXPIRED, B and C are still CANDIDATE; the expire audit rows carry actor "server" and on_behalf_of None;
     # p1 POST /v1/review/requeue {"target": A} at day 15 -> A is CANDIDATE again; clock.tick(minutes=11); GET /me -> A stays CANDIDATE (requeued within the window, so expire_candidates skips it);
-    # a second request within 10 minutes runs no sweep (audit_rows(store, since) == [], which leaves out the bearer's sign_in row);
+    # the rate limit, pinned by call count: before the 11-minute tick, monkeypatch hivewise_server.context.expire_candidates with a counting wrapper around the real one;
+    #   that GET /me makes len(store.list_persons()) calls; a second GET /me with no tick (within 10 minutes) makes 0 more;
     # a store whose list_persons raises StoreError once -> that request, made with p1's session cookie (an OIDC bearer would spend the failure in sign_in first), still answers 200 and the next one sweeps
 def test_requeue_and_the_expired_list_are_the_callers_own(client, store, clock) -> None:  # Review Focus 4
     # p1's and p3's (both platform) kb_add candidates in team:platform, both expired by the sweep: GET /v1/review/expired as p1 lists only p1's; POST /v1/review/requeue {"target": <p3's id>} as p1 -> 404 and p3's stays EXPIRED;
@@ -902,7 +904,8 @@ def test_a_reviewer_who_lost_the_scope_sees_the_candidate_expire(client, store, 
 def test_remote_review_of_the_server_queue_from_the_member_cli(client, store, signed_in, tmp_path, monkeypatch) -> None:
     # p1's agent token POSTs /v1/add; p1's member directory (cli_login): kb review list prints "server queue:" and the document's header line;
     # kb review show --server <id> prints the claim; kb review accept --server <id> prints "written <id>" and the item is ACTIVE with signature None;
-    # a second kb_add, kb review reject --server <id> prints "rejected <id>"; after expiry (clock.tick(days=15), then cli_login again, since the 12-hour session expired with the tick) kb review requeue --server <key> prints "requeued 1 candidates";
+    # a second kb_add, kb review reject --server <id> prints "rejected <id>"; a third kb_add (p1's agent token, POST /v1/add) is left unreviewed, and <key> is its document key as kb review list printed it under "server queue:";
+    # after expiry (clock.tick(days=15), then cli_login again, since the 12-hour session expired with the tick) kb review list prints "server expired documents: 1 (kb review requeue --server KEY)", and kb review requeue --server <key> prints "requeued 1 candidates";
     # on a member without [team] server_url, kb review accept --server x exits 2 "--server needs [team] server_url"
 ```
 
@@ -1192,9 +1195,10 @@ def test_the_compose_team_tier_harvests_approves_ingests_and_serves_an_agent(tmp
 - **Sharing a Postgres cluster:** each deployment on a shared cluster needs both its own `[store] app_role` and its own DSN login user, a distinct non-superuser login that owns its schema and is granted only its own app role. The same login across deployments is not isolated: it owns both schemas and holds both roles. The operator creates each app role and grants it to its login once, since a non-superuser login without CREATEROLE cannot create it. Every deployment, the first included, must set a non-default `app_role`: `0001_init.sql` grants `hivewise_app` to every migrating owner, so a deployment left on the default is readable by every other owner on the cluster. The M3b-1 "one cluster per deployment" warning stays for a deployment that keeps the default.
 - **Team tier with Docker Compose:** `deploy/compose`, `.env`, `docker compose up -d --build`, putting TLS and a reverse proxy in front, and the image tags.
 
-`README.md` also gets two corrections:
+`README.md` also gets three corrections:
 - the M3b-1 "what still needs database access" list is now empty;
-- `README.md:234`'s 409 for a lost Postgres connection becomes "409, or 401 for a bearer request", the parked M3b-1 re-review Minor.
+- `README.md:234`'s 409 for a lost Postgres connection becomes "409, or 401 for a bearer request", the parked M3b-1 re-review Minor;
+- `README.md:282` (and the last sentence of `README.md:87`) no longer say `kb key revoke` refuses on a member machine: in remote mode `kb key revoke KEY [--compromised-since T] [--reason TEXT]` revokes the key on the server through the signed-in session (`kb login` first), and when the revoked key is this device's, `kb enrol` afterwards retires it and enrols a fresh one.
 
 `CONTRIBUTING.md` gains the Compose e2e (`HIVEWISE_COMPOSE_URL`, `HIVEWISE_COMPOSE_ISSUER`, the two compose files) and the member-CLI test helpers in `hivewise_server.testing`: `UnclosedClient`, `Recorded`, `Recording`, `MemberKb`, `member_directory` and `cli_login`.
 
@@ -1298,3 +1302,4 @@ No function body is transcribed.
 - Round 3: 5 findings; applied 5, declined 0, rejected 0. `kb login` stores and compares `server_url.rstrip("/")`, so a kb.toml with a trailing slash no longer reads as another server; the remote forget summary takes `unlinked` from the erasure report.
 - Round 4: 5 findings; applied 5, declined 0, rejected 0. An admin's decline of an orphaned hold is pinned to the `delete_item` audit row `_decline` really writes (no `decline` action exists), and the Postgres remote-line check runs on `_text_leaves_machine(load_config(...))` without opening a store.
 - Round 5: 10 findings; applied 10, declined 0, rejected 0. `PgStore.__init__` now runs `grant_app_role` before `ensure_meta`, which grants `items_vec` to the configured role, so no per-KB secret is written while `hivewise_app` still reads the schema; refusal cases in Tasks 2, 7 and 9 now run before the successful decline or ruling.
+- Round 6: 5 findings; applied 5, declined 0, rejected 0. `StoreConfig.app_role` drops the look-around pattern that pydantic's Rust regex engine rejects at import, refusing `pg_` names in a field validator instead; Task 10's sweep rate limit is pinned by call count and its CLI test leaves a candidate to expire.
