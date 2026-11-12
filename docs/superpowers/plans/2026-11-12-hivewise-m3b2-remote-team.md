@@ -89,7 +89,7 @@ The constraints restated below are the ones this plan's tasks touch, or new ones
 - **Human-only routes.** These need `caller.is_human`: every new write route (rule, confirm, forget, retract, reapprove, decline, dismiss, requeue), every private read (held, notices, flagged notes, status, tombstones, the expired queue) and the CLI exchange. Anyone else goes through `forbid(ctx, caller, "humans_only", action=<the route's action>, related_id=<the path id or None>)`, which answers 403 `{"error": "humans_only"}`, audited `refused_<action>`.
   - Review is human, and so are approval and erasure. A ruling is an approval, and a confirm, a forget or a retract is a governance act a person answers for.
   - `GET /v1/disputes` is a read for any caller, as `kb_brief`'s disputes are: it lists what the caller's `Reader` reads, so a bot sees only its bound scopes.
-  - `human_person` runs first, right after `resolve_caller` and before any path id, query parameter or body is read. So a non-human caller gets 403 `humans_only` on a human-only route whatever its id, `since` or body.
+  - `human_person` runs first, right after `resolve_caller` and before any path id, query parameter or body is read, in its own `with caller.acting(ctx.store):` block that holds no `await`. So a non-human caller gets 403 `humans_only` on a human-only route whatever its id, `since` or body. The route helpers do this for every human-only POST: `run_path_handler(..., human_action=...)` and `run_handler(..., human_action=...)` (Task 7). A refusal's `related_id` is the path id only when it matches `ITEM_ID_PATTERN`, else `None`, so no raw path text reaches the ids-only audit log (keys' `_key_shaped` is the precedent).
 - **The existence-oracle rule on every new route.** A path id that is not 26 Crockford base32 characters (`ITEM_ID_PATTERN`) answers 404 `{"error": "not found"}` before any store call (`path_id`, Task 7). A `NotFound` and a `NotAuthorised` answer identically, 404 `{"error": "not found"}`, through `http_error`. Core still audits `refused_<action>` before it raises.
   - A response names an id only when the caller reads its scope. Counts are counted over those filtered lists, as the M3b-1 final review ruled for the key-revoke response (I1).
 - **No route reroutes disputes.** Routing already runs where eligibility changes: `refresh_owners` on an `owners.toml` reload, and the persons PATCH on a membership change. So the new disputes, rule and status routes read the stored owner and write nothing they do not need to. The local CLI keeps its pre-command reroute, because it has no such hook.
@@ -103,7 +103,12 @@ The constraints restated below are the ones this plan's tasks touch, or new ones
 - **Display names are unique at sign-in (final review M4, decided: disambiguate at sign-in).** A person created by `sign_in` whose cleaned display name another stored person already holds is created as `unique_display_name(name, person_id, others)` (Task 3). "Holds" means another person's normalised display name or confirmed speaker name.
   - An admin's `PATCH` to a held display name is refused 400.
   - Tombstone keys stay as the spec writes them (spec Erasure > Keyed hashes: under the person id and the normalised display name). One person's name stone then never blocks a namesake who signed in later.
-- **Per-deployment Postgres role (final review I4, built).** `[store] app_role` (default `"hivewise_app"`) names the role the store runs as. On every open, the store grants that role on its schema and revokes the cluster-wide `hivewise_app`'s privileges there when the names differ (Task 4). So two deployments on one cluster, each with its own non-default role, cannot reach each other's rows. `0001_init.sql` is applied history and stays unchanged.
+- **Per-deployment Postgres role (final review I4, built).** `[store] app_role` (default `"hivewise_app"`) names the role the store runs as. On every open, the store grants that role on its schema and revokes the cluster-wide `hivewise_app`'s privileges there when the names differ (Task 4). `0001_init.sql` is applied history and stays unchanged.
+  - Two deployments on one cluster are isolated only when they differ in both of these:
+    1. their `[store] app_role`;
+    2. their DSN login user: a distinct, non-superuser login that owns its own schema and is granted only its own app role.
+
+    `grant_app_role` grants the role `TO current_user`, so one login shared by two deployments owns both schemas and holds both roles, and can `SET ROLE` or `RESET ROLE` into the other's rows. A shared login is not isolated, and no setting makes it so.
   - `0001_init.sql` still creates `hivewise_app` and grants it to every migrating owner, a custom-role deployment's owner included. So a deployment left on the default role is readable by every other deployment's owner on the cluster through `SET ROLE hivewise_app`. On a shared cluster every deployment, the first included, must set a non-default `[store] app_role`. A deployment that keeps the default needs a cluster of its own, as M3b-1 said.
 
 ### Environment, tests and commits
@@ -159,7 +164,7 @@ server/hivewise_server/session.py                 Purpose gains "cli"
 server/hivewise_server/context.py                 expire_review_queue
 server/hivewise_server/principals.py              resolve_caller sweeps the queue after refresh_owners
 server/hivewise_server/handlers.py                human_person; review_expired, review_requeue; RequeueArgs, RuleArgs, ForgetArgs, EmptyArgs
-server/hivewise_server/routes/__init__.py         path_id, run_path_handler
+server/hivewise_server/routes/__init__.py         path_id, run_path_handler(human_action=); run_handler(human_action=None)
 server/hivewise_server/routes/cli.py              NEW: GET /auth/cli, POST /auth/cli/token
 server/hivewise_server/routes/disputes.py         NEW: GET /v1/disputes, POST /v1/disputes/{id}/rule
 server/hivewise_server/routes/items.py            NEW: POST /v1/items/{id}/confirm, /forget, /retract
@@ -392,9 +397,15 @@ Final review I4. Every deployment's store runs as the one cluster-wide role `hiv
 ```python
 # adapters/postgres/tests/test_pg_roles.py (each test: require_dsn(); pytest.skip unless the DSN user may CREATE ROLE; roles hw_app_<hex> dropped in teardown with DROP OWNED BY + DROP ROLE after the schemas)
 def test_two_deployments_with_their_own_roles_cannot_read_each_other(pg_dsn) -> None:
-    # schemas A and B (fresh_schema), PgStore(A_dsn, FakeEmbedder(16), app_role="hw_app_<hex>a"), PgStore(B_dsn, ..., app_role="hw_app_<hex>b"); one item in each;
+    # two test-created LOGIN roles hw_owner_<hex>a and hw_owner_<hex>b, neither superuser nor CREATEROLE, each with a synthetic password (secrets.token_hex(16)),
+    # each owning its own schema, as test_pg_connection._owner builds one; the admin connection creates hw_app_<hex>a and hw_app_<hex>b NOLOGIN and grants each
+    # only to its own owner (a non-CREATEROLE owner cannot create its role); every role and schema is dropped in teardown.
+    # (Both logins are test-created because a superuser DSN user can SET ROLE to any role: the shared-cluster rule needs a distinct non-superuser login per deployment.)
+    # PgStore(<A owner's DSN>, FakeEmbedder(16), app_role="hw_app_<hex>a"), PgStore(<B owner's DSN>, ..., app_role="hw_app_<hex>b"); one item in each;
     # through store A's connection (SELECT current_user == "hw_app_<hex>a"), inside a transaction with set_config('hivewise.scopes', '*', true):
-    #   SELECT count(*) FROM <B schema>.items raises psycopg.errors.InsufficientPrivilege; positive control: its own items count == 1
+    #   SELECT count(*) FROM <B schema>.items raises psycopg.errors.InsufficientPrivilege; positive control: its own items count == 1;
+    #   SET ROLE hw_app_<hex>b raises InsufficientPrivilege; after RESET ROLE (now hw_owner_<hex>a) the B select still raises InsufficientPrivilege;
+    # the same three assertions through store B's connection against A
     # has_table_privilege('hivewise_app', '<A schema>.items', 'SELECT') is false; has_schema_privilege('hivewise_app', '<A schema>', 'USAGE') is false
 def test_the_default_role_is_unchanged_and_a_reopen_keeps_the_configured_role(pg_schema_dsn) -> None:
     # PgStore(dsn, FakeEmbedder(16)) runs as hivewise_app (as test_the_store_runs_as_hivewise_app);
@@ -423,7 +434,7 @@ The credential every later task uses (Global Constraints > Remote mode and the C
 
 **Files:**
 - Create: `server/hivewise_server/routes/cli.py`, `harvester/hivewise_harvester/remote.py`, `server/tests/test_server_cli_auth.py`, `harvester/tests/test_remote.py`
-- Modify: `server/hivewise_server/session.py` (`Purpose`), `server/hivewise_server/app.py` (register `cli.ROUTES`), `server/hivewise_server/testing.py` (`UnclosedClient`, `MemberKb`, `member_directory`, `cli_login`), `server/tests/test_e2e_team_server.py` (uses `UnclosedClient` and `MemberKb` from testing instead of its `_Unclosed` and `_Kb`), `harvester/hivewise_harvester/cli/__init__.py` (`kb login`, `kb logout`, the `status` "signed in" line), `harvester/hivewise_harvester/cli/_common.py` (`_with_remote`, `_remote_failure`, `_text_leaves_machine`)
+- Modify: `server/hivewise_server/session.py` (`Purpose`), `server/hivewise_server/app.py` (register `cli.ROUTES`), `server/hivewise_server/testing.py` (`UnclosedClient`, `MemberKb`, `member_directory`, `cli_login`), `server/tests/test_e2e_team_server.py` (uses `UnclosedClient` and `MemberKb` from testing instead of its `_Unclosed` and `_Kb`; its exact-line assertion at `:417-420` on `"text leaves this machine: approved items ... are pushed to testserver by kb push"` becomes: the one line starting `text leaves this machine: ` holds both that push clause and the remote-commands clause, since the member is in remote mode and the clauses are joined with "; "), `harvester/hivewise_harvester/cli/__init__.py` (`kb login`, `kb logout`, the `status` "signed in" line), `harvester/hivewise_harvester/cli/_common.py` (`_with_remote`, `_remote_failure`, `_text_leaves_machine`)
 - Test: `server/tests/test_server_cli_auth.py`, `harvester/tests/test_remote.py`, `harvester/tests/test_cli.py` (the text-leaves line)
 
 **Interfaces:**
@@ -499,7 +510,7 @@ The credential every later task uses (Global Constraints > Remote mode and the C
   - **`kb status`** in remote mode prints, after the `text leaves this machine:` line, `signed in: <host> as <P> until <iso>` or `signed in: no (run kb login)`, and exits 0 either way. `--json` gains `"signed_in": {"server": <host>, "person_id": P, "expires_at": iso} | null`. The session value is never printed.
 - Produces, in `hivewise_server/testing.py` (test helpers, fully annotated). hivewise-server declares neither harvester, typer nor click, and harvester depends on server through its `server` extra, so every import of `hivewise_harvester`, `typer.testing` or `click` is made inside the helper that needs it, never at module level (`click.testing.Result` is named under `TYPE_CHECKING`):
   - `UnclosedClient`, moved verbatim from the e2e module's `_Unclosed`.
-  - `Recorded` and `Recording`, moved verbatim from the e2e module's `_Recorded` and `_Recording` (the request-recording ASGI middleware).
+  - `Recorded` and `Recording`, moved from the e2e module's `_Recorded` and `_Recording` (the request-recording ASGI middleware), with one addition: `Recorded` gains `request_bodies: list[bytes]`, which `Recording` fills by wrapping `receive` and appending each `http.request` message's `body`. Its `requests` and `bodies` are unchanged.
   - `MemberKb(directory: Path, client: TestClient, recorded: Recorded | None = None)`: `__call__(*args: str, code: int = 0) -> click.testing.Result` runs `kb <args> --dir <directory>` through `typer.testing.CliRunner` after clearing the TestClient's cookie jar and popping its `Origin` header (restored after), and asserts the exit code, as the e2e's `_Kb` does. `printed` keeps every stdout and stderr, and `requests` every request `recorded` saw during the call (empty without `recorded`).
   - `member_directory(root: Path, person: Person) -> Path`: `kb init` into `root / f"member-{person.person_id[-6:]}"`, then `set_team_server_url(directory, "http://testserver")`, then `solo._write_table(directory, "solo", {"person_id": person.person_id, "display_name": person.display_name, "scope": f"person:{person.person_id}"})`. It bypasses `rewrite_solo_identity`'s ULID check on purpose, so the seeded persons `p0` to `p4` get member directories.
   - `cli_login(kb: MemberKb, client: TestClient, signed_in: Callable[..., Person], sub: str, *, code: int = 0) -> None`: runs `kb("login")`, takes the link line, calls `signed_in(sub)` (the browser's jar now holds that session), `client.get(<the link's path and query>)`, reads the code with `re.search(r'id="cli-code">([^<]+)<', page.text)`, then `kb("login", "--code", <the code>, code=code)`.
@@ -522,6 +533,7 @@ def test_the_code_and_its_verifier_buy_a_session_that_reads_as_the_person(client
 def test_cli_code_exchange_refuses_foreign_and_stale_codes(client, store, signed_in, clock) -> None:  # Review Focus 1
     # each -> 400 {"error": "cli_code"} with one refused_cli_sign_in row (actor "anonymous") and no session minted:
     #   the right code with another verifier; the code after clock.tick(minutes=6); the browser's hw_session value as the code; an obo grant (obo_grant) as the code;
+    #   the hw_oidc cookie value GET /auth/login sets, as the code; an enrol page's sealed hidden csrf value, as the code;
     #   seal({"person_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV", "challenge": c}, purpose="cli", ...) for an unstored person; a code with one character flipped;
     # {"code": "x"} with an extra field -> 400 {"error": "ValidationError"}; text/plain -> 415
 
@@ -589,7 +601,7 @@ These four already have routes (M3b-1 Task 8). In remote mode each command calls
 def test_remote_search_and_brief_read_as_the_signed_in_person(client, store, signed_in, tmp_path, monkeypatch) -> None:
     # a team:platform decision and a team:finance decision inserted; alice (platform) logged in through her member CLI:
     # kb search "deploys" prints one line whose id is the platform item and no finance id; --json is a list of Citation dumps;
-    # kb brief --project <its project> --json -> decisions == [platform id]; a query holding a planted AKIA-shaped key reaches the server redacted (the request body recorded by an ASGI middleware never holds the key text)
+    # kb brief --project <its project> --json -> decisions == [platform id]; a query holding a planted AKIA-shaped key reaches the server redacted (no entry of `recorded.request_bodies` holds the key text; positive control: the /v1/search body was recorded)
 def test_remote_feedback_is_a_human_vote(client, store, signed_in, tmp_path, monkeypatch) -> None:
     # alice, bob and carol (all platform), each from their own member directory, kb feedback <id> wrong -> the item is CONTESTED (human votes count); each vote's principal.kind == "human";
     # kb feedback <a finance id> wrong from alice -> exit 1 "not found: <id>"; an absent id prints the same
@@ -619,7 +631,7 @@ Spec Disputes and rulings, and Data flows > Feedback. A reader lists the open di
 
 **Files:**
 - Create: `core/hivewise_core/wire.py`, `server/hivewise_server/routes/disputes.py`, `server/hivewise_server/routes/items.py`, `server/tests/test_server_disputes.py`
-- Modify: `server/hivewise_server/routes/__init__.py` (`path_id`, `run_path_handler`), `server/hivewise_server/handlers.py` (`human_person`, `EmptyArgs`, `RuleArgs`; `_reviewer` delegates to `human_person`), `server/hivewise_server/app.py`, `harvester/hivewise_harvester/cli/team_cmd.py` (`disputes`, `kb_rule`, `kb_confirm`)
+- Modify: `server/hivewise_server/routes/__init__.py` (`path_id`, `run_path_handler`, `run_handler`'s `human_action`), `server/hivewise_server/handlers.py` (`human_person`, `EmptyArgs`, `RuleArgs`; `_reviewer` delegates to `human_person`), `server/hivewise_server/app.py`, `harvester/hivewise_harvester/cli/team_cmd.py` (`disputes`, `kb_rule`, `kb_confirm`)
 - Test: `server/tests/test_server_disputes.py`
 
 **Interfaces:**
@@ -629,9 +641,15 @@ Spec Disputes and rulings, and Data flows > Feedback. A reader lists the open di
   - `class DisputeView(BaseModel): id: str; scope: str; owner: str | None; members: list[DisputeMember]`.
 - Produces, in `routes/__init__.py`:
   - `path_id(request: Request, name: str) -> str`: `request.path_params[name]` when it matches `ITEM_ID_PATTERN`, else `NotFound("not found")`, raised before any store call.
-  - `run_path_handler[M: BaseModel](request: Request, model: type[M], handler: Callable[[ServerContext, Caller, str, M], Result], *, param: str, status_code: int = 200) -> Response` keeps `run_handler`'s order. It resolves the caller, then reads `path_id(request, param)` (raising inside the route, so the 404 maps), then awaits `json_body`, then calls `handler(ctx, caller, the id, args)` in the one acting block.
+  - `run_path_handler[M: BaseModel](request: Request, model: type[M], handler: Callable[[ServerContext, Caller, str, str, M], Result], *, param: str, human_action: str, status_code: int = 200) -> Response`. Every route it serves is human-only, and its order is fixed:
+    1. `resolve_caller`;
+    2. `person = human_person(ctx, caller, human_action, related_id=<the path param when it matches ITEM_ID_PATTERN, else None>)`, inside its own acting block;
+    3. `path_id(request, param)` (raising inside the route, so the 404 maps);
+    4. `await json_body(request, model)`;
+    5. `handler(ctx, caller, person, the id, args)` in the one acting block. A handler makes no human check of its own.
+  - `run_handler` gains `human_action: str | None = None`. When set, step 2 runs between `resolve_caller` and `json_body`, and the handler is called as today. Task 10's `POST /v1/review/requeue` sets it.
 - Produces, in `handlers.py`:
-  - `human_person(ctx: ServerContext, caller: Caller, action: str, *, related_id: str | None = None) -> str` returns `caller.person_id` for a human caller, else `forbid(ctx, caller, "humans_only", action=action, related_id=related_id)`. `_reviewer` becomes a call to it.
+  - `human_person(ctx: ServerContext, caller: Caller, action: str, *, related_id: str | None = None) -> str` returns `caller.person_id` for a human caller, else `forbid(ctx, caller, "humans_only", action=action, related_id=related_id)`. `_reviewer` becomes a call to it. Every GET human-only route calls it first, in its own acting block, before reading any query parameter.
   - `class EmptyArgs(_Args): pass`.
   - `class RuleArgs(_Args): keep: str | None = None; replace: str | None = None; contexts: str | None = None`.
 - Produces, in `routes/disputes.py`:
@@ -658,7 +676,8 @@ def test_the_owner_rules_over_http_and_others_get_not_found(client, store, seede
     # the platform dispute's owner keeps one member -> 200 RulingResult(outcome "keep"), both members SUPERSEDED, the dispute closed;
     # a non-owner platform reader -> 404 {"error": "not found"} with refused_rule audited; an agent token of the owner -> 403 {"error": "humans_only"} audited refused_rule with related_id the dispute id;
     # two outcomes at once -> 400 {"error": "ValueError", "detail": "give exactly one of keep, replace or contexts"}; a replace claim forgotten for everyone (tombstone) -> 400 {"error": "RulingBlocked", ...};
-    # dispute id "not-a-dispute" -> 404 {"error": "not found"} and no audit row added
+    # dispute id "not-a-dispute" -> 404 {"error": "not found"} and no audit row added;
+    # the owner's agent token with dispute id "not-a-dispute", and with body {"bogus": 1} -> 403 {"error": "humans_only"} both times, the first audited refused_rule with related_id None
 def test_confirm_over_http_is_the_topic_owners(client, store, seeded) -> None:
     # a contested platform item: its routed owner -> 200 {"data": Citation(status "active")}; another platform reader -> 404, refused_confirm audited; an active item -> 409 {"error": "StoreError"}
 def test_remote_disputes_rule_and_confirm_from_the_member_cli(client, store, seeded, signed_in, tmp_path, monkeypatch) -> None:
@@ -730,7 +749,8 @@ def test_forget_names_the_merge_target_only_after_authority_passes(client, store
     # p2's forget of that id (before p1's) -> 404, and the response body names no id;
     # a second entry of p1's merged into the platform item, then root PATCHes p1 out of team platform: p1's forget (its author) -> 200, merged True, merged_into None
 def test_a_summary_names_only_readable_restored_ids(client, store, seeded) -> None:
-    # an org:acme item supersedes p1's person:p1 item (cross-scope, stored on the narrower); root (admin, reads org:acme, not person:p1) forgets the org item:
+    # root PATCHed into org acme first (root is in no team or org in TEAM_PERSONS); an org:acme item supersedes p1's person:p1 item (cross-scope, stored on the narrower);
+    # root (admin, now reads org:acme, not person:p1) forgets the org item:
     # summary.restored == [] and rechecked counts only readable ids; positive control: p1's own forget of a superseder in person:p1 lists the restored id
 def test_remote_forget_retract_and_keys_from_the_member_cli(client, store, signed_in, tmp_path, monkeypatch) -> None:
     # alice's member directory (cli_login), her device key enrolled through the browser flow as test_e2e_team_server does it:
@@ -834,7 +854,7 @@ The server now sweeps every person's unapproved `kb_add` candidates. A member re
   - `mine(caller: Caller) -> Callable[[Item], bool]` passes `is_kb_add(item) and item.core.author.person_id == caller.person_id and caller.reader.can_read(item.core.scope)`.
   - `class RequeueArgs(_Args): target: str`.
   - `review_expired(ctx, caller) -> list[QueueDocument]` is human-only (`action="review_expired"`): `expired_documents(store, reader=caller.reader, only=mine(caller))`.
-  - `review_requeue(ctx, caller, args: RequeueArgs) -> list[str]` is human-only (`action="review_requeue"`): `requeue(store, args.target, reader=caller.reader, actor=caller.actor, only=mine(caller))`, with `refuse_nul` on the target first.
+  - `review_requeue(ctx, caller, args: RequeueArgs) -> list[str]` is human-only: its route calls `run_handler(..., human_action="review_requeue")`, so the check runs before the body is read. It runs `requeue(store, args.target, reader=caller.reader, actor=caller.actor, only=mine(caller))`, with `refuse_nul` on the target first.
 - Produces, routes: **`GET /v1/review/expired`** → `{"data": [QueueDocument]}`, and **`POST /v1/review/requeue`** → `{"data": [ids]}`, with `NotFound` → 404.
 - Produces, CLI in remote mode:
   - **`kb review list`** adds, after the local sections and before Task 9's server sections, `server queue:` then one `_header(doc)` line per `GET /v1/review` document. Without `session.json` every server section is left out silently (Global Constraints). When `GET /v1/review/expired` has documents it adds `server expired documents: <n> (kb review requeue --server KEY)`.
@@ -857,7 +877,8 @@ def test_the_sweep_expires_only_stale_unapproved_kb_add_candidates(client, store
     # p1 POST /v1/add twice (A, B) and approves nothing; an operator-harvested non-kb_add candidate C of p1 put on the server store; B approved in place (store.approve) -> pending write;
     # clock.tick(days=15); any request (GET /me) -> A is EXPIRED, B and C are still CANDIDATE; the expire audit rows carry actor "server" and on_behalf_of None;
     # p1 POST /v1/review/requeue {"target": A} at day 15 -> A is CANDIDATE again; clock.tick(minutes=11); GET /me -> A stays CANDIDATE (requeued within the window, so expire_candidates skips it);
-    # a second request within 10 minutes runs no sweep (no new audit rows); a store whose list_persons raises StoreError once -> that request still answers 200 and the next one sweeps
+    # a second request within 10 minutes runs no sweep (audit_rows(store, since) == [], which leaves out the bearer's sign_in row);
+    # a store whose list_persons raises StoreError once -> that request, made with p1's session cookie (an OIDC bearer would spend the failure in sign_in first), still answers 200 and the next one sweeps
 def test_requeue_and_the_expired_list_are_the_callers_own(client, store, clock) -> None:  # Review Focus 4
     # p1's and p3's (both platform) kb_add candidates in team:platform, both expired by the sweep: GET /v1/review/expired as p1 lists only p1's; POST /v1/review/requeue {"target": <p3's id>} as p1 -> 404 and p3's stays EXPIRED;
     # as p1 with its own id -> {"data": [id]} and it is in p1's GET /v1/review again; an agent token -> 403 humans_only audited refused_review_requeue
@@ -866,7 +887,7 @@ def test_a_reviewer_who_lost_the_scope_sees_the_candidate_expire(client, store, 
 def test_remote_review_of_the_server_queue_from_the_member_cli(client, store, signed_in, tmp_path, monkeypatch) -> None:
     # p1's agent token POSTs /v1/add; p1's member directory (cli_login): kb review list prints "server queue:" and the document's header line;
     # kb review show --server <id> prints the claim; kb review accept --server <id> prints "written <id>" and the item is ACTIVE with signature None;
-    # a second kb_add, kb review reject --server <id> prints "rejected <id>"; after expiry kb review requeue --server <key> prints "requeued 1 candidates";
+    # a second kb_add, kb review reject --server <id> prints "rejected <id>"; after expiry (clock.tick(days=15), then cli_login again, since the 12-hour session expired with the tick) kb review requeue --server <key> prints "requeued 1 candidates";
     # on a member without [team] server_url, kb review accept --server x exits 2 "--server needs [team] server_url"
 ```
 
@@ -926,7 +947,8 @@ def test_status_counts_only_what_the_caller_reads(client, store, seeded) -> None
     # as p2: data["counts"] == store.counts_by_status(team_graph().reader("p2"));
     # as p3 (Carol, reads team:platform, not the candidate's author): no "candidate" or "expired" key although p1 holds a kb_add candidate in team:platform;
     # positive control: p1's counts include the platform items; p1's queue.candidates == 1, p2's == 0;
-    # root (admin): contested_unlisted and held_orphaned are lists of readable ids; p2's are []; disputes_without_owner names only a readable dispute (set one owner None via update_dispute)
+    # root PATCHed into team platform first (root reads no team in TEAM_PERSONS); seed a contested platform item with no listed expert and an orphaned held platform item (as Task 9's test builds one):
+    # root (admin): contested_unlisted == [the contested id] and held_orphaned == [the held id]; p2's are []; disputes_without_owner names only a readable dispute (set one owner None via update_dispute)
     # an agent token -> 403 humans_only audited refused_status; no audit row is added by a human's GET
 def test_remote_kb_status_prints_the_server_block(client, store, seeded, signed_in, tmp_path, monkeypatch) -> None:
     # p1's member directory (cli_login): kb status prints "server: testserver" then "  active: <n>" lines and "server queue: 0 documents, 0 candidates (0 flagged), 0 expired";
@@ -962,13 +984,19 @@ What the sync removes is every local copy that carries a forgotten item's own id
 - Produces: **`GET /v1/tombstones?since=<ISO 8601 with offset>`** is human-only (`action="tombstones"`).
   - A missing `since`, or one without an offset, → `ValueError("since needs a time with a UTC offset")` → 400.
   - `until = max(since, ctx.clock() - TOMBSTONE_SYNC_LAG)`, with the module constant `routes.tombstones.TOMBSTONE_SYNC_LAG = timedelta(minutes=5)`, so a stone written but not yet committed is never skipped.
-  - The answer is `{"data": TombstonePage}`: the stones of `store.tombstones_since(since)` with `time < until` whose `item_id` appears in some `store.query_audit(item_id=...)` row with `actor == P` and an action that records a copy P holds: the push route's ingest outcomes (`insert`, `supersede`, `reject_<reason>`) or P's own `forget` or `retract`. A `refused_*` row never counts, since core writes one with `actor=P` whenever P is refused on an item P cannot read. There is one entry per item id, the earliest, ordered by time.
+  - The answer is `{"data": TombstonePage}`: the stones of `store.tombstones_since(since)` with `time < until` whose `item_id` appears in some `store.query_audit(item_id=...)` row with `actor == P` and an action that records a copy P holds: `insert` (P's pushed item, written) or P's own `forget` or `retract`. No other row counts:
+    - a `supersede` row is written on the item P's push superseded, across scopes the narrower neighbour (`ingest._act_across_scopes` → `_supersede(store, low, ...)`), so it names another person's item;
+    - a `reject_<reason>` row carries whatever id the pusher chose (`routes/push._handle`, `ingest._reject`, `reject_id_conflict` included), and a rejected item's id names a stored item only when it collided with one: P's own, which P's `insert` row already covers, or another person's, whose erasure P must not learn;
+    - a `refused_*` row is written with `actor=P` whenever P is refused on an item P cannot read.
+
+    There is one entry per item id, the earliest, ordered by time.
   - `human_person` runs before `since` is parsed (Global Constraints).
   - It never carries a keyed hash.
 - Produces, in `push.py`: `drop_tombstoned(solo: Solo, item_ids: Collection[str]) -> int` removes every local copy carrying one of the ids. Each of these counts once:
   - a local `CANDIDATE` row (`discard_candidate`, actor `solo.person_id`);
   - an item in a queued batch file, a `refused/` file or a `rejected/` file. The file is rewritten atomically without it, and deleted when left empty.
-  - the id in `HarvestStatus.returned_for_review`, pruned.
+
+  It also prunes the id from `HarvestStatus.returned_for_review`. That entry is not a copy (the returned candidate row is), so it is not counted.
 - Produces, in `remote.py`: `sync_tombstones(solo: Solo, remote: Remote) -> int` reads `since = load_status(solo.directory).tombstones_until or datetime(1970, 1, 1, tzinfo=UTC)`, `GET /v1/tombstones`, then `drop_tombstoned` on the ids. It saves `tombstones_until = page.until` and returns the count. `HarvestStatus` gains `tombstones_until: datetime | None = None`.
 - Produces, CLI in remote mode:
   - `kb push` (after its push) and `kb harvest` (before harvesting, not on `--dry-run`) run `sync_tombstones` best-effort.
@@ -989,6 +1017,8 @@ def test_tombstone_sync_names_only_the_callers_own_items(client, store, seeded, 
     # p1's pushed person:p1 item forgotten by p1 (POST /v1/items/{id}/forget), and the platform item retracted by root;
     # clock.tick(minutes=6); client.get("/v1/tombstones", params={"since": "1970-01-01T00:00:00+00:00"}) as p1 -> one entry, item_id the person:p1 item, kind "forget" (two stones, one entry);
     # as p2 -> [] although a stone exists for the platform item (p2's audit rows never name it); p2 POSTs /v1/items/<the platform id>/retract first (404, refused_retract with actor p2) and the page stays []; until == clock.now - 5 minutes; a stone written after until is not listed until the next call;
+    # p1 pushes an org:acme item that supersedes a team:finance item p2 authored (scripted classifier, as the cross-scope ingest tests script it; a supersede row with actor p1 on the finance id), then p2 forgets the finance item: p1's page does not name it;
+    # p1 pushes an item whose id is p2's stored person:p2 item's id (reject_id_conflict, actor p1), then p2 forgets that item: p1's page stays without it;
     # since=2026-01-01 (no offset) -> 400 {"error": "ValueError", ...}; an agent token -> 403 humans_only audited refused_tombstones; no response body holds a keyed hash
 def test_kb_push_syncs_tombstones_and_drops_local_copies(client, store, signed_in, tmp_path, monkeypatch) -> None:
     # (wall-clock ctx, as test_e2e_team_server's fixture) alice's member directory, device enrolled, cli_login; kb add "The cache TTL is 60 seconds." -> written;
@@ -1043,7 +1073,8 @@ def test_reads_list_only_readable_disputes_holds_notices_and_notes(client, store
     # p2: GET /v1/disputes names no platform or person:p1 id; GET /v1/review/held, /v1/notices and /v1/review/notes name no p1 item or notice id; positive controls as p1
 def test_status_and_tombstones_never_count_or_name_other_scopes(client, store, seeded, clock) -> None:
     # p2's GET /v1/status counts equal counts_by_status(team_graph().reader("p2")); its lists name no platform id; p2's GET /v1/tombstones after p1 forgets their item is empty;
-    # p2 refused on a platform id (POST .../retract -> 404), then root forgets that id: p2's tombstone page stays empty; positive control as p1
+    # p2 refused on a platform id (POST .../retract -> 404), then root forgets that id: p2's tombstone page stays empty;
+    # p1 pushes an org:acme item that supersedes a team:finance item p2 authored (scripted classifier), then p2 forgets it: p1's tombstone page stays []; positive control as p1
 def test_agents_bots_and_on_behalf_of_callers_are_refused_every_human_route(client, store, seeded) -> None:
     # for p1's agent token, a bot bound to team:platform owned by p1, and p2's agent with a grant from p1: each human-only route (rule, confirm, forget, retract,
     # held, reapprove, decline, notes, notices, dismiss, status, tombstones, expired, requeue) -> 403 {"error": "humans_only"} with exactly one refused_<action> row each and nothing changed;
@@ -1076,7 +1107,7 @@ No auto-approve fixture exists (`HIVEWISE_TEST=1` enables nothing new), so the p
 **Interfaces:**
 - Consumes: `FakeIssuer(issuer, client_id=...)`, `.token(...)`, `.grant(sub, nonce=..., email=..., name=...)`, `.discovery()`, `.jwks()`, the token endpoint, `kb server`, `kb init/enrol/harvest/review accept/login/search/status`, `mcp.client.Client`, `streamable_http_client`, and `httpx2.AsyncClient`.
 - Produces, in `testing_issuer.py` (test-only, never imported by `kb server`):
-  - `issuer_app(issuer: FakeIssuer) -> Starlette` serves `GET /.well-known/openid-configuration`, `GET /jwks` and `POST /token`, each through `issuer.handle`.
+  - `issuer_app(issuer: FakeIssuer) -> Starlette` serves `GET /.well-known/openid-configuration`, `GET /jwks` and `POST /token`, each through `issuer.handle`. It builds the `httpx.Request` it hands `issuer.handle` from `issuer.issuer + request.url.path` (plus the query string, the method, the headers and the body), never from the request's own URL, so a request under any Host (`testserver`, `127.0.0.1`, `localhost:9000`) is answered.
   - It adds two test-only routes: `POST /grant {"sub", "nonce", "email"?, "name"?}` → `{"code": issuer.grant(...)}`, and `POST /mint {"sub", "email"?, "name"?}` → `{"token": issuer.token(...)}`.
   - `main()` parses `--issuer URL --client-id ID --host H --port P` and runs uvicorn. It runs as `python -m hivewise_server.testing_issuer`.
 - Produces, `deploy/compose/Dockerfile`:
@@ -1094,11 +1125,11 @@ No auto-approve fixture exists (`HIVEWISE_TEST=1` enables nothing new), so the p
   - `kb.toml` has `[store] adapter = "postgres"`, `[server] host = "0.0.0.0"`, `public_url = "http://localhost:8787"`, and a placeholder `[oidc]` whose comments say to set the issuer and client id. Models are `fake`, with comments naming the real roles.
   - `.env.example` lists the three variables and never a value beyond `change-me` placeholders, with `HIVEWISE_SESSION_SECRET` described as at least 32 bytes.
 - Produces, `deploy/compose/docker-compose.e2e.yml` (an override):
-  - It adds **`fake-issuer`**: the same build, `entrypoint: ["python", "-m", "hivewise_server.testing_issuer"]`, `command: ["--issuer", "http://fake-issuer:9000", "--client-id", "hivewise-e2e", "--host", "0.0.0.0", "--port", "9000"]`, `ports: ["9000:9000"]`, and a healthcheck on `/.well-known/openid-configuration`.
+  - It adds **`fake-issuer`**: the same build, `entrypoint: ["python", "-m", "hivewise_server.testing_issuer"]`, `command: ["--issuer", "http://fake-issuer:9000", "--client-id", "hivewise-e2e", "--host", "0.0.0.0", "--port", "9000"]`, `ports: ["9000:9000"]`, and the healthcheck `["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9000/.well-known/openid-configuration', timeout=3).status == 200 else 1)"]` (the slim image has no curl).
   - It mounts `./e2e/kb.toml` in place of the server's `kb.toml`. That file has `[oidc] issuer = "http://fake-issuer:9000"`, `client_id = "hivewise-e2e"` and `[server] admin_emails = ["admin@example.test"]`, and is otherwise the production file.
   - `server` gains `depends_on: fake-issuer: condition: service_healthy`.
-- Produces, CI: a `compose-e2e` job on `ubuntu-latest`. It checks out, sets up uv, runs `uv sync --locked`, and then:
-  1. `docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml up -d --build --wait --wait-timeout 300`, with env `POSTGRES_PASSWORD: e2e-postgres` and `HIVEWISE_SESSION_SECRET: e2e-session-secret-0123456789abcdefghij`;
+- Produces, CI: a `compose-e2e` job on `ubuntu-latest`. Its job-level `env:` sets `POSTGRES_PASSWORD: e2e-postgres` and `HIVEWISE_SESSION_SECRET: e2e-session-secret-0123456789abcdefghij`, because Compose interpolates the whole file for every subcommand, `logs` and `down` included, and an unset `:?` variable fails the command. It checks out, sets up uv, runs `uv sync --locked`, and then:
+  1. `docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml up -d --build --wait --wait-timeout 300`;
   2. `uv run pytest server/tests/test_compose_e2e.py -v -rs | tee e2e.log`, then `grep -q "1 passed" e2e.log`, with env `HIVEWISE_COMPOSE_URL: http://localhost:8787` and `HIVEWISE_COMPOSE_ISSUER: http://localhost:9000`;
   3. on `failure()`, `docker compose ... logs`;
   4. under `if: always()`, `docker compose ... down -v`.
@@ -1109,7 +1140,7 @@ No auto-approve fixture exists (`HIVEWISE_TEST=1` enables nothing new), so the p
 ```python
 # server/tests/test_oidc.py
 def test_the_issuer_app_serves_discovery_jwks_grants_and_tokens() -> None:
-    # TestClient(issuer_app(FakeIssuer("http://fake-issuer:9000", client_id="hivewise-e2e"))): discovery's issuer == "http://fake-issuer:9000"; /jwks has one key;
+    # TestClient(issuer_app(FakeIssuer("http://fake-issuer:9000", client_id="hivewise-e2e"))) (Host "testserver"): discovery answers 200 and its issuer == "http://fake-issuer:9000"; /jwks has one key;
     # POST /mint {"sub": "s"} -> a token jwt.decode verifies with the JWKS for audience hivewise-e2e; POST /grant then /token with that code -> an id_token for "s"
 # server/tests/test_compose_e2e.py (real httpx against the Compose stack; one httpx.Client per browser, each with its own cookie jar and Origin http://localhost:8787)
 def test_the_compose_team_tier_harvests_approves_ingests_and_serves_an_agent(tmp_path) -> None:
@@ -1143,7 +1174,7 @@ def test_the_compose_team_tier_harvests_approves_ingests_and_serves_an_agent(tmp
 - **The server's `kb_add` queue:** expiry after `review_expiry_days`, the 10-minute sweep, and `kb review requeue --server`.
 - **Tombstone sync.**
 - **Display names at sign-in:** the suffix rule. An admin should rename pre-M3b-2 namesakes by hand.
-- **Sharing a Postgres cluster:** `[store] app_role`, one per deployment. On a shared cluster every deployment, the first included, must set a non-default `app_role`: `0001_init.sql` grants `hivewise_app` to every migrating owner, so a deployment left on the default is readable by every other owner on the cluster. The M3b-1 "one cluster per deployment" warning stays for a deployment that keeps the default.
+- **Sharing a Postgres cluster:** each deployment on a shared cluster needs both its own `[store] app_role` and its own DSN login user, a distinct non-superuser login that owns its schema and is granted only its own app role. The same login across deployments is not isolated: it owns both schemas and holds both roles. The operator creates each app role and grants it to its login once, since a non-superuser login without CREATEROLE cannot create it. Every deployment, the first included, must set a non-default `app_role`: `0001_init.sql` grants `hivewise_app` to every migrating owner, so a deployment left on the default is readable by every other owner on the cluster. The M3b-1 "one cluster per deployment" warning stays for a deployment that keeps the default.
 - **Team tier with Docker Compose:** `deploy/compose`, `.env`, `docker compose up -d --build`, putting TLS and a reverse proxy in front, and the image tags.
 
 `README.md` also gets two corrections:
@@ -1224,7 +1255,7 @@ No function body is transcribed.
 **3. Type consistency**
 
 - **Remote client.** `CliSession`, `Remote`, `RemoteError`, `segment`, `open_remote`, `model`, `remote_mode` and `sync_tombstones` (`remote.py`), and `_with_remote` / `_remote_failure` (`_common.py`), are introduced in Task 5 or Task 12 and used under those names in Tasks 6 to 12.
-- **Route helpers.** `path_id`, `run_path_handler`, `human_person` and `EmptyArgs` (Task 7) are used by Tasks 8 to 12. `mine` (Task 10) is used by Task 11.
+- **Route helpers.** `path_id`, `run_path_handler`, `run_handler(human_action=)`, `human_person` and `EmptyArgs` (Task 7) are used by Tasks 8 to 12. `mine` (Task 10) is used by Task 11.
 - **Wire models.** `wire.py` gains `DisputeMember`/`DisputeView` (Task 7), `WithdrawalSummary` (Task 8), `HeldView`/`HeldOutcome`/`FlaggedNote` (Task 9), `QueueCounts`/`TeamStatus` (Task 11) and `TombstoneEntry`/`TombstonePage` (Task 12). Each is consumed by the CLI under the same names.
 - **Core functions.** `counts_by_status(reader)` (Task 1) is consumed by Task 11. `orphaned_held` and `key_person` (Task 2) are consumed by Tasks 9 and 11. `expired_documents`/`find_document`/`requeue` with `only=` (Task 1) are used by the team-store CLI and Task 10's handlers; `expire_candidates` with `only=` (Task 10) by the context sweep.
 - **Test helpers.** `UnclosedClient`, `Recorded`, `Recording`, `MemberKb`, `member_directory` and `cli_login` (Task 5) are used by Tasks 6 to 13.
@@ -1248,3 +1279,4 @@ No function body is transcribed.
 
 - Round 0: written 2026-11-12 by the M3b-2 planner (Opus 5.5) from the planner brief. One plan, fifteen tasks, no split.
 - Round 1: 22 findings; applied 22, declined 0, rejected 0. No session.json is now a normal state for kb status, kb review list and tombstone sync, so the M3b-1 team-mode tests stay green; member_directory writes [solo] itself so seeded ids work, and the queue tests run on a wall-clock FakeClock.
+- Round 2: 12 findings; applied 12, declined 0, rejected 0. Tombstone sync now names an id only through P's own `insert`, `forget` or `retract` rows (no `supersede` or `reject_*` row), and the human check runs before any path id or body is read, through `human_action` on the route helpers.
