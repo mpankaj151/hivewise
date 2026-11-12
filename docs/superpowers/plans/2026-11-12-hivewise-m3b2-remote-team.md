@@ -86,7 +86,7 @@ The constraints restated below are the ones this plan's tasks touch, or new ones
 
 ### The new routes
 
-- **Human-only routes.** These need `caller.is_human`: every new write route (rule, confirm, forget, retract, reapprove, decline, dismiss, requeue), every private read (held, notices, flagged notes, status, tombstones, the expired queue) and the CLI exchange. Anyone else goes through `forbid(ctx, caller, "humans_only", action=<the route's action>, related_id=<the path id or None>)`, which answers 403 `{"error": "humans_only"}`, audited `refused_<action>`.
+- **Human-only routes.** These need `caller.is_human`: every new write route (rule, confirm, forget, retract, reapprove, decline, dismiss, requeue), every private read (held, notices, flagged notes, status, tombstones, the expired queue). Anyone else goes through `forbid(ctx, caller, "humans_only", action=<the route's action>, related_id=<the path id or None>)`, which answers 403 `{"error": "humans_only"}`, audited `refused_<action>`. The CLI sign-in routes are outside this rule: `GET /auth/cli` takes only the browser session (400 `session_only` for any `Authorization` header), and `POST /auth/cli/token` is unauthenticated, its code and verifier being the proof.
   - Review is human, and so are approval and erasure. A ruling is an approval, and a confirm, a forget or a retract is a governance act a person answers for.
   - `GET /v1/disputes` is a read for any caller, as `kb_brief`'s disputes are: it lists what the caller's `Reader` reads, so a bot sees only its bound scopes.
   - `human_person` runs first, right after `resolve_caller` and before any path id, query parameter or body is read, in its own `with caller.acting(ctx.store):` block that holds no `await`. So a non-human caller gets 403 `humans_only` on a human-only route whatever its id, `since` or body. The route helpers do this for every human-only POST: `run_path_handler(..., human_action=...)` and `run_handler(..., human_action=...)` (Task 7). A refusal's `related_id` is the path id only when it matches `ITEM_ID_PATTERN`, else `None`, so no raw path text reaches the ids-only audit log (keys' `_key_shaped` is the precedent).
@@ -157,7 +157,7 @@ core/hivewise_core/wire.py                        NEW: response models both side
 core/hivewise_core/config.py                      StoreConfig.app_role
 adapters/sqlite/hivewise_sqlite/store.py          counts_by_status(reader)
 adapters/postgres/hivewise_postgres/store.py      counts_by_status(reader); PgStore(app_role=...)
-adapters/postgres/hivewise_postgres/connection.py set_role(conn, role), grant_app_role(conn, role); ensure_meta grants nothing
+adapters/postgres/hivewise_postgres/connection.py set_role(conn, role), grant_app_role(conn, role); ensure_meta(..., app_role) grants items_vec to the configured role
 adapters/postgres/hivewise_postgres/__init__.py   open_pg_store passes [store] app_role
 server/hivewise_server/identity.py                name_held, unique_display_name; sign_in disambiguates
 server/hivewise_server/session.py                 Purpose gains "cli"
@@ -178,7 +178,7 @@ server/hivewise_server/routes/keys.py             reason through redact_line
 server/hivewise_server/app.py                     registers the new ROUTES
 server/hivewise_server/testing.py                 UnclosedClient, Recorded, Recording (moved from the e2e), MemberKb, member_directory, cli_login
 server/hivewise_server/testing_issuer.py          NEW: FakeIssuer served over HTTP for the Compose e2e (test-only)
-harvester/hivewise_harvester/remote.py            NEW: CliSession, PendingLogin, remote_mode, RemoteError, Remote, segment, open_remote, sync_tombstones
+harvester/hivewise_harvester/remote.py            NEW: CliSession, PendingLogin, CliToken, remote_mode, RemoteError, Remote, segment, open_remote, model, models, sync_tombstones
 harvester/hivewise_harvester/team.py              own_rows
 harvester/hivewise_harvester/push.py              drop_tombstoned
 harvester/hivewise_harvester/harvest.py           HarvestStatus.tombstones_until
@@ -295,9 +295,10 @@ def test_orphaned_held_lists_held_items_whose_key_person_cannot_read_them(store,
     # (orphaned_held is the listing; the admin gate is the CLI's and the route's); an item whose key person reads its scope is absent;
     # an item whose key record is gone (store has no key) is listed
 def test_an_admin_declines_an_orphaned_held_item_but_not_one_its_key_person_reads(store, clock) -> None:
-    # root (admin, reads platform) declines the orphaned item -> WithdrawalReport; the row is gone, no tombstone written (has_tombstone for every key is None), an audit row action "delete_item" with actor root and item_id the held id;
+    # every refusal runs first, the orphaned item still HELD after each (decline removes the row, so a later refusal would be NotFound):
+    # root's reapprove of the orphaned item -> NotAuthorised, audited refused_reapprove (reapprove stays the key person's); an admin who cannot read the scope declining it -> NotAuthorised;
     # root declining a held item whose key's person still reads the scope -> NotAuthorised, audited refused_decline;
-    # an admin who cannot read the scope -> NotAuthorised; root's reapprove of the orphaned item -> NotAuthorised (reapprove stays the key person's)
+    # then root (admin, reads platform) declines the orphaned item -> WithdrawalReport; the row is gone, no tombstone written (has_tombstone for every key is None), an audit row action "delete_item" with actor root and item_id the held id
 
 # harvester/tests/test_cli.py
 def test_kb_review_held_and_status_show_an_admin_the_orphaned_held_items(tmp_path) -> None:
@@ -384,10 +385,10 @@ Final review I4. Every deployment's store runs as the one cluster-wide role `hiv
     4. When `role != APP_ROLE` and `hivewise_app` exists: `REVOKE ALL ON ALL TABLES IN SCHEMA ...`, `REVOKE ALL ON ALL SEQUENCES IN SCHEMA ...` and `REVOKE USAGE ON SCHEMA ... FROM hivewise_app`.
 
     Every identifier goes through `sql.Identifier`, never string formatting, and a `psycopg.Error` becomes `_error(exc)`.
-  - `ensure_meta` no longer runs `GRANT ... ON items_vec TO hivewise_app`. `grant_app_role`'s ALL TABLES grant covers the table, and runs after it on every open.
+  - `ensure_meta(conn: Connection, embedder: Embedder, *, app_role: str = APP_ROLE) -> KBMeta` no longer grants `items_vec` to `hivewise_app`. When it creates `items_vec` it grants `SELECT, INSERT, UPDATE, DELETE` on it to `app_role` (through `sql.Identifier`), since `grant_app_role`, which now runs before it, found no `items_vec` on a first open. On later opens `grant_app_role`'s ALL TABLES grant covers the table.
   - `set_role(conn: Connection, role: str = APP_ROLE) -> None` is today's body with the role a bound parameter in the `pg_roles` check, refused `StoreError(f"postgres: {role} bypasses row security")`, then `SET ROLE` through `sql.Identifier(role)`.
 - Produces:
-  - `PgStore.__init__(self, dsn, embedder, *, clock=None, app_role: str = APP_ROLE)` runs `apply_migrations`, `ensure_meta`, `grant_app_role(conn, app_role)` and `set_role(conn, app_role)`, and keeps `self._app_role`.
+  - `PgStore.__init__(self, dsn, embedder, *, clock=None, app_role: str = APP_ROLE)` runs, in this order, `apply_migrations`, `grant_app_role(conn, app_role)`, `ensure_meta(conn, embedder, app_role=app_role)` and `set_role(conn, app_role)`, and keeps `self._app_role`. The secret is written only after `hivewise_app` has lost the schema (0001_init.sql grants it SELECT on `meta`, and any member of it can set `hivewise.scopes` to `*`), and never when `grant_app_role` fails.
   - `_reopen_if_broken` calls `set_role(conn, self._app_role)`.
   - `open_pg_store(config)` passes `app_role=config.store.app_role`.
   - `0001_init.sql` is unchanged. It is applied history, and the role it creates is revoked from a schema whose deployment names another.
@@ -410,6 +411,10 @@ def test_two_deployments_with_their_own_roles_cannot_read_each_other(pg_dsn) -> 
 def test_the_default_role_is_unchanged_and_a_reopen_keeps_the_configured_role(pg_dsn, pg_schema_dsn) -> None:
     # PgStore(pg_schema_dsn, FakeEmbedder(16)) runs as hivewise_app (as test_the_store_runs_as_hivewise_app);
     # with fresh_schema(pg_dsn) as dsn2: PgStore(dsn2, ..., app_role="hw_app_<hex>"): its connection is broken (pg_terminate_backend from an admin connection on pg_dsn), the next call raises StoreError, the call after succeeds and SELECT current_user == "hw_app_<hex>"
+def test_a_failed_role_grant_writes_no_secret(pg_dsn) -> None:
+    # a non-CREATEROLE owner (as test_pg_connection._owner builds one, a member of hivewise_app) with its own schema; app_role="hw_app_<hex>" not pre-created:
+    # PgStore(<owner's DSN>, FakeEmbedder(16), app_role="hw_app_<hex>") raises StoreError; then, on an admin connection, SET ROLE hivewise_app and set_config('hivewise.scopes', '*', true):
+    # SELECT count(*) FROM <schema>.meta WHERE key = 'secret' == 0 (or raises InsufficientPrivilege)
 def test_a_role_that_bypasses_row_security_is_refused(pg_schema_dsn) -> None:
     # superuser DSN only (skip otherwise): CREATE ROLE hw_app_<hex> NOLOGIN BYPASSRLS; PgStore(..., app_role=...) raises StoreError("postgres: hw_app_<hex> bypasses row security")
 # core/tests/test_config.py
@@ -469,12 +474,14 @@ The credential every later task uses (Global Constraints > Remote mode and the C
   - **`class Remote`**: `__init__(self, *, server_url: str, session: CliSession, client: httpx.Client) -> None`, `get(self, path: str, *, params: Mapping[str, str] | None = None) -> Any` and `post(self, path: str, body: Mapping[str, Any]) -> Any`.
     - Each call is `client.request(method, server_url + path, params=..., json=..., headers={"Cookie": f"hw_session={session.session}", "Origin": session.origin})` (the POST adds `"Content-Type": "application/json"`).
     - It returns `response.json()["data"]` when the body is a dict holding `"data"`, else the JSON body. An `httpx.HTTPError` raises `RemoteError(type(exc).__name__)`, and a non-2xx answer raises `RemoteError(body["error"] or f"HTTP {status}", status=status, detail=body.get("detail"))`. A non-2xx answer whose body is not a JSON object (Starlette's own plain-text 404 or 405) raises `RemoteError(f"HTTP {status}", status=status)`.
-    - Every caller-given path segment (an ITEM, KEY, DISPUTE or NOTICE argument) goes into the path through `remote.segment(value: str) -> str`, which is `urllib.parse.quote(value, safe="")`, so a `/` or `..` never retargets the request.
+    - Every caller-given path segment (an ITEM, KEY, DISPUTE or NOTICE argument) goes into the path through `remote.segment(value: str) -> str`, which is `urllib.parse.quote(value, safe="")`, so a `/` never retargets the request. httpx removes dot segments, so `segment` raises `RemoteError("not found", status=404)` for a value equal to `.` or `..`, before any request: the command prints `not found: <arg>` and exits 1.
   - **`open_remote(solo: Solo, *, timeout: float = REMOTE_TIMEOUT) -> Iterator[Remote]`** (a contextmanager):
     - `server_url = solo.config.team.server_url.rstrip("/")`;
     - `load_session(solo.directory)` must exist (else `RemoteError("not_signed_in")`), with `.server_url == server_url` (else `"other_server"`) and `.person_id == solo.person_id` (else `"other_person"`);
     - then `with httpx.Client(timeout=timeout) as client: yield Remote(...)`.
-  - **`model[M](data: Any, cls: type[M]) -> M`**: `cls.model_validate(data)`, a `ValidationError` raising `RemoteError("bad_response")`. Every remote command parses through it.
+  - **`model[M](data: Any, cls: type[M]) -> M`**: `cls.model_validate(data)`, a `ValidationError` raising `RemoteError("bad_response")`. Every remote command parses a single object through it.
+  - **`models[M](data: Any, cls: type[M]) -> list[M]`**: `RemoteError("bad_response")` unless `data` is a list whose every entry validates through `model`. Every list answer (`/v1/search`, `/v1/disputes`, `/v1/review`, `/v1/review/expired`, `/v1/review/notes`, `/v1/notices`, `/v1/keys`) parses through it.
+  - **`class CliToken(BaseModel): session: str = Field(repr=False); expires_at: AwareDatetime; person_id: str; origin: str`**: the `POST /auth/cli/token` answer, parsed through `model`.
 - Produces, in `cli/_common.py`:
   - **`_with_remote(directory: Path, body: Callable[[Solo, Remote], int], *, not_found: str | None = None) -> bool`**:
     - It loads the config, reporting a `HivewiseError` as `_with_solo` does, and returns False unless `remote_mode(config)`.
@@ -504,6 +511,7 @@ The credential every later task uses (Global Constraints > Remote mode and the C
     - Without `--code`: it writes `login.json` (`PendingLogin` with `verifier = secrets.token_urlsafe(32)`), prints `open this link signed in, then run kb login --code <the code it shows>:` and, on its own line, `f"{server_url}/auth/cli?challenge={challenge_for(verifier)}"`, and exits 0. `remote.challenge_for(verifier: str) -> str` is the S256 (base64url without padding of SHA-256), computed in `remote.py` and never imported from the server.
     - With `--code`: a missing or malformed `login.json` (`load_pending` is None), one older than `LOGIN_WAIT`, or one for another server URL → exit 1 `no sign-in in progress; run kb login`. Otherwise it POSTs `/auth/cli/token`:
       - A 400 removes `login.json` and exits 1 with `the code was not accepted; run kb login again`.
+      - A 200 body is parsed through `model(body, CliToken)`; a malformed one is `bad_response`. It and every other non-2xx answer print `_remote_failure(...)` and exit with its code.
       - A 200 whose `person_id` is not `solo.person_id` exits 1 with `signed in as <P>, but [solo] person_id is <Q>; run the kb enrol line /me shows, then kb login`, and writes no session.
       - Otherwise `save_session`, remove `login.json`, print `signed in to <host> as <P> until <expires_at>`, exit 0.
       - Transport failures exit 1 with `server unreachable (<type>)`.
@@ -549,9 +557,10 @@ def test_remote_maps_answers_to_errors_and_lines(tmp_path, monkeypatch) -> None:
     # 404 {"error": "not found"} -> _remote_failure(..., not_found="01X") == ("not found: 01X", 1); 403 {"error": "humans_only"} -> ("not allowed: humans_only", 1);
     # 400 {"error": "ValueError", "detail": "give exactly one"} -> ("give exactly one", 2); 401 -> ("your sign-in to kb.test is no longer valid; run kb login", 1);
     # 409 -> ("server refused: StoreError", 1); 503 -> ("server unavailable: BudgetExhausted", 1); httpx.ConnectError -> ("server unreachable (ConnectError)", 1);
-    # a 200 {"data": [1]} parsed with model(..., Brief) -> RemoteError "bad_response"; every request carried Cookie "hw_session=..." and Origin "http://kb.test";
+    # a 200 {"data": [1]} parsed with model(..., Brief) -> RemoteError "bad_response"; models(None, Citation), models(3, Citation) and models([{}], Citation) -> RemoteError "bad_response" (never TypeError); every request carried Cookie "hw_session=..." and Origin "http://kb.test";
     # a 405 text/plain body -> RemoteError "HTTP 405" with status 405 -> ("server answered 405", 1);
-    # Remote.post(f"/v1/items/{segment('../x')}/confirm", {}) sends the raw path "/v1/items/..%2Fx/confirm"
+    # Remote.post(f"/v1/items/{segment('../x')}/confirm", {}) sends the raw path "/v1/items/..%2Fx/confirm";
+    # segment(".") and segment("..") each raise RemoteError with status 404, and _remote_failure(that, ..., not_found="..") == ("not found: ..", 1); no request recorded for either
 def test_remote_mode_needs_a_server_url_and_a_store_that_is_not_postgres(tmp_path) -> None: ...
 
 # server/tests/test_server_cli_auth.py (the CLI end to end against the app)
@@ -678,9 +687,10 @@ def test_disputes_lists_only_readable_disputes_for_any_caller(client, store, see
     # p1 (platform): ids == [seeded.disputes["platform"].id] with both members' citations; p2 (finance): only finance's; a bot bound to team:platform: platform's only;
     # a dispute whose member row is gone lists that member with citation None; audit_rows(store, since) == [] after every GET (no reroute; audit_rows leaves out each bearer's sign_in row)
 def test_the_owner_rules_over_http_and_others_get_not_found(client, store, seeded) -> None:
-    # the platform dispute's owner keeps one member -> 200 RulingResult(outcome "keep"), both members SUPERSEDED, the dispute closed;
+    # every refusal runs while the platform dispute is open (rule answers NotFound for a closed dispute before its owner and tombstone checks):
     # a non-owner platform reader -> 404 {"error": "not found"} with refused_rule audited; an agent token of the owner -> 403 {"error": "humans_only"} audited refused_rule with related_id the dispute id;
-    # two outcomes at once -> 400 {"error": "ValueError", "detail": "give exactly one of keep, replace or contexts"}; a replace claim forgotten for everyone (tombstone) -> 400 {"error": "RulingBlocked", ...};
+    # two outcomes at once -> 400 {"error": "ValueError", "detail": "give exactly one of keep, replace or contexts"}; a replace claim forgotten for everyone (tombstone) -> 400 {"error": "RulingBlocked", ...}, the dispute still open and no ruling item written;
+    # then the owner keeps one member -> 200 RulingResult(outcome "keep"), both members SUPERSEDED, the dispute closed;
     # dispute id "not-a-dispute" -> 404 {"error": "not found"} and no audit row added;
     # the owner's agent token with dispute id "not-a-dispute", and with body {"bogus": 1} -> 403 {"error": "humans_only"} both times, the first audited refused_rule with related_id None
 def test_confirm_over_http_is_the_topic_owners(client, store, seeded) -> None:
@@ -728,7 +738,7 @@ This task also folds in one deferred minor (M3b-1 Task 9: "the revocation-reason
   - **`POST /v1/items/{item_id}/forget`** takes `class ForgetArgs(_Args): everyone: bool = False` and is human-only (`action="forget"`).
     - `merged_into` is computed before the call, as the CLI's `_merged_target` computes it: the target id when `store.get(item_id, INGEST_READER) is None` and `store.merged_entry(item_id)` is not None. It is answered as that id only when `store.get(target, caller.reader)` is not None, else `None`: an author who left the team, or an admin, may erase an entry merged into a scope they do not read. `merged` is true on the merged path whether or not the target is named.
     - Then `forget_item(..., person_id=<person>, everyone=args.everyone, context=ctx.ingest_context(), actor=caller.actor)` → `{"data": WithdrawalSummary}`. `tombstones` and `unlinked` come from the `ErasureReport` (the `WithdrawalReport`'s `unlinked` is always 0 after a forget, since the store call drops the links itself); `restored`, `rechecked`, `notified` and `deferred` come from the `WithdrawalReport`, as the local `kb forget` prints them.
-  - **`POST /v1/items/{item_id}/retract`** takes `EmptyArgs` and is human-only (`action="retract"`). `retract(...)` → `{"data": WithdrawalSummary}`, with every field from the `WithdrawalReport`.
+  - **`POST /v1/items/{item_id}/retract`** takes `EmptyArgs` and is human-only (`action="retract"`). `retract(...)` → `{"data": WithdrawalSummary}`. `merged` and `merged_into` are computed exactly as `/forget` computes them: before the call, `merged_into` named only when the caller reads the target. The counts and lists come from the `WithdrawalReport`.
   - `merged_into` is answered only on success, since core refuses an unauthorised runner first, and a refusal is 404.
 - Produces: `enrolled_key_id(solo: Solo) -> str | None` is the `key_id` in `enrolment.json` when it parses, else None.
 - Produces, CLI in remote mode:
@@ -747,7 +757,7 @@ def test_redact_line_is_the_one_reason_rule() -> None:
 # server/tests/test_server_items.py
 def test_forget_and_retract_over_http_follow_the_erasure_authority(client, store, seeded) -> None:
     # p1 forgets their own person:p1 item -> 200 summary with tombstones == 2, merged_into None; a re-ingest of that claim by p1 is BLOCKED;
-    # p2 (not author, not expert, not admin) retracting the platform item -> 404 {"error": "not found"} with refused_retract audited; root (admin) retracts it -> 200; everyone=True by p1 (not expert, not admin) on their item -> 404
+    # p2 (not author, not expert, not admin) retracting the platform item -> 404 {"error": "not found"} with refused_retract audited; root (admin) retracts it -> 200; everyone=True by p1 (not expert, not admin) on a second, still-stored person:p1 item p1 authored -> 404, one refused_forget row naming it, and the item still stored
     # an agent token of p1 -> 403 {"error": "humans_only"} audited refused_forget; {"everyone": "maybe"} -> 400 ValidationError (lax bool accepts "yes")
 def test_forget_names_the_merge_target_only_after_authority_passes(client, store, seeded) -> None:
     # an entry of p1's merged into the platform item (store.merge, author ALICE): p1's forget of the merged id -> merged_into == the target id, tombstones 2;
@@ -815,7 +825,7 @@ def test_the_key_person_lists_reapproves_and_declines_held_items_over_http(clien
 def test_an_admin_sees_and_declines_orphaned_held_items(client, store, seeded) -> None:
     # root PATCHed to {"teams": ["platform"], "org": "acme"} first (root reads no team in TEAM_PERSONS, and team platform is in org acme); a p1-signed platform item held as above;
     # p1 removed from team platform (root PATCH) after the hold: p1's GET held -> held []; root's -> orphaned == [it]; a non-admin platform reader's (p3) orphaned == [];
-    # root's decline -> 200 declined; root's reapprove -> 404
+    # root's reapprove -> 404 with a refused_reapprove row naming the held id, the item still HELD; only then root's decline -> 200 declined
 def test_notices_and_flagged_notes_are_the_callers_own(client, store, seeded) -> None:
     # GET /v1/notices as p1 -> [seeded.notices["p1"]]; as p2 -> [seeded.notices["p2"]]; p2 dismissing p1's notice -> 404 and refused_dismiss;
     # root (admin, not the recipient) dismissing p1's notice -> 404 {"error": "not found"}, refused_dismiss audited, the notice still undismissed; p1 -> 200 with dismissed_at set and it leaves the list;
@@ -1005,7 +1015,7 @@ What the sync removes is every local copy that carries a forgotten item's own id
 - Produces, in `remote.py`: `sync_tombstones(solo: Solo, remote: Remote) -> int` reads `since = load_status(solo.directory).tombstones_until or datetime(1970, 1, 1, tzinfo=UTC)`, `GET /v1/tombstones`, then `drop_tombstoned` on the ids. It saves `tombstones_until = page.until` and returns the count. `HarvestStatus` gains `tombstones_until: datetime | None = None`.
 - Produces, CLI in remote mode:
   - `kb push` (after its push) and `kb harvest` (before harvesting, not on `--dry-run`) run `sync_tombstones` best-effort.
-  - When it removed something, they print `removed <n> local copies of forgotten items`.
+  - When it removed something, they print `removed <n> local copies of forgotten items`, on stdout, or on stderr under `--json` so the JSON on stdout still parses.
   - Without `session.json` the sync is skipped silently (Global Constraints). Any other `RemoteError` prints `tombstone sync skipped (<code>)` on stderr and leaves the exit code alone.
   - `sync_tombstones` passes `since` through `Remote.get(..., params={"since": ...})`, never in the path, so its `+` offset is encoded.
   - `kb status` prints `tombstone sync: until <iso>`, omitted when never synced, and `--json` gains `"tombstones_until"`.
@@ -1028,7 +1038,7 @@ def test_tombstone_sync_names_only_the_callers_own_items(client, store, seeded, 
 def test_kb_push_syncs_tombstones_and_drops_local_copies(client, store, signed_in, tmp_path, monkeypatch) -> None:
     # (wall-clock ctx, as test_e2e_team_server's fixture) alice's member directory, device enrolled, cli_login; kb add "The cache TTL is 60 seconds." -> written;
     # a copy of that item planted in push-queue/rejected/; kb forget <id>; ctx clock moved past the lag (monkeypatched TOMBSTONE_SYNC_LAG = timedelta(0));
-    # kb push prints "removed 1 local copies of forgotten items"; kb status prints "tombstone sync: until "; after kb logout kb push exits 0 with stderr "";
+    # kb push prints "removed 1 local copies of forgotten items"; a second forgotten item planted the same way, then kb push --json: json.loads(stdout) parses and stderr holds "removed 1 local copies of forgotten items"; kb status prints "tombstone sync: until "; after kb logout kb push exits 0 with stderr "";
     # with a session.json whose session value is altered, kb push exits 0 and stderr holds "tombstone sync skipped (unauthenticated)"
 ```
 
@@ -1259,7 +1269,7 @@ No function body is transcribed.
 
 **3. Type consistency**
 
-- **Remote client.** `CliSession`, `Remote`, `RemoteError`, `segment`, `open_remote`, `model`, `remote_mode` and `sync_tombstones` (`remote.py`), and `_with_remote` / `_remote_failure` (`_common.py`), are introduced in Task 5 or Task 12 and used under those names in Tasks 6 to 12.
+- **Remote client.** `CliSession`, `Remote`, `RemoteError`, `segment`, `open_remote`, `model`, `models`, `CliToken`, `remote_mode` and `sync_tombstones` (`remote.py`), and `_with_remote` / `_remote_failure` (`_common.py`), are introduced in Task 5 or Task 12 and used under those names in Tasks 6 to 12.
 - **Route helpers.** `path_id`, `run_path_handler`, `run_handler(human_action=)`, `human_person` and `EmptyArgs` (Task 7) are used by Tasks 8 to 12. `mine` (Task 10) is used by Task 11.
 - **Wire models.** `wire.py` gains `DisputeMember`/`DisputeView` (Task 7), `WithdrawalSummary` (Task 8), `HeldView`/`HeldOutcome`/`FlaggedNote` (Task 9), `QueueCounts`/`TeamStatus` (Task 11) and `TombstoneEntry`/`TombstonePage` (Task 12). Each is consumed by the CLI under the same names.
 - **Core functions.** `counts_by_status(reader)` (Task 1) is consumed by Task 11. `orphaned_held` and `key_person` (Task 2) are consumed by Tasks 9 and 11. `expired_documents`/`find_document`/`requeue` with `only=` (Task 1) are used by the team-store CLI and Task 10's handlers; `expire_candidates` with `only=` (Task 10) by the context sweep.
@@ -1287,3 +1297,4 @@ No function body is transcribed.
 - Round 2: 12 findings; applied 12, declined 0, rejected 0. Tombstone sync now names an id only through P's own `insert`, `forget` or `retract` rows (no `supersede` or `reject_*` row), and the human check runs before any path id or body is read, through `human_action` on the route helpers.
 - Round 3: 5 findings; applied 5, declined 0, rejected 0. `kb login` stores and compares `server_url.rstrip("/")`, so a kb.toml with a trailing slash no longer reads as another server; the remote forget summary takes `unlinked` from the erasure report.
 - Round 4: 5 findings; applied 5, declined 0, rejected 0. An admin's decline of an orphaned hold is pinned to the `delete_item` audit row `_decline` really writes (no `decline` action exists), and the Postgres remote-line check runs on `_text_leaves_machine(load_config(...))` without opening a store.
+- Round 5: 10 findings; applied 10, declined 0, rejected 0. `PgStore.__init__` now runs `grant_app_role` before `ensure_meta`, which grants `items_vec` to the configured role, so no per-KB secret is written while `hivewise_app` still reads the schema; refusal cases in Tasks 2, 7 and 9 now run before the successful decline or ruling.
