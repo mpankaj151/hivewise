@@ -79,6 +79,7 @@ The constraints restated below are the ones this plan's tasks touch, or new ones
   - `kb login` refuses a session whose person is not `[solo] person_id`. `open_remote` refuses one saved for another server URL or another person, with no request sent. The CLI never judges expiry itself, since the server's clock decides: a 401 says to run `kb login`.
   - **No `session.json` is a normal state, not a failure,** for the three commands a member in team mode runs before ever signing in: `kb status` (Tasks 5 and 11), `kb review list` (Tasks 9 and 10) and the tombstone sync inside `kb push` and `kb harvest` (Task 12). Each treats `RemoteError("not_signed_in")` as "no server part": it prints only its local output, writes nothing to stderr and keeps its exit code. Every other `RemoteError`, raised once a session file exists, keeps the failure line and exit each task names. Every other remote command still exits 1 with `not signed in to <host>; run kb login`.
 - **CLI credentials on disk.** `<dir>/session.json` and `<dir>/login.json` are written through `harvest._write_atomically` (created 0600). Their secret fields (`session`, `verifier`) are pydantic `Field(repr=False)`, never printed, never in `--json` output, an exception, a log line or a test assertion.
+  - Every test check of a session, CLI code or verifier against printed output, audit rows or request bodies is a bare boolean computed first, as `test_server_tokens.py` does: `leaked = any(session in text for text in kb.printed)` then `assert not leaked`, so no failure message can print the value (Tasks 5 and 13).
   - The one-time code and the verifier are never logged, echoed or audited by the server.
   - The CLI's own requests set the `Cookie` header themselves. Tests isolate the browser's cookie jar from the CLI (`MemberKb`).
 - **Free text is redacted before it leaves the machine.** Every free-text argument a remote command sends passes `redact_text(..., blocklist=solo.config.privacy.blocklist)` on the member's machine first: a search query, a project, a feedback note, a ruling claim, a revocation reason. The server redacts again with its own blocklist. A `RedactionError` stops the command with exit 1 and nothing sent.
@@ -540,7 +541,7 @@ def test_the_code_and_its_verifier_buy_a_session_that_reads_as_the_person(client
     # POST /auth/cli/token {"code": code, "verifier": verifier} -> 200 with keys {"session", "expires_at", "person_id", "origin"}, origin == "http://testserver", cache-control no-store;
     # a fresh TestClient-free request (client.cookies.clear(), headers {"Cookie": f"hw_session={session}", "Origin": origin}) GET /me -> that person, admin False, enrol_command present (is_human);
     # POST /v1/search {"query": "x"} with the same headers -> 200; without Origin -> 403 {"error": "csrf"};
-    # a cli_sign_in audit row; no audit row's model_dump_json() holds the code, the verifier or the session
+    # a cli_sign_in audit row; no audit row's model_dump_json() holds the code, the verifier or the session (a bare boolean `leaked`, then `assert not leaked`)
 def test_cli_code_exchange_refuses_foreign_and_stale_codes(client, store, signed_in, clock) -> None:  # Review Focus 1
     # each -> 400 {"error": "cli_code"} with one refused_cli_sign_in row (actor "anonymous") and no session minted:
     #   the right code with another verifier; the code after clock.tick(minutes=6); the browser's hw_session value as the code; an obo grant (obo_grant) as the code;
@@ -571,7 +572,7 @@ def test_kb_login_keeps_the_session_private_and_bound(client, store, signed_in, 
     # member_directory for the seeded p1 (persons(store)) loads with [solo] person_id "p1" and scope "person:p1";
     # kb("login", "--code", "x", code=1) prints "no sign-in in progress; run kb login"; so does a login.json written as {"server_url": "http://testserver", "verifier": "PLANTEDVERIFIER"} (no created_at), and "PLANTEDVERIFIER" appears in no kb.printed text;
     # set_team_server_url(directory, "http://testserver/") first: the link line starts "http://testserver/auth/cli?" (one slash) and load_session(directory).server_url == "http://testserver";
-    # cli_login(kb, client, signed_in, "sub-1"); session.json mode 0o600; its session value appears in no kb.printed text; login.json is gone; the last line starts "signed in to testserver as <alice id> until ";
+    # cli_login(kb, client, signed_in, "sub-1"); session.json mode 0o600; its session value appears in no kb.printed text (a bare boolean `leaked`, then `assert not leaked`); login.json is gone; the last line starts "signed in to testserver as <alice id> until ";
     # kb("status") prints "signed in: testserver as <alice id> until "; with remote.open_remote, Remote.get("/me")["person"]["person_id"] == alice id;
     # a second member directory for bob logging in through alice's browser session (cli_login with sub-1, code=1) -> exit 1 "signed in as <alice id>, but [solo] person_id is <bob id>; ..." and no session.json;
     # a stale code -> exit 1 "the code was not accepted; run kb login again" and login.json removed; kb("logout") -> "signed out of testserver", session.json gone, kb("logout") again -> "not signed in"
@@ -774,7 +775,8 @@ def test_a_summary_names_only_readable_restored_ids(client, store, seeded) -> No
     # root (admin, now reads org:acme, not person:p1) forgets the org item:
     # summary.restored == [] and rechecked counts only readable ids; positive control: p1's own forget of a superseder in person:p1 lists the restored id
 def test_remote_forget_retract_and_keys_from_the_member_cli(client, store, signed_in, tmp_path, monkeypatch) -> None:
-    # alice's member directory (cli_login, MemberKb(..., recorded=recorded)), her device key enrolled through the browser flow as test_e2e_team_server does it:
+    # alice's member directory (cli_login, MemberKb(..., recorded=recorded)), her device key enrolled through the browser flow as test_e2e_team_server does it;
+    # her item is make_item(Status.ACTIVE, scope=Scope(kind="person", id=<alice id>), author=Author(person_id=<alice id>, ...)) put in through store.insert with signer_key_id None (never kb add: a pushed item is signed by her key and ingested at the FakeClock's T0, after the compromise time, so the revoke would hold it):
     # kb key list prints her key's line; kb key revoke <her key> --compromised-since 2026-01-01T00:00:00+00:00 --reason "lost laptop AKIA..." prints "revoked <key>; held 0 items, removed 0 merged entries" then
     #   "this device's key is revoked; run kb enrol"; store.get_key(<key>).revoked_at is set and its reason holds no AKIA text;
     #   no entry of `recorded.request_bodies` holds the planted AKIA text of --reason (positive control: the /v1/keys/<key>/revoke body was recorded);
@@ -1203,7 +1205,8 @@ def test_the_compose_team_tier_harvests_approves_ingests_and_serves_an_agent(tmp
 - **Sharing a Postgres cluster:** each deployment on a shared cluster needs both its own `[store] app_role` and its own DSN login user, a distinct non-superuser login that owns its schema and is granted only its own app role. The same login across deployments is not isolated: it owns both schemas and holds both roles. The operator creates each app role and grants it to its login once, since a non-superuser login without CREATEROLE cannot create it. Every deployment, the first included, must set a non-default `app_role`: `0001_init.sql` grants `hivewise_app` to every migrating owner, so a deployment left on the default is readable by every other owner on the cluster. The M3b-1 "one cluster per deployment" warning stays for a deployment that keeps the default.
 - **Team tier with Docker Compose:** `deploy/compose`, `.env`, `docker compose up -d --build`, putting TLS and a reverse proxy in front, and the image tags.
 
-`README.md` also gets three corrections:
+`README.md` also gets four corrections:
+- `README.md:5`'s status line names M3b-2 (remote commands through `kb login`, server-side `kb_add` expiry, tombstone sync, per-deployment app roles, the Compose tier) and drops the "Next: M3b-2" pointer;
 - the M3b-1 "what still needs database access" list is now empty;
 - `README.md:234`'s 409 for a lost Postgres connection becomes "409, or 401 for a bearer request", the parked M3b-1 re-review Minor;
 - `README.md:282` (and the last sentence of `README.md:87`) no longer say `kb key revoke` refuses on a member machine: in remote mode `kb key revoke KEY [--compromised-since T] [--reason TEXT]` revokes the key on the server through the signed-in session (`kb login` first), and when the revoked key is this device's, `kb enrol` afterwards retires it and enrols a fresh one.
@@ -1312,3 +1315,4 @@ No function body is transcribed.
 - Round 5: 10 findings; applied 10, declined 0, rejected 0. `PgStore.__init__` now runs `grant_app_role` before `ensure_meta`, which grants `items_vec` to the configured role, so no per-KB secret is written while `hivewise_app` still reads the schema; refusal cases in Tasks 2, 7 and 9 now run before the successful decline or ruling.
 - Round 6: 5 findings; applied 5, declined 0, rejected 0. `StoreConfig.app_role` drops the look-around pattern that pydantic's Rust regex engine rejects at import, refusing `pg_` names in a field validator instead; Task 10's sweep rate limit is pinned by call count and its CLI test leaves a candidate to expire.
 - Round 7: 4 findings; applied 4, declined 0, rejected 0. Remote `kb review list` now prints one header line per server expired document, so `kb review requeue --server KEY` has a key to take, and the Task 10 CLI test reads that key from the expired line.
+- Round 8: 3 findings; applied 3, declined 0, rejected 0. Task 8's member-CLI test now inserts alice's item unsigned through `store.insert`, so `kb key revoke` holds nothing and `kb forget` runs on an ACTIVE row.
