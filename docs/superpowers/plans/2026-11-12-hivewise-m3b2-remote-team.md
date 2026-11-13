@@ -69,7 +69,7 @@ The constraints restated below are the ones this plan's tasks touch, or new ones
 ### Remote mode and the CLI credential
 
 - **Remote mode** is `remote_mode(config) = config.team.server_url is not None and config.store.adapter != "postgres"` (`hivewise_harvester.remote`). In it, `kb search`, `kb brief`, `kb hook session-start`, `kb disputes`, `kb rule`, `kb feedback`, `kb confirm`, `kb retract`, `kb forget`, `kb key list`, `kb key revoke`, `kb review held`, `reapprove`, `decline` and `dismiss`, the server sections of `kb review list` and `kb status`, and `kb review show`, `accept`, `reject` and `requeue` with `--server` all call the server and never the local store's copy of the team state.
-  - `kb add`, `kb review accept` without `--server`, `kb push`, `kb harvest` and `kb enrol` keep their M3b-1 behaviour.
+  - `kb add`, `kb review accept` without `--server` and `kb enrol` keep their M3b-1 behaviour; `kb push` and `kb harvest` keep theirs except for the best-effort tombstone sync Task 12 adds in remote mode.
   - An operator whose `kb.toml` says `[store] adapter = "postgres"` is never in remote mode. Every command runs on the team store, as M3b-1 built it.
   - M3b-1's team-mode refusal of `kb key revoke` (`_revoke_on_the_server`) is replaced by the remote revoke (Task 8).
 - **The CLI credential is the signed-in session, and nothing else** (spec Identity and scopes > Principals: people sign in with OIDC; D27).
@@ -416,8 +416,9 @@ def test_the_default_role_is_unchanged_and_a_reopen_keeps_the_configured_role(pg
     # with fresh_schema(pg_dsn) as dsn2: PgStore(dsn2, ..., app_role="hw_app_<hex>"): its connection is broken (pg_terminate_backend from an admin connection on pg_dsn), the next call raises StoreError, the call after succeeds and SELECT current_user == "hw_app_<hex>"
 def test_a_failed_role_grant_writes_no_secret(pg_dsn) -> None:
     # a non-CREATEROLE owner (as test_pg_connection._owner builds one, a member of hivewise_app) with its own schema; app_role="hw_app_<hex>" not pre-created:
-    # PgStore(<owner's DSN>, FakeEmbedder(16), app_role="hw_app_<hex>") raises StoreError; then, on an admin connection, SET ROLE hivewise_app and set_config('hivewise.scopes', '*', true):
-    # SELECT count(*) FROM <schema>.meta WHERE key = 'secret' == 0 (or raises InsufficientPrivilege)
+    # PgStore(<owner's DSN>, FakeEmbedder(16), app_role="hw_app_<hex>") raises StoreError; then, on an admin connection, inside one `with admin.transaction():`, SET LOCAL ROLE hivewise_app and set_config('hivewise.scopes', '*', true):
+    #   positive control first: SELECT count(*) FROM <schema>.meta WHERE key = 'db_version' == 1 (the migration wrote it; grant_app_role failed at step 1, so hivewise_app keeps the 0001 grants);
+    #   then SELECT count(*) FROM <schema>.meta WHERE key = 'secret' == 0
 def test_a_role_that_bypasses_row_security_is_refused(pg_schema_dsn) -> None:
     # superuser DSN only (skip otherwise): CREATE ROLE hw_app_<hex> NOLOGIN BYPASSRLS; PgStore(..., app_role=...) raises StoreError("postgres: hw_app_<hex> bypasses row security")
 # core/tests/test_config.py
@@ -735,7 +736,7 @@ This task also folds in one deferred minor (M3b-1 Task 9: "the revocation-reason
   - `server/hivewise_server/handlers.py` (`ForgetArgs`);
   - `server/hivewise_server/routes/keys.py` (the reason through `redact_line`);
   - `harvester/hivewise_harvester/cli/__init__.py` (`forget`);
-  - `harvester/hivewise_harvester/cli/team_cmd.py` (`kb_retract`, `key_list`, `key_revoke`; `_revoke_on_the_server` removed);
+  - `harvester/hivewise_harvester/cli/team_cmd.py` (`kb_retract`, `key_list`, `key_revoke` and its docstring's last sentence; `_revoke_on_the_server` removed);
   - `harvester/hivewise_harvester/keys.py` (`enrolled_key_id`).
 - Test: `server/tests/test_server_items.py`, `core/tests/test_privacy_redact.py`, `harvester/tests/test_cli.py` (`test_team_mode_key_revoke_refuses_and_changes_nothing` is replaced by the remote test below and removed)
 
@@ -787,7 +788,7 @@ def test_remote_forget_retract_and_keys_from_the_member_cli(client, store, signe
 ```
 
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3:** Implement `redact_line` and use it in both call sites. Then implement `WithdrawalSummary`, the two item routes, `enrolled_key_id` and the four remote commands. Remove `_revoke_on_the_server` and its test.
+- [ ] **Step 3:** Implement `redact_line` and use it in both call sites. Then implement `WithdrawalSummary`, the two item routes, `enrolled_key_id` and the four remote commands. Remove `_revoke_on_the_server` and its test. Rewrite the last sentence of `key_revoke`'s docstring (its `--help` text) to: "On a member machine in remote mode ([team] server_url set, the store not Postgres) it revokes the key on the server through your kb login session; kb enrol then replaces this device's key if it was the one revoked."
 - [ ] **Step 4:** Run the PASS gate → PASS and clean.
 - [ ] **Step 5: Commit**
   - `git add core/hivewise_core/wire.py core/hivewise_core/privacy/redact.py core/tests/test_privacy_redact.py server/hivewise_server/routes/items.py server/hivewise_server/handlers.py server/hivewise_server/routes/keys.py server/tests/test_server_items.py harvester/hivewise_harvester/cli/__init__.py harvester/hivewise_harvester/cli/team_cmd.py harvester/hivewise_harvester/keys.py harvester/tests/test_cli.py`
@@ -876,7 +877,7 @@ The server now sweeps every person's unapproved `kb_add` candidates. A member re
   - `EXPIRY_SWEEP_EVERY = timedelta(minutes=10)`, and the field `_swept_at: datetime | None = field(default=None, init=False, repr=False)`.
   - `context.py` imports the sweep by name, `from hivewise_core.review import expire_candidates`, so a test can wrap `hivewise_server.context.expire_candidates`.
   - `ServerContext.expire_review_queue(self) -> list[str]` returns `[]` when `_swept_at` is within `EXPIRY_SWEEP_EVERY` of `self.clock()`. Otherwise, for each `store.list_persons()` person, it runs `expire_candidates(store, reviewer=person.person_id, now=self.clock(), window=timedelta(days=self.config.harvest.review_expiry_days), actor="server", only=is_kb_add)`, sets `_swept_at`, and returns the ids.
-  - A `HivewiseError` is logged by type once and leaves `_swept_at` unset, so the next request retries. It fails no request, as `refresh_owners` fails soft.
+  - A `HivewiseError` is logged by type once and leaves `_swept_at` unchanged, so the next request retries. It fails no request, as `refresh_owners` fails soft.
   - `resolve_caller` calls it right after `ctx.refresh_owners()`, outside any acting block and never in a batch.
 - Produces, in `handlers.py`:
   - `mine(caller: Caller) -> Callable[[Item], bool]` passes `is_kb_add(item) and item.core.author.person_id == caller.person_id and caller.reader.can_read(item.core.scope)`.
@@ -901,14 +902,14 @@ def test_expire_candidates_honours_only(store) -> None:
 # server/tests/test_server_queue.py
 # expire_candidates ages a candidate by its ULID time, which POST /v1/add mints from the wall clock; so this module overrides
 # the conftest's clock fixture with FakeClock(datetime.now(UTC)), and the store and the context share it
-def test_the_sweep_expires_only_stale_unapproved_kb_add_candidates(client, store, clock) -> None:  # Review Focus 4
+def test_the_sweep_expires_only_stale_unapproved_kb_add_candidates(client, store, clock, ctx) -> None:  # Review Focus 4
     # p1 POST /v1/add twice (A, B) and approves nothing; an operator-harvested non-kb_add candidate C of p1 put on the server store; B approved in place (store.approve) -> pending write;
     # clock.tick(days=15); any request (GET /me) -> A is EXPIRED, B and C are still CANDIDATE; the expire audit rows carry actor "server" and on_behalf_of None;
     # p1 POST /v1/review/requeue {"target": A} at day 15 -> A is CANDIDATE again; clock.tick(minutes=11); GET /me -> A stays CANDIDATE (requeued within the window, so expire_candidates skips it);
     # the rate limit, pinned by call count: before the 11-minute tick, monkeypatch hivewise_server.context.expire_candidates with a counting wrapper around the real one;
     #   that GET /me makes len(store.list_persons()) calls; a second GET /me with no tick (within 10 minutes) makes 0 more;
-    # a list_persons failure, in this order: sign p1 in first (signed_in's own GET /me sweeps, as does an OIDC bearer's sign_in, so neither may follow the patch); clock.tick(minutes=11) so the next request sweeps;
-    #   then monkeypatch store.list_persons to raise StoreError once; GET /me with p1's session cookie -> 200 (the sweep spent the failure; ctx.graph() then reads) and _swept_at stays None;
+    # a list_persons failure, in this order: sign p1 in first (signed_in's own GET /me sweeps, as does an OIDC bearer's sign_in, so neither may follow the patch); clock.tick(minutes=11) so the next request sweeps; before = ctx._swept_at;
+    #   then monkeypatch store.list_persons to raise StoreError once; GET /me with p1's session cookie -> 200 (the sweep spent the failure; ctx.graph() then reads) and ctx._swept_at == before (not moved to clock.now);
     #   the next GET /me, with no tick, sweeps: it makes len(store.list_persons()) calls through the counting wrapper
 def test_requeue_and_the_expired_list_are_the_callers_own(client, store, clock) -> None:  # Review Focus 4
     # p1's and p3's (both platform) kb_add candidates in team:platform, both expired by the sweep: GET /v1/review/expired as p1 lists only p1's; POST /v1/review/requeue {"target": <p3's id>} as p1 -> 404 and p3's stays EXPIRED;
@@ -1325,3 +1326,4 @@ No function body is transcribed.
 - Round 8: 3 findings; applied 3, declined 0, rejected 0. Task 8's member-CLI test now inserts alice's item unsigned through `store.insert`, so `kb key revoke` holds nothing and `kb forget` runs on an ACTIVE row.
 - Round 9: 3 findings; applied 3, declined 0, rejected 0. Task 12's tombstone page now names an id P erased through its merged entry (`forget_merged`/`retract_merged`, actor P), with a test case.
 - Round 10: 3 findings; applied 3, declined 0, rejected 0. Task 10's list_persons-failure case now signs p1 in and ticks 11 minutes before patching, so the sweep (not ctx.graph()) spends the failure; `model`/`models` raise `from None`; Task 6's three voters all read team:platform.
+- Round 11: 4 findings; applied 4, declined 0, rejected 0. Task 10's list_persons-failure case now asserts `_swept_at` is unchanged from the value recorded before the patch (an earlier sweep set it), and Task 4's failed-grant check reads `meta` in one transaction behind a `db_version` positive control.
