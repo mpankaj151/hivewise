@@ -238,7 +238,9 @@ def test_counts_by_status_for_a_reader_counts_only_its_scopes(self, store) -> No
 # adapters/postgres/tests/test_pg_rls.py
 def test_counts_by_status_sets_the_readers_scopes(store, monkeypatch) -> None:  # Review Focus 3
     # _seed(store); wrap store._scoped (monkeypatch.setattr on the instance) to record each reader it is given and delegate;
-    # store.counts_by_status(FINANCE) counts no platform row ({"active": 2}: the finance and org items) and the recorded readers == [FINANCE]; positive control: store.counts_by_status(SOLO) == {"active": 4}
+    # _tx enters _scoped(None) itself around every transaction, so a correct call records None too: compare only the non-None readers;
+    # store.counts_by_status(FINANCE) counts no platform row ({"active": 2}: the finance and org items) and [r for r in recorded if r is not None] == [FINANCE];
+    # clear recorded; positive control: store.counts_by_status(SOLO) == {"active": 4} and [r for r in recorded if r is not None] == [SOLO]
 
 # harvester/tests/test_review.py
 def test_expired_documents_find_document_and_requeue_honour_only(store) -> None:
@@ -1022,7 +1024,7 @@ What the sync removes is every local copy that carries a forgotten item's own id
 - Test: `server/tests/test_server_tombstones.py`, `harvester/tests/test_push_queue.py`
 
 **Interfaces:**
-- Consumes: `Store.tombstones_since(since) -> list[Tombstone]` (`time >= since`, by time), `Store.query_audit(item_id=...)`, `queued`, `_batch_paths`, `REFUSED_DIR`, `REJECTED_DIR`, `PushBatch`, `_write_atomically`, `load_status`/`save_status`, `INGEST_READER`, and `Store.discard_candidate`.
+- Consumes: `Store.tombstones_since(since) -> list[Tombstone]` (`time >= since`, by time), `Store.query_audit(item_id=...)`, `queued`, `_batch_paths`, `REFUSED_DIR`, `REJECTED_DIR`, `PushBatch`, `_write_atomically`, `load_status`/`save_status`, `INGEST_READER`, `Store.discard_candidate`, and `Store.delete_item(item_id, *, actor)`.
 - Produces, in `wire.py`:
   - `class TombstoneEntry(BaseModel): item_id: str; kind: TombstoneKind; time: AwareDatetime`.
   - `class TombstonePage(BaseModel): tombstones: list[TombstoneEntry]; until: AwareDatetime`.
@@ -1039,6 +1041,7 @@ What the sync removes is every local copy that carries a forgotten item's own id
   - It never carries a keyed hash.
 - Produces, in `push.py`: `drop_tombstoned(solo: Solo, item_ids: Collection[str]) -> int` removes every local copy carrying one of the ids. Each of these counts once:
   - a local `CANDIDATE` row (`discard_candidate`, actor `solo.person_id`);
+  - a local `EXPIRED` row (`solo.store.delete_item(item_id, actor=solo.person_id)`, no tombstone): a returned candidate keeps its original ULID, so `kb review list`'s `_expire` can move it to EXPIRED at once, where `discard_candidate` refuses it and `kb review requeue` would revive it;
   - an item in a queued batch file, a `refused/` file or a `rejected/` file. The file is rewritten atomically without it, and deleted when left empty.
 
   It also prunes the id from `HarvestStatus.returned_for_review`. That entry is not a copy (the returned candidate row is), so it is not counted.
@@ -1054,9 +1057,11 @@ What the sync removes is every local copy that carries a forgotten item's own id
 
 ```python
 # harvester/tests/test_push_queue.py
-def test_drop_tombstoned_removes_every_local_copy_of_an_id(tmp_path) -> None:
-    # team mode; a queued batch of items X and Y, a rejected/ file holding X, a refused/ file holding only X, a local candidate X returned for review (returned_for_review == [X]):
-    # drop_tombstoned(solo, {X}) == 4; the queued batch now holds only Y (file mode still 0600); the refused file is gone; the rejected file has no X; no candidate X; returned_for_review == []; a second call returns 0
+def test_drop_tombstoned_counts_each_local_copy_once(tmp_path) -> None:
+    # team mode; a queued batch of items X and Y, a rejected/ file holding X, a refused/ file holding only X, a local candidate X returned for review (returned_for_review == [X]);
+    # a second returned id Z put as a local candidate and moved to EXPIRED (solo.store.update_state(Z, status=Status.EXPIRED, actor="review")), since one id has one row:
+    # drop_tombstoned(solo, {X, Z}) == 5 (X's candidate row, queued item, refused item and rejected item; Z's expired row); the queued batch now holds only Y (file mode still 0600);
+    # the refused file is gone; the rejected file has no X; solo.store.get(X, INGEST_READER) is None and solo.store.get(Z, INGEST_READER) is None; returned_for_review == []; a second call returns 0
 # server/tests/test_server_tombstones.py
 # kb push signs sent_at from the wall clock, and both stores stamp a stone with the store's clock; so this module overrides
 # the conftest's clock fixture with FakeClock(datetime.now(UTC)), and the store and the context share it (as Tasks 10 and 13 do)
@@ -1072,11 +1077,21 @@ def test_tombstone_sync_names_only_the_callers_own_items(client, store, seeded, 
     # p1 pushes two person:p1 items with the same content and different ids, in two batches (the second's outcome merged), then POSTs /v1/items/<the merged id>/forget (forget_merged, actor p1);
     #   p1's page read at once does not name the merged id (its stone is after until); tick; p1's page names the merged id, p2's and root's do not;
     # since=2026-01-01 (no offset) and since=garbage -> each 400 {"error": "ValueError", "detail": "since needs a time with a UTC offset"}; an agent token -> 403 humans_only audited refused_tombstones; no response body holds a keyed hash
-def test_kb_push_syncs_tombstones_and_drops_local_copies(client, store, clock, signed_in, tmp_path, monkeypatch) -> None:
-    # alice's member directory, device enrolled, cli_login; kb add "The cache TTL is 60 seconds." -> written;
-    # a copy of that item planted in push-queue/rejected/; kb forget <id>; clock.tick(minutes=6) (past TOMBSTONE_SYNC_LAG, inside PUSH_WINDOW, so kb push's wall-clock sent_at is still accepted);
-    # kb push prints "removed 1 local copies of forgotten items"; a second forgotten item planted the same way, clock.tick(minutes=6) after its kb forget, then kb push --json: json.loads(stdout) parses and stderr holds "removed 1 local copies of forgotten items"; kb status prints "tombstone sync: until "; before that second push, also plant the second forgotten item as an unapproved local candidate (solo.store.put_candidate(<that item with approval None, signature None, signer_key_id None>)) and save_status with its id in returned_for_review, so push_all's _record keeps the id as waiting and only the tombstone sync can prune it; that push's stderr then holds "removed 2 local copies of forgotten items" (the candidate row and the rejected/ copy), and after it load_status(directory).returned_for_review == [] and the local store holds no row for the id; after kb logout kb push exits 0 with stderr "";
-    # with a session.json whose session value is altered, kb push exits 0 and stderr holds "tombstone sync skipped (unauthenticated)"
+# each kb push test below has its own fresh setup and runs exactly one kb push; "the forgotten item" means: alice's member directory, device enrolled, cli_login;
+# kb add "The cache TTL is 60 seconds." -> written; the item read from the server store before kb forget <id>; then clock.tick(minutes=6) (past TOMBSTONE_SYNC_LAG,
+# inside PUSH_WINDOW, so kb push's wall-clock sent_at is still accepted). "Planted as a candidate" means solo.store.put_candidate(<that item with approval None, signature None, signer_key_id None>)
+def test_kb_push_removes_a_forgotten_items_local_candidate(client, store, clock, signed_in, tmp_path, monkeypatch) -> None:
+    # the forgotten item planted as a candidate before the tick; kb push exits 0, stdout holds "removed 1 local copies of forgotten items", and solo.store.get(<id>, INGEST_READER) is None
+def test_kb_push_prunes_a_forgotten_id_from_returned_for_review(client, store, clock, signed_in, tmp_path, monkeypatch) -> None:
+    # the forgotten item planted as a candidate and save_status with returned_for_review == [<id>] before the tick, so push_all's _record keeps the id as waiting
+    # and only the tombstone sync can prune it; kb push -> load_status(directory).returned_for_review == [] and load_status(directory).tombstones_until is not None
+def test_kb_push_json_keeps_stdout_parseable_with_a_removal(client, store, clock, signed_in, tmp_path, monkeypatch) -> None:
+    # a copy of the forgotten item planted in push-queue/rejected/ before the tick; kb push --json: json.loads(stdout) parses, stderr holds "removed 1 local copies of forgotten items",
+    # stdout does not, and the rejected/ copy is gone; then kb status prints "tombstone sync: until "
+def test_kb_push_skips_the_sync_silently_without_a_session(client, store, clock, signed_in, tmp_path, monkeypatch) -> None:
+    # alice's member directory, device enrolled, cli_login, then kb logout; kb push exits 0 with stderr ""
+def test_kb_push_reports_a_skipped_sync(client, store, clock, signed_in, tmp_path, monkeypatch) -> None:
+    # alice's member directory, device enrolled, cli_login; session.json's session value altered; kb push exits 0 and stderr holds "tombstone sync skipped (unauthenticated)"
 def test_kb_harvest_syncs_tombstones_except_on_dry_run(client, store, clock, signed_in, tmp_path, monkeypatch) -> None:
     # alice's member directory with harvest sources on empty directories (as test_cli._harvest_dir points them), device enrolled, cli_login; kb add -> written; a copy planted in push-queue/rejected/; kb forget <id>; clock.tick(minutes=6):
     # kb harvest --dry-run: the rejected/ copy is still there and load_status(directory).tombstones_until is unchanged (None); then kb harvest prints "removed 1 local copies of forgotten items", the copy is gone and tombstones_until is set
@@ -1352,3 +1367,4 @@ No function body is transcribed.
 - Round 13: 4 findings; applied 4, declined 0, rejected 0. Task 7's confirm test now runs the non-owner refusal while the item is still contested, before the owner's confirm, so the 404 and refused_confirm assertions hold.
 - Round 14: 3 findings; applied 3, declined 0, rejected 0. Task 12's test module now overrides the conftest clock with FakeClock(datetime.now(UTC)) shared by store and context, and the kb push sync test ticks 6 minutes after each forget instead of monkeypatching TOMBSTONE_SYNC_LAG, so each stone is stamped after the previous page's until.
 - Round 15: 7 findings; applied 7, declined 0, rejected 0. Task 12's kb push sync test now plants the second forgotten id as an unapproved local candidate, so push_all's _record keeps it and only sync_tombstones' re-read can prune it; kb harvest's sync and --dry-run skip get their own test.
+- Round 16: 3 findings; applied 3, declined 0, rejected 0. Task 12's multi-push kb push sync test is replaced by five single-push tests with their own setup, and drop_tombstoned now also deletes a local EXPIRED row for a forgotten id; Task 1's _scoped spy ignores the None that _tx records.
