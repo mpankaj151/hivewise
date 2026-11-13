@@ -243,7 +243,9 @@ def test_expired_documents_find_document_and_requeue_honour_only(store) -> None:
 # harvester/tests/test_cli.py
 def test_team_store_status_counts_only_the_operators_scopes(adapter_dir) -> None:
     # parametrised by adapter_dir: on "sqlite" kb status --json counts every row as before and last_activity is a string;
-    # on "postgres" (skips without the DSN): seed an ACTIVE team:finance item the operator (platform) cannot read and an ACTIVE team:platform one,
+    # on "postgres" (skips without the DSN): first re-put the operator through a short-lived PgStore on the schema DSN (os.environ["HIVEWISE_PG_DSN"], as adapter_dir builds it) as
+    #   Person.build(person_id="solo", display_name="Me", teams=["platform"], org="acme", admin=True), since adapter_dir stores solo with no team and the CLI never writes persons there;
+    #   then seed an ACTIVE team:finance item the operator (platform) cannot read and an ACTIVE team:platform one,
     #   an EXPIRED kb_add item another person authored in team:platform, and a reject_<reason> audit row with another person as actor;
     # kb status --json -> counts == {"active": 1}, last_activity is None, queue["expired"] == 0 and rejections holds nothing of the other actor's row;
     # the text output names no finance count; kb review list prints no expired section; kb review requeue <the other's id> exits 1 "not found: <id>"
@@ -704,7 +706,9 @@ def test_the_owner_rules_over_http_and_others_get_not_found(client, store, seede
     # dispute id "not-a-dispute" -> 404 {"error": "not found"} and no audit row added;
     # the owner's agent token with dispute id "not-a-dispute", and with body {"bogus": 1} -> 403 {"error": "humans_only"} both times, the first audited refused_rule with related_id None
 def test_confirm_over_http_is_the_topic_owners(client, store, seeded) -> None:
-    # a contested platform item: its routed owner -> 200 {"data": Citation(status "active")}; another platform reader -> 404, refused_confirm audited; an active item -> 409 {"error": "StoreError"}
+    # a contested platform item; every refusal runs while it is still CONTESTED (confirm checks the read, then the status, then the owner):
+    # first another platform reader (the one `route` does not pick) -> 404 {"error": "not found"}, refused_confirm audited, the item still CONTESTED;
+    # then its routed owner -> 200 {"data": Citation(status "active")}; then a confirm of that now-active item -> 409 {"error": "StoreError"}
 def test_remote_disputes_rule_and_confirm_from_the_member_cli(client, store, seeded, signed_in, tmp_path, monkeypatch) -> None:
     # the owner's member directory (cli_login): kb disputes prints "dispute <id>  scope team:platform  owner <owner>" then one member line per member as _member_line formats it;
     # kb rule <id> --replace "The cache TTL is 120 seconds, key AKIA<planted key>." prints "ruled <id>: replace, ruling <rid>, superseded 2"; no entry of `recorded.request_bodies` holds the key text (positive control: the /rule body was recorded);
@@ -833,8 +837,9 @@ Spec Withdrawal: a held item goes back to its key's person, to re-approve or dec
 def test_the_key_person_lists_reapproves_and_declines_held_items_over_http(client, store, seeded) -> None:
     # seeded items are unsigned, so first ingest two team:platform items signed with p1's seeded key, as scope_leaks._push does;
     # p1's key revoked with compromised_since before them -> both HELD; GET /v1/review/held as p1 -> held ids == both, sorted, and orphaned == [];
+    # while both are HELD: p2 reapproving the first -> 404 with refused_reapprove naming it, the item still HELD;
     # reapprove the first -> {"outcome": "reapproved", "status": "active"}; the second held item declined -> {"outcome": "declined", "reason": None}, row gone;
-    # p2 reapproving p1's held platform item -> 404, refused_reapprove audited; an agent token of p1 -> 403 humans_only audited refused_review_held / refused_reapprove
+    # an agent token of p1 -> 403 humans_only audited refused_review_held / refused_reapprove
 def test_an_admin_sees_and_declines_orphaned_held_items(client, store, seeded) -> None:
     # root PATCHed to {"teams": ["platform"], "org": "acme"} first (root reads no team in TEAM_PERSONS, and team platform is in org acme); a p1-signed platform item held as above;
     # p1 removed from team platform (root PATCH) after the hold: p1's GET held -> held []; root's -> orphaned == [it]; a non-admin platform reader's (p3) orphaned == [];
@@ -1031,7 +1036,7 @@ What the sync removes is every local copy that carries a forgotten item's own id
   - an item in a queued batch file, a `refused/` file or a `rejected/` file. The file is rewritten atomically without it, and deleted when left empty.
 
   It also prunes the id from `HarvestStatus.returned_for_review`. That entry is not a copy (the returned candidate row is), so it is not counted.
-- Produces, in `remote.py`: `sync_tombstones(solo: Solo, remote: Remote) -> int` reads `since = load_status(solo.directory).tombstones_until or datetime(1970, 1, 1, tzinfo=UTC)`, `GET /v1/tombstones`, then `drop_tombstoned` on the ids. It saves `tombstones_until = page.until` and returns the count. `HarvestStatus` gains `tombstones_until: datetime | None = None`.
+- Produces, in `remote.py`: `sync_tombstones(solo: Solo, remote: Remote) -> int` reads `since = load_status(solo.directory).tombstones_until or datetime(1970, 1, 1, tzinfo=UTC)`, `GET /v1/tombstones`, then `drop_tombstoned` on the ids. It then re-reads the status (`load_status`, as the file is now, as `_add_spend` does, so the `returned_for_review` prune `drop_tombstoned` saved is kept), sets `tombstones_until = page.until` on that fresh copy, saves it and returns the count. `HarvestStatus` gains `tombstones_until: datetime | None = None`.
 - Produces, CLI in remote mode:
   - `kb push` (after its push) and `kb harvest` (before harvesting, not on `--dry-run`) run `sync_tombstones` best-effort.
   - When it removed something, they print `removed <n> local copies of forgotten items`, on stdout, or on stderr under `--json` so the JSON on stdout still parses.
@@ -1060,7 +1065,7 @@ def test_tombstone_sync_names_only_the_callers_own_items(client, store, seeded, 
 def test_kb_push_syncs_tombstones_and_drops_local_copies(client, store, signed_in, tmp_path, monkeypatch) -> None:
     # (wall-clock ctx, as test_e2e_team_server's fixture) alice's member directory, device enrolled, cli_login; kb add "The cache TTL is 60 seconds." -> written;
     # a copy of that item planted in push-queue/rejected/; kb forget <id>; ctx clock moved past the lag (monkeypatched TOMBSTONE_SYNC_LAG = timedelta(0));
-    # kb push prints "removed 1 local copies of forgotten items"; a second forgotten item planted the same way, then kb push --json: json.loads(stdout) parses and stderr holds "removed 1 local copies of forgotten items"; kb status prints "tombstone sync: until "; after kb logout kb push exits 0 with stderr "";
+    # kb push prints "removed 1 local copies of forgotten items"; a second forgotten item planted the same way, then kb push --json: json.loads(stdout) parses and stderr holds "removed 1 local copies of forgotten items"; kb status prints "tombstone sync: until "; before that second push, save_status puts the second forgotten id in returned_for_review (no candidate row, so the count stays 1), and after it load_status(directory).returned_for_review == []; after kb logout kb push exits 0 with stderr "";
     # with a session.json whose session value is altered, kb push exits 0 and stderr holds "tombstone sync skipped (unauthenticated)"
 ```
 
@@ -1331,3 +1336,4 @@ No function body is transcribed.
 - Round 10: 3 findings; applied 3, declined 0, rejected 0. Task 10's list_persons-failure case now signs p1 in and ticks 11 minutes before patching, so the sweep (not ctx.graph()) spends the failure; `model`/`models` raise `from None`; Task 6's three voters all read team:platform.
 - Round 11: 4 findings; applied 4, declined 0, rejected 0. Task 10's list_persons-failure case now asserts `_swept_at` is unchanged from the value recorded before the patch (an earlier sweep set it), and Task 4's failed-grant check reads `meta` in one transaction behind a `db_version` positive control.
 - Round 12: 3 findings; applied 3, declined 0, rejected 0. Task 13's tombstone leak checks now read with `since` 1970 after a 6-minute tick and pin p1's page to p1's own forgotten id, so the 5-minute lag no longer lets every negative pass vacuously; the PR CI check moves to a controller step (Task 15 Step 4).
+- Round 13: 4 findings; applied 4, declined 0, rejected 0. Task 7's confirm test now runs the non-owner refusal while the item is still contested, before the owner's confirm, so the 404 and refused_confirm assertions hold.
