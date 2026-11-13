@@ -805,7 +805,7 @@ Spec Withdrawal: a held item goes back to its key's person, to re-approve or dec
 - Consumes: `review.held(store, *, person_id, reader)`, `orphaned_held` (Task 2), `reapprove -> ReapproveResult | WithdrawalReport`, `decline -> WithdrawalReport`, `dismiss -> Notice`, `Store.list_notices(recipient)`, `flagged_notes(store, *, reader) -> list[tuple[Item, Vote]]`, `serving._citation`, `human_person`, `run_handler`, `run_path_handler`, `_with_remote`, and the local `review_list` sections.
 - Produces, in `wire.py`:
   - `class HeldView(BaseModel): held: list[Citation]; orphaned: list[Citation]`.
-  - `class HeldOutcome(BaseModel): item_id: str; outcome: Literal["reapproved", "declined"]; status: Status | None; reason: str | None; notified: int; deferred: int` (`notified = len(report.notified)`, unfiltered, as in `WithdrawalSummary`).
+  - `class HeldOutcome(BaseModel): item_id: str; outcome: Literal["reapproved", "declined"]; status: Status | None; reason: str | None; notified: int; deferred: int` (`notified = len(report.notified)`, unfiltered, as in `WithdrawalSummary`; `deferred` counts only the deferred ids whose rows `caller.reader` reads, computed as `WithdrawalSummary.deferred` is).
   - `class FlaggedNote(BaseModel): item_id: str; principal_id: str; value: Literal["helpful", "wrong"]; note: str | None`.
 - Produces, in `routes/held.py`:
   - **`GET /v1/review/held`** is human-only (`action="review_held"`). It answers `{"data": HeldView}`: `held` is `review.held(store, person_id=P, reader=caller.reader)`. `orphaned` is `orphaned_held(store, graph=ctx.graph(), reader=caller.reader)` when `caller.admin`, else `[]`.
@@ -1012,7 +1012,7 @@ What the sync removes is every local copy that carries a forgotten item's own id
 - Produces: **`GET /v1/tombstones?since=<ISO 8601 with offset>`** is human-only (`action="tombstones"`).
   - A missing `since`, or one without an offset, → `ValueError("since needs a time with a UTC offset")` → 400.
   - `until = max(since, ctx.clock() - TOMBSTONE_SYNC_LAG)`, with the module constant `routes.tombstones.TOMBSTONE_SYNC_LAG = timedelta(minutes=5)`, so a stone written but not yet committed is never skipped.
-  - The answer is `{"data": TombstonePage}`: the stones of `store.tombstones_since(since)` with `time < until` whose `item_id` appears in some `store.query_audit(item_id=...)` row with `actor == P` and an action that records a copy P holds: `insert` (P's pushed item, written) or P's own `forget` or `retract`. No other row counts:
+  - The answer is `{"data": TombstonePage}`: the stones of `store.tombstones_since(since)` with `time < until` whose `item_id` appears in some `store.query_audit(item_id=...)` row with `actor == P` and an action that records a copy P holds: `insert` (P's pushed item, written), P's own `forget` or `retract`, or P's own `forget_merged` or `retract_merged` (`withdrawal._erase_merged` audits the merged id itself; the store's `merge` row names only the target). No other row counts:
     - a `supersede` row is written on the item P's push superseded, across scopes the narrower neighbour (`ingest._act_across_scopes` → `_supersede(store, low, ...)`), so it names another person's item;
     - a `reject_<reason>` row carries whatever id the pusher chose (`routes/push._handle`, `ingest._reject`, `reject_id_conflict` included), and a rejected item's id names a stored item only when it collided with one: P's own, which P's `insert` row already covers, or another person's, whose erasure P must not learn;
     - a `refused_*` row is written with `actor=P` whenever P is refused on an item P cannot read.
@@ -1047,6 +1047,7 @@ def test_tombstone_sync_names_only_the_callers_own_items(client, store, seeded, 
     # as p2 -> [] although a stone exists for the platform item (p2's audit rows never name it); p2 POSTs /v1/items/<the platform id>/retract first (404, refused_retract with actor p2) and the page stays []; until == clock.now - 5 minutes; a stone written after until is not listed until the next call;
     # p1 pushes an org:acme item that supersedes a team:finance item p2 authored (scripted classifier, as the cross-scope ingest tests script it; a supersede row with actor p1 on the finance id), then p2 forgets the finance item: p1's page does not name it;
     # p1 pushes an item whose id is p2's stored person:p2 item's id (reject_id_conflict, actor p1), then p2 forgets that item: p1's page stays without it;
+    # p1 pushes two person:p1 items with the same content and different ids, in two batches (the second's outcome merged), then POSTs /v1/items/<the merged id>/forget (forget_merged, actor p1): p1's page names the merged id, p2's and root's do not;
     # since=2026-01-01 (no offset) -> 400 {"error": "ValueError", ...}; an agent token -> 403 humans_only audited refused_tombstones; no response body holds a keyed hash
 def test_kb_push_syncs_tombstones_and_drops_local_copies(client, store, signed_in, tmp_path, monkeypatch) -> None:
     # (wall-clock ctx, as test_e2e_team_server's fixture) alice's member directory, device enrolled, cli_login; kb add "The cache TTL is 60 seconds." -> written;
@@ -1205,11 +1206,12 @@ def test_the_compose_team_tier_harvests_approves_ingests_and_serves_an_agent(tmp
 - **Sharing a Postgres cluster:** each deployment on a shared cluster needs both its own `[store] app_role` and its own DSN login user, a distinct non-superuser login that owns its schema and is granted only its own app role. The same login across deployments is not isolated: it owns both schemas and holds both roles. The operator creates each app role and grants it to its login once, since a non-superuser login without CREATEROLE cannot create it. Every deployment, the first included, must set a non-default `app_role`: `0001_init.sql` grants `hivewise_app` to every migrating owner, so a deployment left on the default is readable by every other owner on the cluster. The M3b-1 "one cluster per deployment" warning stays for a deployment that keeps the default.
 - **Team tier with Docker Compose:** `deploy/compose`, `.env`, `docker compose up -d --build`, putting TLS and a reverse proxy in front, and the image tags.
 
-`README.md` also gets four corrections:
+`README.md` also gets five corrections:
 - `README.md:5`'s status line names M3b-2 (remote commands through `kb login`, server-side `kb_add` expiry, tombstone sync, per-deployment app roles, the Compose tier) and drops the "Next: M3b-2" pointer;
 - the M3b-1 "what still needs database access" list is now empty;
 - `README.md:234`'s 409 for a lost Postgres connection becomes "409, or 401 for a bearer request", the parked M3b-1 re-review Minor;
-- `README.md:282` (and the last sentence of `README.md:87`) no longer say `kb key revoke` refuses on a member machine: in remote mode `kb key revoke KEY [--compromised-since T] [--reason TEXT]` revokes the key on the server through the signed-in session (`kb login` first), and when the revoked key is this device's, `kb enrol` afterwards retires it and enrols a fresh one.
+- `README.md:282` (and the last sentence of `README.md:87`) no longer say `kb key revoke` refuses on a member machine: in remote mode `kb key revoke KEY [--compromised-since T] [--reason TEXT]` revokes the key on the server through the signed-in session (`kb login` first), and when the revoked key is this device's, `kb enrol` afterwards retires it and enrols a fresh one;
+- `README.md:262` and `README.md:266` name the configured `[store] app_role` (default `hivewise_app`) as the role the store runs as and `SET ROLE`s to, keeping the membership in `hivewise_app` the migration still needs; `README.md:264`'s one-cluster rule applies to a deployment that keeps the default role and points to "Sharing a Postgres cluster".
 
 `CONTRIBUTING.md` gains the Compose e2e (`HIVEWISE_COMPOSE_URL`, `HIVEWISE_COMPOSE_ISSUER`, the two compose files) and the member-CLI test helpers in `hivewise_server.testing`: `UnclosedClient`, `Recorded`, `Recording`, `MemberKb`, `member_directory` and `cli_login`.
 
@@ -1316,3 +1318,4 @@ No function body is transcribed.
 - Round 6: 5 findings; applied 5, declined 0, rejected 0. `StoreConfig.app_role` drops the look-around pattern that pydantic's Rust regex engine rejects at import, refusing `pg_` names in a field validator instead; Task 10's sweep rate limit is pinned by call count and its CLI test leaves a candidate to expire.
 - Round 7: 4 findings; applied 4, declined 0, rejected 0. Remote `kb review list` now prints one header line per server expired document, so `kb review requeue --server KEY` has a key to take, and the Task 10 CLI test reads that key from the expired line.
 - Round 8: 3 findings; applied 3, declined 0, rejected 0. Task 8's member-CLI test now inserts alice's item unsigned through `store.insert`, so `kb key revoke` holds nothing and `kb forget` runs on an ACTIVE row.
+- Round 9: 3 findings; applied 3, declined 0, rejected 0. Task 12's tombstone page now names an id P erased through its merged entry (`forget_merged`/`retract_merged`, actor P), with a test case.
