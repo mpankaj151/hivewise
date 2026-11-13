@@ -403,9 +403,11 @@ def test_two_deployments_with_their_own_roles_cannot_read_each_other(pg_dsn) -> 
     # only to its own owner (a non-CREATEROLE owner cannot create its role); every role and schema is dropped in teardown.
     # (Both logins are test-created because a superuser DSN user can SET ROLE to any role: the shared-cluster rule needs a distinct non-superuser login per deployment.)
     # PgStore(<A owner's DSN>, FakeEmbedder(16), app_role="hw_app_<hex>a"), PgStore(<B owner's DSN>, ..., app_role="hw_app_<hex>b"); one item in each;
-    # through store A's connection (SELECT current_user == "hw_app_<hex>a"), inside a transaction with set_config('hivewise.scopes', '*', true):
-    #   SELECT count(*) FROM <B schema>.items raises psycopg.errors.InsufficientPrivilege; positive control: its own items count == 1;
-    #   SET ROLE hw_app_<hex>b raises InsufficientPrivilege; after RESET ROLE (now hw_owner_<hex>a) the B select still raises InsufficientPrivilege;
+    # through store A's connection (SELECT current_user == "hw_app_<hex>a"), inside an outer `conn.transaction(force_rollback=True)` that runs set_config('hivewise.scopes', '*', true) first:
+    #   positive control first: its own items count == 1;
+    #   each expected failure runs in its own savepoint, `with pytest.raises(InsufficientPrivilege): with conn.transaction(): ...`, so the outer transaction stays usable (a bare failure aborts it, and every later statement raises InFailedSqlTransaction):
+    #   SELECT count(*) FROM <B schema>.items raises psycopg.errors.InsufficientPrivilege; SET ROLE hw_app_<hex>b raises InsufficientPrivilege;
+    #   RESET ROLE runs in the outer transaction, outside any savepoint (now hw_owner_<hex>a), then the B select, in its own savepoint, still raises InsufficientPrivilege; the forced rollback undoes the RESET ROLE;
     # the same three assertions through store B's connection against A
     # has_table_privilege('hivewise_app', '<A schema>.items', 'SELECT') is false; has_schema_privilege('hivewise_app', '<A schema>', 'USAGE') is false
 def test_the_default_role_is_unchanged_and_a_reopen_keeps_the_configured_role(pg_dsn, pg_schema_dsn) -> None:
@@ -617,6 +619,7 @@ def test_remote_search_and_brief_read_as_the_signed_in_person(client, store, sig
     # kb brief --project <its project> --json -> decisions == [platform id]; a query holding a planted AKIA-shaped key reaches the server redacted (no entry of `recorded.request_bodies` holds the key text; positive control: the /v1/search body was recorded)
 def test_remote_feedback_is_a_human_vote(client, store, signed_in, tmp_path, monkeypatch) -> None:
     # alice, bob and carol (all platform), each from their own member directory, kb feedback <id> wrong -> the item is CONTESTED (human votes count); each vote's principal.kind == "human";
+    # alice's vote carries --note "see AKIA<planted key>": no entry of `recorded.request_bodies` holds the key text; positive control: the /v1/feedback body was recorded;
     # kb feedback <a finance id> wrong from alice -> exit 1 "not found: <id>"; an absent id prints the same
 def test_remote_commands_without_a_session_say_kb_login_and_send_nothing(client, store, signed_in, tmp_path, monkeypatch) -> None:
     # member directory with no session.json: kb search x -> exit 1 "not signed in to testserver; run kb login"; no request reached the app
@@ -682,10 +685,12 @@ Spec Disputes and rulings, and Data flows > Feedback. A reader lists the open di
 - [ ] **Step 1: Failing tests**
 
 ```python
-# server/tests/test_server_disputes.py
+# server/tests/test_server_disputes.py (the module's app fixture adds Recording(recorded=...))
 def test_disputes_lists_only_readable_disputes_for_any_caller(client, store, seeded) -> None:
     # p1 (platform): ids == [seeded.disputes["platform"].id] with both members' citations; p2 (finance): only finance's; a bot bound to team:platform: platform's only;
-    # a dispute whose member row is gone lists that member with citation None; audit_rows(store, since) == [] after every GET (no reroute; audit_rows leaves out each bearer's sign_in row)
+    # a dispute whose member row is gone lists that member with citation None;
+    # before `since`, store.update_dispute(<the platform dispute>, owner="clear", actor="test") while p1 still reads team:platform (so a reroute would write);
+    # after every GET the platform dispute's stored owner is still None and audit_rows(store, since) == [] (no reroute; audit_rows leaves out each bearer's sign_in row)
 def test_the_owner_rules_over_http_and_others_get_not_found(client, store, seeded) -> None:
     # every refusal runs while the platform dispute is open (rule answers NotFound for a closed dispute before its owner and tombstone checks):
     # a non-owner platform reader -> 404 {"error": "not found"} with refused_rule audited; an agent token of the owner -> 403 {"error": "humans_only"} audited refused_rule with related_id the dispute id;
@@ -697,7 +702,8 @@ def test_confirm_over_http_is_the_topic_owners(client, store, seeded) -> None:
     # a contested platform item: its routed owner -> 200 {"data": Citation(status "active")}; another platform reader -> 404, refused_confirm audited; an active item -> 409 {"error": "StoreError"}
 def test_remote_disputes_rule_and_confirm_from_the_member_cli(client, store, seeded, signed_in, tmp_path, monkeypatch) -> None:
     # the owner's member directory (cli_login): kb disputes prints "dispute <id>  scope team:platform  owner <owner>" then one member line per member as _member_line formats it;
-    # kb rule <id> --replace "The cache TTL is 120 seconds." prints "ruled <id>: replace, ruling <rid>, superseded 2"; kb rule <id> --keep X --replace Y exits 2 (the typer usage check, before any request);
+    # kb rule <id> --replace "The cache TTL is 120 seconds, key AKIA<planted key>." prints "ruled <id>: replace, ruling <rid>, superseded 2"; no entry of `recorded.request_bodies` holds the key text (positive control: the /rule body was recorded);
+    # kb rule <id> --keep X --replace Y exits 2 (the typer usage check, before any request);
     # kb confirm <contested id> prints "confirmed <id>"; kb confirm <absent id> exits 1 "not found: <absent id>"
 ```
 
@@ -754,7 +760,7 @@ This task also folds in one deferred minor (M3b-1 Task 9: "the revocation-reason
 # core/tests/test_privacy_redact.py
 def test_redact_line_is_the_one_reason_rule() -> None:
     # redact_line(None, blocklist=[]) is None; redact_line("  \n", blocklist=[]) is None; a planted AKIA key is redacted; "a\nb" becomes one line; a blocklisted word is redacted
-# server/tests/test_server_items.py
+# server/tests/test_server_items.py (the module's app fixture adds Recording(recorded=...))
 def test_forget_and_retract_over_http_follow_the_erasure_authority(client, store, seeded) -> None:
     # p1 forgets their own person:p1 item -> 200 summary with tombstones == 2, merged_into None; a re-ingest of that claim by p1 is BLOCKED;
     # p2 (not author, not expert, not admin) retracting the platform item -> 404 {"error": "not found"} with refused_retract audited; root (admin) retracts it -> 200; everyone=True by p1 (not expert, not admin) on a second, still-stored person:p1 item p1 authored -> 404, one refused_forget row naming it, and the item still stored
@@ -768,9 +774,10 @@ def test_a_summary_names_only_readable_restored_ids(client, store, seeded) -> No
     # root (admin, now reads org:acme, not person:p1) forgets the org item:
     # summary.restored == [] and rechecked counts only readable ids; positive control: p1's own forget of a superseder in person:p1 lists the restored id
 def test_remote_forget_retract_and_keys_from_the_member_cli(client, store, signed_in, tmp_path, monkeypatch) -> None:
-    # alice's member directory (cli_login), her device key enrolled through the browser flow as test_e2e_team_server does it:
+    # alice's member directory (cli_login, MemberKb(..., recorded=recorded)), her device key enrolled through the browser flow as test_e2e_team_server does it:
     # kb key list prints her key's line; kb key revoke <her key> --compromised-since 2026-01-01T00:00:00+00:00 --reason "lost laptop AKIA..." prints "revoked <key>; held 0 items, removed 0 merged entries" then
     #   "this device's key is revoked; run kb enrol"; store.get_key(<key>).revoked_at is set and its reason holds no AKIA text;
+    #   no entry of `recorded.request_bodies` holds the planted AKIA text of --reason (positive control: the /v1/keys/<key>/revoke body was recorded);
     # kb key revoke X --compromised-since 2026-01-01 exits 2 with the offset message before any request; kb forget <her item> prints "forgot <id>: 2 tombstones, ..."; kb retract <absent id> exits 1 "not found: <absent id>"
 ```
 
@@ -873,7 +880,7 @@ The server now sweeps every person's unapproved `kb_add` candidates. A member re
   - `review_requeue(ctx, caller, args: RequeueArgs) -> list[str]` is human-only: its route calls `run_handler(..., human_action="review_requeue")`, so the check runs before the body is read. It runs `requeue(store, args.target, reader=caller.reader, actor=caller.actor, only=mine(caller))`, with `refuse_nul` on the target first.
 - Produces, routes: **`GET /v1/review/expired`** → `{"data": [QueueDocument]}`, and **`POST /v1/review/requeue`** → `{"data": [ids]}`, with `NotFound` → 404.
 - Produces, CLI in remote mode:
-  - **`kb review list`** adds, after the local sections and before Task 9's server sections, `server queue:` then one `_header(doc)` line per `GET /v1/review` document. Without `session.json` every server section is left out silently (Global Constraints). When `GET /v1/review/expired` has documents it adds `server expired documents: <n> (kb review requeue --server KEY)`.
+  - **`kb review list`** adds, after the local sections and before Task 9's server sections, `server queue:` then one `_header(doc)` line per `GET /v1/review` document. Without `session.json` every server section is left out silently (Global Constraints). When `GET /v1/review/expired` has documents it adds `server expired documents: <n> (kb review requeue --server KEY)`, then one `  <_header(doc)>` line per expired document, as the local expired section prints them.
   - **`kb review show --server TARGET [--json]`** resolves TARGET with `review.resolve` among `GET /v1/review` and then the expired documents. It prints through the same function the local show uses, which this task factors out as `_show_document(doc: review.QueueDocument, *, as_json: bool) -> None`. An unresolved target prints `not found: <TARGET>` and exits 1.
   - **`kb review accept --server TARGETS... [--include-flagged]`** POSTs `/v1/review/accept {"targets", "include_flagged"}` and prints the `AcceptReport` exactly as the local accept prints it (written lines, skipped, stopped, `not found:` lines, the same exit rule). No device key is used: a `kb_add` candidate is verified by its approval.
   - **`kb review reject --server IDS...`** POSTs `/v1/review/reject` → `rejected <id>` lines, with `not found:` for the rest, exiting as local does.
@@ -904,8 +911,9 @@ def test_a_reviewer_who_lost_the_scope_sees_the_candidate_expire(client, store, 
 def test_remote_review_of_the_server_queue_from_the_member_cli(client, store, signed_in, tmp_path, monkeypatch) -> None:
     # p1's agent token POSTs /v1/add; p1's member directory (cli_login): kb review list prints "server queue:" and the document's header line;
     # kb review show --server <id> prints the claim; kb review accept --server <id> prints "written <id>" and the item is ACTIVE with signature None;
-    # a second kb_add, kb review reject --server <id> prints "rejected <id>"; a third kb_add (p1's agent token, POST /v1/add) is left unreviewed, and <key> is its document key as kb review list printed it under "server queue:";
-    # after expiry (clock.tick(days=15), then cli_login again, since the 12-hour session expired with the tick) kb review list prints "server expired documents: 1 (kb review requeue --server KEY)", and kb review requeue --server <key> prints "requeued 1 candidates";
+    # a second kb_add, kb review reject --server <id> prints "rejected <id>"; a third kb_add (p1's agent token, POST /v1/add) is left unreviewed;
+    # after expiry (clock.tick(days=15), then cli_login again, since the 12-hour session expired with the tick) kb review list prints "server expired documents: 1 (kb review requeue --server KEY)"
+    #   followed by one "  <header>" line; <key> is the document key read from that expired line (not from any earlier "server queue:" line), and kb review requeue --server <key> prints "requeued 1 candidates";
     # on a member without [team] server_url, kb review accept --server x exits 2 "--server needs [team] server_url"
 ```
 
@@ -1283,7 +1291,7 @@ No function body is transcribed.
 
 - RF1 is pinned in Task 5, RF2 in Task 13, RF3 in Tasks 1 and 11, RF4 in Task 10, and RF5 in Task 6.
 - **Pinned beyond them:**
-  - the redaction of every remote argument before it leaves the machine (Tasks 6 and 8);
+  - the redaction of every remote argument before it leaves the machine (Tasks 6, 7 and 8);
   - no reroute on a read (Task 7);
   - merge-target ids named only after authority passes (Task 8);
   - restored ids filtered to readable ones (Task 8);
@@ -1303,3 +1311,4 @@ No function body is transcribed.
 - Round 4: 5 findings; applied 5, declined 0, rejected 0. An admin's decline of an orphaned hold is pinned to the `delete_item` audit row `_decline` really writes (no `decline` action exists), and the Postgres remote-line check runs on `_text_leaves_machine(load_config(...))` without opening a store.
 - Round 5: 10 findings; applied 10, declined 0, rejected 0. `PgStore.__init__` now runs `grant_app_role` before `ensure_meta`, which grants `items_vec` to the configured role, so no per-KB secret is written while `hivewise_app` still reads the schema; refusal cases in Tasks 2, 7 and 9 now run before the successful decline or ruling.
 - Round 6: 5 findings; applied 5, declined 0, rejected 0. `StoreConfig.app_role` drops the look-around pattern that pydantic's Rust regex engine rejects at import, refusing `pg_` names in a field validator instead; Task 10's sweep rate limit is pinned by call count and its CLI test leaves a candidate to expire.
+- Round 7: 4 findings; applied 4, declined 0, rejected 0. Remote `kb review list` now prints one header line per server expired document, so `kb review requeue --server KEY` has a key to take, and the Task 10 CLI test reads that key from the expired line.
