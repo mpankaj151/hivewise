@@ -479,7 +479,7 @@ The credential every later task uses (Global Constraints > Remote mode and the C
     - the server's `error` value for any other non-2xx answer, `"bad_response"` when the body is not the expected JSON, and the transport exception's type name.
   - **`class Remote`**: `__init__(self, *, server_url: str, session: CliSession, client: httpx.Client) -> None`, `get(self, path: str, *, params: Mapping[str, str] | None = None) -> Any` and `post(self, path: str, body: Mapping[str, Any]) -> Any`.
     - Each call is `client.request(method, server_url + path, params=..., json=..., headers={"Cookie": f"hw_session={session.session}", "Origin": session.origin})` (the POST adds `"Content-Type": "application/json"`).
-    - It returns `response.json()["data"]` when the body is a dict holding `"data"`, else the JSON body. An `httpx.HTTPError` raises `RemoteError(type(exc).__name__)`, and a non-2xx answer raises `RemoteError(code, status=status, detail=detail)`, where `code` is `body.get("error")` when that is a non-empty `str`, else `f"HTTP {status}"`, and `detail` is `body.get("detail")` only when that is a `str`, else `None`. A non-2xx answer whose body is not a JSON object (Starlette's own plain-text 404 or 405) raises `RemoteError(f"HTTP {status}", status=status)`.
+    - It returns `response.json()["data"]` when the body is a dict holding `"data"`, else the JSON body. An `httpx.HTTPError` or an `httpx.InvalidURL` (which subclasses `Exception`, not `HTTPError`, in httpx 0.28.1; a hand-edited `server_url` such as `http://kb.test:abc` raises it) raises `RemoteError(type(exc).__name__)`, as `_common._key_status` catches it, and a non-2xx answer raises `RemoteError(code, status=status, detail=detail)`, where `code` is `body.get("error")` when that is a non-empty `str`, else `f"HTTP {status}"`, and `detail` is `body.get("detail")` only when that is a `str`, else `None`. A non-2xx answer whose body is not a JSON object (Starlette's own plain-text 404 or 405) raises `RemoteError(f"HTTP {status}", status=status)`.
     - Every caller-given path segment (an ITEM, KEY, DISPUTE or NOTICE argument) goes into the path through `remote.segment(value: str) -> str`, which is `urllib.parse.quote(value, safe="")`, so a `/` never retargets the request. httpx removes dot segments, so `segment` raises `RemoteError("not found", status=404)` for a value equal to `.` or `..`, before any request: the command prints `not found: <arg>` and exits 1.
   - **`open_remote(solo: Solo, *, timeout: float = REMOTE_TIMEOUT) -> Iterator[Remote]`** (a contextmanager):
     - `server_url = solo.config.team.server_url.rstrip("/")`;
@@ -520,7 +520,7 @@ The credential every later task uses (Global Constraints > Remote mode and the C
       - A 200 body is parsed through `model(body, CliToken)`; a malformed one is `bad_response`. It and every other non-2xx answer print `_remote_failure(...)` and exit with its code.
       - A 200 whose `person_id` is not `solo.person_id` exits 1 with `signed in as <P>, but [solo] person_id is <Q>; run the kb enrol line /me shows, then kb login`, and writes no session.
       - Otherwise `save_session`, remove `login.json`, print `signed in to <host> as <P> until <expires_at>`, exit 0.
-      - Transport failures exit 1 with `server unreachable (<type>)`.
+      - Transport failures, and an `httpx.InvalidURL`, exit 1 with `server unreachable (<type>)`.
   - **`kb logout [--dir]`**: `forget_session` → `signed out of <host>`, or `not signed in`. Exit 0 either way, with no request.
   - **`kb status`** in remote mode prints, after the `text leaves this machine:` line, `signed in: <host> as <P> until <iso>` or `signed in: no (run kb login)`, and exits 0 either way. `--json` gains `"signed_in": {"server": <host>, "person_id": P, "expires_at": iso} | null`. The session value is never printed.
 - Produces, in `hivewise_server/testing.py` (test helpers, fully annotated). hivewise-server declares neither harvester, typer nor click, and harvester depends on server through its `server` extra, so every import of `hivewise_harvester`, `typer.testing` or `click` is made inside the helper that needs it, never at module level (`click.testing.Result` is named under `TYPE_CHECKING`):
@@ -563,6 +563,7 @@ def test_remote_maps_answers_to_errors_and_lines(tmp_path, monkeypatch) -> None:
     # 404 {"error": "not found"} -> _remote_failure(..., not_found="01X") == ("not found: 01X", 1); 403 {"error": "humans_only"} -> ("not allowed: humans_only", 1);
     # 400 {"error": "ValueError", "detail": "give exactly one"} -> ("give exactly one", 2); 401 -> ("your sign-in to kb.test is no longer valid; run kb login", 1);
     # 409 -> ("server refused: StoreError", 1); 503 -> ("server unavailable: BudgetExhausted", 1); httpx.ConnectError -> ("server unreachable (ConnectError)", 1);
+    # [team] server_url = "http://kb.test:abc" -> Remote.get("/me") raises RemoteError "InvalidURL" -> ("server unreachable (InvalidURL)", 1), no request recorded;
     # a 200 {"data": [1]} parsed with model(..., Brief) -> RemoteError "bad_response"; models(None, Citation), models(3, Citation) and models([{}], Citation) -> RemoteError "bad_response" (never TypeError);
     # a 200 /auth/cli/token body holding "session" but no "origin", parsed with model(..., CliToken) -> RemoteError "bad_response"; assert (err.__cause__ is None and err.__suppress_context__) as one bare boolean, so the session value never appears in an assertion;
     # every request carried Cookie "hw_session=..." and Origin "http://kb.test";
@@ -1052,20 +1053,24 @@ def test_drop_tombstoned_removes_every_local_copy_of_an_id(tmp_path) -> None:
     # team mode; a queued batch of items X and Y, a rejected/ file holding X, a refused/ file holding only X, a local candidate X returned for review (returned_for_review == [X]):
     # drop_tombstoned(solo, {X}) == 4; the queued batch now holds only Y (file mode still 0600); the refused file is gone; the rejected file has no X; no candidate X; returned_for_review == []; a second call returns 0
 # server/tests/test_server_tombstones.py
+# kb push signs sent_at from the wall clock, and both stores stamp a stone with the store's clock; so this module overrides
+# the conftest's clock fixture with FakeClock(datetime.now(UTC)), and the store and the context share it (as Tasks 10 and 13 do)
 def test_tombstone_sync_names_only_the_callers_own_items(client, store, seeded, clock) -> None:
     # p1's pushed person:p1 item forgotten by p1 (POST /v1/items/{id}/forget), and the platform item retracted by root;
     # clock.tick(minutes=6); client.get("/v1/tombstones", params={"since": "1970-01-01T00:00:00+00:00"}) as p1 -> one entry, item_id the person:p1 item, kind "forget" (two stones, one entry);
     # as p2 -> [] although a stone exists for the platform item (p2's audit rows never name it); p2 POSTs /v1/items/<the platform id>/retract first (404, refused_retract with actor p2) and the page stays []; until == clock.now - 5 minutes;
     # each later case reads its pages only after clock.tick(minutes=6) following its last forget, so the lag alone never hides a stone:
     # p1 pushes an org:acme item that supersedes a team:finance item p2 authored (scripted classifier, as the cross-scope ingest tests script it; a supersede row with actor p1 on the finance id), then p2 forgets the finance item; tick; p1's page does not name it;
-    # p1 pushes an item whose id is p2's stored person:p2 item's id (reject_id_conflict, actor p1), then p2 forgets that item; tick; p1's page does not name it;
+    # first insert a person:p2 item that p2 authored and approved (the seeded team has none): make_item(Status.ACTIVE, scope=Scope(kind="person", id="p2"), author=BOB,
+    #   approval=Approval(approver="p2", approved_at=clock.now)), store.insert([item], actor="seed"); then p1 pushes an item under that id (reject_id_conflict, actor p1),
+    #   and p2 forgets it; tick; p1's page does not name it;
     # p1 pushes two person:p1 items with the same content and different ids, in two batches (the second's outcome merged), then POSTs /v1/items/<the merged id>/forget (forget_merged, actor p1);
     #   p1's page read at once does not name the merged id (its stone is after until); tick; p1's page names the merged id, p2's and root's do not;
     # since=2026-01-01 (no offset) -> 400 {"error": "ValueError", ...}; an agent token -> 403 humans_only audited refused_tombstones; no response body holds a keyed hash
-def test_kb_push_syncs_tombstones_and_drops_local_copies(client, store, signed_in, tmp_path, monkeypatch) -> None:
-    # (wall-clock ctx, as test_e2e_team_server's fixture) alice's member directory, device enrolled, cli_login; kb add "The cache TTL is 60 seconds." -> written;
-    # a copy of that item planted in push-queue/rejected/; kb forget <id>; ctx clock moved past the lag (monkeypatched TOMBSTONE_SYNC_LAG = timedelta(0));
-    # kb push prints "removed 1 local copies of forgotten items"; a second forgotten item planted the same way, then kb push --json: json.loads(stdout) parses and stderr holds "removed 1 local copies of forgotten items"; kb status prints "tombstone sync: until "; before that second push, save_status puts the second forgotten id in returned_for_review (no candidate row, so the count stays 1), and after it load_status(directory).returned_for_review == []; after kb logout kb push exits 0 with stderr "";
+def test_kb_push_syncs_tombstones_and_drops_local_copies(client, store, clock, signed_in, tmp_path, monkeypatch) -> None:
+    # alice's member directory, device enrolled, cli_login; kb add "The cache TTL is 60 seconds." -> written;
+    # a copy of that item planted in push-queue/rejected/; kb forget <id>; clock.tick(minutes=6) (past TOMBSTONE_SYNC_LAG, inside PUSH_WINDOW, so kb push's wall-clock sent_at is still accepted);
+    # kb push prints "removed 1 local copies of forgotten items"; a second forgotten item planted the same way, clock.tick(minutes=6) after its kb forget, then kb push --json: json.loads(stdout) parses and stderr holds "removed 1 local copies of forgotten items"; kb status prints "tombstone sync: until "; before that second push, save_status puts the second forgotten id in returned_for_review (no candidate row, so the count stays 1), and after it load_status(directory).returned_for_review == []; after kb logout kb push exits 0 with stderr "";
     # with a session.json whose session value is altered, kb push exits 0 and stderr holds "tombstone sync skipped (unauthenticated)"
 ```
 
@@ -1337,3 +1342,4 @@ No function body is transcribed.
 - Round 11: 4 findings; applied 4, declined 0, rejected 0. Task 10's list_persons-failure case now asserts `_swept_at` is unchanged from the value recorded before the patch (an earlier sweep set it), and Task 4's failed-grant check reads `meta` in one transaction behind a `db_version` positive control.
 - Round 12: 3 findings; applied 3, declined 0, rejected 0. Task 13's tombstone leak checks now read with `since` 1970 after a 6-minute tick and pin p1's page to p1's own forgotten id, so the 5-minute lag no longer lets every negative pass vacuously; the PR CI check moves to a controller step (Task 15 Step 4).
 - Round 13: 4 findings; applied 4, declined 0, rejected 0. Task 7's confirm test now runs the non-owner refusal while the item is still contested, before the owner's confirm, so the 404 and refused_confirm assertions hold.
+- Round 14: 3 findings; applied 3, declined 0, rejected 0. Task 12's test module now overrides the conftest clock with FakeClock(datetime.now(UTC)) shared by store and context, and the kb push sync test ticks 6 minutes after each forget instead of monkeypatching TOMBSTONE_SYNC_LAG, so each stone is stamped after the previous page's until.
