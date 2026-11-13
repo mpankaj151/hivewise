@@ -139,9 +139,9 @@ The constraints restated below are the ones this plan's tasks touch, or new ones
 
    `session.json` must be 0600 and its value must appear in no CLI output, and a session saved for another server URL or person must send no request. Pinned in Task 5 (`test_cli_code_exchange_refuses_foreign_and_stale_codes`, `test_kb_login_keeps_the_session_private_and_bound`).
 2. **An unreadable id answered differently from an absent one, on a new route.** Rule, confirm, forget, retract, reapprove, decline and dismiss must answer an id in a scope the caller cannot read exactly as an absent id and a malformed one: 404 `{"error": "not found"}`. Pinned in Task 13 (`test_every_new_route_answers_unreadable_absent_and_malformed_ids_alike`).
-3. **Aggregates that count other scopes or other people's queues.** Remote `kb status` and the operator's team-store `kb status` must count only rows the reader reads, and no other person's candidates or expired rows. Pinned in Task 1 (`test_counts_by_status_for_a_reader_counts_only_its_scopes`) and Task 11 (`test_status_counts_only_what_the_caller_reads`).
+3. **Aggregates that count other scopes or other people's queues.** Remote `kb status` and the operator's team-store `kb status` must count only rows the reader reads, and no other person's candidates or expired rows. Pinned in Task 1 (`test_counts_by_status_for_a_reader_counts_only_its_scopes`, `test_counts_by_status_sets_the_readers_scopes`) and Task 11 (`test_status_counts_only_what_the_caller_reads`).
 4. **The server's expiry sweep or requeue touching the wrong rows.** The sweep must expire only unapproved `kb_add` candidates past the window. It must spare a pending-write one, one requeued within the window and a harvested one. Requeue must revive only the caller's own expired `kb_add` candidates. Pinned in Task 10 (`test_the_sweep_expires_only_stale_unapproved_kb_add_candidates`, `test_requeue_and_the_expired_list_are_the_callers_own`).
-5. **A session-start hook that fails or hangs a session.** With the server down, the session gone or rejected, or a body that is not a brief, `kb hook session-start` must exit 0 within its 5-second timeout and print nothing to stdout. Pinned in Task 6 (`test_hook_session_start_never_fails_in_remote_mode`).
+5. **A session-start hook that fails or hangs a session.** With the server down, the session gone or rejected, or a body that is not a brief, `kb hook session-start` must exit 0, with each connect, write and read wait bounded by `HOOK_TIMEOUT` (5 s; `httpx.Timeout(5.0)` is a per-phase limit, not a total deadline), and print nothing to stdout. Pinned in Task 6 (`test_hook_session_start_never_fails_in_remote_mode`).
 
 ---
 
@@ -158,7 +158,7 @@ core/hivewise_core/wire.py                        NEW: response models both side
 core/hivewise_core/config.py                      StoreConfig.app_role
 adapters/sqlite/hivewise_sqlite/store.py          counts_by_status(reader)
 adapters/postgres/hivewise_postgres/store.py      counts_by_status(reader); PgStore(app_role=...)
-adapters/postgres/hivewise_postgres/connection.py set_role(conn, role), grant_app_role(conn, role); ensure_meta(..., app_role) grants items_vec to the configured role
+adapters/postgres/hivewise_postgres/connection.py set_role(conn, role), grant_app_role(conn, role), HIVEWISE_WRITE_LOCK; ensure_meta(..., app_role) grants items_vec to the configured role
 adapters/postgres/hivewise_postgres/__init__.py   open_pg_store passes [store] app_role
 server/hivewise_server/identity.py                name_held, unique_display_name; sign_in disambiguates
 server/hivewise_server/session.py                 Purpose gains "cli"
@@ -203,7 +203,7 @@ The M3b-1 Task 4 carry. `kb status` on the team store prints counts and the last
 
 **Files:**
 - Modify: `core/hivewise_core/store.py` (the protocol), `core/hivewise_core/memory_store.py`, `adapters/sqlite/hivewise_sqlite/store.py:962`, `adapters/postgres/hivewise_postgres/store.py:1034`, `core/hivewise_core/testing/contract.py`, `core/hivewise_core/review.py` (`expired_documents`, `find_document`, `requeue` take `only`), `harvester/hivewise_harvester/team.py` (`own_rows`), `harvester/hivewise_harvester/cli/__init__.py` (`status`), `harvester/hivewise_harvester/cli/review_cmd.py` (`review_list`, `review_show`, `review_requeue`)
-- Test: the contract, through `core/tests/test_memory_store.py`, `adapters/sqlite/tests/test_sqlite_store.py` and `adapters/postgres/tests/test_pg_store.py`; `harvester/tests/test_review.py`; and `harvester/tests/test_cli.py`
+- Test: the contract, through `core/tests/test_memory_store.py`, `adapters/sqlite/tests/test_sqlite_store.py` and `adapters/postgres/tests/test_pg_store.py`; `adapters/postgres/tests/test_pg_rls.py`; `harvester/tests/test_review.py`; and `harvester/tests/test_cli.py`
 
 **Interfaces:**
 - Consumes: `Reader`, `Status`, `SqliteStore.counts_by_status`, `PgStore._scoped(reader)`, `_tx(write=False)`, and the harvester test fixture `adapter_dir(request, tmp_path, monkeypatch)`.
@@ -235,6 +235,11 @@ def test_counts_by_status_for_a_reader_counts_only_its_scopes(self, store) -> No
     # store.counts_by_status(Reader(person_id="x", scopes=frozenset())) == {}
     # store.counts_by_status(Reader(person_id="solo", scopes=None)) == {"active": 2, "held": 1}
 
+# adapters/postgres/tests/test_pg_rls.py
+def test_counts_by_status_sets_the_readers_scopes(store, monkeypatch) -> None:  # Review Focus 3
+    # _seed(store); wrap store._scoped (monkeypatch.setattr on the instance) to record each reader it is given and delegate;
+    # store.counts_by_status(FINANCE) counts no platform row ({"active": 2}: the finance and org items) and the recorded readers == [FINANCE]; positive control: store.counts_by_status(SOLO) == {"active": 4}
+
 # harvester/tests/test_review.py
 def test_expired_documents_find_document_and_requeue_honour_only(store) -> None:
     # two EXPIRED items of two authors in one readable scope: expired_documents(..., only=<author A>) lists only A's;
@@ -256,7 +261,7 @@ def test_team_store_status_counts_only_the_operators_scopes(adapter_dir) -> None
 - [ ] **Step 3:** Implement `counts_by_status(reader)` on the protocol, memory, SQLite and Postgres, the `only` keywords, `own_rows`, and the team-store `kb status` and `kb review` changes.
 - [ ] **Step 4:** Run the PASS gate → PASS and clean.
 - [ ] **Step 5: Commit**
-  - `git add core/hivewise_core/store.py core/hivewise_core/memory_store.py adapters/sqlite/hivewise_sqlite/store.py adapters/postgres/hivewise_postgres/store.py core/hivewise_core/testing/contract.py core/hivewise_core/review.py harvester/hivewise_harvester/team.py harvester/hivewise_harvester/cli/__init__.py harvester/hivewise_harvester/cli/review_cmd.py harvester/tests/test_review.py harvester/tests/test_cli.py`
+  - `git add core/hivewise_core/store.py core/hivewise_core/memory_store.py adapters/sqlite/hivewise_sqlite/store.py adapters/postgres/hivewise_postgres/store.py core/hivewise_core/testing/contract.py core/hivewise_core/review.py harvester/hivewise_harvester/team.py harvester/hivewise_harvester/cli/__init__.py harvester/hivewise_harvester/cli/review_cmd.py adapters/postgres/tests/test_pg_rls.py harvester/tests/test_review.py harvester/tests/test_cli.py`
   - `git commit -m "feat(store): status counts scoped to a reader" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"`
 
 ---
@@ -372,7 +377,7 @@ Final review I4. Every deployment's store runs as the one cluster-wide role `hiv
 
 **Files:**
 - Create: `adapters/postgres/tests/test_pg_roles.py`
-- Modify: `core/hivewise_core/config.py` (`StoreConfig.app_role`; `default_config_toml` gains the commented line `# app_role = "hivewise_app"  # one role per deployment when several share a Postgres cluster` under `[store]`), `adapters/postgres/hivewise_postgres/connection.py` (`set_role`, `grant_app_role`, `ensure_meta`), `adapters/postgres/hivewise_postgres/store.py` (`PgStore.__init__`, `_reopen_if_broken`), `adapters/postgres/hivewise_postgres/__init__.py` (`open_pg_store`)
+- Modify: `core/hivewise_core/config.py` (`StoreConfig.app_role`; `default_config_toml` gains the commented line `# app_role = "hivewise_app"  # one role per deployment when several share a Postgres cluster` under `[store]`), `adapters/postgres/hivewise_postgres/connection.py` (`set_role`, `grant_app_role`, `ensure_meta`, `HIVEWISE_WRITE_LOCK`), `adapters/postgres/hivewise_postgres/store.py` (`PgStore.__init__`, `_reopen_if_broken`, imports `HIVEWISE_WRITE_LOCK`), `adapters/postgres/hivewise_postgres/__init__.py` (`open_pg_store`)
 - Test: `adapters/postgres/tests/test_pg_roles.py`, `core/tests/test_config.py`, `adapters/postgres/tests/test_pg_connection.py` (existing, must stay green)
 
 **Interfaces:**
@@ -381,8 +386,8 @@ Final review I4. Every deployment's store runs as the one cluster-wide role `hiv
   - `APP_ROLE = "hivewise_app"` in `connection.py`.
   - `StoreConfig.app_role: str = Field(default="hivewise_app", pattern=r"^[a-z_][a-z0-9_]{0,62}$")`, plus a `@field_validator("app_role")` classmethod that raises `ValueError` for a value starting `pg_`. Pydantic's default Rust regex engine has no look-around, so the `pg_` refusal cannot live in the pattern. Any other value is a `ConfigError` naming `store.app_role`, through config validation.
 - Produces, in `connection.py`:
-  - `grant_app_role(conn: Connection, role: str) -> None` runs as the DSN user in one transaction that first sets `hivewise.scopes` to `*`. It does, in order:
-    1. `CREATE ROLE <role> NOLOGIN` when `pg_roles` has none.
+  - `grant_app_role(conn: Connection, role: str) -> None` runs as the DSN user in one transaction that first takes `SELECT pg_advisory_xact_lock(HIVEWISE_WRITE_LOCK)` and sets `hivewise.scopes` to `*`. Every open now re-runs these grants, and two opens at once (`kb server` restarting while the operator runs `kb`) would otherwise race on the same catalog rows (`tuple concurrently updated`). `HIVEWISE_WRITE_LOCK` moves to `connection.py`, and `store.py` imports it from there. It does, in order:
+    1. `CREATE ROLE <role> NOLOGIN` when `pg_roles` has none, checked after the lock. The CREATE runs in a savepoint, and a `DuplicateObject` (an open in another database of the cluster created it first; advisory locks are per database) counts as the role present.
     2. `GRANT USAGE ON SCHEMA <current_schema()>`, `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ...` and `GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ...` to the role.
     3. `GRANT <role> TO current_user` unless `pg_has_role(current_user, <role>, CASE WHEN server_version_num >= 160000 THEN 'SET' ELSE 'MEMBER' END)`. This is the M3b-1 grant guard, moved to Python with the role as a parameter.
     4. When `role != APP_ROLE` and `hivewise_app` exists: `REVOKE ALL ON ALL TABLES IN SCHEMA ...`, `REVOKE ALL ON ALL SEQUENCES IN SCHEMA ...` and `REVOKE USAGE ON SCHEMA ... FROM hivewise_app`.
@@ -613,7 +618,7 @@ These four already have routes (M3b-1 Task 8). In remote mode each command calls
     - Text output: `no results`, or one line per `Citation` as `f"{c.status.value:<10} {c.id}  {one_line_safe(c.claim)}"`. Citations carry no score.
     - `--json`: the citation list dumps.
   - **`kb brief [--project] [--json]`** in remote mode POSTs `/v1/brief {"project": <redacted project>}`, with the project as today's default, and prints `render_brief(brief)` or its JSON.
-  - **`hook.session_start(stdin, *, directory)`** keeps its signature. When `remote_mode(load_config(directory))`, it gets the brief from `POST /v1/brief {"project": redact_text(<the cwd's project>, blocklist=solo.config.privacy.blocklist).text}` through `open_remote(solo, timeout=HOOK_TIMEOUT)` instead of `kb_brief`. A `RedactionError` sends nothing and reaches the CLI wrapper as a `RemoteError` does. A `HivewiseError` from `load_config` or `open_solo` returns "" as before; only a `RemoteError` or a `RedactionError` reaches the wrapper. Every other rule of the function is unchanged. A `RemoteError` propagates to the CLI wrapper, which already prints `kb hook session-start: no brief (<type>)` to stderr and exits 0.
+  - **`hook.session_start(stdin, *, directory)`** keeps its signature. When `remote_mode(load_config(directory))`, it gets the brief from `POST /v1/brief {"project": redact_text(<the cwd's project>, blocklist=solo.config.privacy.blocklist).text}` through `open_remote(solo, timeout=HOOK_TIMEOUT)` instead of `kb_brief`, so each connect, write and read wait is bounded by 5 s. A `RedactionError` sends nothing and reaches the CLI wrapper as a `RemoteError` does. A `HivewiseError` from `load_config` or `open_solo` returns "" as before; only a `RemoteError` or a `RedactionError` reaches the wrapper. Every other rule of the function is unchanged. A `RemoteError` propagates to the CLI wrapper, which already prints `kb hook session-start: no brief (<type>)` to stderr and exits 0.
   - **`kb feedback ITEM VALUE [--note]`** in remote mode POSTs `/v1/feedback {"item_id", "value", "note": <redacted note or null>}`. It prints `voted <id>: <value>, trust <t>, <status>`, with `not_found=ITEM`. A vote through the session is a human vote, as the local CLI's is.
 
 - [ ] **Step 1: Failing tests**
@@ -988,7 +993,7 @@ def test_status_counts_only_what_the_caller_reads(client, store, seeded) -> None
     # as p3 (Carol, reads team:platform, not the candidate's author): no "candidate" or "expired" key although p1 holds a kb_add candidate in team:platform;
     # positive control: p1's counts include the platform items; p1's queue.candidates == 1, p2's == 0;
     # root PATCHed to {"teams": ["platform"], "org": "acme"} first (root reads no team in TEAM_PERSONS, and team platform is in org acme); seed a contested platform item with no listed expert and an orphaned held platform item (as Task 9's test builds one):
-    # root (admin): contested_unlisted == [the contested id] and held_orphaned == [the held id]; p2's are []; disputes_without_owner names only a readable dispute (set one owner None via update_dispute)
+    # root (admin): contested_unlisted == [the contested id] and held_orphaned == [the held id]; p2's are []; disputes_without_owner names only a readable dispute (after the last PATCH, since a membership PATCH reroutes open disputes, clear one readable dispute's owner with store.update_dispute(<its id>, owner="clear", actor="test"); owner=None leaves it as is)
     # an agent token -> 403 humans_only audited refused_status; no audit row is added by a human's GET
 def test_remote_kb_status_prints_the_server_block(client, store, seeded, signed_in, tmp_path, monkeypatch) -> None:
     # p1's member directory (cli_login): kb status prints "server: testserver" then "  active: <n>" lines and "server queue: 0 documents, 0 candidates (0 flagged), 0 expired";
@@ -1022,7 +1027,7 @@ What the sync removes is every local copy that carries a forgotten item's own id
   - `class TombstoneEntry(BaseModel): item_id: str; kind: TombstoneKind; time: AwareDatetime`.
   - `class TombstonePage(BaseModel): tombstones: list[TombstoneEntry]; until: AwareDatetime`.
 - Produces: **`GET /v1/tombstones?since=<ISO 8601 with offset>`** is human-only (`action="tombstones"`).
-  - A missing `since`, or one without an offset, → `ValueError("since needs a time with a UTC offset")` → 400.
+  - A `since` that is missing, does not parse, or has no offset → the one fixed `ValueError("since needs a time with a UTC offset")` → 400; `fromisoformat`'s own error, which quotes the input, is suppressed (`from None`), so no query text is echoed.
   - `until = max(since, ctx.clock() - TOMBSTONE_SYNC_LAG)`, with the module constant `routes.tombstones.TOMBSTONE_SYNC_LAG = timedelta(minutes=5)`, so a stone written but not yet committed is never skipped.
   - The answer is `{"data": TombstonePage}`: the stones of `store.tombstones_since(since)` with `time < until` whose `item_id` appears in some `store.query_audit(item_id=...)` row with `actor == P` and an action that records a copy P holds: `insert` (P's pushed item, written), P's own `forget` or `retract`, or P's own `forget_merged` or `retract_merged` (`withdrawal._erase_merged` audits the merged id itself; the store's `merge` row names only the target). No other row counts:
     - a `supersede` row is written on the item P's push superseded, across scopes the narrower neighbour (`ingest._act_across_scopes` → `_supersede(store, low, ...)`), so it names another person's item;
@@ -1066,12 +1071,15 @@ def test_tombstone_sync_names_only_the_callers_own_items(client, store, seeded, 
     #   and p2 forgets it; tick; p1's page does not name it;
     # p1 pushes two person:p1 items with the same content and different ids, in two batches (the second's outcome merged), then POSTs /v1/items/<the merged id>/forget (forget_merged, actor p1);
     #   p1's page read at once does not name the merged id (its stone is after until); tick; p1's page names the merged id, p2's and root's do not;
-    # since=2026-01-01 (no offset) -> 400 {"error": "ValueError", ...}; an agent token -> 403 humans_only audited refused_tombstones; no response body holds a keyed hash
+    # since=2026-01-01 (no offset) and since=garbage -> each 400 {"error": "ValueError", "detail": "since needs a time with a UTC offset"}; an agent token -> 403 humans_only audited refused_tombstones; no response body holds a keyed hash
 def test_kb_push_syncs_tombstones_and_drops_local_copies(client, store, clock, signed_in, tmp_path, monkeypatch) -> None:
     # alice's member directory, device enrolled, cli_login; kb add "The cache TTL is 60 seconds." -> written;
     # a copy of that item planted in push-queue/rejected/; kb forget <id>; clock.tick(minutes=6) (past TOMBSTONE_SYNC_LAG, inside PUSH_WINDOW, so kb push's wall-clock sent_at is still accepted);
-    # kb push prints "removed 1 local copies of forgotten items"; a second forgotten item planted the same way, clock.tick(minutes=6) after its kb forget, then kb push --json: json.loads(stdout) parses and stderr holds "removed 1 local copies of forgotten items"; kb status prints "tombstone sync: until "; before that second push, save_status puts the second forgotten id in returned_for_review (no candidate row, so the count stays 1), and after it load_status(directory).returned_for_review == []; after kb logout kb push exits 0 with stderr "";
+    # kb push prints "removed 1 local copies of forgotten items"; a second forgotten item planted the same way, clock.tick(minutes=6) after its kb forget, then kb push --json: json.loads(stdout) parses and stderr holds "removed 1 local copies of forgotten items"; kb status prints "tombstone sync: until "; before that second push, also plant the second forgotten item as an unapproved local candidate (solo.store.put_candidate(<that item with approval None, signature None, signer_key_id None>)) and save_status with its id in returned_for_review, so push_all's _record keeps the id as waiting and only the tombstone sync can prune it; that push's stderr then holds "removed 2 local copies of forgotten items" (the candidate row and the rejected/ copy), and after it load_status(directory).returned_for_review == [] and the local store holds no row for the id; after kb logout kb push exits 0 with stderr "";
     # with a session.json whose session value is altered, kb push exits 0 and stderr holds "tombstone sync skipped (unauthenticated)"
+def test_kb_harvest_syncs_tombstones_except_on_dry_run(client, store, clock, signed_in, tmp_path, monkeypatch) -> None:
+    # alice's member directory with harvest sources on empty directories (as test_cli._harvest_dir points them), device enrolled, cli_login; kb add -> written; a copy planted in push-queue/rejected/; kb forget <id>; clock.tick(minutes=6):
+    # kb harvest --dry-run: the rejected/ copy is still there and load_status(directory).tombstones_until is unchanged (None); then kb harvest prints "removed 1 local copies of forgotten items", the copy is gone and tombstones_until is set
 ```
 
 - [ ] **Step 2:** Run → FAIL.
@@ -1343,3 +1351,4 @@ No function body is transcribed.
 - Round 12: 3 findings; applied 3, declined 0, rejected 0. Task 13's tombstone leak checks now read with `since` 1970 after a 6-minute tick and pin p1's page to p1's own forgotten id, so the 5-minute lag no longer lets every negative pass vacuously; the PR CI check moves to a controller step (Task 15 Step 4).
 - Round 13: 4 findings; applied 4, declined 0, rejected 0. Task 7's confirm test now runs the non-owner refusal while the item is still contested, before the owner's confirm, so the 404 and refused_confirm assertions hold.
 - Round 14: 3 findings; applied 3, declined 0, rejected 0. Task 12's test module now overrides the conftest clock with FakeClock(datetime.now(UTC)) shared by store and context, and the kb push sync test ticks 6 minutes after each forget instead of monkeypatching TOMBSTONE_SYNC_LAG, so each stone is stamped after the previous page's until.
+- Round 15: 7 findings; applied 7, declined 0, rejected 0. Task 12's kb push sync test now plants the second forgotten id as an unapproved local candidate, so push_all's _record keeps it and only sync_tombstones' re-read can prune it; kb harvest's sync and --dry-run skip get their own test.
