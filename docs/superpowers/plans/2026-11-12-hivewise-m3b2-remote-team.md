@@ -482,8 +482,8 @@ The credential every later task uses (Global Constraints > Remote mode and the C
     - `server_url = solo.config.team.server_url.rstrip("/")`;
     - `load_session(solo.directory)` must exist (else `RemoteError("not_signed_in")`), with `.server_url == server_url` (else `"other_server"`) and `.person_id == solo.person_id` (else `"other_person"`);
     - then `with httpx.Client(timeout=timeout) as client: yield Remote(...)`.
-  - **`model[M](data: Any, cls: type[M]) -> M`**: `cls.model_validate(data)`, a `ValidationError` raising `RemoteError("bad_response")`. Every remote command parses a single object through it.
-  - **`models[M](data: Any, cls: type[M]) -> list[M]`**: `RemoteError("bad_response")` unless `data` is a list whose every entry validates through `model`. Every list answer (`/v1/search`, `/v1/disputes`, `/v1/review`, `/v1/review/expired`, `/v1/review/notes`, `/v1/notices`, `/v1/keys`) parses through it.
+  - **`model[M](data: Any, cls: type[M]) -> M`**: `cls.model_validate(data)`, a `ValidationError` raising `RemoteError("bad_response") from None`, so the pydantic message (which quotes the input, a `CliToken`'s session included) is never the cause. Every remote command parses a single object through it.
+  - **`models[M](data: Any, cls: type[M]) -> list[M]`**: `RemoteError("bad_response") from None` unless `data` is a list whose every entry validates through `model`. Every list answer (`/v1/search`, `/v1/disputes`, `/v1/review`, `/v1/review/expired`, `/v1/review/notes`, `/v1/notices`, `/v1/keys`) parses through it.
   - **`class CliToken(BaseModel): session: str = Field(repr=False); expires_at: AwareDatetime; person_id: str; origin: str`**: the `POST /auth/cli/token` answer, parsed through `model`.
 - Produces, in `cli/_common.py`:
   - **`_with_remote(directory: Path, body: Callable[[Solo, Remote], int], *, not_found: str | None = None) -> bool`**:
@@ -560,7 +560,9 @@ def test_remote_maps_answers_to_errors_and_lines(tmp_path, monkeypatch) -> None:
     # 404 {"error": "not found"} -> _remote_failure(..., not_found="01X") == ("not found: 01X", 1); 403 {"error": "humans_only"} -> ("not allowed: humans_only", 1);
     # 400 {"error": "ValueError", "detail": "give exactly one"} -> ("give exactly one", 2); 401 -> ("your sign-in to kb.test is no longer valid; run kb login", 1);
     # 409 -> ("server refused: StoreError", 1); 503 -> ("server unavailable: BudgetExhausted", 1); httpx.ConnectError -> ("server unreachable (ConnectError)", 1);
-    # a 200 {"data": [1]} parsed with model(..., Brief) -> RemoteError "bad_response"; models(None, Citation), models(3, Citation) and models([{}], Citation) -> RemoteError "bad_response" (never TypeError); every request carried Cookie "hw_session=..." and Origin "http://kb.test";
+    # a 200 {"data": [1]} parsed with model(..., Brief) -> RemoteError "bad_response"; models(None, Citation), models(3, Citation) and models([{}], Citation) -> RemoteError "bad_response" (never TypeError);
+    # a 200 /auth/cli/token body holding "session" but no "origin", parsed with model(..., CliToken) -> RemoteError "bad_response"; assert (err.__cause__ is None and err.__suppress_context__) as one bare boolean, so the session value never appears in an assertion;
+    # every request carried Cookie "hw_session=..." and Origin "http://kb.test";
     # a 405 text/plain body -> RemoteError "HTTP 405" with status 405 -> ("server answered 405", 1); a 502 {"detail": "x"} (no "error" key) -> RemoteError "HTTP 502" with status 502 -> ("server answered 502", 1);
     # Remote.post(f"/v1/items/{segment('../x')}/confirm", {}) sends the raw path "/v1/items/..%2Fx/confirm";
     # segment(".") and segment("..") each raise RemoteError with status 404, and _remote_failure(that, ..., not_found="..") == ("not found: ..", 1); no request recorded for either
@@ -619,6 +621,7 @@ def test_remote_search_and_brief_read_as_the_signed_in_person(client, store, sig
     # kb search "deploys" prints one line whose id is the platform item and no finance id; --json is a list of Citation dumps;
     # kb brief --project <its project> --json -> decisions == [platform id]; a query holding a planted AKIA-shaped key reaches the server redacted (no entry of `recorded.request_bodies` holds the key text; positive control: the /v1/search body was recorded)
 def test_remote_feedback_is_a_human_vote(client, store, signed_in, tmp_path, monkeypatch) -> None:
+    # voters stored by persons(store, ALICE_PERSON, BOB_PERSON.replace(teams=["platform"]), Person(person_id="p3", display_name="Carol", teams=["platform"], org="acme")), each signed in as sub-<id> with their own member directory (no finance bob here);
     # alice, bob and carol (all platform), each from their own member directory, kb feedback <id> wrong -> the item is CONTESTED (human votes count); each vote's principal.kind == "human";
     # alice's vote carries --note "see AKIA<planted key>": no entry of `recorded.request_bodies` holds the key text; positive control: the /v1/feedback body was recorded;
     # kb feedback <a finance id> wrong from alice -> exit 1 "not found: <id>"; an absent id prints the same
@@ -904,7 +907,9 @@ def test_the_sweep_expires_only_stale_unapproved_kb_add_candidates(client, store
     # p1 POST /v1/review/requeue {"target": A} at day 15 -> A is CANDIDATE again; clock.tick(minutes=11); GET /me -> A stays CANDIDATE (requeued within the window, so expire_candidates skips it);
     # the rate limit, pinned by call count: before the 11-minute tick, monkeypatch hivewise_server.context.expire_candidates with a counting wrapper around the real one;
     #   that GET /me makes len(store.list_persons()) calls; a second GET /me with no tick (within 10 minutes) makes 0 more;
-    # a store whose list_persons raises StoreError once -> that request, made with p1's session cookie (an OIDC bearer would spend the failure in sign_in first), still answers 200 and the next one sweeps
+    # a list_persons failure, in this order: sign p1 in first (signed_in's own GET /me sweeps, as does an OIDC bearer's sign_in, so neither may follow the patch); clock.tick(minutes=11) so the next request sweeps;
+    #   then monkeypatch store.list_persons to raise StoreError once; GET /me with p1's session cookie -> 200 (the sweep spent the failure; ctx.graph() then reads) and _swept_at stays None;
+    #   the next GET /me, with no tick, sweeps: it makes len(store.list_persons()) calls through the counting wrapper
 def test_requeue_and_the_expired_list_are_the_callers_own(client, store, clock) -> None:  # Review Focus 4
     # p1's and p3's (both platform) kb_add candidates in team:platform, both expired by the sweep: GET /v1/review/expired as p1 lists only p1's; POST /v1/review/requeue {"target": <p3's id>} as p1 -> 404 and p3's stays EXPIRED;
     # as p1 with its own id -> {"data": [id]} and it is in p1's GET /v1/review again; an agent token -> 403 humans_only audited refused_review_requeue
@@ -1319,3 +1324,4 @@ No function body is transcribed.
 - Round 7: 4 findings; applied 4, declined 0, rejected 0. Remote `kb review list` now prints one header line per server expired document, so `kb review requeue --server KEY` has a key to take, and the Task 10 CLI test reads that key from the expired line.
 - Round 8: 3 findings; applied 3, declined 0, rejected 0. Task 8's member-CLI test now inserts alice's item unsigned through `store.insert`, so `kb key revoke` holds nothing and `kb forget` runs on an ACTIVE row.
 - Round 9: 3 findings; applied 3, declined 0, rejected 0. Task 12's tombstone page now names an id P erased through its merged entry (`forget_merged`/`retract_merged`, actor P), with a test case.
+- Round 10: 3 findings; applied 3, declined 0, rejected 0. Task 10's list_persons-failure case now signs p1 in and ticks 11 minutes before patching, so the sweep (not ctx.graph()) spends the failure; `model`/`models` raise `from None`; Task 6's three voters all read team:platform.
