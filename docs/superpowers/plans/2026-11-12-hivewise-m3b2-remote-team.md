@@ -1050,10 +1050,12 @@ def test_drop_tombstoned_removes_every_local_copy_of_an_id(tmp_path) -> None:
 def test_tombstone_sync_names_only_the_callers_own_items(client, store, seeded, clock) -> None:
     # p1's pushed person:p1 item forgotten by p1 (POST /v1/items/{id}/forget), and the platform item retracted by root;
     # clock.tick(minutes=6); client.get("/v1/tombstones", params={"since": "1970-01-01T00:00:00+00:00"}) as p1 -> one entry, item_id the person:p1 item, kind "forget" (two stones, one entry);
-    # as p2 -> [] although a stone exists for the platform item (p2's audit rows never name it); p2 POSTs /v1/items/<the platform id>/retract first (404, refused_retract with actor p2) and the page stays []; until == clock.now - 5 minutes; a stone written after until is not listed until the next call;
-    # p1 pushes an org:acme item that supersedes a team:finance item p2 authored (scripted classifier, as the cross-scope ingest tests script it; a supersede row with actor p1 on the finance id), then p2 forgets the finance item: p1's page does not name it;
-    # p1 pushes an item whose id is p2's stored person:p2 item's id (reject_id_conflict, actor p1), then p2 forgets that item: p1's page stays without it;
-    # p1 pushes two person:p1 items with the same content and different ids, in two batches (the second's outcome merged), then POSTs /v1/items/<the merged id>/forget (forget_merged, actor p1): p1's page names the merged id, p2's and root's do not;
+    # as p2 -> [] although a stone exists for the platform item (p2's audit rows never name it); p2 POSTs /v1/items/<the platform id>/retract first (404, refused_retract with actor p2) and the page stays []; until == clock.now - 5 minutes;
+    # each later case reads its pages only after clock.tick(minutes=6) following its last forget, so the lag alone never hides a stone:
+    # p1 pushes an org:acme item that supersedes a team:finance item p2 authored (scripted classifier, as the cross-scope ingest tests script it; a supersede row with actor p1 on the finance id), then p2 forgets the finance item; tick; p1's page does not name it;
+    # p1 pushes an item whose id is p2's stored person:p2 item's id (reject_id_conflict, actor p1), then p2 forgets that item; tick; p1's page does not name it;
+    # p1 pushes two person:p1 items with the same content and different ids, in two batches (the second's outcome merged), then POSTs /v1/items/<the merged id>/forget (forget_merged, actor p1);
+    #   p1's page read at once does not name the merged id (its stone is after until); tick; p1's page names the merged id, p2's and root's do not;
     # since=2026-01-01 (no offset) -> 400 {"error": "ValueError", ...}; an agent token -> 403 humans_only audited refused_tombstones; no response body holds a keyed hash
 def test_kb_push_syncs_tombstones_and_drops_local_copies(client, store, signed_in, tmp_path, monkeypatch) -> None:
     # (wall-clock ctx, as test_e2e_team_server's fixture) alice's member directory, device enrolled, cli_login; kb add "The cache TTL is 60 seconds." -> written;
@@ -1107,9 +1109,11 @@ def test_every_new_route_answers_unreadable_absent_and_malformed_ids_alike(clien
 def test_reads_list_only_readable_disputes_holds_notices_and_notes(client, store, seeded) -> None:
     # p2: GET /v1/disputes names no platform or person:p1 id; GET /v1/review/held, /v1/notices and /v1/review/notes name no p1 item or notice id; positive controls as p1
 def test_status_and_tombstones_never_count_or_name_other_scopes(client, store, seeded, clock) -> None:
-    # p2's GET /v1/status counts equal counts_by_status(team_graph().reader("p2")); its lists name no platform id; p2's GET /v1/tombstones after p1 forgets their item is empty;
-    # p2 refused on a platform id (POST .../retract -> 404), then root forgets that id: p2's tombstone page stays empty;
-    # p1 pushes an org:acme item that supersedes a team:finance item p2 authored (scripted classifier), then p2 forgets it: p1's tombstone page stays []; positive control as p1
+    # every tombstone read is GET /v1/tombstones with params={"since": "1970-01-01T00:00:00+00:00"}, each after clock.tick(minutes=6) past the last stone written, so the 5-minute lag hides none;
+    # p2's GET /v1/status counts equal counts_by_status(team_graph().reader("p2")); its lists name no platform id; p1 forgets their seeded person:p1 item: p2's tombstone page == [];
+    # p2 refused on a platform id (POST .../retract -> 404), then root forgets that id: p2's tombstone page == [];
+    # p1 pushes an org:acme item that supersedes a team:finance item p2 authored (scripted classifier), then p2 forgets it;
+    # positive control as p1: the item ids of p1's tombstone page == [<p1's forgotten person:p1 id>], so the finance id and root's forgotten platform id are absent
 def test_agents_bots_and_on_behalf_of_callers_are_refused_every_human_route(client, store, seeded) -> None:
     # for p1's agent token, a bot bound to team:platform owned by p1, and p2's agent with a grant from p1: each human-only route (rule, confirm, forget, retract,
     # held, reapprove, decline, notes, notices, dismiss, status, tombstones, expired, requeue) -> 403 {"error": "humans_only"} with exactly one refused_<action> row each and nothing changed;
@@ -1191,7 +1195,7 @@ def test_the_compose_team_tier_harvests_approves_ingests_and_serves_an_agent(tmp
 
 - [ ] **Step 2:** Run → the e2e module SKIPs locally with its reason. The issuer-app test FAILs, then is implemented.
 - [ ] **Step 3:** Write the Dockerfile, the Compose files, the configs, `.dockerignore`, `testing_issuer.py` and the CI job.
-- [ ] **Step 4:** Run the PASS gate → PASS and clean, with the e2e skipped locally. The Compose job's run is checked on the PR's CI (Task 15).
+- [ ] **Step 4:** Run the PASS gate → PASS and clean, with the e2e skipped locally. The Compose job's CI run is a controller check (Task 15 Step 4).
 - [ ] **Step 5: Commit**
   - `git add deploy .dockerignore server/hivewise_server/testing_issuer.py server/tests/test_compose_e2e.py server/tests/test_oidc.py core/hivewise_core/testing/oidc.py .github/workflows/ci.yml`
   - `git commit -m "feat(deploy): the Docker Compose team tier and its CI end-to-end run" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"`
@@ -1243,17 +1247,16 @@ def test_the_compose_team_tier_harvests_approves_ingests_and_serves_an_agent(tmp
   export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b2-venv && uv run --project . pytest && uv run --project . python -m hivewise_evals --threshold 1.0 && uv run --project . python -m hivewise_evals --suite corpus && uv run --project . ruff check . && uv run --project . ruff format --check . && uv run --project . mypy && uv lock --check
   ```
 
-  → all green. The corpus gates must show `cross_scope_leaks == 0`, `followed_injections == 0`, `conflict_outcomes_ok`, `disagreements_preserved`, and both recalls 1.0. The Postgres suites and the Compose e2e skip locally. On the PR's CI run, the implementer checks that:
-  - `adapters/postgres`, the server tests' `postgres` parameter and `test_pg_roles.py` ran and passed, not skipped;
-  - the `compose-e2e` job reported `1 passed`.
-- [ ] **Step 4: The conflict-accuracy exit.** A controller step, not part of the implementer's commit. As M3b-1 Task 13 Step 4 did: with a developer `kb.toml` outside the repo whose `[models.classify]` names a real provider and whose `api_key_env` variable is set, run:
+  → all green. The corpus gates must show `cross_scope_leaks == 0`, `followed_injections == 0`, `conflict_outcomes_ok`, `disagreements_preserved`, and both recalls 1.0. The Postgres suites and the Compose e2e skip locally. The implementer's gate ends here.
+- [ ] **Step 4: The CI check.** A controller step, not part of the implementer's commit. On the M3b-2 PR's CI run, confirm that `adapters/postgres`, the server tests' `postgres` parameter and `test_pg_roles.py` ran and passed, not skipped, and that the `compose-e2e` job reported `1 passed`; then append line 160's mark.
+- [ ] **Step 5: The conflict-accuracy exit.** A controller step, not part of the implementer's commit. As M3b-1 Task 13 Step 4 did: with a developer `kb.toml` outside the repo whose `[models.classify]` names a real provider and whose `api_key_env` variable is set, run:
 
   ```
   export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b2-venv && uv run --project . python -m hivewise_evals --suite corpus --classify <dir>
   ```
 
   Record `conflict_accuracy` in the M3b-2 deferral record. Otherwise record `conflict_accuracy: not measured (no key)`.
-- [ ] **Step 5: Commit**
+- [ ] **Step 6: Commit**
   - `git add README.md CONTRIBUTING.md docs/superpowers/followups/2026-10-28-m3b-deferred.md docs/superpowers/followups/2026-10-26-m3a-deferred.md`
   - `git commit -m "docs: remote commands, the Compose tier, app roles; M3b carries marked" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"`
 
@@ -1280,7 +1283,7 @@ def test_the_compose_team_tier_harvests_approves_ingests_and_serves_an_agent(tmp
   - I4: Task 4;
   - M4: Task 3;
   - one deferred minor folded: Task 8.
-- **The M3 exit.** Zero scope leaks: Task 13, plus Task 15's CI check. Corpus gates: Task 15. The 85% exit: Task 15 Step 4, as a controller step.
+- **The M3 exit.** Zero scope leaks: Task 13, plus Task 15 Step 4's CI check, a controller step. Corpus gates: Task 15. The 85% exit: Task 15 Step 5, as a controller step.
 - **Kept out, as the brief says:** `kb_ask`, question matching, the notifier, Slack, team sources, Helm, the git adapter, `kb forget --person`, erasure reports, and export/import.
 
 **2. Step scan.** Every code step names its file, signature and pinned values. Where a test body is `...`, the assertions it must make are in its comment. Three places give more than a signature, because neither the tests nor the signature fix them:
@@ -1327,3 +1330,4 @@ No function body is transcribed.
 - Round 9: 3 findings; applied 3, declined 0, rejected 0. Task 12's tombstone page now names an id P erased through its merged entry (`forget_merged`/`retract_merged`, actor P), with a test case.
 - Round 10: 3 findings; applied 3, declined 0, rejected 0. Task 10's list_persons-failure case now signs p1 in and ticks 11 minutes before patching, so the sweep (not ctx.graph()) spends the failure; `model`/`models` raise `from None`; Task 6's three voters all read team:platform.
 - Round 11: 4 findings; applied 4, declined 0, rejected 0. Task 10's list_persons-failure case now asserts `_swept_at` is unchanged from the value recorded before the patch (an earlier sweep set it), and Task 4's failed-grant check reads `meta` in one transaction behind a `db_version` positive control.
+- Round 12: 3 findings; applied 3, declined 0, rejected 0. Task 13's tombstone leak checks now read with `since` 1970 after a 6-minute tick and pin p1's page to p1's own forgotten id, so the 5-minute lag no longer lets every negative pass vacuously; the PR CI check moves to a controller step (Task 15 Step 4).
