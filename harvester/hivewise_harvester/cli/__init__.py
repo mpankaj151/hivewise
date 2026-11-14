@@ -372,7 +372,9 @@ def status(
             "candidates": sum(len(doc.items) for doc in documents),
             "flagged": sum(len(doc.flagged) for doc in documents),
             "pending_write": sum(len(doc.pending_write) for doc in documents),
-            "expired": len(review.expired_documents(solo.store, reader=solo.reader)),
+            "expired": len(
+                review.expired_documents(solo.store, reader=solo.reader, only=team.own_rows(solo))
+            ),
         }
         batches = queued(solo)
         push_queue: dict[str, Any] = {
@@ -390,14 +392,22 @@ def status(
             if item.core.approval is None
         }
         returned = sum(1 for item_id in harvested.returned_for_review if item_id in waiting)
+        # The team store is many people's: its counts are the operator's scopes', with no
+        # one's review queue, its newest audit row is any scope's activity, so none is shown,
+        # and only the operator's own rejections are theirs.
+        own_audit = audit
+        if solo.on_team_store:
+            own_audit = [event for event in audit if event.actor == solo.person_id]
         # The team store is named by its adapter, and its DSN's variable on the text line:
         # never the DSN, which can carry a password.
         report: dict[str, Any] = {
             "store": "postgres" if solo.on_team_store else str(directory / solo.config.store.path),
             "embedding": {"model": meta.embedding_model, "dimension": meta.embedding_dimension},
-            "counts": solo.store.counts_by_status(),
+            "counts": solo.store.counts_by_status(solo.reader if solo.on_team_store else None),
             "pending_candidates": queue["candidates"],
-            "last_activity": audit[-1].time.isoformat() if audit else None,
+            "last_activity": (
+                audit[-1].time.isoformat() if audit and not solo.on_team_store else None
+            ),
             "sources": {
                 name: health.model_dump(mode="json") for name, health in harvested.sources.items()
             },
@@ -406,7 +416,7 @@ def status(
             "queue": queue,
             "text_leaves_machine": leaves,
             # The M3a sections start here, in their fixed order; each is always present.
-            "rejections": _rejections([event.action for event in audit]),
+            "rejections": _rejections([event.action for event in own_audit]),
             "server_rejections": dict(sorted(harvested.server_rejections.items())),
             "push_queue": push_queue,
             "returned_for_review": returned,

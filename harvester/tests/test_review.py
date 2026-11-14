@@ -563,6 +563,39 @@ def test_find_document_tries_the_queue_then_the_expired_documents(
         find_document(store, "nope", reviewer="solo", reader=READER)
 
 
+def test_expired_documents_find_document_and_requeue_honour_only(store: SqliteStore) -> None:
+    # Two authors' expired candidates from one document, in a scope the reader reads.
+    mine, bobs = queued(
+        store,
+        candidate("The old wiki is gone.", age=timedelta(days=20)),
+        candidate("On-call used to rotate.", age=timedelta(days=30), author=BOB),
+    )
+    for item_id in (mine, bobs):
+        store.update_state(item_id, status=Status.EXPIRED, actor="review")
+
+    def only_mine(item: Item) -> bool:
+        return item.core.author.person_id == ME.person_id
+
+    # The positive control: without `only` the document holds both.
+    [both] = expired_documents(store, reader=READER)
+    assert sorted(i.core.id for i in both.items) == sorted([mine, bobs])
+    [doc] = expired_documents(store, reader=READER, only=only_mine)
+    assert [i.core.id for i in doc.items] == [mine]
+
+    with pytest.raises(NotFound):
+        find_document(store, bobs, reviewer="solo", reader=READER, only=only_mine)
+    found = find_document(
+        store, document_key(NOTES), reviewer="solo", reader=READER, only=only_mine
+    )
+    assert [i.core.id for i in found.items] == [mine]
+
+    with pytest.raises(NotFound):
+        requeue(store, bobs, reader=READER, actor="solo", only=only_mine)
+    assert status_of(store, bobs) == Status.EXPIRED
+    assert requeue(store, mine, reader=READER, actor="solo", only=only_mine) == [mine]
+    assert (status_of(store, mine), status_of(store, bobs)) == (Status.CANDIDATE, Status.EXPIRED)
+
+
 def test_reject_discards_and_edit_revalidates(store: SqliteStore) -> None:
     gone, kept, pending = queued(
         store,

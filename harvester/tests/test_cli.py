@@ -44,6 +44,7 @@ from hivewise_core.models import Completion, OfflineCompleter, TokenBudget, Usag
 from hivewise_core.owners import OwnersFile
 from hivewise_core.privacy.pipeline import Roles
 from hivewise_core.records import (
+    AuditEvent,
     Dispute,
     KeyRecord,
     Notice,
@@ -63,7 +64,7 @@ from hivewise_core.schema import (
     Status,
     new_item_id,
 )
-from hivewise_core.store import Reader, SearchHit, SearchQuery
+from hivewise_core.store import Reader, SearchHit, SearchQuery, Store
 from hivewise_core.testing.factories import ALICE, BOB, T0, TEAM_PERSONS, make_item, make_key
 from hivewise_harvester import cli, review, team
 from hivewise_harvester.cli import _common, app
@@ -2853,6 +2854,104 @@ def test_a_postgres_kb_toml_reads_only_the_operators_scopes(
                 "",
                 f"{_NOT_A_PERSON}\n",
             ), command
+
+
+def _expired_kb_add(author: Author, link: str) -> Item:
+    """A kb_add candidate in team:platform that expired unreviewed, `author`'s."""
+    return make_item(
+        Status.CANDIDATE,
+        claim=f"Deploys are reviewed by {author.display_name}.",
+        author=author,
+        sources=[Source(type="kb_add", link=link, excerpt="reviewed", captured_at=T0)],
+    )
+
+
+@pytest.mark.parametrize("adapter_dir", ["sqlite", "postgres"], indirect=True)
+def test_team_store_status_counts_only_the_operators_scopes(
+    adapter_dir: Path,
+) -> None:  # Review Focus 3
+    d = str(adapter_dir)
+    on_team_store = load_config(adapter_dir).store.adapter == "postgres"
+    bob_kb_add = Author(person_id="p2", display_name="Bob", harvester_id="kb-add")
+    others = _expired_kb_add(bob_kb_add, "session://bob")
+    finance = make_item(
+        claim="Finance deploys run on Monday.", author=BOB, scope=Scope(kind="team", id="finance")
+    )
+    platform = make_item(claim="Platform deploys run on Tuesday.", author=ALICE)
+
+    def rejection(actor: str) -> AuditEvent:
+        return AuditEvent(
+            time=datetime.now(UTC),
+            actor=actor,
+            on_behalf_of=None,
+            action="reject_unsigned",
+            item_id=None,
+        )
+
+    def seed(*expired: Item, insert: Sequence[Item] = (), audit: Sequence[AuditEvent] = ()) -> None:
+        store: Store = _team_store(adapter_dir) if on_team_store else open_solo(adapter_dir).store
+        with closing(store):
+            if on_team_store:
+                # adapter_dir stores the operator in no team, and the CLI never writes persons
+                # on the team store: the operator's sign-in, now as a platform member.
+                operator = Person.build(
+                    person_id="solo", display_name="Me", teams=["platform"], org="acme", admin=True
+                )
+                store.put_person(operator, actor="solo")
+            if insert:
+                store.insert(list(insert), actor="seed")
+            for item in expired:
+                store.put_candidate(item)
+                store.update_state(item.core.id, status=Status.EXPIRED, actor="review")
+            for event in audit:
+                store.append_audit(event)
+
+    seed(others, insert=[finance, platform], audit=[rejection("p2")])
+
+    code, out = run("status", "--json", "--dir", d)
+    assert code == 0, out
+    report = json.loads(out)
+    if not on_team_store:
+        # Off the team store every row is the operator's own, and counts as before.
+        assert report["counts"] == {"active": 2, "expired": 1}
+        assert isinstance(report["last_activity"], str)
+        assert report["rejections"] == {"unsigned": 1}
+        return
+
+    # The operator reads team:platform, not team:finance, and another person's expired kb_add
+    # candidate is that person's queue, not the operator's.
+    assert report["counts"] == {"active": 1}
+    assert report["last_activity"] is None
+    assert report["queue"]["expired"] == 0
+    assert report["rejections"] == {}
+    result = runner.invoke(app, ["status", "--dir", d])
+    assert result.exit_code == 0, result.output
+    counted = [line for line in result.stdout.splitlines() if line.startswith("  ")]
+    assert counted[0] == "  active: 1"
+    assert not any(line.startswith(("  active: 2", "  expired:")) for line in counted)
+    code, lines, err = _review("list", "--dir", d)
+    assert (code, err) == (0, "")
+    assert not any(line.startswith("expired documents:") for line in lines)
+    assert not any("session://bob" in line for line in lines)
+    code, lines, err = _review("requeue", others.core.id, "--dir", d)
+    assert (code, lines, err.splitlines()) == (1, [], [f"not found: {others.core.id}"])
+
+    # The positive control: an expired candidate the operator authored, and a rejection the
+    # operator's own write met, are the operator's.
+    mine = _expired_kb_add(
+        Author(person_id="solo", display_name="Me", harvester_id="kb-add"), "session://mine"
+    )
+    seed(mine, audit=[rejection("solo")])
+    code, out = run("status", "--json", "--dir", d)
+    assert code == 0, out
+    report = json.loads(out)
+    assert (report["counts"], report["queue"]["expired"]) == ({"active": 1}, 1)
+    assert report["rejections"] == {"unsigned": 1}
+    code, lines, err = _review("list", "--dir", d)
+    assert (code, err) == (0, "")
+    assert "expired documents: 1 (kb review requeue KEY)" in lines
+    listed = [line for line in lines if line.startswith("  ")]
+    assert len(listed) == 1 and listed[0].endswith("session://mine"), lines
 
 
 def test_review_reject_and_edit_find_candidates_under_an_empty_solo_person_id(

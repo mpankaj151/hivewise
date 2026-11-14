@@ -24,11 +24,12 @@ transaction, so the outermost transaction of a write is always a write.
 The scope setting: `_scoped(reader)` sets `hivewise.scopes` for the transaction, to '*' for no
 reader or an unrestricted one and to the reader's scopes joined by chr(31) otherwise, and
 restores the previous value afterwards. `_tx()` enters `_scoped(None)` first, so every
-mutator, and every read but the three below, runs as the store's own authority, after
-core's checks, and passes the `_write` policies. `get`, `search` and `history` run their
-queries inside `_scoped(reader)` and keep the same scope filters in Python and in SQL that the
-SQLite adapter runs: row-level security enforces the reader's scopes a second time, never
-instead, and catches a filter the Python forgot.
+mutator, and every read but the four below, runs as the store's own authority, after
+core's checks, and passes the `_write` policies. `get`, `search`, `history` and
+`counts_by_status` given a reader run their queries inside `_scoped(reader)` and keep the
+same scope filters in Python and in SQL that the SQLite adapter runs: row-level security
+enforces the reader's scopes a second time, never instead, and catches a filter the Python
+forgot.
 
 Errors: every psycopg.Error leaving a `_tx()` becomes StoreError("postgres: <type>"), naming
 neither the SQL nor the values, which a driver message can quote.
@@ -1031,10 +1032,21 @@ class PgStore(ActingFor):
     def capabilities(self) -> Capabilities:
         return Capabilities(vector_search=True, row_level_security=True, history_rewrite=False)
 
-    def counts_by_status(self) -> dict[str, int]:
-        with self._tx(write=False):
+    def counts_by_status(self, reader: Reader | None = None) -> dict[str, int]:
+        where = ""
+        params: list[Any] = []
+        if reader is not None:
+            where = "WHERE status NOT IN ('candidate', 'expired') "
+            if reader.scopes is not None:
+                if not reader.scopes:
+                    return {}
+                where += "AND scope = ANY(%s::text[]) "
+                params.append(sorted(reader.scopes))
+        # Inside the reader's scope setting, so row-level security counts its scopes again.
+        with self._tx(write=False), self._scoped(reader):
             rows = self._conn.execute(
-                "SELECT status, count(*) AS n FROM items GROUP BY status ORDER BY status"
+                f"SELECT status, count(*) AS n FROM items {where}GROUP BY status ORDER BY status",
+                params,
             ).fetchall()
         return {str(r["status"]): int(r["n"]) for r in rows}
 

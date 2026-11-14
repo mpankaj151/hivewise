@@ -217,10 +217,12 @@ class Store(Protocol):
     def has_tombstone(self, keyed_hash: str) -> Tombstone | None: ...
     def tombstones_since(self, since: datetime) -> list[Tombstone]: ...
     def get_meta(self) -> KBMeta: ...
-    def counts_by_status(self) -> dict[str, int]:
-        """How many items, candidates included, have each status, keyed by its value.
+    def counts_by_status(self, reader: Reader | None = None) -> dict[str, int]:
+        """How many items, candidates included, have each status, keyed by its value, sorted.
 
-        A status no item has is absent.
+        A status no item has is absent. With a reader, only the items in scopes it reads
+        count, and no `candidate` or `expired` one: those are someone's review queue, which
+        is private. An unrestricted reader reads every scope; one with no scopes counts none.
         """
         ...
 

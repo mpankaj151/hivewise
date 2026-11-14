@@ -11,6 +11,7 @@ place, so those three are shown to set the reader's scopes themselves.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import AbstractContextManager
 from typing import Any
 
 import pytest
@@ -219,3 +220,26 @@ def test_get_search_and_history_set_the_readers_scopes_without_the_python_filter
             store.history(platform, finance)
     finally:
         store.close()
+
+
+def test_counts_by_status_sets_the_readers_scopes(
+    store: PgStore, monkeypatch: pytest.MonkeyPatch
+) -> None:  # Review Focus 3
+    _seed(store)
+    recorded: list[Reader | None] = []
+    scoped = store._scoped
+
+    def recording(reader: Reader | None) -> AbstractContextManager[None]:
+        recorded.append(reader)
+        return scoped(reader)
+
+    monkeypatch.setattr(store, "_scoped", recording)
+
+    # _tx enters _scoped(None) around every transaction, so only the other readers tell.
+    assert store.counts_by_status(FINANCE) == {"active": 2}  # the finance and org items
+    assert [reader for reader in recorded if reader is not None] == [FINANCE]
+
+    # The positive control: an unrestricted reader counts every seeded item.
+    recorded.clear()
+    assert store.counts_by_status(SOLO) == {"active": 4}
+    assert [reader for reader in recorded if reader is not None] == [SOLO]

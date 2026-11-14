@@ -562,8 +562,16 @@ class MemoryStore(ActingFor):
     def get_meta(self) -> KBMeta:
         return self._meta
 
-    def counts_by_status(self) -> dict[str, int]:
-        counts = Counter(row.item.status.value for row in self._rows.values())
+    def counts_by_status(self, reader: Reader | None = None) -> dict[str, int]:
+        items = [row.item for row in self._rows.values()]
+        if reader is not None:
+            items = [
+                item
+                for item in items
+                if item.status not in (Status.CANDIDATE, Status.EXPIRED)
+                and reader.can_read(item.core.scope)
+            ]
+        counts = Counter(item.status.value for item in items)
         return dict(sorted(counts.items()))
 
     @property

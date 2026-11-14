@@ -87,7 +87,7 @@ def review_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -
             return 0
         for doc in documents:
             typer.echo(_header(doc))
-        expired = review.expired_documents(solo.store, reader=solo.reader)
+        expired = review.expired_documents(solo.store, reader=solo.reader, only=team.own_rows(solo))
         if expired:
             typer.echo(f"expired documents: {len(expired)} (kb review requeue KEY)")
         for doc in expired:
@@ -200,7 +200,11 @@ def review_show(
 
     def body(solo: Solo) -> int:
         doc = review.find_document(
-            solo.store, target, reviewer=solo.reader.person_id, reader=solo.reader
+            solo.store,
+            target,
+            reviewer=solo.reader.person_id,
+            reader=solo.reader,
+            only=team.own_rows(solo),
         )
         if as_json:
             typer.echo(doc.model_dump_json(indent=2))
@@ -334,7 +338,11 @@ def review_requeue(
 
     def body(solo: Solo) -> int:
         ids = review.requeue(
-            solo.store, target, reader=solo.reader, actor=solo.config.solo.person_id
+            solo.store,
+            target,
+            reader=solo.reader,
+            actor=solo.config.solo.person_id,
+            only=team.own_rows(solo),
         )
         typer.echo(f"requeued {len(ids)} candidates")
         return 0

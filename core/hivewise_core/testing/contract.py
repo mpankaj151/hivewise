@@ -1935,3 +1935,30 @@ class StoreContract:
         assert store.counts_by_status() == {"active": 2, "candidate": 1, "superseded": 1}
         # The fixture's store is not used after it is closed.
         store.close()
+
+    def test_counts_by_status_for_a_reader_counts_only_its_scopes(
+        self, store: Store
+    ) -> None:  # Review Focus 3
+        finance = Scope(kind="team", id="finance")
+        store.insert(
+            [make_item(), make_item(scope=finance), make_item(Status.HELD)], actor="ingest"
+        )
+        store.put_candidate(make_item(Status.CANDIDATE))
+        stale = make_item(Status.CANDIDATE)
+        store.put_candidate(stale)
+        store.update_state(stale.core.id, status=Status.EXPIRED, actor="review")
+
+        # The positive control: with no reader every row counts, the queue's included.
+        assert store.counts_by_status() == {"active": 2, "candidate": 1, "expired": 1, "held": 1}
+        # A reader counts only its scopes, and never a candidate or an expired row: those are
+        # another person's review queue.
+        platform = Reader(person_id="p1", scopes=frozenset({"team:platform"}))
+        assert store.counts_by_status(platform) == {"active": 1, "held": 1}
+        finance_reader = Reader(person_id="p2", scopes=frozenset({"team:finance"}))
+        assert store.counts_by_status(finance_reader) == {"active": 1}
+        assert store.counts_by_status(Reader(person_id="x", scopes=frozenset())) == {}
+        # An unrestricted reader reads every scope, still without the queue's statuses.
+        assert store.counts_by_status(Reader(person_id="solo", scopes=None)) == {
+            "active": 2,
+            "held": 1,
+        }
