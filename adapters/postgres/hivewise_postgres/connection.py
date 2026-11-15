@@ -15,6 +15,7 @@ from typing import Any
 import psycopg
 from pgvector.psycopg import register_vector
 from psycopg import sql
+from psycopg.errors import DuplicateObject
 from psycopg.rows import dict_row
 
 from hivewise_core.errors import EmbedderMismatch, StoreError
@@ -24,6 +25,14 @@ from hivewise_core.schema import SCHEMA_VERSION
 
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 _MIGRATION_NAME = re.compile(r"^(\d{4})_.*\.sql$")
+
+# The cluster-wide role 0001_init.sql creates, and the store's role unless `[store] app_role`
+# names one of the deployment's own.
+APP_ROLE = "hivewise_app"
+
+# The key of the advisory lock every writer's outermost transaction holds, and every open's
+# role grant: "hivewise" in ASCII.
+HIVEWISE_WRITE_LOCK = 0x6869766577697365
 
 # The first statement of every transaction that reads or writes as the store's own authority:
 # under FORCE ROW LEVEL SECURITY an owner that is not a superuser sees nothing without it.
@@ -44,7 +53,6 @@ CREATE POLICY items_vec_write ON items_vec FOR ALL
   WITH CHECK (current_setting('hivewise.scopes', true) = '*');
 CREATE POLICY items_vec_read ON items_vec FOR SELECT
   USING (EXISTS (SELECT 1 FROM items i WHERE i.id = items_vec.id));
-GRANT SELECT, INSERT, UPDATE, DELETE ON items_vec TO hivewise_app;
 """
 
 # Pins, for the session, the search path the migrations resolved, as explicit schema names.
@@ -145,8 +153,83 @@ def apply_migrations(conn: Connection) -> int:
     return current
 
 
-def ensure_meta(conn: Connection, embedder: Embedder) -> KBMeta:
+def _role_exists(conn: Connection, role: str) -> bool:
+    return conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone() is not None
+
+
+def grant_app_role(conn: Connection, role: str) -> None:
+    """Give the store's role its schema, and take the cluster-wide hivewise_app's away there
+    when the deployment names a role of its own. Runs as the DSN user on every open.
+
+    In one transaction, under the writer lock (two opens at once would otherwise race on the
+    same catalog rows) and the store's own authority:
+    1. the role is created NOLOGIN when absent; one another database of the cluster created
+       first (advisory locks are per database) counts as present;
+    2. it is granted the schema, every table and every sequence in it;
+    3. it is granted to the DSN user unless that user may already SET ROLE to it: from
+       PostgreSQL 16 only a superuser or a holder of ADMIN OPTION may grant it, so a member
+       owner must not attempt the grant (0001_init.sql's guard, with the role a parameter);
+    4. when it is not hivewise_app, hivewise_app loses every privilege on the schema: any
+       member of it, every migrating owner on the cluster included, could otherwise SET ROLE
+       to it and set the scopes to '*'.
+
+    Isolation also needs a login of the deployment's own: the role is granted to the DSN
+    user, so one login shared by two deployments holds both roles.
+    """
+    name = sql.Identifier(role)
+    try:
+        with conn.transaction():
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (HIVEWISE_WRITE_LOCK,))
+            conn.execute(_AS_THE_STORE)
+            if not _role_exists(conn, role):
+                try:
+                    with conn.transaction():
+                        conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(name))
+                except DuplicateObject:
+                    pass
+            row = conn.execute("SELECT current_schema() AS s").fetchone()
+            if row is None or row["s"] is None:
+                raise StoreError("postgres: no schema on the search path")
+            schema = sql.Identifier(str(row["s"]))
+            conn.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema, name))
+            conn.execute(
+                sql.SQL(
+                    "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {} TO {}"
+                ).format(schema, name)
+            )
+            conn.execute(
+                sql.SQL("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {} TO {}").format(
+                    schema, name
+                )
+            )
+            held = conn.execute(
+                "SELECT pg_has_role(current_user, %s::name, CASE WHEN "
+                "current_setting('server_version_num')::int >= 160000 THEN 'SET' "
+                "ELSE 'MEMBER' END) AS held",
+                (role,),
+            ).fetchone()
+            if held is None or not held["held"]:
+                conn.execute(sql.SQL("GRANT {} TO CURRENT_USER").format(name))
+            if role != APP_ROLE and _role_exists(conn, APP_ROLE):
+                shared = sql.Identifier(APP_ROLE)
+                conn.execute(
+                    sql.SQL("REVOKE ALL ON ALL TABLES IN SCHEMA {} FROM {}").format(schema, shared)
+                )
+                conn.execute(
+                    sql.SQL("REVOKE ALL ON ALL SEQUENCES IN SCHEMA {} FROM {}").format(
+                        schema, shared
+                    )
+                )
+                conn.execute(sql.SQL("REVOKE USAGE ON SCHEMA {} FROM {}").format(schema, shared))
+    except psycopg.Error as exc:
+        raise _error(exc) from None
+
+
+def ensure_meta(conn: Connection, embedder: Embedder, *, app_role: str = APP_ROLE) -> KBMeta:
     """The store's KBMeta: created with the vector table on first open, verified after.
+
+    The vector table is granted to `app_role` when it is created: `grant_app_role`, which
+    runs first, found no such table then. On later opens its ALL TABLES grant covers it.
 
     EmbedderMismatch when the embedder differs from the one the store was built with.
     """
@@ -181,6 +264,11 @@ def ensure_meta(conn: Connection, embedder: Embedder) -> KBMeta:
             conn.execute(
                 sql.SQL(_ITEMS_VEC).format(dimension=sql.Literal(meta.embedding_dimension))
             )
+            conn.execute(
+                sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON items_vec TO {}").format(
+                    sql.Identifier(app_role)
+                )
+            )
     except psycopg.Error as exc:
         raise _error(exc) from None
     return meta
@@ -201,25 +289,25 @@ def _verified(existing: dict[str, str], embedder: Embedder) -> KBMeta:
     return meta
 
 
-def set_role(conn: Connection) -> None:
-    """Switch the session to hivewise_app, the non-owner role every policy binds.
+def set_role(conn: Connection, role: str = APP_ROLE) -> None:
+    """Switch the session to the store's role, the non-owner role every policy binds.
 
-    Refused when hivewise_app is a superuser or bypasses row security: the migration creates
-    the role only when it is absent, so one a DBA altered would leave every policy silently
-    unenforced. Before the switch, still as the DSN user, the search path the migrations ran
-    under is pinned for the session.
+    Refused when the role is a superuser or bypasses row security: neither the migration nor
+    `grant_app_role` alters a role that exists, so one a DBA altered would leave every policy
+    silently unenforced. Before the switch, still as the DSN user, the search path the
+    migrations ran under is pinned for the session.
     """
     try:
         row = conn.execute(
-            "SELECT rolsuper OR rolbypassrls AS bypasses FROM pg_roles "
-            "WHERE rolname = 'hivewise_app'"
+            "SELECT rolsuper OR rolbypassrls AS bypasses FROM pg_roles WHERE rolname = %s",
+            (role,),
         ).fetchone()
     except psycopg.Error as exc:
         raise _error(exc) from None
     if row is not None and row["bypasses"]:
-        raise StoreError("postgres: hivewise_app bypasses row security")
+        raise StoreError(f"postgres: {role} bypasses row security")
     try:
         conn.execute(_PIN_SEARCH_PATH)
-        conn.execute("SET ROLE hivewise_app")
+        conn.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))
     except psycopg.Error as exc:
         raise _error(exc) from None

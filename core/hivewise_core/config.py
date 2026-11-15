@@ -33,11 +33,24 @@ class StoreConfig(_Section):
     """Where items are kept: this person's own SQLite file, or the team's Postgres store.
 
     The DSN is never written here: `dsn_env` names the environment variable holding it.
+    `app_role` names the Postgres role the store runs as: one per deployment when several
+    share a cluster, each with its own non-superuser login (see `grant_app_role`).
     """
 
     adapter: Literal["sqlite", "postgres"] = "sqlite"
     path: str = "kb.sqlite"
     dsn_env: str = "HIVEWISE_PG_DSN"
+    app_role: str = Field(default="hivewise_app", pattern=r"^[a-z_][a-z0-9_]{0,62}$")
+
+    @field_validator("app_role")
+    @classmethod
+    def _not_a_server_role(cls, value: str) -> str:
+        """A pg_ name is reserved for the server's own roles. Pydantic's default regex engine
+        has no look-around, so the refusal cannot live in the pattern. The message names no
+        value."""
+        if value.startswith("pg_"):
+            raise ValueError("a role name may not start with pg_")
+        return value
 
 
 class EmbedConfig(_Section):
@@ -210,6 +223,8 @@ def default_config_toml() -> str:
         'path = "kb.sqlite"\n'
         'dsn_env = "HIVEWISE_PG_DSN"  # environment variable holding the Postgres DSN when '
         'adapter = "postgres"\n'
+        'app_role = "hivewise_app"  # one role per deployment when several share a Postgres '
+        "cluster\n"
         "\n"
         "[models.embed]\n"
         '# "fake" is offline and deterministic. "openai" works with any OpenAI-compatible\n'

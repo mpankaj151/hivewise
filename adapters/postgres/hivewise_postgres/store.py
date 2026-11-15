@@ -2,7 +2,8 @@
 fusion, and row-level security under every query. A port of the SQLite adapter, method for
 method; where the two could differ, this one follows SQLite's results.
 
-The role: the connection migrates as the DSN's user and then runs as hivewise_app, which owns
+The role: the connection migrates as the DSN's user, grants the store's role (`[store]
+app_role`, hivewise_app by default) on its schema, and then runs as that role, which owns
 nothing, so every statement from the first query on is under the policies of 0001_init.sql,
 on a superuser DSN too.
 
@@ -37,7 +38,7 @@ neither the SQL nor the values, which a driver message can quote.
 A lost connection: a Postgres restart, a failover or a dropped TCP connection fails the call
 that meets it with its StoreError, and nothing is retried. The next call's outermost `_tx()`
 reopens the connection in the store's own session settings (UTC, the pinned search path, SET
-ROLE hivewise_app) before it begins; a connection lost inside a batch fails the batch.
+ROLE to the store's role) before it begins; a connection lost inside a batch fails the batch.
 
 The embedder never runs while the write lock is held on the common path, as in the SQLite
 adapter: `put_candidate` and `edit_candidate` embed before `_tx()`, and `insert` plans its
@@ -123,11 +124,16 @@ from hivewise_core.store import (
     upserted_key,
     upserted_token,
 )
-from hivewise_postgres.connection import apply_migrations, ensure_meta, open_connection, set_role
+from hivewise_postgres.connection import (
+    APP_ROLE,
+    HIVEWISE_WRITE_LOCK,
+    apply_migrations,
+    ensure_meta,
+    grant_app_role,
+    open_connection,
+    set_role,
+)
 from hivewise_postgres.rows import item_to_params, row_to_item
-
-# The key of the advisory lock every writer's outermost transaction holds: "hivewise" in ASCII.
-HIVEWISE_WRITE_LOCK = 0x6869766577697365
 
 # The separator of the reader's scopes in hivewise.scopes; the policies split on chr(31).
 _SCOPE_SEPARATOR = chr(31)
@@ -177,15 +183,27 @@ class _InsertPlan:
 
 
 class PgStore(ActingFor):
-    def __init__(self, dsn: str, embedder: Embedder, *, clock: Clock | None = None) -> None:
+    def __init__(
+        self,
+        dsn: str,
+        embedder: Embedder,
+        *,
+        clock: Clock | None = None,
+        app_role: str = APP_ROLE,
+    ) -> None:
         self._conn = open_connection(dsn)
         try:
             apply_migrations(self._conn)
-            self._meta: KBMeta = ensure_meta(self._conn, embedder)
-            set_role(self._conn)
+            # Before ensure_meta writes the secret: 0001_init.sql grants hivewise_app SELECT
+            # on meta, and a deployment of its own role must have taken that away first.
+            grant_app_role(self._conn, app_role)
+            self._meta: KBMeta = ensure_meta(self._conn, embedder, app_role=app_role)
+            set_role(self._conn, app_role)
         except BaseException:
             self._conn.close()
             raise
+        # The role every statement runs as, again after a reopen.
+        self._app_role = app_role
         # Kept only to reopen a broken connection; never logged or shown.
         self._dsn = dsn
         self._embedder = embedder
@@ -246,8 +264,8 @@ class PgStore(ActingFor):
         retries it: a write's fate is the caller's to learn. psycopg marks the connection
         broken then, and the next outermost transaction opens a new one with exactly the
         session settings the store first ran under: `open_connection`'s UTC zone and vector
-        type, then `set_role`'s row-security check, search-path pin and SET ROLE
-        hivewise_app. A connection the store's owner closed is never broken, so a closed
+        type, then `set_role`'s row-security check, search-path pin and SET ROLE to the
+        store's role. A connection the store's owner closed is never broken, so a closed
         store stays closed. A failed reopen is that call's StoreError, and the next call
         tries again.
         """
@@ -255,7 +273,7 @@ class PgStore(ActingFor):
             return
         conn = open_connection(self._dsn)
         try:
-            set_role(conn)
+            set_role(conn, self._app_role)
         except BaseException:
             conn.close()
             raise
