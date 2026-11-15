@@ -15,7 +15,9 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "hivewise"]
+      # Over TCP: the Unix socket also answers for the image's init-time server, which
+      # listens on no address, and kb server connects once at startup without a retry.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "hivewise"]
       interval: 5s
       retries: 20
 

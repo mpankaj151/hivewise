@@ -47,7 +47,7 @@ jobs:
           python-version: "3.12"
       - run: uv sync --locked
       - name: compose up
-        run: docker compose -p hivewise-m3b2-e2e -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml up -d --build --wait --wait-timeout 300
+        run: docker compose -p hivewise-e2e -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml up -d --build --wait --wait-timeout 300
       - name: end to end against the stack
         shell: bash
         env:
@@ -58,7 +58,7 @@ jobs:
           grep -q "1 passed" e2e.log
       - name: compose logs
         if: failure()
-        run: docker compose -p hivewise-m3b2-e2e -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml logs
+        run: docker compose -p hivewise-e2e -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml logs
       - name: compose down
         if: always()
-        run: docker compose -p hivewise-m3b2-e2e -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml down -v
+        run: docker compose -p hivewise-e2e -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml down -v

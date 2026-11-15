@@ -16,10 +16,8 @@ Without HIVEWISE_COMPOSE_URL the module skips; only the compose-e2e job sets it.
 from __future__ import annotations
 
 import asyncio
-import html
 import json
 import os
-import re
 import secrets
 import stat
 from dataclasses import dataclass, field
@@ -37,7 +35,13 @@ from typer.testing import CliRunner, Result
 from hivewise_core.records import Person
 from hivewise_harvester.cli import app as cli_app
 from hivewise_harvester.remote import SESSION_FILE, load_pending, load_session
-from hivewise_server.testing import bearer, point_harvest_sources
+from hivewise_server.testing import (
+    CLI_CODE,
+    LOGIN_LINE,
+    bearer,
+    cli_enrol,
+    point_harvest_sources,
+)
 
 URL = os.environ.get("HIVEWISE_COMPOSE_URL")
 pytestmark = pytest.mark.skipif(
@@ -47,10 +51,6 @@ pytestmark = pytest.mark.skipif(
 ISSUER = os.environ.get("HIVEWISE_COMPOSE_ISSUER", "http://localhost:9000")
 
 CLAIM = "The deploy window is Tuesday 10:00 UTC."
-_ENROL_LINE = re.compile(r"open this link signed in to enrol key (\S+) \([^)]*\):")
-_HIDDEN = re.compile(r'<input type="hidden" name="(\w+)" value="([^"]*)">')
-_LOGIN_LINE = "open this link signed in, then run kb login --code <the code it shows>:"
-_CLI_CODE = re.compile(r'id="cli-code">([^<]+)<')
 
 
 def _server_url() -> str:
@@ -163,16 +163,7 @@ def test_the_compose_team_tier_harvests_approves_ingests_and_serves_an_agent(
         sources.mkdir()
         memory = point_harvest_sources(member, sources)
         who = ("--person-id", alice.person_id, "--display-name", alice.display_name)
-        [line, link] = kb("enrol", url, *who, "--wait", "0").stdout.splitlines()
-        found = _ENROL_LINE.fullmatch(line)
-        assert found is not None, line
-        key_id = found.group(1)
-        page = as_alice.get(link)
-        assert page.status_code == 200, page.text
-        hidden = {name: html.unescape(value) for name, value in _HIDDEN.findall(page.text)}
-        confirmed = as_alice.post("/enrol", data={**hidden, "confirm": key_id[-4:]})
-        assert confirmed.status_code == 200, confirmed.text
-        assert kb("enrol", "--wait", "0").stdout.splitlines() == [f"enrolled {key_id}"]
+        cli_enrol(kb, as_alice, first=(url, *who))  # her browser is already signed in
 
         # 4. A memory file is harvested into one candidate, which alice approves by hand:
         # it is queued, signed, and pushed to the server, which writes it.
@@ -196,9 +187,9 @@ def test_the_compose_team_tier_harvests_approves_ingests_and_serves_an_agent(
         pending = load_pending(member)
         assert pending is not None
         kb.secrets.append(pending.verifier)
-        page = as_alice.get(lines[lines.index(_LOGIN_LINE) + 1])
+        page = as_alice.get(lines[lines.index(LOGIN_LINE) + 1])
         assert page.status_code == 200, page.text
-        shown = _CLI_CODE.search(page.text)
+        shown = CLI_CODE.search(page.text)
         assert shown is not None, "the sign-in page shows no code"
         kb.secrets.append(shown.group(1))
         signed = kb("login", "--code", shown.group(1))

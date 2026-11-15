@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import httpx2
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
@@ -373,11 +374,11 @@ def mcp_call(
 # --- the member CLI against the app ----------------------------------------------------------
 
 # The line `kb login` prints its link after, and the code the sign-in page shows.
-_LOGIN_LINE = "open this link signed in, then run kb login --code <the code it shows>:"
-_CLI_CODE = re.compile(r'id="cli-code">([^<]+)<')
+LOGIN_LINE = "open this link signed in, then run kb login --code <the code it shows>:"
+CLI_CODE = re.compile(r'id="cli-code">([^<]+)<')
 # The line `kb enrol` prints before its link, and the enrol form's hidden fields.
-_ENROL_LINE = re.compile(r"open this link signed in to enrol key (\S+) \([^)]*\):")
-_HIDDEN = re.compile(r'<input type="hidden" name="(\w+)" value="([^"]*)">')
+ENROL_LINE = re.compile(r"open this link signed in to enrol key (\S+) \([^)]*\):")
+HIDDEN = re.compile(r'<input type="hidden" name="(\w+)" value="([^"]*)">')
 
 
 class UnclosedClient:
@@ -524,12 +525,12 @@ def cli_login(
     and opens it, and the CLI is given the code the page shows, `kb login --code` exiting
     `code`."""
     lines = kb("login").stdout.splitlines()
-    link = lines[lines.index(_LOGIN_LINE) + 1]
+    link = lines[lines.index(LOGIN_LINE) + 1]
     signed_in(sub)  # the browser's jar now holds that person's session
     target = urlsplit(link)
     page = client.get(f"{target.path}?{target.query}")
     assert page.status_code == 200, page.text
-    found = _CLI_CODE.search(page.text)
+    found = CLI_CODE.search(page.text)
     assert found is not None, "the sign-in page shows no code"
     kb("login", "--code", found.group(1), code=code)
 
@@ -563,20 +564,36 @@ def point_harvest_sources(directory: Path, root: Path) -> Path:
     return memory
 
 
-def cli_enrol(kb: MemberKb, client: TestClient, signed_in: Callable[..., Person], sub: str) -> str:
-    """`kb enrol` end to end on a member directory whose `[team] server_url` and `[solo]`
-    person are set: the CLI prints this device's key id and its link, `sub` signs in through
-    the browser, opens it and confirms with the key id's last 4 characters, and a second `kb
-    enrol` records the enrolment the server now reports. This device's key id."""
-    [line, link] = kb("enrol", "--wait", "0").stdout.splitlines()
-    found = _ENROL_LINE.fullmatch(line)
+def cli_enrol(
+    kb: Callable[..., Result],
+    client: httpx.Client,
+    signed_in: Callable[..., Person] | None = None,
+    sub: str | None = None,
+    *,
+    first: Sequence[str] = (),
+) -> str:
+    """`kb enrol` end to end: the CLI (`kb enrol FIRST --wait 0`) prints this device's key id
+    and its link, the browser `client` opens it and confirms with the key id's last 4
+    characters, and a second `kb enrol --wait 0` records the enrolment the server now
+    reports. This device's key id.
+
+    Without `first` the member directory's `[team] server_url` and `[solo]` person must be
+    set; `first` is what the first call adds, such as the server URL, `--person-id` and
+    `--display-name`. With `signed_in`, `sub` signs in through the browser after the first
+    call (a MemberKb empties the browser's cookie jar on every call); without it, the
+    client's jar must already hold the person's session. `client` is the in-process
+    TestClient or a real browser's httpx.Client on the server's origin."""
+    [line, link] = kb("enrol", *first, "--wait", "0").stdout.splitlines()
+    found = ENROL_LINE.fullmatch(line)
     assert found is not None, line
     key_id = found.group(1)
-    signed_in(sub)  # the browser's jar now holds that person's session
+    if signed_in is not None:
+        assert sub is not None, "signed_in needs sub"
+        signed_in(sub)  # the browser's jar now holds that person's session
     target = urlsplit(link)
     page = client.get(f"{target.path}?{target.query}")
     assert page.status_code == 200, page.text
-    hidden = {name: html.unescape(value) for name, value in _HIDDEN.findall(page.text)}
+    hidden = {name: html.unescape(value) for name, value in HIDDEN.findall(page.text)}
     confirmed = client.post("/enrol", data={**hidden, "confirm": key_id[-4:]})
     assert confirmed.status_code == 200, confirmed.text
     assert kb("enrol", "--wait", "0").stdout.splitlines() == [f"enrolled {key_id}"]
