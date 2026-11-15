@@ -36,6 +36,22 @@ In `kb.toml`, `[models.extract]`, `[models.redact]` and `[models.screen]` choose
 
 Upgrading from M2a: `kb init` now writes `clis = ["claude", "codex", "copilot", "opencode"]`, but a `kb.toml` without `clis`, as every M2a one is, harvests Claude Code and Codex only, as it did before. Add the `clis` line under `[harvest.sessions]`, with the CLIs you want, to harvest Copilot CLI or OpenCode sessions too.
 
+## Model providers
+
+Each completion role (`[models.extract]`, `[models.redact]`, `[models.screen]`, `[models.classify]` and `[models.answer]`) sets its own `provider`: `"fake"`, the offline rules, the default; `"openai"`, any OpenAI-compatible server, such as Ollama or vLLM, at `base_url`; or `"anthropic"`, Claude through Anthropic's Messages API. An `"anthropic"` role talks to `https://api.anthropic.com`, so switching the `provider` line `kb init` wrote is enough: its `base_url`, the local default `http://localhost:11434/v1`, counts as unset for Anthropic, and never receives the key. Any other `base_url`, such as a gateway, is used as given. For example, a Claude classify role:
+
+```toml
+[models.classify]
+provider = "anthropic"
+model = "claude-opus-5-5"
+api_key_env = "HIVEWISE_MODEL_API_KEY"
+max_output_tokens = 16000
+```
+
+`max_output_tokens` is higher than the 2048 default because Claude thinks adaptively before it answers, and that thinking counts toward the limit: an answer cut off at the limit is an invalid answer, charged to the role's budget and treated as a bad one. The key is read only from the environment variable `api_key_env` names, and is sent only in the `x-api-key` header; never write it in `kb.toml`. Each request asks for a structured output against the role's JSON Schema, with the bounds Anthropic does not accept (numeric ranges, string lengths, item counts) left out; the role still checks its answer against the full schema. Anthropic has no embeddings endpoint, so `[models.embed]` still needs `"fake"` or an `"openai"`-compatible server, and `provider = "anthropic"` there is a config error.
+
+To measure conflict accuracy with Claude (see Evals), put a `kb.toml` holding that `[models.classify]` section in a directory outside the repo, export the key, and run `python -m hivewise_evals --suite corpus --classify DIR`. Each classify call is charged to `[harvest.budget_tokens] classify` in that `kb.toml`, thinking included, so raise it if the run stops on a spent budget.
+
 ## Ingest
 
 `kb review accept` and `kb add` write each approved candidate through ingest. `kb add CLAIM` first masks the claim, each `--topic`, the `--source-link` and a `--project` you give by the deterministic redaction rules and `[privacy] blocklist`, so the classify model and the embedder never see what they mask, and stores them masked, each but the claim as one line: a topic left empty is dropped, an empty link exits 1, and an empty project is stored as none. A project given as a git remote is normalised before it is masked, so its user part is dropped rather than masked. If redaction fails, `kb add` writes nothing and exits 1. A claim already kept in the scope with the same text, ignoring case, spacing and trailing punctuation, is not added again: `kb add` prints `already present: ID` and writes nothing, and `kb review accept` merges the candidate into that item.

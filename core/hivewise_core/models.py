@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -213,15 +214,21 @@ class TokenBudget:
 
 
 def _http_client(
-    api_key: str | None, client: httpx.Client | None, *, timeout: float
+    api_key: str | None,
+    client: httpx.Client | None,
+    *,
+    timeout: float,
+    key_header: str = "authorization",
+    key_prefix: str = "Bearer ",
 ) -> httpx.Client:
-    """A client that sends ``Authorization: Bearer`` only when a key is set."""
+    """A client that sends the key in ``key_header``, after ``key_prefix``, only when a key
+    is set: ``Authorization: Bearer`` by default."""
     if api_key is not None:
         # Secret files and CRLF .env files often leave a trailing newline or \r.
         api_key = api_key.strip()
         if any(c.isspace() or ord(c) < 32 for c in api_key):
             raise HivewiseError("api key contains whitespace or control characters")
-    headers = {"authorization": f"Bearer {api_key}"} if api_key else {}
+    headers = {key_header: f"{key_prefix}{api_key}"} if api_key else {}
     if client is None:
         return httpx.Client(timeout=timeout, headers=headers)
     client.headers.update(headers)
@@ -274,17 +281,100 @@ class OpenAICompatibleEmbedder:
 # prompt again cannot help, so it is an invalid answer, not an outage (ruling R41).
 _REFUSED_STATUSES = frozenset({400, 413, 422})
 
+# Where each API reports the tokens a call consumed: (prompt, completion).
+_OPENAI_USAGE = ("prompt_tokens", "completion_tokens")
+_ANTHROPIC_USAGE = ("input_tokens", "output_tokens")
 
-def _reported_usage(reply: object) -> Usage | None:
-    """The usage a reply reports, or None when it reports none, or only zeros.
+
+def _reported_usage(reply: object, keys: tuple[str, str] = _OPENAI_USAGE) -> Usage | None:
+    """The usage a reply reports under ``keys``, or None when it reports none, or only zeros.
 
     Raises ValueError (pydantic's ValidationError) when the reported usage is malformed.
     """
     reported = reply.get("usage") if isinstance(reply, dict) else None
     if reported is None:
         return None
-    usage = Usage.model_validate(reported)
+    if not isinstance(reported, dict):
+        raise ValueError("the usage is not a JSON object")
+    prompt_key, completion_key = keys
+    usage = Usage(
+        prompt_tokens=reported.get(prompt_key, 0),
+        completion_tokens=reported.get(completion_key, 0),
+    )
     return usage if usage.prompt_tokens or usage.completion_tokens else None
+
+
+def _worst_case(prompt: str, max_output_tokens: int) -> Usage:
+    """What a call cost when the server does not say: the prompt and a full answer."""
+    return Usage(prompt_tokens=len(prompt) // 4, completion_tokens=max_output_tokens)
+
+
+def _post_for_reply(
+    client: httpx.Client,
+    url: str,
+    body: dict[str, Any],
+    *,
+    prompt: str,
+    max_output_tokens: int,
+    usage_keys: tuple[str, str],
+    headers: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], Usage | None]:
+    """POST ``body`` and return the 2xx reply as a JSON object, with the usage it reports.
+
+    A transport error or a non-2xx status other than 400, 413 and 422 is an outage, a plain
+    `HivewiseError`; one of those three raises `CompletionInvalid` with what the call cost.
+    """
+    try:
+        response = client.post(url, json=body, headers=headers)
+    except httpx.HTTPError as exc:
+        # Only the exception type, and no chained cause: httpx messages can quote the
+        # key's header, and a logged traceback prints the cause.
+        raise HivewiseError(f"completion request failed: {type(exc).__name__}") from None
+    status = response.status_code
+    # The status only, never the body: an error body can echo the key or the prompt.
+    if status in _REFUSED_STATUSES:
+        try:
+            refused_usage = _reported_usage(response.json(), usage_keys)
+        except ValueError:
+            refused_usage = None
+        raise CompletionInvalid(
+            f"refused with status {status}",
+            refused_usage or _worst_case(prompt, max_output_tokens),
+        )
+    if status // 100 != 2:
+        raise HivewiseError(f"completion request failed: {status}")
+    try:
+        reply = response.json()
+        if not isinstance(reply, dict):
+            raise ValueError("the reply is not a JSON object")
+        usage = _reported_usage(reply, usage_keys)
+    except ValueError:
+        # JSONDecodeError and pydantic's ValidationError; no cause chained, since
+        # either can quote the body.
+        raise HivewiseError("completion response could not be parsed") from None
+    return reply, usage
+
+
+def _completion(
+    prompt: str, answer: dict[str, Any] | str, usage: Usage | None, max_output_tokens: int
+) -> Completion:
+    """The answer as a `Completion`, or `CompletionInvalid` when it is a fixed reason."""
+    if isinstance(answer, str):
+        raise CompletionInvalid(answer, usage or _worst_case(prompt, max_output_tokens))
+    # A server that omits usage, or reports zero, must not make the role's budget free.
+    return Completion(data=answer, usage=usage or _estimated_usage(prompt, answer))
+
+
+def _json_object(text: object) -> dict[str, Any] | str:
+    """The text parsed as a JSON object, or the fixed reason it is not one."""
+    try:
+        data = json.loads(text) if isinstance(text, str) else None
+    except ValueError:
+        data = None
+    return data if isinstance(data, dict) else "content is not a JSON object"
+
+
+_CUT_OFF = "cut off at the output limit"
 
 
 def _answer(reply: dict[str, Any]) -> dict[str, Any] | str:
@@ -294,14 +384,9 @@ def _answer(reply: dict[str, Any]) -> dict[str, Any] | str:
         return "no choices"
     choice = choices[0]
     if choice.get("finish_reason") == "length":
-        return "cut off at the output limit"
+        return _CUT_OFF
     message = choice.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    try:
-        data = json.loads(content) if isinstance(content, str) else None
-    except ValueError:
-        data = None
-    return data if isinstance(data, dict) else "content is not a JSON object"
+    return _json_object(message.get("content") if isinstance(message, dict) else None)
 
 
 class OpenAICompatibleCompleter:
@@ -336,42 +421,141 @@ class OpenAICompatibleCompleter:
             "response_format": {"type": "json_object"},
             "max_tokens": self.max_output_tokens,
         }
-        try:
-            response = self._client.post(self._url, json=body)
-        except httpx.HTTPError as exc:
-            # Only the exception type, and no chained cause: httpx messages can quote the
-            # Authorization header, and a logged traceback prints the cause.
-            raise HivewiseError(f"completion request failed: {type(exc).__name__}") from None
-        status = response.status_code
-        # The status only, never the body: an error body can echo the key or the prompt.
-        if status in _REFUSED_STATUSES:
-            raise CompletionInvalid(
-                f"refused with status {status}", self._refused_cost(prompt, response)
-            )
-        if status // 100 != 2:
-            raise HivewiseError(f"completion request failed: {status}")
-        try:
-            reply = response.json()
-            if not isinstance(reply, dict):
-                raise ValueError("the reply is not a JSON object")
-            usage = _reported_usage(reply)
-        except ValueError:
-            # JSONDecodeError and pydantic's ValidationError; no cause chained, since
-            # either can quote the body.
-            raise HivewiseError("completion response could not be parsed") from None
-        answer = _answer(reply)
-        if isinstance(answer, str):
-            raise CompletionInvalid(answer, usage or self._worst_case(prompt))
-        # A server that omits usage, or reports zero, must not make the role's budget free.
-        return Completion(data=answer, usage=usage or _estimated_usage(prompt, answer))
+        reply, usage = _post_for_reply(
+            self._client,
+            self._url,
+            body,
+            prompt=prompt,
+            max_output_tokens=self.max_output_tokens,
+            usage_keys=_OPENAI_USAGE,
+        )
+        return _completion(prompt, _answer(reply), usage, self.max_output_tokens)
 
-    def _worst_case(self, prompt: str) -> Usage:
-        """What a call cost when the server does not say: the prompt and a full answer."""
-        return Usage(prompt_tokens=len(prompt) // 4, completion_tokens=self.max_output_tokens)
 
-    def _refused_cost(self, prompt: str, response: httpx.Response) -> Usage:
-        try:
-            usage = _reported_usage(response.json())
-        except ValueError:
-            usage = None
-        return usage or self._worst_case(prompt)
+# Keywords Anthropic's structured outputs reject: numeric bounds, string length and pattern,
+# and array size and uniqueness. Every role validates its answer with its pydantic model,
+# which enforces each of them, after the completion returns.
+_UNSUPPORTED_SCHEMA_KEYWORDS = frozenset(
+    {
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+    }
+)
+
+
+def _strict_schema(node: dict[str, Any]) -> dict[str, Any]:
+    out = {key: value for key, value in node.items() if key not in _UNSUPPORTED_SCHEMA_KEYWORDS}
+    # Only the places a subschema sits: a property named "minimum" is a property.
+    for key in ("properties", "$defs"):
+        if isinstance(out.get(key), dict):
+            out[key] = {
+                name: _strict_schema(sub) if isinstance(sub, dict) else sub
+                for name, sub in out[key].items()
+            }
+    if isinstance(out.get("items"), dict):
+        out["items"] = _strict_schema(out["items"])
+    for key in ("anyOf", "allOf", "oneOf", "prefixItems"):
+        if isinstance(out.get(key), list):
+            out[key] = [_strict_schema(sub) if isinstance(sub, dict) else sub for sub in out[key]]
+    kind = out.get("type")
+    if kind == "object" or (isinstance(kind, list) and "object" in kind) or "properties" in out:
+        # A dict[str, X] field, whose additionalProperties is a schema, is not supported by
+        # structured outputs: it is overwritten here, so the model can only answer {}.
+        out["additionalProperties"] = False
+    return out
+
+
+def structured_output_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """A deep copy of ``schema`` that Anthropic's structured outputs accept.
+
+    The keywords they reject are removed at every level (``properties``, ``items``,
+    ``anyOf``, ``allOf``, ``oneOf``, ``prefixItems``, ``$defs``), and every object schema,
+    including a ``type`` list naming "object", gets ``additionalProperties: false``. The
+    constraints removed are not lost: each role validates the answer with its own model
+    after the completion returns.
+    """
+    return _strict_schema(copy.deepcopy(schema))
+
+
+def _message_answer(reply: dict[str, Any]) -> dict[str, Any] | str:
+    """The text blocks of a Messages reply as one JSON object, or the fixed reason there is
+    none. Thinking blocks, and any other block that is not text, are skipped."""
+    # The stop reason first: it says why the content is missing or partial.
+    match reply.get("stop_reason"):
+        case "max_tokens" | "model_context_window_exceeded":
+            return _CUT_OFF
+        case "refusal":
+            return "refused by the model"
+    content = reply.get("content")
+    if not isinstance(content, list):
+        return "no content"
+    text = "".join(
+        block["text"]
+        for block in content
+        if isinstance(block, dict)
+        and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
+    )
+    return _json_object(text)
+
+
+ANTHROPIC_BASE_URL = "https://api.anthropic.com"
+ANTHROPIC_VERSION = "2026-10-21"
+
+
+class AnthropicCompleter:
+    """POST /v1/messages against Anthropic's Messages API, with a structured output format.
+
+    The error contract is `OpenAICompatibleCompleter`'s: a transport error and any non-2xx
+    status but 400, 413 and 422 is an outage, a plain `HivewiseError` naming the exception
+    type or the status; a refused request, or a reply that is not an answer (cut off at
+    ``max_tokens``, refused by the model, no content, or text that is not a JSON object),
+    raises `CompletionInvalid` carrying what the call cost. The key goes in ``x-api-key``.
+    No sampling or thinking field is sent: this API version refuses sampling fields, and
+    the models think adaptively, which counts toward ``max_output_tokens``.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str = ANTHROPIC_BASE_URL,
+        model: str,
+        api_key: str | None = None,
+        max_output_tokens: int = 2048,
+        client: httpx.Client | None = None,
+    ) -> None:
+        self.model_id = model
+        self.max_output_tokens = max_output_tokens
+        self._url = base_url.rstrip("/") + "/v1/messages"
+        self._client = _http_client(
+            api_key, client, timeout=120.0, key_header="x-api-key", key_prefix=""
+        )
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        body = {
+            "model": self.model_id,
+            "max_tokens": self.max_output_tokens,
+            "messages": [{"role": "user", "content": prompt}],
+            "output_config": {
+                "format": {"type": "json_schema", "schema": structured_output_schema(schema)}
+            },
+        }
+        reply, usage = _post_for_reply(
+            self._client,
+            self._url,
+            body,
+            prompt=prompt,
+            max_output_tokens=self.max_output_tokens,
+            usage_keys=_ANTHROPIC_USAGE,
+            headers={"anthropic-version": ANTHROPIC_VERSION},
+        )
+        return _completion(prompt, _message_answer(reply), usage, self.max_output_tokens)
