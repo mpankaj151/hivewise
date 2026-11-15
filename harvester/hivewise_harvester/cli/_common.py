@@ -44,7 +44,18 @@ def _with_solo(directory: Path, body: Callable[[Solo], int]) -> None:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     try:
-        code = body(solo)
+        code = _run_local(solo, body)
+    finally:
+        solo.store.close()
+    if code:
+        raise typer.Exit(code)
+
+
+def _run_local(solo: Solo, body: Callable[[Solo], int]) -> int:
+    """`body(solo)`'s exit code, as the local path runs it: a NotFound, a NotAuthorised or
+    any other HivewiseError prints its line on stderr and exits 1."""
+    try:
+        return body(solo)
     except NotFound as exc:
         typer.echo(f"not found: {exc}", err=True)
         raise typer.Exit(1) from exc
@@ -54,10 +65,36 @@ def _with_solo(directory: Path, body: Callable[[Solo], int]) -> None:
     except HivewiseError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
-    finally:
-        solo.store.close()
-    if code:
-        raise typer.Exit(code)
+
+
+def _erase_remote_or_local(
+    solo: Solo,
+    item_id: str,
+    remote_erase: Callable[[], int],
+    local_erase: Callable[[Solo], int],
+) -> int:
+    """A remote `kb forget` or `kb retract` of `item_id`: `remote_erase()`, the team server's
+    erasure; and when the server answers not found but this machine's own store holds the
+    id (a row, or a merged entry), `local_erase` on it exactly as the local path runs it.
+
+    Those are a member's pre-team items, which live only here, and a person can always erase
+    their own (spec Erasure). No further request is sent, and the store is the member's own,
+    so no existence oracle arises. An id held in neither place keeps the server's not found.
+    """
+    try:
+        return remote_erase()
+    except RemoteError as exc:
+        if exc.status != 404 or not _held_locally(solo, item_id):
+            raise
+    return _run_local(solo, local_erase)
+
+
+def _held_locally(solo: Solo, item_id: str) -> bool:
+    """Whether this machine's store holds `item_id` as a row or a merged entry: what the
+    local `kb forget` and `kb retract` erase."""
+    if solo.store.get(item_id, INGEST_READER) is not None:
+        return True
+    return solo.store.merged_entry(item_id) is not None
 
 
 def _with_remote(

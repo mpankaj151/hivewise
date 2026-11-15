@@ -59,6 +59,7 @@ from hivewise_harvester.cli._common import (
     JsonOption,
     _check_person_input,
     _classifier,
+    _erase_remote_or_local,
     _hit_dict,
     _host,
     _key_status,
@@ -698,15 +699,8 @@ def forget(
     expert or an admin). What it superseded is restored, what it was linked to is
     re-checked, and co-contributors who read it are notified. An item merged into another is
     erased from it, its merged entry's author counting as its author. In remote mode the team
-    server erases it, as you."""
-
-    def remote_body(solo: Solo, remote: Remote) -> int:
-        path = "/v1/items/" + segment(item_id) + "/forget"
-        _echo_summary("forgot", model(remote.post(path, {"everyone": everyone}), WithdrawalSummary))
-        return 0
-
-    if _with_remote(directory, remote_body, not_found=item_id):
-        return
+    server erases it, as you; an id it does not hold that this machine's store does (an item
+    from before you joined the team) is erased here, as without a server."""
 
     def body(solo: Solo) -> int:
         target_id = _merged_target(solo, item_id)
@@ -736,6 +730,17 @@ def forget(
             typer.echo(line)
         return 0
 
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        def on_server() -> int:
+            path = "/v1/items/" + segment(item_id) + "/forget"
+            summary = model(remote.post(path, {"everyone": everyone}), WithdrawalSummary)
+            _echo_summary("forgot", summary)
+            return 0
+
+        return _erase_remote_or_local(solo, item_id, on_server, body)
+
+    if _with_remote(directory, remote_body, not_found=item_id):
+        return
     _with_solo(directory, body)
 
 

@@ -27,6 +27,7 @@ from hivewise_core.testing.factories import ALICE, T0, make_item, make_key
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import ACME, CAROL, Seeded
 from hivewise_core.wire import WithdrawalSummary
+from hivewise_harvester.solo import open_solo
 from hivewise_server.app import build_app
 from hivewise_server.context import ServerContext
 from hivewise_server.testing import (
@@ -404,3 +405,89 @@ def test_remote_forget_retract_and_keys_from_the_member_cli(
     for path, names in kb.requests:
         if path.startswith(("/v1/keys", "/v1/items")) and not path.endswith("/status"):
             assert "cookie" in names and "authorization" not in names
+
+
+def test_remote_forget_and_retract_erase_a_pre_team_local_item(
+    client: TestClient,
+    store: Store,
+    signed_in: Callable[..., Person],
+    recorded: Recorded,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A member's pre-team items live only in their own store: when the server answers not
+    found, kb forget and kb retract erase them there, as the local path does, with no
+    further request. An id held in neither place is still not found, and a server-held id
+    goes to the server alone."""
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: UnclosedClient(client))
+    alice = signed_in("sub-alice", name="Alice")
+    directory = member_directory(tmp_path, alice)
+    kb = MemberKb(directory, client, recorded)
+    cli_login(kb, client, signed_in, "sub-alice")
+    author = Author(person_id=alice.person_id, display_name="Alice", harvester_id="h-alice")
+    scope = Scope(kind="person", id=alice.person_id)
+    claims = ("Alice's laptop runs the nightly build.", "Alice pairs on Tuesdays.")
+    forgotten, retracted = (
+        make_item(Status.ACTIVE, claim=claim, scope=scope, author=author) for claim in claims
+    )
+    # The server's item, and this machine's copy of it under the same id.
+    held = make_item(Status.ACTIVE, claim="Alice reviews on Fridays.", scope=scope, author=author)
+    store.insert([held], actor="test")
+    local = open_solo(directory)
+    try:
+        local.store.insert([forgotten, retracted, held], actor="test")
+    finally:
+        local.store.close()
+
+    def sent(item_id: str) -> list[str]:
+        """The item paths this call sent for `item_id`."""
+        return [path for path, _ in kb.requests if item_id in path]
+
+    # A pre-team local item, unknown to the server, is forgotten here: the local lines, and
+    # the local erasure audited as the local path audits it.
+    since = len(kb.requests)
+    out = kb("forget", forgotten.core.id)
+    assert out.stdout.splitlines() == [
+        f"forgot {forgotten.core.id}: 2 tombstones, 0 links removed, restored nothing, "
+        "rechecked 0, notified 0"
+    ]
+    assert [path for path, _ in kb.requests[since:]] == [_forget_path(forgotten.core.id)]
+    local = open_solo(directory)
+    try:
+        assert local.store.get(forgotten.core.id, INGEST_READER) is None
+        actions = [e.action for e in local.store.query_audit(item_id=forgotten.core.id)]
+        stored = local.store.get(retracted.core.id, INGEST_READER)
+        assert stored is not None and stored.status is Status.ACTIVE
+    finally:
+        local.store.close()
+    assert "forget" in actions
+
+    since = len(kb.requests)
+    out = kb("retract", retracted.core.id)
+    assert out.stdout.splitlines() == [
+        f"retracted {retracted.core.id}: 0 links removed, restored nothing, rechecked 0, "
+        "notified 0"
+    ]
+    assert [path for path, _ in kb.requests[since:]] == [_retract_path(retracted.core.id)]
+
+    # An id held in neither place keeps the server's not found, after one request each.
+    for command, path in (("forget", _forget_path(ABSENT)), ("retract", _retract_path(ABSENT))):
+        since = len(kb.requests)
+        absent = kb(command, ABSENT, code=1)
+        assert absent.stderr.splitlines() == [f"not found: {ABSENT}"]
+        assert [each for each, _ in kb.requests[since:]] == [path]
+
+    # A server-held id goes to the server only: its local copy is left as it was.
+    out = kb("forget", held.core.id)
+    assert out.stdout.splitlines()[0].startswith(f"forgot {held.core.id}: ")
+    assert store.get(held.core.id, INGEST_READER) is None
+    assert sent(held.core.id) == [_forget_path(held.core.id)]
+    local = open_solo(directory)
+    try:
+        copy = local.store.get(held.core.id, INGEST_READER)
+        status = None if copy is None else copy.status
+        retracted_row = local.store.get(retracted.core.id, INGEST_READER)
+    finally:
+        local.store.close()
+    assert status is Status.ACTIVE
+    assert retracted_row is not None and retracted_row.status is Status.RETRACTED

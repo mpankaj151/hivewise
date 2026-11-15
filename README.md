@@ -352,9 +352,9 @@ The session is never printed, and is sent only as the `hw_session` cookie, with 
 
 The remote commands:
 
-- `kb search` (its results carry no score), `kb brief` and `kb hook session-start`, which still always exits 0 and prints nothing on stdout when the server is down or slow, the session is gone or refused, or the answer is not a brief, each connect, write and read waiting at most 5 seconds;
+- `kb search` (its results carry no score), `kb brief` and `kb hook session-start`, which still always exits 0 and prints nothing on stdout when the server is down or slow, the session is gone or refused, or the answer is not a brief, each connect, write and read waiting at most 5 seconds. These read only the server: your pre-team items, which live only in this machine's store, are not searched or briefed in remote mode until pushed;
 - `kb disputes`, `kb rule`, `kb feedback` and `kb confirm`;
-- `kb retract` and `kb forget`;
+- `kb retract` and `kb forget`, which still erase your pre-team items here: when the server answers not found for an id this machine's store holds, the command erases it locally exactly as it does without a server (the same lines and audit), and sends nothing more. An id held in neither place is `not found`;
 - `kb key list` (which creates no key) and `kb key revoke` (see Team mode on a member machine);
 - `kb review held`, `kb review reapprove`, `kb review decline` and `kb review dismiss`;
 - the server's sections of `kb review list` and the server block of `kb status` (below);
