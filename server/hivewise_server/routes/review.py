@@ -1,9 +1,11 @@
 """A person's review of the candidates kb_add queued for them: GET /v1/review, POST
-/v1/review/accept and POST /v1/review/reject.
+/v1/review/accept and POST /v1/review/reject; and of those the server's sweep expired, GET
+/v1/review/expired and POST /v1/review/requeue.
 
 Only a person in person reviews (an OIDC bearer or the session); an agent, a bot and an
 on-behalf-of caller are refused `humans_only`. Only kb_add candidates in scopes the reviewer
-reads now are listed, accepted or rejected; see `handlers`.
+reads now are listed, accepted or rejected, and only the reviewer's own expired ones are
+listed or requeued; see `handlers`.
 """
 
 from __future__ import annotations
@@ -11,10 +13,12 @@ from __future__ import annotations
 from starlette.requests import Request
 from starlette.responses import Response
 
+from hivewise_core.review import QueueDocument
 from hivewise_server import handlers
-from hivewise_server.handlers import AcceptArgs, RejectArgs
-from hivewise_server.principals import resolve_caller
-from hivewise_server.routes import RouteSpec, ctx_of, envelope, run_handler
+from hivewise_server.context import ServerContext
+from hivewise_server.handlers import AcceptArgs, RejectArgs, RequeueArgs
+from hivewise_server.principals import Caller, resolve_caller
+from hivewise_server.routes import RouteSpec, ctx_of, envelope, run_handler, run_read_handler
 
 
 async def list_queue(request: Request) -> Response:
@@ -37,8 +41,29 @@ async def reject(request: Request) -> Response:
     return await run_handler(request, RejectArgs, handlers.review_reject)
 
 
+def _expired(ctx: ServerContext, caller: Caller, person: str) -> list[QueueDocument]:
+    """`handlers.review_expired`, once `run_read_handler` has found the person in person."""
+    return handlers.review_expired(ctx, caller)
+
+
+async def list_expired(request: Request) -> Response:
+    """GET /v1/review/expired: `{"data": [QueueDocument...]}`, the caller's own expired kb_add
+    candidates, oldest document first."""
+    return await run_read_handler(request, _expired, human_action="review_expired")
+
+
+async def requeue(request: Request) -> Response:
+    """POST /v1/review/requeue, body `{"target": ...}`: `{"data": [the ids requeued]}`; a
+    target naming none of the caller's own expired candidates answers 404."""
+    return await run_handler(
+        request, RequeueArgs, handlers.review_requeue, human_action="review_requeue"
+    )
+
+
 ROUTES: list[RouteSpec] = [
     ("/v1/review", ["GET"], list_queue),
     ("/v1/review/accept", ["POST"], accept),
     ("/v1/review/reject", ["POST"], reject),
+    ("/v1/review/expired", ["GET"], list_expired),
+    ("/v1/review/requeue", ["POST"], requeue),
 ]

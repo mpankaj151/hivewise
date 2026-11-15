@@ -1,5 +1,6 @@
 """What every request handler shares: the config, the team store, the OIDC client, the session
-secret, the serving roles, and the owners file as last loaded."""
+secret, the serving roles, the owners file as last loaded, and the review queue's expiry
+sweep."""
 
 from __future__ import annotations
 
@@ -7,7 +8,7 @@ import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -22,11 +23,12 @@ from hivewise_core.config import (
     load_config,
 )
 from hivewise_core.disputes import reroute_open_disputes
-from hivewise_core.errors import ConfigError, NotFound
-from hivewise_core.ingest_context import IngestContext
+from hivewise_core.errors import ConfigError, HivewiseError, NotFound
+from hivewise_core.ingest_context import IngestContext, is_kb_add
 from hivewise_core.models import Completer, TokenBudget
 from hivewise_core.owners import OwnersFile
 from hivewise_core.records import Person
+from hivewise_core.review import expire_candidates
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Store
 from hivewise_postgres import open_pg_store
@@ -39,6 +41,10 @@ SESSION_SECRET_MIN_BYTES = 32
 # because a failed discovery or first JWKS load is neither cached nor rate-limited, and the
 # server's one event-loop thread waits on each.
 ISSUER_TIMEOUT = httpx.Timeout(3.0)
+# How long after one sweep of the kb_add queue for expired candidates the next waits: the
+# expiry window is days, so a sweep every ten minutes is soon enough, and it reads every
+# person's queue.
+EXPIRY_SWEEP_EVERY = timedelta(minutes=10)
 
 logger = logging.getLogger("hivewise_server")
 
@@ -72,6 +78,7 @@ class ServerContext:
     screen_budget: TokenBudget
     _owners: OwnersFile = field(default_factory=OwnersFile.empty, init=False, repr=False)
     _owners_mtime: int | None = field(default=None, init=False, repr=False)
+    _swept_at: datetime | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def open(
@@ -177,6 +184,39 @@ class ServerContext:
         self._owners = owners
         reroute_open_disputes(self.store, context=self.ingest_context(), actor="server")
         self._owners_mtime = mtime
+
+    def expire_review_queue(self) -> list[str]:
+        """Expire every person's unapproved kb_add candidates that have waited past `[harvest]
+        review_expiry_days` (spec Architecture > Review); the ids moved.
+
+        It sweeps at most once per EXPIRY_SWEEP_EVERY of the server's clock, answering []
+        between sweeps. Only kb_add candidates are swept: one the operator's CLI harvested
+        onto the team store is that CLI's to expire. A HivewiseError (a StoreError among
+        them) is logged by type once and leaves the last sweep's time, so the next request
+        sweeps again. `resolve_caller` runs this right after `refresh_owners`, before any
+        acting block and never inside a batch, so its audit rows carry the actor "server"
+        and no on-behalf-of, and a failure fails no request.
+        """
+        now = self.clock()
+        if self._swept_at is not None and now - self._swept_at < EXPIRY_SWEEP_EVERY:
+            return []
+        window = timedelta(days=self.config.harvest.review_expiry_days)
+        expired: list[str] = []
+        try:
+            for person in self.store.list_persons():
+                expired += expire_candidates(
+                    self.store,
+                    reviewer=person.person_id,
+                    now=now,
+                    window=window,
+                    actor="server",
+                    only=is_kb_add,
+                )
+        except HivewiseError as exc:
+            logger.warning("review queue not swept: %s", type(exc).__name__)
+            return expired
+        self._swept_at = now
+        return expired
 
     def ingest_context(self, *, server_side: bool = False) -> IngestContext:
         """What ingest needs: a classify role with a fresh budget, the graph read now, the

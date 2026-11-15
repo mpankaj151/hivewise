@@ -1,6 +1,8 @@
 """The kb review sub-app: list, show, accept, reject, edit, requeue and dismiss; and held,
 reapprove and decline for the items a compromised key signed. In remote mode held,
-reapprove, decline and dismiss, and the notes and notices of list, go to the team server."""
+reapprove, decline and dismiss, the server sections of list (the server's kb_add queue, its
+expired documents, the notes and the notices), and show, accept, reject and requeue with
+--server go to the team server."""
 
 from __future__ import annotations
 
@@ -8,7 +10,7 @@ import json
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import typer
 
@@ -130,34 +132,85 @@ def _echo_notices(notices: Sequence[Notice]) -> None:
         typer.echo(_notice_line(notice))
 
 
-def _remote_sections(solo: Solo) -> int:
-    """The server's sections of a remote `kb review list`: the flagged notes and the notices
-    the team server holds for you, printed as the local ones are; the exit code.
+def _echo_expired(documents: Sequence[review.QueueDocument], *, server: bool) -> None:
+    """The expired documents section, this machine's or (with `server`) the team server's,
+    each document's header indented; nothing without a document."""
+    if not documents:
+        return
+    if server:
+        typer.echo(f"server expired documents: {len(documents)} (kb review requeue --server KEY)")
+    else:
+        typer.echo(f"expired documents: {len(documents)} (kb review requeue KEY)")
+    for doc in documents:
+        typer.echo(f"  {_header(doc)}")
 
-    With no session.json there is no server part: nothing is printed and the exit is 0.
-    The first other RemoteError ends the server part, with no further request: its
-    `_remote_failure` line goes to stderr and the exit is that line's code.
+
+def _remote_sections(solo: Solo) -> int:
+    """The server's sections of a remote `kb review list`, printed as the local ones are: the
+    kb_add queue the team server holds for you (`server queue:`), your expired documents
+    there, then the flagged notes and the notices; the exit code.
+
+    The server part is read whole before any of it prints. With no session.json there is no
+    server part: nothing is printed and the exit is 0. The first other RemoteError ends the
+    server part, with no further request and none of it printed: its `_remote_failure` line
+    goes to stderr and the exit is that line's code.
     """
     try:
         with open_remote(solo) as remote:
             notes = models(remote.get("/v1/review/notes"), FlaggedNote)
-            _echo_notes([(n.item_id, n.principal_id, n.value, n.note) for n in notes])
-            _echo_notices(models(remote.get("/v1/notices"), Notice))
+            notices = models(remote.get("/v1/notices"), Notice)
+            documents = models(remote.get("/v1/review"), review.QueueDocument)
+            expired = models(remote.get("/v1/review/expired"), review.QueueDocument)
     except RemoteError as exc:
         if exc.code == "not_signed_in":
             return 0
         line, code = _remote_failure(exc, solo.config.team.server_url or "", not_found=None)
         typer.echo(line, err=True)
         return code
+    if documents:
+        typer.echo("server queue:")
+    for doc in documents:
+        typer.echo(_header(doc))
+    _echo_expired(expired, server=True)
+    _echo_notes([(n.item_id, n.principal_id, n.value, n.note) for n in notes])
+    _echo_notices(notices)
     return 0
+
+
+def _on_server(
+    directory: Path, remote_body: Callable[[Solo, Remote], int], *, not_found: str | None = None
+) -> None:
+    """Run a `--server` command's `remote_body` against the team server (`_with_remote`);
+    outside remote mode it is a usage error, exit 2, with nothing sent."""
+    if not _with_remote(directory, remote_body, not_found=not_found):
+        typer.echo("--server needs [team] server_url", err=True)
+        raise typer.Exit(2)
+
+
+def _ids(data: Any) -> list[str]:
+    """A server answer that is a list of ids; RemoteError `bad_response` for anything else."""
+    if not isinstance(data, list) or not all(isinstance(each, str) for each in data):
+        raise RemoteError("bad_response")
+    return data
+
+
+# The option that sends show, accept, reject and requeue to the team server's kb_add queue.
+ServerOption = Annotated[
+    bool,
+    typer.Option(
+        "--server",
+        help="Act on the team server's kb_add queue, through your kb login session",
+    ),
+]
 
 
 @review_app.command(name="list")
 def review_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -> None:
     """Expire stale candidates, then list the queue, one line per document, then the expired
     documents, the feedback notes the screen flagged and the notices waiting for you, each
-    section only when it has a line. In remote mode the notes and notices are the team
-    server's, read through your kb login session, and signed out only this machine's
+    section only when it has a line. In remote mode the team server's kb_add queue and your
+    expired documents there follow this machine's sections, and the notes and notices are
+    the server's, all read through your kb login session; signed out only this machine's
     sections are listed. --json lists this machine's documents alone."""
 
     def body(solo: Solo) -> int:
@@ -169,10 +222,7 @@ def review_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -
         for doc in documents:
             typer.echo(_header(doc))
         expired = review.expired_documents(solo.store, reader=solo.reader, only=team.own_rows(solo))
-        if expired:
-            typer.echo(f"expired documents: {len(expired)} (kb review requeue KEY)")
-        for doc in expired:
-            typer.echo(f"  {_header(doc)}")
+        _echo_expired(expired, server=False)
         if remote_mode(solo.config):
             return _remote_sections(solo)
         notes = flagged_notes(solo.store, reader=solo.reader)
@@ -383,14 +433,54 @@ def review_decline(item_id: str, directory: DirOption = Path(".")) -> None:
     _with_solo(directory, body)
 
 
+def _show_document(doc: review.QueueDocument, *, as_json: bool) -> None:
+    """Print one document as `kb review show` does, locally and with --server: its header,
+    then each candidate with its flags, excerpts, topics, project and valid_from; or, with
+    `as_json`, the document as JSON."""
+    if as_json:
+        typer.echo(doc.model_dump_json(indent=2))
+        return
+    typer.echo(_header(doc))
+    for item in doc.items:
+        core = item.core
+        flags = f"  flags: {', '.join(item.flags)}" if item.flags else ""
+        typer.echo(f"  {core.id}  [{core.kind}]  {one_line_safe(core.claim)}{flags}")
+        # The excerpts are what a reviewer checks the claim against (R43).
+        for source in core.sources:
+            typer.echo(f"    excerpt: {one_line_safe(source.excerpt or '') or 'none'}")
+        if core.topics:
+            typer.echo(f"    topics: {', '.join(one_line_safe(t) for t in core.topics)}")
+        if core.project:
+            typer.echo(f"    project: {one_line_safe(core.project)}")
+        typer.echo(f"    valid_from: {core.valid_from.isoformat()}")
+
+
 @review_app.command(name="show")
 def review_show(
     target: Annotated[str, typer.Argument(help="Document key, document link or item id")],
     as_json: JsonOption = False,
+    server: ServerOption = False,
     directory: DirOption = Path("."),
 ) -> None:
     """Show one document's candidates with their flags, excerpts, topics, project and
-    valid_from; an expired document too."""
+    valid_from; an expired document too. With --server, a document in the team server's
+    kb_add queue, or one of your expired ones there."""
+    if server:
+
+        def remote_body(solo: Solo, remote: Remote) -> int:
+            documents = models(remote.get("/v1/review"), review.QueueDocument)
+            doc = review.resolve(documents, target)
+            if doc is None:
+                expired = models(remote.get("/v1/review/expired"), review.QueueDocument)
+                doc = review.resolve(expired, target)
+            if doc is None:
+                typer.echo(f"not found: {one_line_safe(target)}", err=True)
+                return 1
+            _show_document(doc, as_json=as_json)
+            return 0
+
+        _on_server(directory, remote_body)
+        return
 
     def body(solo: Solo) -> int:
         doc = review.find_document(
@@ -400,25 +490,37 @@ def review_show(
             reader=solo.reader,
             only=team.own_rows(solo),
         )
-        if as_json:
-            typer.echo(doc.model_dump_json(indent=2))
-            return 0
-        typer.echo(_header(doc))
-        for item in doc.items:
-            core = item.core
-            flags = f"  flags: {', '.join(item.flags)}" if item.flags else ""
-            typer.echo(f"  {core.id}  [{core.kind}]  {one_line_safe(core.claim)}{flags}")
-            # The excerpts are what a reviewer checks the claim against (R43).
-            for source in core.sources:
-                typer.echo(f"    excerpt: {one_line_safe(source.excerpt or '') or 'none'}")
-            if core.topics:
-                typer.echo(f"    topics: {', '.join(one_line_safe(t) for t in core.topics)}")
-            if core.project:
-                typer.echo(f"    project: {one_line_safe(core.project)}")
-            typer.echo(f"    valid_from: {core.valid_from.isoformat()}")
+        _show_document(doc, as_json=as_json)
         return 0
 
     _with_solo(directory, body)
+
+
+def _accept_lines(report: review.AcceptReport) -> tuple[list[str], list[str], int]:
+    """What `kb review accept` prints for `report`, locally and with --server: the stdout
+    lines (each write, the injection-suspect candidates skipped, a stop), the stderr lines
+    (each target not found, as one safe line), and the exit code, 1 when targets were not
+    found and nothing else happened."""
+    out = [write_line(result) for result in report.written]
+    skipped = report.skipped_flagged
+    if skipped:
+        out.append(
+            f"skipped {len(skipped)} injection-suspect candidates: {', '.join(skipped)}; "
+            "pass --include-flagged to accept them deliberately"
+        )
+    if report.stopped is not None:
+        out.append(f"stopped: {report.stopped}")
+    err = [f"not found: {one_line_safe(missing)}" for missing in report.not_found]
+    code = 1 if report.not_found and not (report.written or skipped or report.stopped) else 0
+    return out, err, code
+
+
+def _echo_lines(out: Sequence[str], err: Sequence[str]) -> None:
+    """`out` on stdout, then `err` on stderr, a line each."""
+    for line in out:
+        typer.echo(line)
+    for line in err:
+        typer.echo(line, err=True)
 
 
 @review_app.command(name="accept")
@@ -427,12 +529,27 @@ def review_accept(
     include_flagged: Annotated[
         bool, typer.Option("--include-flagged", help="Also accept injection-suspect candidates")
     ] = False,
+    server: ServerOption = False,
     directory: DirOption = Path("."),
 ) -> None:
     """Approve, sign with this device's key and write each target's candidates;
     injection-suspect ones need a flag. A rejected candidate prints `rejected ID: REASON`.
     In team mode ([team] server_url set) each one is queued instead (`queued ID`) and the
-    queue pushed to the server, which needs this device's key enrolled there (kb enrol)."""
+    queue pushed to the server, which needs this device's key enrolled there (kb enrol).
+    With --server, the team server approves and writes each target's candidates in its
+    kb_add queue, as you: no device key, since a kb_add candidate is verified by its
+    approval."""
+    if server:
+
+        def remote_body(solo: Solo, remote: Remote) -> int:
+            sent = {"targets": list(targets), "include_flagged": include_flagged}
+            report = model(remote.post("/v1/review/accept", sent), review.AcceptReport)
+            out, err, code = _accept_lines(report)
+            _echo_lines(out, err)
+            return code
+
+        _on_server(directory, remote_body)
+        return
 
     def body(solo: Solo) -> int:
         signer = ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))
@@ -453,31 +570,44 @@ def review_accept(
                 signer=signer,
                 sink=queue_sink(solo, signer[1].key_id) if in_team else None,
             )
-        for result in report.written:
-            typer.echo(write_line(result))
-        skipped = report.skipped_flagged
-        if skipped:
-            typer.echo(
-                f"skipped {len(skipped)} injection-suspect candidates: {', '.join(skipped)}; "
-                "pass --include-flagged to accept them deliberately"
-            )
-        if report.stopped is not None:
-            typer.echo(f"stopped: {report.stopped}")
-        for missing in report.not_found:
-            typer.echo(f"not found: {missing}", err=True)
+        out, err, code = _accept_lines(report)
+        _echo_lines(out, err)
         if any(result.outcome is WriteOutcome.QUEUED for result in report.written):
             _push_after_accept(solo, signer)
-        return 1 if report.not_found and not (report.written or skipped or report.stopped) else 0
+        return code
 
     _with_solo(directory, body)
+
+
+def _reject_lines(
+    item_ids: Sequence[str], rejected: Sequence[str]
+) -> tuple[list[str], list[str], int]:
+    """What `kb review reject` prints, locally and with --server: a `rejected` line per id
+    discarded, a `not found` line on stderr for each other id asked for, each id one safe
+    line, and the exit code, 1 when nothing was discarded."""
+    out = [f"rejected {one_line_safe(item_id)}" for item_id in rejected]
+    err = [f"not found: {one_line_safe(each)}" for each in item_ids if each not in rejected]
+    return out, err, 0 if rejected else 1
 
 
 @review_app.command(name="reject")
 def review_reject(
     item_ids: Annotated[list[str], typer.Argument(help="Candidate ids")],
+    server: ServerOption = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Discard candidates in your queue."""
+    """Discard candidates in your queue. With --server, candidates in the team server's
+    kb_add queue, as you."""
+    if server:
+
+        def remote_body(solo: Solo, remote: Remote) -> int:
+            rejected = _ids(remote.post("/v1/review/reject", {"item_ids": list(item_ids)}))
+            out, err, code = _reject_lines(item_ids, rejected)
+            _echo_lines(out, err)
+            return code
+
+        _on_server(directory, remote_body)
+        return
 
     def body(solo: Solo) -> int:
         rejected = review.reject(
@@ -486,12 +616,9 @@ def review_reject(
             reviewer=solo.reader.person_id,  # the id the queue is listed under
             actor=solo.config.solo.person_id,
         )
-        for item_id in rejected:
-            typer.echo(f"rejected {item_id}")
-        for item_id in item_ids:
-            if item_id not in rejected:
-                typer.echo(f"not found: {item_id}", err=True)
-        return 0 if rejected else 1
+        out, err, code = _reject_lines(item_ids, rejected)
+        _echo_lines(out, err)
+        return code
 
     _with_solo(directory, body)
 
@@ -523,12 +650,29 @@ def review_edit(
     _with_solo(directory, body)
 
 
+def _requeued_line(count: int) -> str:
+    """The line `kb review requeue` prints, locally and with --server."""
+    return f"requeued {count} candidates"
+
+
 @review_app.command(name="requeue")
 def review_requeue(
     target: Annotated[str, typer.Argument(help="Document key, document link or item id")],
+    server: ServerOption = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Move a document's expired candidates back into the queue."""
+    """Move a document's expired candidates back into the queue. With --server, your expired
+    candidates in the team server's kb_add queue, which its sweep expires after [harvest]
+    review_expiry_days."""
+    if server:
+
+        def remote_body(solo: Solo, remote: Remote) -> int:
+            ids = _ids(remote.post("/v1/review/requeue", {"target": target}))
+            typer.echo(_requeued_line(len(ids)))
+            return 0
+
+        _on_server(directory, remote_body, not_found=target)
+        return
 
     def body(solo: Solo) -> int:
         ids = review.requeue(
@@ -538,7 +682,7 @@ def review_requeue(
             actor=solo.config.solo.person_id,
             only=team.own_rows(solo),
         )
-        typer.echo(f"requeued {len(ids)} candidates")
+        typer.echo(_requeued_line(len(ids)))
         return 0
 
     _with_solo(directory, body)

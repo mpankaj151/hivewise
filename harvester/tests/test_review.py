@@ -15,7 +15,7 @@ from hivewise_core.config import Config, build_classifier
 from hivewise_core.connectors import document_key
 from hivewise_core.errors import CandidateError, NotFound
 from hivewise_core.ingest import WriteOutcome, WriteResult
-from hivewise_core.ingest_context import KB_ADD_HARVESTER_ID, IngestContext
+from hivewise_core.ingest_context import KB_ADD_HARVESTER_ID, IngestContext, is_kb_add
 from hivewise_core.keys import generate_private_key, public_key_text, verify_core
 from hivewise_core.models import FakeCompleter, FakeEmbedder, OfflineCompleter, TokenBudget
 from hivewise_core.owners import OwnersFile
@@ -242,6 +242,22 @@ def test_a_requeued_candidate_is_not_expired_next_run(store: SqliteStore, clock:
         expire_candidates(store, reviewer="solo", now=clock.now, window=WINDOW, actor="review")
         == []
     )
+
+
+def test_expire_candidates_honours_only(store: SqliteStore, clock: FakeClock) -> None:
+    kb_add = ME.model_copy(update={"harvester_id": KB_ADD_HARVESTER_ID})
+    added, harvested = queued(
+        store,
+        candidate("Deploys run on Tuesday.", age=timedelta(days=15), author=kb_add),
+        candidate("Releases ship from main.", age=timedelta(days=15), link=SESSION),
+    )
+    expired = expire_candidates(
+        store, reviewer="solo", now=clock.now, window=WINDOW, actor="server", only=is_kb_add
+    )
+    # Only the candidate `only` passes is considered; the other stale one stays queued.
+    assert expired == [added]
+    assert status_of(store, added) == Status.EXPIRED
+    assert status_of(store, harvested) == Status.CANDIDATE
 
 
 def test_an_ordinary_state_change_does_not_shield_from_expiry(

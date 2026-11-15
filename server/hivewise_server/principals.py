@@ -144,11 +144,13 @@ def _refuse(ctx: ServerContext, action: str, *, actor: str, related_id: str | No
 def resolve_caller(request: Request, *, ctx: ServerContext) -> Caller:
     """The request's one Caller. Its reads and audits run here, before any acting block.
 
-    The owners file is refreshed first. A user the bearer middleware authenticated is the
+    The owners file is refreshed first, then the kb_add queue's expiry sweep runs when it is
+    due (`expire_review_queue`). A user the bearer middleware authenticated is the
     kind its verified claims name; any other request carrying an Authorization header is
     Unauthenticated, never the cookie's person; else the session cookie names a person.
     """
     ctx.refresh_owners()
+    ctx.expire_review_queue()
     graph = ctx.graph()
     user = request.scope.get("user")
     if isinstance(user, AuthenticatedUser):

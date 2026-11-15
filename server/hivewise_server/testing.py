@@ -18,7 +18,7 @@ import html
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
@@ -41,7 +41,7 @@ from hivewise_core.records import Person, Principal, TokenRecord
 from hivewise_core.schema import Author, Item, Scope, Status
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Store
-from hivewise_core.testing.factories import TEAM_PERSONS
+from hivewise_core.testing.factories import TEAM_PERSONS, FakeClock
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import Seeded, _push, _vote
 from hivewise_core.withdrawal import compromise_key
@@ -75,6 +75,14 @@ def person_bearer(issuer: FakeIssuer, person_id: str) -> dict[str, str]:
     """The OIDC bearer of a stored person whose subject is `sub-<person_id>`, as `persons`
     and `seed_team` store each one."""
     return bearer(issuer.token(f"sub-{person_id}"))
+
+
+def wall_clock() -> FakeClock:
+    """A fake clock starting at the wall clock's now. The review expiry ages a candidate by
+    the time in its ULID id, which POST /v1/add mints from the wall clock, so a module that
+    ages candidates overrides the conftest's `clock` fixture with this one, and the store,
+    the context and the test then share it."""
+    return FakeClock(datetime.now(UTC))
 
 
 # An audit row as the server tests compare it: (action, actor, item_id, related_id).

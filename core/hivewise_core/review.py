@@ -15,6 +15,7 @@ whose scope the reviewer reads. `expired_documents`, `find_document`'s expired l
 `requeue` take it too, for the expired items: on the team store the CLI passes
 `team.own_rows`, so an operator sees and revives only their own expired items, not the
 other members' in the scopes they read. Off the team store the CLI passes none.
+`expire_candidates` takes it as well: the server's sweep passes `is_kb_add`, the CLI none.
 
 `accept` approves every unapproved candidate a target names, except an injection-suspect
 one unless `include_flagged`, then writes the document's approved candidates through
@@ -134,15 +135,23 @@ def resolve(documents: Sequence[QueueDocument], target: str) -> QueueDocument | 
 
 
 def expire_candidates(
-    store: Store, *, reviewer: str, now: datetime, window: timedelta, actor: str
+    store: Store,
+    *,
+    reviewer: str,
+    now: datetime,
+    window: timedelta,
+    actor: str,
+    only: Callable[[Item], bool] | None = None,
 ) -> list[str]:
-    """Move each unapproved candidate that has waited longer than `window` to EXPIRED.
+    """Move each of the reviewer's unapproved candidates that passes `only` and has waited
+    longer than `window` to EXPIRED. The server passes `is_kb_add`, so it never expires a
+    candidate the CLI harvested onto the team store; the CLI passes none.
 
     An approved candidate is pending write and never expires. The ids moved, in id order.
     """
     cutoff = now - window
     expired = []
-    for item in store.list_candidates(reviewer):
+    for item in _queued(store, reviewer, only):
         item_id = item.core.id
         if item.core.approval is not None or candidate_created_at(item) >= cutoff:
             continue
