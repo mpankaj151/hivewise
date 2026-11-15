@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from starlette.applications import Starlette
 from starlette.testclient import TestClient
 from ulid import ULID
 
@@ -36,10 +38,13 @@ from hivewise_harvester.harvest import load_status, save_status
 from hivewise_harvester.push import REJECTED_DIR, PushBatch
 from hivewise_harvester.remote import load_session, save_session
 from hivewise_harvester.solo import PUSH_QUEUE_DIR, open_solo
+from hivewise_server.app import build_app
 from hivewise_server.context import ServerContext
 from hivewise_server.routes.tombstones import TOMBSTONE_SYNC_LAG
 from hivewise_server.testing import (
     MemberKb,
+    Recorded,
+    Recording,
     UnclosedClient,
     agent_token,
     audit_rows,
@@ -57,6 +62,7 @@ TOMBSTONES = "/v1/tombstones"
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 EPOCH_TEXT = "1970-01-01T00:00:00+00:00"
 MINE = Scope(kind="person", id="p1")
+PLATFORM = Scope(kind="team", id="platform")
 NOT_FOUND = {"error": "not found"}
 HUMANS_ONLY = {"error": "humans_only"}
 BAD_SINCE = {"error": "ValueError", "detail": "since needs a time with a UTC offset"}
@@ -69,6 +75,20 @@ REMOVED = "removed 1 local copies of forgotten items"
 def clock() -> FakeClock:
     """The wall clock's now, so kb push's wall-clock sent_at falls inside the push window."""
     return wall_clock()
+
+
+@pytest.fixture
+def recorded() -> Recorded:
+    """Every request the app has seen, its query string included, in order."""
+    return Recorded()
+
+
+@pytest.fixture
+def app(ctx: ServerContext, recorded: Recorded) -> Starlette:
+    """The server's app, recording what it sees into `recorded`."""
+    built = build_app(ctx)
+    built.add_middleware(Recording, recorded=recorded)
+    return built
 
 
 def _forget_path(item_id: str) -> str:
@@ -104,6 +124,17 @@ def _pushed(store: Store, seeded: Seeded, ctx: ServerContext, item: Item) -> Wri
     return result
 
 
+def _page(
+    client: TestClient, store: Store, headers: dict[str, str], since: str = EPOCH_TEXT
+) -> TombstonePage:
+    """GET /v1/tombstones from `since`, which must answer 200, its body checked for keyed
+    hashes first: its page."""
+    response = client.get(TOMBSTONES, params={"since": since}, headers=headers)
+    _no_keyed_hash(store, response.text)
+    assert response.status_code == 200, response.text
+    return TombstonePage.model_validate(response.json()["data"])
+
+
 def _no_keyed_hash(store: Store, text: str) -> None:
     """No keyed hash of any stone the store holds is in `text`: a bare boolean, computed
     before any equality over the same text."""
@@ -124,10 +155,7 @@ def test_tombstone_sync_names_only_the_callers_own_items(
     p1, p2, root = (person_bearer(issuer, person) for person in ("p1", "p2", "p0"))
 
     def page(headers: dict[str, str]) -> TombstonePage:
-        response = client.get(TOMBSTONES, params={"since": EPOCH_TEXT}, headers=headers)
-        _no_keyed_hash(store, response.text)
-        assert response.status_code == 200, response.text
-        return TombstonePage.model_validate(response.json()["data"])
+        return _page(client, store, headers)
 
     def ids(headers: dict[str, str]) -> list[str]:
         return [entry.item_id for entry in page(headers).tombstones]
@@ -204,11 +232,31 @@ def test_tombstone_sync_names_only_the_callers_own_items(
     assert forgot.json()["data"]["merged"] is True
     assert ("forget_merged", "p1") in _rows(store, merged.id)
     assert ("insert", "p1") not in _rows(store, merged.id)  # its own forget is its only row
-    assert merged.id not in ids(p1)  # read at once: its stone is after `until`
+    # A second pair, whose merged id p1 retracts instead.
+    other = "Alice's releases ship from main."
+    kept_too = _pushed(store, seeded, ctx, _approved(clock, other))
+    retracted_entry = _pushed(store, seeded, ctx, _approved(clock, other))
+    assert (retracted_entry.outcome, retracted_entry.target_id) == (
+        WriteOutcome.MERGED,
+        kept_too.id,
+    )
+    clock.tick(seconds=1)  # so its stone sorts after the forget's, not by keyed hash
+    withdrawn = client.post(_retract_path(retracted_entry.id), json={}, headers=p1)
+    assert withdrawn.status_code == 200, withdrawn.text
+    assert withdrawn.json()["data"]["merged"] is True
+    assert ("retract_merged", "p1") in _rows(store, retracted_entry.id)
+    assert ("insert", "p1") not in _rows(store, retracted_entry.id)
+    at_once = ids(p1)  # read at once: both stones are after `until`
+    assert merged.id not in at_once and retracted_entry.id not in at_once
     clock.tick(minutes=6)
-    assert ids(p1) == [mine.id, merged.id]
-    assert merged.id not in ids(p2)
-    assert merged.id not in ids(root)
+    assert [(e.item_id, e.kind) for e in page(p1).tombstones] == [
+        (mine.id, TombstoneKind.FORGET),
+        (merged.id, TombstoneKind.FORGET),
+        (retracted_entry.id, TombstoneKind.RETRACTION),
+    ]
+    for other_person in (p2, root):
+        named = ids(other_person)
+        assert merged.id not in named and retracted_entry.id not in named
 
     # A since that is no time, or has no offset, or is missing: the one fixed 400.
     for params in ({"since": "2026-01-01"}, {"since": "garbage"}, {}):
@@ -229,6 +277,74 @@ def test_tombstone_sync_names_only_the_callers_own_items(
     assert store.tombstones_since(EPOCH) != []
 
 
+def test_tombstone_sync_names_a_pushed_item_someone_else_erased_after_the_lag(
+    client: TestClient,
+    store: Store,
+    seeded: Seeded,
+    clock: FakeClock,
+    issuer: FakeIssuer,
+    ctx: ServerContext,
+) -> None:
+    assert timedelta(minutes=5) == TOMBSTONE_SYNC_LAG
+    p1, p2, carol, root = (person_bearer(issuer, p) for p in ("p1", "p2", "p3", "p0"))
+
+    def ids(headers: dict[str, str], since: str = EPOCH_TEXT) -> list[str]:
+        return [entry.item_id for entry in _page(client, store, headers, since).tombstones]
+
+    # p1's written pushes: a team:platform item and a person:p1 one. Her only rows on each
+    # are their inserts; root, the admin, retracts the one and forgets the other.
+    shared = _pushed(store, seeded, ctx, _approved(clock, "Platform caches hold 60 s.", PLATFORM))
+    own = _pushed(store, seeded, ctx, _approved(clock, "Alice's cache TTL is 60 seconds."))
+    assert shared.outcome is own.outcome is WriteOutcome.WRITTEN
+    for pushed in (shared, own):
+        assert [a for a, actor in _rows(store, pushed.id) if actor == "p1"] == ["insert"]
+    erased_at = clock.now
+    retracted = client.post(_retract_path(shared.id), json={}, headers=root)
+    assert retracted.status_code == 200, retracted.text
+    forgot = client.post(_forget_path(own.id), json={}, headers=root)
+    assert forgot.status_code == 200, forgot.text
+    stones = store.tombstones_since(EPOCH)
+    assert {stone.item_id for stone in stones} == {shared.id, own.id}
+    assert {stone.time for stone in stones} == {erased_at}
+
+    # Held back while inside the lag, and at its very end (`until` is exclusive).
+    clock.tick(minutes=4)
+    assert ids(p1) == []
+    clock.tick(minutes=1)
+    at_the_end = _page(client, store, p1)
+    assert at_the_end.until == erased_at
+    assert at_the_end.tombstones == []
+    clock.tick(minutes=1)
+    first = _page(client, store, p1)
+    # Both stones share one time, which orders them no further (Postgres breaks the tie by
+    # keyed hash), so they are compared as a set.
+    assert len(first.tombstones) == 2
+    assert {(e.item_id, e.kind, e.time) for e in first.tombstones} == {
+        (shared.id, TombstoneKind.RETRACTION, erased_at),
+        (own.id, TombstoneKind.FORGET, erased_at),
+    }
+    # Carol reads team:platform but holds no copy; p2 reads neither scope.
+    assert ids(carol) == []
+    assert ids(p2) == []
+
+    # The next page asks from the first one's `until`: only the stones written since.
+    later = _pushed(store, seeded, ctx, _approved(clock, "Alice's builds pin the toolchain."))
+    assert later.outcome is WriteOutcome.WRITTEN
+    erased = client.post(_retract_path(later.id), json={}, headers=root)
+    assert erased.status_code == 200, erased.text
+    clock.tick(minutes=6)
+    assert ids(p1, first.until.isoformat()) == [later.id]
+    everything = ids(p1)  # the positive control: all three, the tied pair first
+    assert sorted(everything[:2]) == sorted([shared.id, own.id])
+    assert everything[2:] == [later.id]
+
+    # A since later than now less the lag: an empty page that ends at since.
+    ahead = clock.now - TOMBSTONE_SYNC_LAG + timedelta(minutes=1)
+    page = _page(client, store, p1, ahead.isoformat())
+    assert page.until == ahead
+    assert page.tombstones == []
+
+
 # --- kb push and kb harvest in remote mode -----------------------------------------------------
 
 
@@ -237,25 +353,33 @@ def _member(
     signed_in: Callable[..., Person],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    recorded: Recorded | None = None,
 ) -> MemberKb:
-    """Alice's member install, its key enrolled and alice signed in."""
+    """Alice's member install, its key enrolled and alice signed in; its requests kept in
+    `recorded` when given."""
     monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: UnclosedClient(client))
     alice = signed_in("sub-alice", name="Alice")
-    kb = MemberKb(member_directory(tmp_path, alice), client)
+    kb = MemberKb(member_directory(tmp_path, alice), client, recorded)
     cli_enrol(kb, client, signed_in, "sub-alice")
     cli_login(kb, client, signed_in, "sub-alice")
     return kb
 
 
-def _forgotten(kb: MemberKb, store: Store) -> Item:
-    """kb add CLAIM, written on the server, then kb forget of it: the item as the server
-    held it before the forget. Every kb add files its claim under no project, so the item
-    never depends on where pytest runs."""
+def _added(kb: MemberKb, store: Store) -> Item:
+    """kb add CLAIM, written on the server: the item as the server holds it. Every kb add
+    files its claim under no project, so the item never depends on where pytest runs."""
     [queued, pushed] = kb("add", CLAIM, "--project", "").stdout.splitlines()
     item_id = queued.removeprefix("queued ")
     assert pushed.startswith("pushed 1 batches: written 1,"), pushed
     item = store.get(item_id, INGEST_READER)
     assert item is not None
+    return item
+
+
+def _forgotten(kb: MemberKb, store: Store) -> Item:
+    """`_added`, then kb forget of it: the item as the server held it before the forget."""
+    item = _added(kb, store)
+    item_id = item.core.id
     kb("forget", item_id)
     assert store.get(item_id, INGEST_READER) is None
     return item
@@ -339,6 +463,51 @@ def test_kb_push_prunes_a_forgotten_id_from_returned_for_review(
     after = load_status(kb.directory)
     assert after.returned_for_review == []
     assert after.tombstones_until is not None
+
+
+def _tombstone_sinces(recorded: Recorded) -> list[list[str]]:
+    """The `since` values of every GET /v1/tombstones the app saw, in order."""
+    return [
+        parse_qs(query).get("since", []) for path, query in recorded.queries if path == TOMBSTONES
+    ]
+
+
+def test_kb_push_removes_a_copy_of_an_item_the_operator_erased_and_syncs_from_its_cursor(
+    client: TestClient,
+    store: Store,
+    clock: FakeClock,
+    issuer: FakeIssuer,
+    signed_in: Callable[..., Person],
+    recorded: Recorded,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kb = _member(client, signed_in, tmp_path, monkeypatch, recorded)
+    item = _added(kb, store)
+    kept = _plant_rejected(kb.directory, item)
+    # The operator, an admin, forgets alice's item: alice's only row on it is its insert.
+    signed_in("sub-root", email="root@example.test", name="Root")
+    forgot = client.post(
+        _forget_path(item.core.id), json={}, headers=bearer(issuer.token("sub-root"))
+    )
+    assert forgot.status_code == 200, forgot.text
+    alice = item.core.author.person_id
+    assert [a for a, actor in _rows(store, item.core.id) if actor == alice] == ["insert"]
+    clock.tick(minutes=6)
+
+    first = kb("push")
+    assert first.stderr == ""
+    assert REMOVED in first.stdout.splitlines()
+    assert not kept.exists()
+    until = load_status(kb.directory).tombstones_until
+    assert until is not None
+    # A second push asks from the saved cursor, and finds nothing more to remove.
+    second = kb("push")
+    assert second.stderr == ""
+    assert REMOVED not in second.stdout
+    assert _tombstone_sinces(recorded) == [[EPOCH_TEXT], [until.isoformat()]]
+    after = load_status(kb.directory).tombstones_until
+    assert after is not None and after >= until
 
 
 def test_kb_push_json_keeps_stdout_parseable_with_a_removal(

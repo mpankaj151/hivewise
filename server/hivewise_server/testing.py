@@ -404,10 +404,11 @@ class UnclosedClient:
 
 @dataclass
 class Recorded:
-    """What the app saw, whoever asked: each request's path and header names, each request
-    body it read, and each response body it sent."""
+    """What the app saw, whoever asked: each request's path and header names, its path and
+    raw query string, each request body it read, and each response body it sent."""
 
     requests: list[tuple[str, frozenset[str]]] = field(default_factory=list)
+    queries: list[tuple[str, str]] = field(default_factory=list)
     bodies: list[bytes] = field(default_factory=list)
     request_bodies: list[bytes] = field(default_factory=list)
 
@@ -426,6 +427,7 @@ class Recording:
             return
         names = frozenset(name.decode("latin-1").lower() for name, _ in scope["headers"])
         self.recorded.requests.append((scope["path"], names))
+        self.recorded.queries.append((scope["path"], scope["query_string"].decode("latin-1")))
 
         async def receiving() -> Message:
             message = await receive()
