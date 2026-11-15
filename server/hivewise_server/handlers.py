@@ -92,6 +92,13 @@ class EmptyArgs(_Args):
     """No arguments: the body of a POST whose path names everything it acts on is `{}`."""
 
 
+class ForgetArgs(_Args):
+    """A forget's one option: also block the claim for every author (`kb forget
+    --everyone`)."""
+
+    everyone: bool = False
+
+
 class RuleArgs(_Args):
     """A ruling's one outcome: the member to keep, or the claim that replaces every member, or
     the claim on which the members hold in different contexts."""

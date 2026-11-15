@@ -3881,52 +3881,6 @@ def test_kb_push_without_team_mode_exits_2(tmp_path: Path, monkeypatch: pytest.M
     assert server.requests == []
 
 
-def test_team_mode_key_revoke_refuses_and_changes_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    d = str(tmp_path)
-    assert run("init", "--dir", d)[0] == 0
-    code, out = run("key", "list", "--dir", d)
-    assert code == 0
-    key_id = out.split()[0]
-    _rewrite_config(tmp_path, _TEAM_LINE, 'server_url = "http://kb.test/"')
-    server = _PushServer(monkeypatch)
-    keys = sorted(path.name for path in tmp_path.glob(f"{DEVICE_KEY_FILENAME}*"))
-    opened: list[Path] = []
-
-    def no_store(directory: Path) -> Solo:
-        opened.append(directory)
-        raise AssertionError("kb key revoke opened the store")
-
-    before = _snapshot(tmp_path)
-    monkeypatch.setattr(_common, "open_solo", no_store)
-    for args in (["--compromised-since", "2026-10-27T09:00:00+00:00"], []):
-        result = _invoke("key", "revoke", key_id, *args, "--dir", d)
-        assert (result.exit_code, result.stdout) == (1, ""), result.output
-        assert isinstance(result.exception, SystemExit)
-        assert result.stderr.startswith("kb key revoke does not reach http://kb.test from")
-        assert f"POST http://kb.test/v1/keys/{key_id}/revoke" in result.stderr
-        assert f"kb key revoke {key_id} [--compromised-since TIME]" in result.stderr
-        assert '[store] adapter = "postgres"' in result.stderr
-        assert result.stderr.endswith("then run kb enrol\n")
-    assert opened == [] and server.requests == []
-    monkeypatch.undo()
-    assert _snapshot(tmp_path) == before
-    solo = open_solo(tmp_path)
-    try:
-        record = solo.store.get_key(key_id)
-        assert record is not None and (record.revoked_at, record.compromised_since) == (None, None)
-    finally:
-        solo.store.close()
-    assert sorted(path.name for path in tmp_path.glob(f"{DEVICE_KEY_FILENAME}*")) == keys
-    # A malformed --compromised-since is still refused first, and a broken kb.toml is named.
-    result = _invoke("key", "revoke", key_id, "--compromised-since", "2026-10-27", "--dir", d)
-    assert result.exit_code == 2
-    (tmp_path / "kb.toml").write_text("[store\n")
-    result = _invoke("key", "revoke", key_id, "--dir", d)
-    assert result.exit_code == 1 and "kb.toml" in result.stderr
-
-
 # --- kb server ----------------------------------------------------------------------------
 
 _NO_SERVER_EXTRA = "kb server needs the server extra: uv pip install 'hivewise-harvester[server]'"

@@ -9,6 +9,7 @@ from hivewise_core.privacy.redact import (
     iban_ok,
     luhn_ok,
     mask,
+    redact_line,
     redact_text,
     shannon_entropy,
 )
@@ -431,3 +432,17 @@ def test_rules_are_ordered_and_labelled() -> None:
         "assigned-secret",
         "assigned-hex",
     }
+
+
+def test_redact_line_is_the_one_reason_rule() -> None:
+    planted = "AKIA" + "Q7Z2" * 4
+    assert redact_line(None, blocklist=[]) is None
+    assert redact_line("  \n", blocklist=[]) is None
+    masked = redact_line(f"lost laptop {planted}", blocklist=[])
+    assert masked == "lost laptop [REDACTED:aws-key]"
+    leaked = masked is not None and planted in masked
+    assert not leaked
+    assert redact_line("a\nb", blocklist=[]) == "a b"
+    assert redact_line("left at Priya's\tdesk", blocklist=["Priya"]) == (
+        "left at [REDACTED:blocklist]'s desk"
+    )

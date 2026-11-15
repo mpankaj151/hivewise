@@ -50,6 +50,7 @@ from hivewise_core.schema import (
 )
 from hivewise_core.serving import Citation, _shadowed, kb_brief
 from hivewise_core.store import SearchQuery
+from hivewise_core.wire import WithdrawalSummary
 from hivewise_core.withdrawal import forget_item, orphaned_held
 from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
@@ -77,6 +78,8 @@ from hivewise_harvester.cli._common import (
 )
 from hivewise_harvester.cli.review_cmd import _expire, review_app, write_line
 from hivewise_harvester.cli.team_cmd import (
+    _echo_summary,
+    _withdrawal_lines,
     disputes,
     kb_confirm,
     kb_feedback,
@@ -113,6 +116,7 @@ from hivewise_harvester.remote import (
     remote_mode,
     save_pending,
     save_session,
+    segment,
     send,
 )
 from hivewise_harvester.solo import Solo, rewrite_solo_identity, set_team_server_url
@@ -600,7 +604,16 @@ def forget(
     scope, are the person of its person scope, or are an admin (--everyone: only such an
     expert or an admin). What it superseded is restored, what it was linked to is
     re-checked, and co-contributors who read it are notified. An item merged into another is
-    erased from it, its merged entry's author counting as its author."""
+    erased from it, its merged entry's author counting as its author. In remote mode the team
+    server erases it, as you."""
+
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        path = "/v1/items/" + segment(item_id) + "/forget"
+        _echo_summary("forgot", model(remote.post(path, {"everyone": everyone}), WithdrawalSummary))
+        return 0
+
+    if _with_remote(directory, remote_body, not_found=item_id):
+        return
 
     def body(solo: Solo) -> int:
         target_id = _merged_target(solo, item_id)
@@ -614,18 +627,20 @@ def forget(
                 context=context,
                 actor=solo.person_id,
             )
-        if target_id is not None:
-            typer.echo(
-                f"forgot {item_id} (merged into {target_id}): {erasure.tombstones} tombstones"
-            )
-            return 0
-        typer.echo(
-            f"forgot {item_id}: {erasure.tombstones} tombstones, {erasure.unlinked} links removed, "
-            f"restored {withdrawal.restored or 'nothing'}, rechecked {len(withdrawal.rechecked)}, "
-            f"notified {len(withdrawal.notified)}"
+        lines = _withdrawal_lines(
+            "forgot",
+            item_id,
+            merged=target_id is not None,
+            merged_into=target_id,
+            tombstones=erasure.tombstones,
+            unlinked=erasure.unlinked,
+            restored=withdrawal.restored,
+            rechecked=len(withdrawal.rechecked),
+            notified=len(withdrawal.notified),
+            deferred=len(withdrawal.deferred),
         )
-        if withdrawal.deferred:
-            typer.echo(f"deferred re-checks: {len(withdrawal.deferred)}")
+        for line in lines:
+            typer.echo(line)
         return 0
 
     _with_solo(directory, body)

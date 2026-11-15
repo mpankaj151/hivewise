@@ -19,9 +19,8 @@ from starlette.responses import JSONResponse, Response
 from hivewise_core.errors import NotFound
 from hivewise_core.ingest_context import audit
 from hivewise_core.keys import KEY_ID_PATTERN
-from hivewise_core.privacy.redact import redact_text
+from hivewise_core.privacy.redact import redact_line
 from hivewise_core.records import KeyRecord
-from hivewise_core.sanitize import one_line_safe
 from hivewise_core.withdrawal import compromise_key
 from hivewise_server.handlers import refuse_nul
 from hivewise_server.principals import forbid, resolve_caller
@@ -78,9 +77,9 @@ async def revoke(request: Request) -> Response:
     holding U+0000 is refused, and a `compromised_since` without a UTC offset is a
     `ValueError` (never read as UTC), before compromise_key runs. The reason is stored as the
     deterministic redaction rules and [privacy] blocklist leave it, as one line, as `kb key
-    revoke` stores it. An unknown key, and one the caller may not revoke, are 404 alike, and
-    each is audited: an unknown one `refused_revoke_key` here (on the key id when it has the
-    key-id shape), an unreadable one `refused_revoke` by core.
+    revoke` stores it (`redact_line`). An unknown key, and one the caller may not revoke, are
+    404 alike, and each is audited: an unknown one `refused_revoke_key` here (on the key id
+    when it has the key-id shape), an unreadable one `refused_revoke` by core.
     """
     ctx = ctx_of(request)
     caller = resolve_caller(request, ctx=ctx)
@@ -106,10 +105,7 @@ async def revoke(request: Request) -> Response:
                 now=ctx.clock(),
             )
             raise NotFound("key")
-        reason = None
-        if body.reason is not None:
-            redacted = redact_text(body.reason, blocklist=ctx.config.privacy.blocklist).text
-            reason = one_line_safe(redacted) or None
+        reason = redact_line(body.reason, blocklist=ctx.config.privacy.blocklist)
         report = compromise_key(
             ctx.store,
             key_id,

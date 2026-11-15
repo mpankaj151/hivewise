@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -249,6 +250,9 @@ def mcp_call(
 # The line `kb login` prints its link after, and the code the sign-in page shows.
 _LOGIN_LINE = "open this link signed in, then run kb login --code <the code it shows>:"
 _CLI_CODE = re.compile(r'id="cli-code">([^<]+)<')
+# The line `kb enrol` prints before its link, and the enrol form's hidden fields.
+_ENROL_LINE = re.compile(r"open this link signed in to enrol key (\S+) \([^)]*\):")
+_HIDDEN = re.compile(r'<input type="hidden" name="(\w+)" value="([^"]*)">')
 
 
 class UnclosedClient:
@@ -401,3 +405,23 @@ def cli_login(
     found = _CLI_CODE.search(page.text)
     assert found is not None, "the sign-in page shows no code"
     kb("login", "--code", found.group(1), code=code)
+
+
+def cli_enrol(kb: MemberKb, client: TestClient, signed_in: Callable[..., Person], sub: str) -> str:
+    """`kb enrol` end to end on a member directory whose `[team] server_url` and `[solo]`
+    person are set: the CLI prints this device's key id and its link, `sub` signs in through
+    the browser, opens it and confirms with the key id's last 4 characters, and a second `kb
+    enrol` records the enrolment the server now reports. This device's key id."""
+    [line, link] = kb("enrol", "--wait", "0").stdout.splitlines()
+    found = _ENROL_LINE.fullmatch(line)
+    assert found is not None, line
+    key_id = found.group(1)
+    signed_in(sub)  # the browser's jar now holds that person's session
+    target = urlsplit(link)
+    page = client.get(f"{target.path}?{target.query}")
+    assert page.status_code == 200, page.text
+    hidden = {name: html.unescape(value) for name, value in _HIDDEN.findall(page.text)}
+    confirmed = client.post("/enrol", data={**hidden, "confirm": key_id[-4:]})
+    assert confirmed.status_code == 200, confirmed.text
+    assert kb("enrol", "--wait", "0").stdout.splitlines() == [f"enrolled {key_id}"]
+    return key_id

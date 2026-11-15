@@ -33,6 +33,7 @@ from hivewise_harvester.solo import Solo
 __all__ = [
     "DEVICE_KEY_FILENAME",
     "ENROLMENT_FILE",
+    "enrolled_key_id",
     "enrolment_url",
     "ensure_device_key",
     "is_enrolled",
@@ -70,14 +71,28 @@ def is_enrolled(solo: Solo, key_id: str) -> bool:
     server_url = solo.config.team.server_url
     if not server_url:
         return False
-    try:
-        record = json.loads((solo.directory / ENROLMENT_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):  # JSONDecodeError and UnicodeDecodeError included
-        return False
-    if not isinstance(record, dict):
+    record = _enrolment(solo)
+    if record is None:
         return False
     expected = (server_url.rstrip("/"), solo.person_id, key_id)
     return tuple(record.get(field) for field in _ENROLMENT_FIELDS) == expected
+
+
+def enrolled_key_id(solo: Solo) -> str | None:
+    """The key id the local enrolment record names, whatever server and person it names;
+    None for a record that is absent, unreadable or malformed."""
+    record = _enrolment(solo)
+    key_id = None if record is None else record.get("key_id")
+    return key_id if isinstance(key_id, str) else None
+
+
+def _enrolment(solo: Solo) -> dict[str, object] | None:
+    """`enrolment.json` as a JSON object; None when it is absent, unreadable or not one."""
+    try:
+        record = json.loads((solo.directory / ENROLMENT_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # JSONDecodeError and UnicodeDecodeError included
+        return None
+    return record if isinstance(record, dict) else None
 
 
 def ensure_device_key(
