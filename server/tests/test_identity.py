@@ -2,12 +2,23 @@ import pytest
 from pydantic import ValidationError
 from ulid import ULID
 
+from hivewise_core.records import Identities, Person
+from hivewise_core.schema import normalise_claim
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import T0, FakeClock
-from hivewise_server.identity import display_name_from, person_for_subject, sign_in
+from hivewise_server.identity import (
+    DISPLAY_NAME_LIMIT,
+    display_name_from,
+    name_held,
+    person_for_subject,
+    sign_in,
+    unique_display_name,
+)
 from hivewise_server.oidc import Claims
 
 ROOT = "root@example.test"
+# A synthetic 26-character person id, as new_item_id mints them.
+PID = "01JABCDEFGHJKMNPQRSTVWXYZ0"
 
 
 def _actions(store: Store, since: int = 0) -> list[tuple[str, str]]:
@@ -115,3 +126,29 @@ def test_display_name_falls_back_in_order_and_is_one_safe_line(store: Store) -> 
     for sub in ("", " ", "​\n"):
         with pytest.raises(ValidationError):
             Claims(sub=sub)
+
+
+def test_a_held_name_is_disambiguated_by_the_person_id_within_80_characters() -> None:
+    alex = Person(
+        person_id="p1", display_name="Alex Kim", identities=Identities(speaker_names=["A. Kim"])
+    )
+    # Held means another person's display name or confirmed speaker name, normalised.
+    assert name_held([alex], normalise_claim(" alex  KIM. "))
+    assert name_held([alex], normalise_claim("a. kim"))
+    assert not name_held([alex], normalise_claim("Alex"))
+    assert not name_held([], normalise_claim("Alex Kim"))
+
+    assert unique_display_name("Blair Lee", PID, [alex]) == "Blair Lee"
+    assert unique_display_name("ALEX KIM.", PID, [alex]) == f"ALEX KIM. ({PID[-6:]})"
+    # When the short form is held too, the whole id disambiguates.
+    short = Person(person_id="p2", display_name=f"alex kim ({PID[-6:]})")
+    assert unique_display_name("Alex Kim", PID, [alex, short]) == f"Alex Kim ({PID})"
+
+    # The name is cut first, so the result is never over 80 characters.
+    long = "N" * DISPLAY_NAME_LIMIT
+    holders = [Person(person_id="p3", display_name=long)]
+    once = unique_display_name(long, PID, holders)
+    assert once == "N" * 71 + f" ({PID[-6:]})" and len(once) == DISPLAY_NAME_LIMIT
+    holders.append(Person(person_id="p4", display_name=once))
+    twice = unique_display_name(long, PID, holders)
+    assert twice == "N" * 51 + f" ({PID})" and len(twice) == DISPLAY_NAME_LIMIT

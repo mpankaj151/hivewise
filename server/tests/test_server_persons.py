@@ -540,6 +540,31 @@ def test_a_speaker_name_another_person_holds_is_confirmed_only_by_an_admin(
     assert _stored(store, "p1").identities.speaker_names == ["Alice W", "Bob"]
 
 
+def test_an_admin_cannot_rename_a_person_to_a_held_display_name(
+    client: TestClient, issuer: FakeIssuer, store: Store
+) -> None:
+    persons(store)
+    root, p1 = person_bearer(issuer, "p0"), person_bearer(issuer, "p1")
+    assert _speak(client, "POST", "p1", "Alice W", p1).status_code == 200
+    bob = _stored(store, "p2")
+    seen = len(store.query_audit())
+    # Alice's display name, however spelled, and her confirmed speaker name are hers.
+    for held in ("alice", " ALICE. ", "alice w"):
+        refused = client.patch("/v1/persons/p2", json={"display_name": held}, headers=root)
+        assert (refused.status_code, refused.json()) == (
+            400,
+            {"error": "ValueError", "detail": "display name is held by another person"},
+        ), held
+    assert _stored(store, "p2") == bob and audit_rows(store, seen) == []
+
+    # The positive controls: a name no one else holds, and Bob's own in another spelling.
+    for name in ("Bobby", "BOB"):
+        renamed = client.patch("/v1/persons/p2", json={"display_name": name}, headers=root)
+        assert renamed.status_code == 200, renamed.text
+        assert _stored(store, "p2").display_name == name
+    assert [row[0] for row in audit_rows(store, seen)] == ["put_person", "update_person"] * 2
+
+
 def test_person_text_fields_are_one_safe_line(
     client: TestClient, issuer: FakeIssuer, store: Store
 ) -> None:
