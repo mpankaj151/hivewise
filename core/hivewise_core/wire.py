@@ -88,3 +88,34 @@ class FlaggedNote(BaseModel):
     principal_id: str
     value: Literal["helpful", "wrong"]
     note: str | None
+
+
+class QueueCounts(BaseModel):
+    """The caller's own review queue on the server, as GET /v1/status counts it: the
+    documents and candidates in their reviewable kb_add queue, the flagged ones among those,
+    and their own expired documents, counted as the local `kb status` counts them."""
+
+    documents: int
+    candidates: int
+    flagged: int
+    expired: int
+
+
+class TeamStatus(BaseModel):
+    """GET /v1/status: the team store as the signed-in person reads it.
+
+    `counts` counts only the rows in scopes the caller reads, and no candidate or expired
+    row, which is someone's private review queue; the caller's own is `queue`. The disputes
+    without an owner are the readable open ones; `flagged_notes`, `notices` and `held` count
+    what the caller's own review, notices and held lists hold. `contested_unlisted` and
+    `held_orphaned` are an admin's lists, empty for anyone else."""
+
+    person_id: str
+    counts: dict[str, int]
+    queue: QueueCounts
+    disputes_without_owner: list[str]
+    contested_unlisted: list[str]
+    flagged_notes: int
+    notices: int
+    held: int
+    held_orphaned: list[str]

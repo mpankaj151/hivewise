@@ -50,7 +50,7 @@ from hivewise_core.schema import (
 )
 from hivewise_core.serving import Citation, _shadowed, kb_brief
 from hivewise_core.store import SearchQuery
-from hivewise_core.wire import WithdrawalSummary
+from hivewise_core.wire import TeamStatus, WithdrawalSummary
 from hivewise_core.withdrawal import forget_item, orphaned_held
 from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
@@ -113,6 +113,7 @@ from hivewise_harvester.remote import (
     load_session,
     model,
     models,
+    open_remote,
     remote_mode,
     save_pending,
     save_session,
@@ -396,7 +397,10 @@ def status(
     for an admin the contested items no listed expert is eligible for, the flagged feedback
     notes, how many notices wait for you, how many held items your keys signed, for an
     admin the held items whose key's person cannot read them, and in remote mode whether
-    you are signed in to the team server, never the session itself."""
+    you are signed in to the team server, never the session itself. Signed in, the team
+    server's view for you follows: its item counts in the scopes you read, your kb_add queue
+    and expired documents there, and its disputes, contested items, flagged notes, notices
+    and held items as those lines count them here."""
 
     def body(solo: Solo) -> int:
         # The audit is read before this run writes anything, so the last activity it reports
@@ -427,6 +431,7 @@ def status(
         leaves = _text_leaves_machine(solo.config)
         remote = remote_mode(solo.config)
         session = _signed_in(solo) if remote else None
+        server = _server_status(solo) if remote else None
         harvested = load_status(solo.directory)
         documents = review.queue(solo.store, reviewer=solo.reader.person_id)
         queue = {
@@ -498,10 +503,11 @@ def status(
                 "person_id": session.person_id,
                 "expires_at": session.expires_at.isoformat(),
             },
+            "server": _server_report(server),
         }
         if as_json:
             typer.echo(json.dumps(report, indent=2))
-            return 0
+            return _server_failure(solo, server)
         if solo.on_team_store:
             typer.echo(f"store: postgres ({solo.config.store.dsn_env})")
         else:
@@ -561,23 +567,101 @@ def status(
                 f"returned for re-review: {returned} items the server rejected for now; "
                 "run kb review"
             )
-        if report["disputes_without_owner"]:
-            unowned = " ".join(report["disputes_without_owner"])
-            typer.echo(f"disputes without an eligible owner: {unowned}")
-        if report["contested_unlisted"]:
-            contested = " ".join(report["contested_unlisted"])
-            typer.echo(f"contested without a listed expert: {contested}")
-        if report["flagged_notes"]:
-            typer.echo(f"flagged feedback notes: {report['flagged_notes']}")
-        if report["notices"]:
-            typer.echo(f"notices: {report['notices']}")
-        if report["held"]:
-            typer.echo(f"held: {report['held']}")
-        if report["held_orphaned"]:
-            typer.echo(f"held without a reader to re-approve: {' '.join(report['held_orphaned'])}")
-        return 0
+        for line in _team_lines(
+            disputes_without_owner=report["disputes_without_owner"],
+            contested_unlisted=report["contested_unlisted"],
+            flagged_notes=report["flagged_notes"],
+            notices=report["notices"],
+            held=report["held"],
+            held_orphaned=report["held_orphaned"],
+        ):
+            typer.echo(line)
+        if isinstance(server, TeamStatus):
+            for line in _server_lines(solo.config.team.server_url or "", server):
+                typer.echo(line)
+        return _server_failure(solo, server)
 
     _with_solo(directory, body)
+
+
+def _team_lines(
+    *,
+    disputes_without_owner: list[str],
+    contested_unlisted: list[str],
+    flagged_notes: int,
+    notices: int,
+    held: int,
+    held_orphaned: list[str],
+) -> list[str]:
+    """The team-state lines `kb status` prints, for this machine's store and for the team
+    server's view alike, each omitted when it is empty or zero; every id one safe line."""
+
+    def ids(values: list[str]) -> str:
+        return " ".join(one_line_safe(value) for value in values)
+
+    lines: list[str] = []
+    if disputes_without_owner:
+        lines.append(f"disputes without an eligible owner: {ids(disputes_without_owner)}")
+    if contested_unlisted:
+        lines.append(f"contested without a listed expert: {ids(contested_unlisted)}")
+    if flagged_notes:
+        lines.append(f"flagged feedback notes: {flagged_notes}")
+    if notices:
+        lines.append(f"notices: {notices}")
+    if held:
+        lines.append(f"held: {held}")
+    if held_orphaned:
+        lines.append(f"held without a reader to re-approve: {ids(held_orphaned)}")
+    return lines
+
+
+def _server_status(solo: Solo) -> TeamStatus | RemoteError | None:
+    """The team server's view for the signed-in person (GET /v1/status), or the RemoteError
+    it failed with; None with no session.json, which is no server part and no failure."""
+    try:
+        with open_remote(solo) as remote:
+            return model(remote.get("/v1/status"), TeamStatus)
+    except RemoteError as exc:
+        return None if exc.code == "not_signed_in" else exc
+
+
+def _server_report(server: TeamStatus | RemoteError | None) -> dict[str, Any] | None:
+    """`kb status --json`'s `server`: the team server's view, null signed out, or the one
+    word its failure was."""
+    if isinstance(server, RemoteError):
+        return {"error": one_line_safe(server.code)}
+    return None if server is None else server.model_dump(mode="json")
+
+
+def _server_lines(server_url: str, view: TeamStatus) -> list[str]:
+    """The server block `kb status` prints after its local sections: the server's host,
+    its item counts, your queue there, then its team-state lines (`_team_lines`). Every
+    text the server sent is one safe line."""
+    queue = view.queue
+    return [
+        f"server: {one_line_safe(_host(server_url))}",
+        *(f"  {one_line_safe(name)}: {count}" for name, count in view.counts.items()),
+        f"server queue: {queue.documents} documents, {queue.candidates} candidates "
+        f"({queue.flagged} flagged), {queue.expired} expired",
+        *_team_lines(
+            disputes_without_owner=view.disputes_without_owner,
+            contested_unlisted=view.contested_unlisted,
+            flagged_notes=view.flagged_notes,
+            notices=view.notices,
+            held=view.held,
+            held_orphaned=view.held_orphaned,
+        ),
+    ]
+
+
+def _server_failure(solo: Solo, server: TeamStatus | RemoteError | None) -> int:
+    """`kb status`'s exit code once its output is printed: 0, or for a server part that
+    failed, its `_remote_failure` line on stderr and that line's code."""
+    if not isinstance(server, RemoteError):
+        return 0
+    line, code = _remote_failure(server, solo.config.team.server_url or "", not_found=None)
+    typer.echo(line, err=True)
+    return code
 
 
 def _signed_in(solo: Solo) -> CliSession | None:
