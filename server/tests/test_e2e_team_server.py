@@ -18,7 +18,6 @@ import html
 import re
 import socket
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -26,13 +25,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
-from click.testing import Result
 from psycopg import sql
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
-from starlette.types import ASGIApp, Message, Receive, Send
-from starlette.types import Scope as AsgiScope
-from typer.testing import CliRunner
 
 from hivewise_core.config import load_config
 from hivewise_core.ingest_context import INGEST_READER
@@ -42,16 +37,23 @@ from hivewise_core.records import Person
 from hivewise_core.schema import ITEM_ID_PATTERN, Status
 from hivewise_core.store import Store
 from hivewise_core.testing.oidc import FakeIssuer
-from hivewise_harvester.cli import app as cli_app
 from hivewise_harvester.keys import DEVICE_KEY_FILENAME
 from hivewise_harvester.solo import PUSH_QUEUE_DIR, open_solo
 from hivewise_postgres.store import PgStore
 from hivewise_server.app import build_app
 from hivewise_server.context import ServerContext
 from hivewise_server.principals import OBO_HEADER
-from hivewise_server.testing import SESSION_SECRET, bearer, mcp_call, obo_grant, queued_ids
-
-runner = CliRunner()
+from hivewise_server.testing import (
+    SESSION_SECRET,
+    MemberKb,
+    Recorded,
+    Recording,
+    UnclosedClient,
+    bearer,
+    mcp_call,
+    obo_grant,
+    queued_ids,
+)
 
 SERVER_URL = "http://testserver"
 PUSHED = "The cache TTL is 60 seconds."
@@ -69,92 +71,6 @@ def _no_network(*args: object, **kwargs: object) -> None:
     raise AssertionError("the offline team-server loop opened a network connection")
 
 
-@dataclass
-class _Recorded:
-    """What the app saw, whoever asked: each request's path and header names, and each
-    response body it sent."""
-
-    requests: list[tuple[str, frozenset[str]]] = field(default_factory=list)
-    bodies: list[bytes] = field(default_factory=list)
-
-
-class _Recording:
-    """ASGI middleware filling `_Recorded` for every HTTP request: the test's own, the member
-    CLI's through the TestClient, and mcp_call's."""
-
-    def __init__(self, app: ASGIApp, *, recorded: _Recorded) -> None:
-        self.app = app
-        self.recorded = recorded
-
-    async def __call__(self, scope: AsgiScope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-        names = frozenset(name.decode("latin-1").lower() for name, _ in scope["headers"])
-        self.recorded.requests.append((scope["path"], names))
-
-        async def recording(message: Message) -> None:
-            if message["type"] == "http.response.body":
-                self.recorded.bodies.append(message.get("body", b""))
-            await send(message)
-
-        await self.app(scope, receive, recording)
-
-
-class _Unclosed:
-    """The TestClient as the harvester's `httpx.Client`: entering it gives the TestClient, and
-    leaving or closing it does nothing, since entering or closing the TestClient itself would
-    start a second lifespan (mcp's session manager runs once) and then shut the app down.
-    Every other attribute is the TestClient's."""
-
-    def __init__(self, client: TestClient) -> None:
-        self._client = client
-
-    def __enter__(self) -> TestClient:
-        return self._client
-
-    def __exit__(self, *exc_info: object) -> None:
-        return None
-
-    def close(self) -> None:
-        return None
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._client, name)
-
-
-class _Kb:
-    """The kb CLI over the member directory, its httpx.Client the browser's TestClient,
-    keeping every line it prints and every request it sends."""
-
-    def __init__(self, directory: Path, client: TestClient, recorded: _Recorded) -> None:
-        self.directory = directory
-        self.client = client
-        self.recorded = recorded
-        self.printed: list[str] = []
-        self.requests: list[tuple[str, frozenset[str]]] = []
-
-    def __call__(self, *args: str, code: int = 0) -> Result:
-        """Run `kb ARGS --dir DIR`, which must exit `code`.
-
-        The member's CLI is not the browser: its requests carry neither the browser's
-        session cookie nor its Origin, so no route it calls can lean on either. The cookie
-        jar is emptied (a later browser step signs in again) and the Origin header is put
-        back afterwards."""
-        self.client.cookies.clear()
-        origin = self.client.headers.pop("origin", None)
-        start = len(self.recorded.requests)
-        try:
-            result = runner.invoke(cli_app, [*args, "--dir", str(self.directory)])
-        finally:
-            if origin is not None:
-                self.client.headers["origin"] = origin
-        self.requests += self.recorded.requests[start:]
-        self.printed += [result.stdout, result.stderr]
-        assert result.exit_code == code, result.output
-        return result
-
-
 @pytest.fixture
 def ctx(
     kb_dir: Path, issuer: FakeIssuer, store: Store, monkeypatch: pytest.MonkeyPatch
@@ -167,16 +83,16 @@ def ctx(
 
 
 @pytest.fixture
-def recorded() -> _Recorded:
+def recorded() -> Recorded:
     """Every request the app has seen and every response body it has sent, in order."""
-    return _Recorded()
+    return Recorded()
 
 
 @pytest.fixture
-def app(ctx: ServerContext, recorded: _Recorded) -> Starlette:
+def app(ctx: ServerContext, recorded: Recorded) -> Starlette:
     """The server's app, recording what it sees and sends into `recorded`."""
     built = build_app(ctx)
-    built.add_middleware(_Recording, recorded=recorded)
+    built.add_middleware(Recording, recorded=recorded)
     return built
 
 
@@ -262,7 +178,7 @@ def test_a_member_enrols_pushes_and_an_agent_reads_it_over_mcp_as_its_person_onl
     store: Store,
     issuer: FakeIssuer,
     signed_in: Callable[..., Person],
-    recorded: _Recorded,
+    recorded: Recorded,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -296,9 +212,9 @@ def test_a_member_enrols_pushes_and_an_agent_reads_it_over_mcp_as_its_person_onl
     # 3. Alice's machine: a bare kb init, then kb enrol SERVER_URL, which puts it in team mode
     # and prints the link alice opens signed in and confirms with the last 4 characters of
     # the key id her terminal printed.
-    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: _Unclosed(client))
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: UnclosedClient(client))
     member = tmp_path / "member"
-    kb = _Kb(member, client, recorded)
+    kb = MemberKb(member, client, recorded)
     kb("init")
     assert load_config(member).team.server_url is None
     who = ("--person-id", alice.person_id, "--display-name", alice.display_name, "--wait", "0")
@@ -414,10 +330,13 @@ def test_a_member_enrols_pushes_and_an_agent_reads_it_over_mcp_as_its_person_onl
     at = lines.index("server rejections:")
     assert lines[at + 1] == "  revoked_key: 1" and not lines[at + 2].startswith("  ")
     assert "push queue: 1 items in 1 batches" in lines
+    # In remote mode the push and the remote commands are both on the one text-leaves line.
+    [leaves] = [line for line in lines if line.startswith("text leaves this machine: ")]
     assert (
-        "text leaves this machine: approved items (claims, excerpts, source links, projects) "
-        "are pushed to testserver by kb push"
-    ) in lines
+        "approved items (claims, excerpts, source links, projects) are pushed to testserver by "
+        "kb push; kb's remote commands send their arguments (search queries, projects, "
+        "feedback notes, ruling claims, revocation reasons) to testserver"
+    ) in leaves
     # kb enrol retires the revoked key and names a fresh one in a new link.
     again = kb(*enrol)
     fresh_id, fresh_link = _link(again.stdout.splitlines())

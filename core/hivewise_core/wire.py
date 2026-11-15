@@ -1,0 +1,140 @@
+"""The models `kb server`'s routes answer in and the member CLI reads them as: one definition
+both sides import, so a field the server adds or renames fails the CLI's validation rather
+than vanishing from its output.
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import AwareDatetime, BaseModel
+
+from hivewise_core.records import TombstoneKind
+from hivewise_core.schema import Status
+from hivewise_core.serving import Citation
+
+
+class DisputeMember(BaseModel):
+    """One member of a dispute as a reader of its scope sees it: its citation, None when the
+    member has no row (forgotten through `store.forget`, which leaves the dispute naming it),
+    and whether its valid-from date was stated."""
+
+    id: str
+    citation: Citation | None
+    valid_from_explicit: bool = False
+
+
+class DisputeView(BaseModel):
+    """An open dispute as GET /v1/disputes lists it: its scope, its stored owner (None when no
+    one is eligible) and its members in the dispute's order."""
+
+    id: str
+    scope: str
+    owner: str | None
+    members: list[DisputeMember]
+
+
+class WithdrawalSummary(BaseModel):
+    """What one forget or retract did, as POST /v1/items/{item_id}/forget and /retract answer
+    it: ids and counts only.
+
+    `merged` is true for an id with no row erased from the item it was merged into, which
+    `merged_into` names only when the caller reads that item. `restored` lists, and
+    `rechecked` and `deferred` count, only the ids whose rows the caller reads. `notified`
+    counts every co-contributor sent a notice, each of whom reads the item's scope."""
+
+    item_id: str
+    merged: bool
+    merged_into: str | None
+    tombstones: int
+    unlinked: int
+    restored: list[str]
+    rechecked: int
+    notified: int
+    deferred: int
+
+
+class HeldView(BaseModel):
+    """GET /v1/review/held: the held items the caller's keys signed that the caller reads,
+    by id, and, for an admin only, the held items they read that no key's person can settle
+    (`orphaned_held`), which only an admin may decline; empty for anyone else."""
+
+    held: list[Citation]
+    orphaned: list[Citation]
+
+
+class HeldOutcome(BaseModel):
+    """What one re-approval or decline of a held item did, as POST
+    /v1/review/held/{item_id}/reapprove and /decline answer it.
+
+    A re-approval that failed its checks declines the item instead: `outcome` "declined"
+    with its `reason`. `status` is the re-approved item's status after its re-check, None
+    for a decline. `notified` counts every co-contributor sent a notice, each of whom reads
+    the item's scope; `deferred` counts only the deferred re-checks whose rows the caller
+    reads."""
+
+    item_id: str
+    outcome: Literal["reapproved", "declined"]
+    status: Status | None
+    reason: str | None
+    notified: int
+    deferred: int
+
+
+class FlaggedNote(BaseModel):
+    """A feedback vote whose note the screen flagged, on a live item the caller reads, as GET
+    /v1/review/notes lists it: the note as stored, redacted when the vote was cast."""
+
+    item_id: str
+    principal_id: str
+    value: Literal["helpful", "wrong"]
+    note: str | None
+
+
+class QueueCounts(BaseModel):
+    """The caller's own review queue on the server, as GET /v1/status counts it: the
+    documents and candidates in their reviewable kb_add queue, the flagged ones among those,
+    and their own expired documents, counted as the local `kb status` counts them."""
+
+    documents: int
+    candidates: int
+    flagged: int
+    expired: int
+
+
+class TeamStatus(BaseModel):
+    """GET /v1/status: the team store as the signed-in person reads it.
+
+    `counts` counts only the rows in scopes the caller reads, and no candidate or expired
+    row, which is someone's private review queue; the caller's own is `queue`. The disputes
+    without an owner are the readable open ones; `flagged_notes`, `notices` and `held` count
+    what the caller's own review, notices and held lists hold. `contested_unlisted` and
+    `held_orphaned` are an admin's lists, empty for anyone else."""
+
+    person_id: str
+    counts: dict[str, int]
+    queue: QueueCounts
+    disputes_without_owner: list[str]
+    contested_unlisted: list[str]
+    flagged_notes: int
+    notices: int
+    held: int
+    held_orphaned: list[str]
+
+
+class TombstoneEntry(BaseModel):
+    """One forgotten or retracted item a member's machine may hold a copy of: its id, the
+    kind of its earliest stone and when that stone was written. Never a keyed hash."""
+
+    item_id: str
+    kind: TombstoneKind
+    time: AwareDatetime
+
+
+class TombstonePage(BaseModel):
+    """GET /v1/tombstones: the stones written from `since` up to `until` (exclusive) whose
+    ids the caller's own audit rows record a copy of, one entry per id, by time. The next
+    sync asks from `until`."""
+
+    tombstones: list[TombstoneEntry]
+    until: AwareDatetime

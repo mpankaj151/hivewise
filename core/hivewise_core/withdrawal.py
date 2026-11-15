@@ -30,7 +30,9 @@ A key revoked with a compromise time holds every item it signed that was ingeste
 then, and removes its later merged entries; ingested_at decides, never the signed
 approved_at, which could be backdated. A held item goes back to its key's person alone, who
 re-approves it, as a server-side approval whose failed check or tombstone match counts as a
-decline, or declines it: its row is removed, with no tombstone.
+decline, or declines it: its row is removed, with no tombstone. One whose key's person is
+gone or cannot read its scope now could wait forever, so an admin who reads its scope finds
+it (`orphaned_held`) and may decline it, never re-approve it.
 """
 
 from __future__ import annotations
@@ -68,8 +70,10 @@ from hivewise_core.records import (
 from hivewise_core.schema import LIVE_STATUSES, Author, Item, MergedSource, Source, Status
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import (
+    SEARCH_MAX,
     ErasureReport,
     Reader,
+    SearchQuery,
     Store,
     still_superseded,
     superseded_predecessors,
@@ -784,25 +788,53 @@ def _unmerge(
         store.update_state(target_id, trust=trust, actor=actor)
 
 
-def _key_person(store: Store, item: Item) -> str | None:
+def key_person(store: Store, item: Item) -> str | None:
     """The person whose key signed the item; None when it is unsigned or its key is gone."""
     key = None if item.signer_key_id is None else store.get_key(item.signer_key_id)
     return None if key is None else key.person_id
 
 
+def _orphaned(store: Store, item: Item, *, graph: ScopeGraph) -> bool:
+    """Whether no key's person can settle the held item: it has none, or that person cannot
+    read its scope now, so their re-approval would fail its read check."""
+    person = key_person(store, item)
+    return person is None or not graph.can_read(person, str(item.core.scope))
+
+
+def orphaned_held(store: Store, *, graph: ScopeGraph, reader: Reader) -> list[Item]:
+    """The held items `reader` can read that no key's person can settle, by id: those whose
+    `key_person` is None or cannot read the item's scope in `graph`.
+
+    It is only the listing. Who may act on it, an admin who reads the scope, is the caller's
+    gate to apply (the CLI's and the route's) and `decline`'s to enforce.
+    """
+    hits = store.search(SearchQuery(statuses={Status.HELD}, k=SEARCH_MAX), reader)
+    orphans = [hit.item for hit in hits if _orphaned(store, hit.item, graph=graph)]
+    return sorted(orphans, key=lambda item: item.core.id)
+
+
 def _check_signer(
-    store: Store, item: Item, *, person_id: str, action: str, context: IngestContext, actor: str
+    store: Store,
+    item: Item,
+    *,
+    person_id: str,
+    action: str,
+    context: IngestContext,
+    actor: str,
+    admin_orphan: bool = False,
 ) -> None:
     """Pass only the held item's key's person, in an order that reveals nothing.
 
     One who cannot read the item's scope is refused before its status is looked at, so the
     refusal says nothing of it; except the key's person of a held item, whose failed check
     spec Withdrawal counts as a decline. Then the item must be held (`StoreError`, before
-    any audit or write), and the runner its key's person. Each refusal is `NotAuthorised`,
-    audited `refused_<action>`.
+    any audit or write), and the runner its key's person. With `admin_orphan` (decline's,
+    never reapprove's) an admin who reads the scope also passes for a held item no key's
+    person can settle (`_orphaned`). Each refusal is `NotAuthorised`, audited
+    `refused_<action>`.
     """
     item_id = item.core.id
-    signer = _key_person(store, item) if item.status is Status.HELD else None
+    signer = key_person(store, item) if item.status is Status.HELD else None
     reads = context.graph.can_read(person_id, str(item.core.scope))
     if not reads and person_id != signer:
         raise _refuse(
@@ -810,10 +842,18 @@ def _check_signer(
         )
     if item.status is not Status.HELD:
         raise StoreError(f"not held: {item_id}")
-    if person_id != signer:
-        raise _refuse(
-            store, item_id, action=action, reason=_NOT_THE_SIGNER, context=context, actor=actor
-        )
+    if person_id == signer:
+        return
+    if (
+        admin_orphan
+        and reads
+        and context.graph.is_admin(person_id)
+        and _orphaned(store, item, graph=context.graph)
+    ):
+        return
+    raise _refuse(
+        store, item_id, action=action, reason=_NOT_THE_SIGNER, context=context, actor=actor
+    )
 
 
 def reapprove(
@@ -843,7 +883,8 @@ def reapprove(
         problem = "tombstone"
     if problem is not None:
         audit(store, action=f"reject_{problem}", item_id=item_id, actor=actor, now=context.now())
-        declined = _decline(store, item_id, context=context, actor=actor)
+        # The re-approver passed _check_signer without admin_orphan: the key's person.
+        declined = _decline(store, item_id, runner=person_id, context=context, actor=actor)
         return declined.model_copy(update={"reject_reason": problem})
     flags = [flag for flag in item.flags if flag != KEY_COMPROMISED]
     with store.batch():
@@ -866,37 +907,49 @@ def decline(
 ) -> WithdrawalReport:
     """The held item's key's person declines it (`kb review decline`): it is withdrawn and
     its row removed, with no tombstone, since the key's person is its approver and not
-    always its author.
+    always its author. An admin who reads its scope may decline it too when no key's person
+    can settle it (`orphaned_held`); re-approval stays the key's person's alone.
 
     `NotFound` for an absent item; `_check_signer` refuses anyone else, audited
     `refused_decline`, and an item that is not held is a `StoreError`: the only way from
     held to removed is this, and every other erasure goes through `can_erase`.
     """
     item = _row(store, item_id)
-    _check_signer(store, item, person_id=person_id, action="decline", context=context, actor=actor)
-    return _decline(store, item_id, context=context, actor=actor)
+    _check_signer(
+        store,
+        item,
+        person_id=person_id,
+        action="decline",
+        context=context,
+        actor=actor,
+        admin_orphan=True,
+    )
+    return _decline(store, item_id, runner=person_id, context=context, actor=actor)
 
 
-def _decline(store: Store, item_id: str, *, context: IngestContext, actor: str) -> WithdrawalReport:
-    """Decline the held item: its write phase in one batch, then its re-checks."""
+def _decline(
+    store: Store, item_id: str, *, runner: str, context: IngestContext, actor: str
+) -> WithdrawalReport:
+    """Decline the held item for `runner`, the person who declined it: its write phase in
+    one batch, then its re-checks."""
     with store.batch():
-        report, ids = _decline_writes(store, item_id, context=context, actor=actor)
+        report, ids = _decline_writes(store, item_id, runner=runner, context=context, actor=actor)
     rechecked, deferred = recheck_all(store, ids, context=context, actor=actor)
     return report.model_copy(update={"rechecked": rechecked, "deferred": deferred})
 
 
 def _decline_writes(
-    store: Store, item_id: str, *, context: IngestContext, actor: str
+    store: Store, item_id: str, *, runner: str, context: IngestContext, actor: str
 ) -> tuple[WithdrawalReport, list[str]]:
     """The decline's write phase: the report, its co-contributors notified, and the ids to
     re-check. Called only inside a batch.
 
     The item's row goes with its links, merged entries and votes (`delete_item`), and with
     every notice naming it, its held notice included; then each co-contributor who reads it
-    is notified from their own merged entry, the key's person, who declined it, aside.
+    is notified from their own merged entry, `runner`, who declined it (the key's person, or
+    an admin declining an item no key's person can settle), aside.
     """
     item = _row(store, item_id)  # read before the deletion: its merged entries go with it
-    runner = _key_person(store, item)
 
     def _remove() -> list[str]:
         store.delete_item(item_id, actor=actor)

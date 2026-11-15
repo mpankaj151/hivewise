@@ -382,3 +382,20 @@ def test_build_answerer_by_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = Config.model_validate({"models": {"answer": {"provider": "openai", "model": "llama3"}}})
     live = build_answerer(cfg)
     assert isinstance(live, OpenAICompatibleCompleter) and live.model_id == "llama3"
+
+
+def test_store_app_role_defaults_and_refuses_unsafe_names(tmp_path: Path) -> None:
+    # One Postgres role per deployment on a shared cluster. The name reaches SQL only as an
+    # identifier, and a pg_ name belongs to the server's own roles.
+    (tmp_path / CONFIG_FILENAME).write_text(default_config_toml())
+    assert load_config(tmp_path).store.app_role == "hivewise_app"
+    assert tomllib.loads(default_config_toml())["store"]["app_role"] == "hivewise_app"
+    (tmp_path / CONFIG_FILENAME).write_text('[store]\napp_role = "hw_kb_a"\n')
+    assert load_config(tmp_path).store.app_role == "hw_kb_a"
+    for bad in ("pg_admin", "Robert'); drop", "a" * 64, ""):
+        (tmp_path / CONFIG_FILENAME).write_text(f"[store]\napp_role = {bad!r}\n")
+        with pytest.raises(ConfigError, match=r"store\.app_role: ") as info:
+            load_config(tmp_path)
+        # The message never echoes the value.
+        message = str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+        assert not bad or bad not in message, bad

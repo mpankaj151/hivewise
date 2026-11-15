@@ -2,7 +2,9 @@
 /v1/keys/{key_id}/revoke revokes one through compromise_key.
 
 Every handler resolves its caller, then reads its body (its only await), then runs its store
-calls inside the caller's one acting block. Only a human revokes, the key's person or an
+calls inside the caller's one acting block; revoke, which is human-only, refuses anyone but
+a person in person first, in an acting block of its own, before its body is read
+(`run_path_handler`'s order). Only a human revokes, the key's person or an
 admin (spec Identity and scopes > Harvester keys); a key the caller may not revoke answers
 exactly as an unknown one does, and core audits the refusal.
 """
@@ -19,12 +21,11 @@ from starlette.responses import JSONResponse, Response
 from hivewise_core.errors import NotFound
 from hivewise_core.ingest_context import audit
 from hivewise_core.keys import KEY_ID_PATTERN
-from hivewise_core.privacy.redact import redact_text
+from hivewise_core.privacy.redact import redact_line
 from hivewise_core.records import KeyRecord
-from hivewise_core.sanitize import one_line_safe
 from hivewise_core.withdrawal import compromise_key
-from hivewise_server.handlers import refuse_nul
-from hivewise_server.principals import forbid, resolve_caller
+from hivewise_server.handlers import human_person, refuse_nul
+from hivewise_server.principals import resolve_caller
 from hivewise_server.routes import RouteSpec, ctx_of, envelope, json_body
 
 # What a refusal of text holding U+0000 names, on every keys route.
@@ -78,17 +79,20 @@ async def revoke(request: Request) -> Response:
     holding U+0000 is refused, and a `compromised_since` without a UTC offset is a
     `ValueError` (never read as UTC), before compromise_key runs. The reason is stored as the
     deterministic redaction rules and [privacy] blocklist leave it, as one line, as `kb key
-    revoke` stores it. An unknown key, and one the caller may not revoke, are 404 alike, and
-    each is audited: an unknown one `refused_revoke_key` here (on the key id when it has the
-    key-id shape), an unreadable one `refused_revoke` by core.
+    revoke` stores it (`redact_line`). An unknown key, and one the caller may not revoke, are
+    404 alike, and each is audited: an unknown one `refused_revoke_key` here (on the key id
+    when it has the key-id shape), an unreadable one `refused_revoke` by core.
     """
     ctx = ctx_of(request)
     caller = resolve_caller(request, ctx=ctx)
-    body = await json_body(request, RevokeKeyBody)
     key_id = request.path_params["key_id"]
+    # The human check first, in its own acting block (which holds no await), before the body
+    # is read, as run_path_handler orders it: anyone but a person in person is humans_only,
+    # whatever its body.
     with caller.acting(ctx.store):
-        if not caller.is_human or caller.person_id is None:
-            forbid(ctx, caller, "humans_only", action="revoke_key", related_id=_key_shaped(key_id))
+        person_id = human_person(ctx, caller, "revoke_key", related_id=_key_shaped(key_id))
+    body = await json_body(request, RevokeKeyBody)
+    with caller.acting(ctx.store):
         refuse_nul(KEYS_API_TEXT, (key_id, body.reason))
         since = body.compromised_since
         if since is not None and since.utcoffset() is None:
@@ -106,16 +110,13 @@ async def revoke(request: Request) -> Response:
                 now=ctx.clock(),
             )
             raise NotFound("key")
-        reason = None
-        if body.reason is not None:
-            redacted = redact_text(body.reason, blocklist=ctx.config.privacy.blocklist).text
-            reason = one_line_safe(redacted) or None
+        reason = redact_line(body.reason, blocklist=ctx.config.privacy.blocklist)
         report = compromise_key(
             ctx.store,
             key_id,
             compromised_since=since,
             reason=reason,
-            person_id=caller.person_id,
+            person_id=person_id,
             context=ctx.ingest_context(),
             actor=caller.actor,
             # The answer names only items the caller reads, and counts only those: a link

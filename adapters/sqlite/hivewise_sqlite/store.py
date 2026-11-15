@@ -959,9 +959,20 @@ class SqliteStore(ActingFor):
     def capabilities(self) -> Capabilities:
         return Capabilities(vector_search=True, row_level_security=False, history_rewrite=False)
 
-    def counts_by_status(self) -> dict[str, int]:
+    def counts_by_status(self, reader: Reader | None = None) -> dict[str, int]:
+        where = ""
+        params: list[str] = []
+        if reader is not None:
+            where = "WHERE status NOT IN ('candidate', 'expired') "
+            if reader.scopes is not None:
+                if not reader.scopes:
+                    return {}
+                scopes = sorted(reader.scopes)
+                where += f"AND scope IN ({_marks(len(scopes))}) "
+                params.extend(scopes)
         rows = self._conn.execute(
-            "SELECT status, count(*) AS n FROM items GROUP BY status ORDER BY status"
+            f"SELECT status, count(*) AS n FROM items {where}GROUP BY status ORDER BY status",
+            params,
         )
         return {str(r["status"]): int(r["n"]) for r in rows}
 

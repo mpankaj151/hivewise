@@ -24,10 +24,11 @@ from hivewise_core.schema import ITEM_ID_PATTERN, Approval, Author, Item, Source
 from hivewise_core.testing.factories import T0, make_item, make_key
 from hivewise_harvester import push as push_module
 from hivewise_harvester import team
-from hivewise_harvester.harvest import load_status
+from hivewise_harvester.harvest import load_status, save_status
 from hivewise_harvester.keys import ensure_device_key
 from hivewise_harvester.push import (
     PushBatch,
+    drop_tombstoned,
     enqueue,
     push_all,
     queue_sink,
@@ -585,3 +586,72 @@ def test_enqueue_syncs_the_queue_directory_after_the_rename(
     later = enqueue(solo, [_approved(solo, "Builds run nightly.")], key_id="0" * 16)
     assert synced == [(folder / f"{later.id}.json").stat().st_ino]
     assert queued(solo) == [batch, later]
+
+
+def _unapproved(item: Item) -> Item:
+    """The approved item as review first had it: an unapproved, unsigned candidate."""
+    core = item.core.model_copy(update={"approval": None})
+    return item.model_copy(update={"core": core, "signature": None, "signer_key_id": None})
+
+
+def _batch_file(folder: Path, items: Sequence[Item]) -> Path:
+    """One batch of `items` written, owner-only, in `folder` (a refused or rejected one)."""
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    batch = PushBatch(id=str(ULID()), key_id="0" * 16, created_at=_NOW, items=list(items))
+    path = folder / f"{batch.id}.json"
+    path.write_text(batch.model_dump_json(indent=2) + "\n")
+    path.chmod(0o600)
+    return path
+
+
+def test_drop_tombstoned_counts_each_local_copy_once(solo: Solo) -> None:
+    x, y, w, z = (
+        _approved(solo, claim)
+        for claim in (
+            "The cache TTL is 60 seconds.",
+            "Builds run nightly.",
+            "Rollbacks need a ticket.",
+            "Deploys happen on Tuesday.",
+        )
+    )
+    folder = solo.directory / PUSH_QUEUE_DIR
+    batch = enqueue(solo, [x, y], key_id="0" * 16)
+    queued_path = folder / f"{batch.id}.json"
+    refused = _batch_file(folder / push_module.REFUSED_DIR, [x])
+    rejected = _batch_file(folder / push_module.REJECTED_DIR, [x, w])
+    # X came back for review as a candidate; Z did too, and then expired here.
+    solo.store.put_candidate(_unapproved(x))
+    solo.store.put_candidate(_unapproved(z))
+    solo.store.update_state(z.core.id, status=Status.EXPIRED, actor="review")
+    status = load_status(solo.directory)
+    status.returned_for_review = [x.core.id, z.core.id]
+    save_status(solo.directory, status)
+
+    # X's candidate row, queued item, refused item and rejected item; Z's expired row.
+    assert drop_tombstoned(solo, {x.core.id, z.core.id}) == 5
+    [left] = queued(solo)
+    assert (left.id, left.items) == (batch.id, [y])
+    assert _mode(queued_path) == 0o600
+    assert not refused.exists()
+    assert PushBatch.model_validate_json(rejected.read_bytes()).items == [w]
+    assert _mode(rejected) == 0o600
+    assert solo.store.get(x.core.id, INGEST_READER) is None
+    assert solo.store.get(z.core.id, INGEST_READER) is None
+    assert load_status(solo.directory).returned_for_review == []
+    # Neither removal wrote a tombstone, and each is audited as this person.
+    assert solo.store.tombstones_since(datetime(1970, 1, 1, tzinfo=UTC)) == []
+    removals = [
+        (e.action, e.item_id, e.actor)
+        for e in solo.store.query_audit()
+        if e.action in ("discard_candidate", "delete_item")
+    ]
+    assert sorted(removals) == sorted(
+        [
+            ("discard_candidate", x.core.id, solo.person_id),
+            ("delete_item", z.core.id, solo.person_id),
+        ]
+    )
+    # Every copy is gone, so a second sync of the same ids removes nothing.
+    assert drop_tombstoned(solo, {x.core.id, z.core.id}) == 0
+    assert drop_tombstoned(solo, set()) == 0
+    assert queued(solo) == [left]

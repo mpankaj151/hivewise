@@ -1,8 +1,10 @@
-"""The kb team commands: key list and revoke, disputes, rule, feedback, confirm and retract."""
+"""The kb team commands: key list and revoke, disputes, rule, feedback, confirm and retract,
+and the withdrawal lines kb forget and kb retract share."""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -10,25 +12,30 @@ from typing import Annotated, Any, Literal
 import typer
 
 from hivewise_core import serving
-from hivewise_core.config import build_classifier, build_completer, load_config
-from hivewise_core.disputes import RulingOutcome, reroute_open_disputes, rule
-from hivewise_core.errors import HivewiseError, RulingBlocked
-from hivewise_core.feedback import confirm
+from hivewise_core.config import build_classifier, build_completer
+from hivewise_core.disputes import RulingOutcome, RulingResult, reroute_open_disputes, rule
+from hivewise_core.errors import RulingBlocked
+from hivewise_core.feedback import FeedbackResult, confirm
 from hivewise_core.models import TokenBudget
-from hivewise_core.privacy.redact import redact_text
+from hivewise_core.privacy.redact import redact_line, redact_text
 from hivewise_core.records import Dispute, KeyRecord, Principal
 from hivewise_core.sanitize import one_line_safe
-from hivewise_core.schema import Item
-from hivewise_core.withdrawal import compromise_key, retract
+from hivewise_core.schema import Item, Status
+from hivewise_core.serving import Citation
+from hivewise_core.wire import DisputeMember, DisputeView, WithdrawalSummary
+from hivewise_core.withdrawal import CompromiseReport, compromise_key, retract
 from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
     DirOption,
     JsonOption,
+    _erase_remote_or_local,
     _merged_target,
+    _with_remote,
     _with_solo,
     _withdrawal_classifier,
 )
-from hivewise_harvester.keys import ensure_device_key
+from hivewise_harvester.keys import enrolled_key_id, ensure_device_key
+from hivewise_harvester.remote import Remote, model, models, segment
 from hivewise_harvester.solo import Solo
 
 key_app = typer.Typer(help="Your device signing keys.", no_args_is_help=True)
@@ -51,40 +58,44 @@ def _key_dict(key: KeyRecord) -> dict[str, str | None]:
     }
 
 
+def _key_line(key: KeyRecord) -> str:
+    """One key as `kb key list` prints it, locally and in remote mode."""
+    return (
+        f"{one_line_safe(key.key_id)}  {one_line_safe(key.device_label)}  "
+        f"enrolled {key.enrolled_at.isoformat()}  "
+        f"revoked {_when(key.revoked_at) or '-'}  "
+        f"compromised-since {_when(key.compromised_since) or '-'}"
+    )
+
+
+def _echo_keys(keys: list[KeyRecord], *, as_json: bool) -> None:
+    if as_json:
+        typer.echo(json.dumps([_key_dict(key) for key in keys], indent=2))
+        return
+    for key in keys:
+        typer.echo(_key_line(key))
+
+
 @key_app.command(name="list")
 def key_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -> None:
     """List your keys: id, device label, enrolled, revoked and compromised-since. This
-    device's key is created and enrolled first when it needs one."""
+    device's key is created and enrolled first when it needs one. In remote mode the team
+    server lists your keys there, and nothing is created."""
+
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        _echo_keys(models(remote.get("/v1/keys"), KeyRecord), as_json=as_json)
+        return 0
+
+    if _with_remote(directory, remote_body):
+        return
 
     def body(solo: Solo) -> int:
         ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))
         person = team.ensure_person(solo)
-        keys = solo.store.list_keys(person.person_id)
-        if as_json:
-            typer.echo(json.dumps([_key_dict(key) for key in keys], indent=2))
-            return 0
-        for key in keys:
-            typer.echo(
-                f"{key.key_id}  {one_line_safe(key.device_label)}  "
-                f"enrolled {key.enrolled_at.isoformat()}  "
-                f"revoked {_when(key.revoked_at) or '-'}  "
-                f"compromised-since {_when(key.compromised_since) or '-'}"
-            )
+        _echo_keys(solo.store.list_keys(person.person_id), as_json=as_json)
         return 0
 
     _with_solo(directory, body)
-
-
-def _revoke_on_the_server(server_url: str, key_id: str) -> str:
-    """Why kb key revoke refuses on a member machine in team mode, and the two ways to revoke
-    the key where it is live: the server (the remote kb key revoke is M3b-2)."""
-    url, key = server_url.rstrip("/"), one_line_safe(key_id)
-    return (
-        f"kb key revoke does not reach {url} from this machine: sign in and call POST "
-        f"{url}/v1/keys/{key}/revoke (with compromised_since when the device was "
-        f"compromised), or ask an admin to run kb key revoke {key} [--compromised-since TIME] "
-        'on the team store ([store] adapter = "postgres"); then run kb enrol'
-    )
 
 
 def _compromise_time(text: str) -> datetime | None:
@@ -119,31 +130,37 @@ def key_revoke(
     or decline it in kb review, and its merged entries since then are removed. A rerun
     completes holds an earlier run left undone. A reason is stored as the deterministic
     redaction rules and kb.toml's privacy blocklist leave it, as one line. On a member
-    machine in team mode ([team] server_url set, the store not Postgres) it refuses and
-    changes nothing; revoke the key on the server instead."""
+    machine in remote mode ([team] server_url set, the store not Postgres) it revokes the
+    key on the server through your kb login session; kb enrol then replaces this device's
+    key if it was the one revoked."""
     since: datetime | None = None
     if compromised_since is not None:
         since = _compromise_time(compromised_since)
         if since is None:  # refused before the store is opened, so nothing is written
             typer.echo(_NEEDS_OFFSET, err=True)
             raise typer.Exit(2)
-    try:
-        config = load_config(directory)
-    except HivewiseError as exc:  # as _with_solo reports it
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(1) from exc
-    server_url = config.team.server_url
-    if server_url is not None and config.store.adapter != "postgres":
-        # A local revoke would report success while the key stays live on the server, and the
-        # next kb add would mint and enrol a fresh key beside it. No store is opened.
-        typer.echo(_revoke_on_the_server(server_url, key_id), err=True)
-        raise typer.Exit(1)
+
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        # The reason leaves the machine redacted; a RedactionError stops the revoke before
+        # anything is sent. No local key row is written: kb enrol retires a key the server
+        # reports revoked.
+        sent = {
+            "compromised_since": _when(since),
+            "reason": redact_line(reason, blocklist=solo.config.privacy.blocklist),
+        }
+        path = "/v1/keys/" + segment(key_id) + "/revoke"
+        report = model(remote.post(path, sent), CompromiseReport)
+        for line in _revoked_lines(key_id, report):
+            typer.echo(line)
+        if key_id == enrolled_key_id(solo):
+            typer.echo("this device's key is revoked; run kb enrol")
+        return 0
+
+    if _with_remote(directory, remote_body, not_found=key_id):
+        return
 
     def body(solo: Solo) -> int:
-        cleaned = None
-        if reason is not None:
-            redacted = redact_text(reason, blocklist=solo.config.privacy.blocklist).text
-            cleaned = one_line_safe(redacted) or None
+        cleaned = redact_line(reason, blocklist=solo.config.privacy.blocklist)
         with _withdrawal_classifier(solo) as classifier:
             context = team.ingest_context(solo, classifier)
             report = compromise_key(
@@ -155,27 +172,84 @@ def key_revoke(
                 context=context,
                 actor=solo.person_id,
             )
-        typer.echo(
-            f"revoked {key_id}; held {len(report.held)} items, "
-            f"removed {len(report.unmerged)} merged entries"
-        )
-        if report.deferred:
-            typer.echo(f"deferred re-checks: {len(report.deferred)}")
+        for line in _revoked_lines(key_id, report):
+            typer.echo(line)
         return 0
 
     _with_solo(directory, body)
 
 
-def _member_line(member: Item) -> str:
+def _revoked_lines(key_id: str, report: CompromiseReport) -> list[str]:
+    """The lines `kb key revoke` prints for a key revoked, locally and in remote mode."""
+    lines = [
+        f"revoked {one_line_safe(key_id)}; held {len(report.held)} items, "
+        f"removed {len(report.unmerged)} merged entries"
+    ]
+    if report.deferred:
+        lines.append(f"deferred re-checks: {len(report.deferred)}")
+    return lines
+
+
+def _member_line(
+    item_id: str,
+    status: Status,
+    valid_from: datetime,
+    explicit: bool,
+    source_type: str,
+    source_link: str,
+    claim: str,
+) -> str:
     """One dispute member: id, status, valid_from date (` explicit` when stated), and its
-    first source's type and link, then its claim, each text field one safe line."""
+    first source's type and link, then its claim, each text field one safe line. The local
+    and the remote `kb disputes` both print it."""
+    stated = " explicit" if explicit else ""
+    return (
+        f"  {one_line_safe(item_id)}  {status.value}  {valid_from.date().isoformat()}{stated}  "
+        f"{one_line_safe(source_type)}  {one_line_safe(source_link)}  {one_line_safe(claim)}"
+    )
+
+
+def _item_member_line(member: Item) -> str:
+    """`_member_line` for a member the local store holds."""
     core = member.core
     source = core.sources[0]
-    explicit = " explicit" if core.valid_from_explicit else ""
-    return (
-        f"  {core.id}  {member.status.value}  {core.valid_from.date().isoformat()}{explicit}  "
-        f"{one_line_safe(source.type)}  {one_line_safe(source.link)}  {one_line_safe(core.claim)}"
+    return _member_line(
+        core.id,
+        member.status,
+        core.valid_from,
+        core.valid_from_explicit,
+        source.type,
+        source.link,
+        core.claim,
     )
+
+
+def _view_member_line(member: DisputeMember) -> str:
+    """`_member_line` for a member as GET /v1/disputes shows it; `(missing)` with no row."""
+    citation = member.citation
+    if citation is None:
+        return _missing_line(member.id)
+    source = citation.sources[0]
+    return _member_line(
+        citation.id,
+        citation.status,
+        citation.valid_from,
+        member.valid_from_explicit,
+        source.type,
+        source.link,
+        citation.claim,
+    )
+
+
+def _missing_line(member_id: str) -> str:
+    """A dispute member no longer stored."""
+    return f"  {one_line_safe(member_id)}  (missing)"
+
+
+def _dispute_line(dispute_id: str, scope: str, owner: str | None) -> str:
+    """The line each dispute `kb disputes` lists starts with."""
+    shown = "(none eligible)" if owner is None else one_line_safe(owner)
+    return f"dispute {one_line_safe(dispute_id)}  scope {one_line_safe(scope)}  owner {shown}"
 
 
 def _dispute_dict(solo: Solo, dispute: Dispute) -> dict[str, Any]:
@@ -192,7 +266,22 @@ def _dispute_dict(solo: Solo, dispute: Dispute) -> dict[str, Any]:
 def disputes(as_json: JsonOption = False, directory: DirOption = Path(".")) -> None:
     """List the open disputes you can read: each one's scope and owner, then each member's
     status, valid-from date, source and claim; a member no longer stored shows as missing.
-    Routing runs again first for a dispute whose owner is no longer eligible."""
+    Routing runs again first for a dispute whose owner is no longer eligible. In remote mode
+    the team server lists the ones you read there, with their stored owners."""
+
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        views = models(remote.get("/v1/disputes"), DisputeView)
+        if as_json:
+            typer.echo(json.dumps([view.model_dump(mode="json") for view in views], indent=2))
+            return 0
+        for view in views:
+            typer.echo(_dispute_line(view.id, view.scope, view.owner))
+            for member in view.members:
+                typer.echo(_view_member_line(member))
+        return 0
+
+    if _with_remote(directory, remote_body):
+        return
 
     def body(solo: Solo) -> int:
         # The context classifies nothing, so it has no spend to keep.
@@ -203,11 +292,12 @@ def disputes(as_json: JsonOption = False, directory: DirOption = Path(".")) -> N
             typer.echo(json.dumps([_dispute_dict(solo, dispute) for dispute in found], indent=2))
             return 0
         for dispute in found:
-            owner = "(none eligible)" if dispute.owner is None else one_line_safe(dispute.owner)
-            typer.echo(f"dispute {dispute.id}  scope {one_line_safe(dispute.scope)}  owner {owner}")
+            typer.echo(_dispute_line(dispute.id, dispute.scope, dispute.owner))
             for member_id in dispute.item_ids:
                 member = solo.store.get(member_id, solo.reader)
-                typer.echo(f"  {member_id}  (missing)" if member is None else _member_line(member))
+                typer.echo(
+                    _missing_line(member_id) if member is None else _item_member_line(member)
+                )
         return 0
 
     _with_solo(directory, body)
@@ -240,7 +330,8 @@ def kb_rule(
     --contexts. The ruling is a decision item you write and approve, and a claim you give is
     stored as the deterministic redaction rules and kb.toml's privacy blocklist leave it.
     Routing runs again first for a dispute whose owner is no longer eligible. A tombstoned
-    claim is refused with the reason, exit 2."""
+    claim is refused with the reason, exit 2. In remote mode the team server rules, as you,
+    the claim redacted here first."""
     given = [
         (outcome, value)
         for outcome, value in (
@@ -254,6 +345,18 @@ def kb_rule(
         ctx.fail("give exactly one of --keep, --replace or --contexts")
     [(outcome, value)] = given
     keeps = outcome is RulingOutcome.KEEP
+
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        # A RedactionError stops the ruling before anything is sent; a 400 (a tombstoned
+        # claim, a keep outside the dispute, an empty claim) exits 2 with its reason.
+        sent = value if keeps else redact_text(value, blocklist=solo.config.privacy.blocklist).text
+        path = "/v1/disputes/" + segment(dispute_id) + "/rule"
+        result = model(remote.post(path, {outcome.value: sent}), RulingResult)
+        typer.echo(_ruled_line(result))
+        return 0
+
+    if _with_remote(directory, remote_body, not_found=dispute_id):
+        return
 
     def body(solo: Solo) -> int:
         # A ruling classifies nothing, so the context has no spend to keep.
@@ -277,13 +380,18 @@ def kb_rule(
             # empty claim) is no HivewiseError, so _with_solo would let it escape.
             typer.echo(str(exc), err=True)
             return 2
-        typer.echo(
-            f"ruled {result.dispute_id}: {result.outcome.value}, ruling {result.ruling_id}, "
-            f"superseded {len(result.superseded)}"
-        )
+        typer.echo(_ruled_line(result))
         return 0
 
     _with_solo(directory, body)
+
+
+def _ruled_line(result: RulingResult) -> str:
+    """The line `kb rule` prints for a ruling made."""
+    return (
+        f"ruled {one_line_safe(result.dispute_id)}: {result.outcome.value}, "
+        f"ruling {one_line_safe(result.ruling_id)}, superseded {len(result.superseded)}"
+    )
 
 
 def kb_feedback(
@@ -303,7 +411,20 @@ def kb_feedback(
     moves the item's trust, and enough people's wrong votes make it contested, which asks
     its topic owner to confirm it. A note is stored as the deterministic redaction rules and
     kb.toml's privacy blocklist leave it, then screened; a flagged one shows in kb review
-    list and kb status, and the vote still counts."""
+    list and kb status, and the vote still counts. In remote mode the vote is cast on the
+    team server, as yourself, the note redacted here first."""
+
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        # A RedactionError stops the vote before anything is sent.
+        blocklist = solo.config.privacy.blocklist
+        redacted = None if note is None else redact_text(note, blocklist=blocklist).text
+        sent = {"item_id": item_id, "value": value, "note": redacted}
+        result = model(remote.post("/v1/feedback", sent), FeedbackResult)
+        typer.echo(_vote_line(result.item_id, value, result.trust, result.status))
+        return 0
+
+    if _with_remote(directory, remote_body, not_found=item_id):
+        return
 
     def body(solo: Solo) -> int:
         config = solo.config
@@ -325,15 +446,29 @@ def kb_feedback(
             context=team.ingest_context(solo, build_classifier(config)),
             actor=person_id,
         )
-        typer.echo(f"voted {result.item_id}: {value}, trust {result.trust}, {result.status.value}")
+        typer.echo(_vote_line(result.item_id, value, result.trust, result.status))
         return 0
 
     _with_solo(directory, body)
 
 
+def _vote_line(item_id: str, value: str, trust: float, status: Status) -> str:
+    """The line `kb feedback` prints for a vote cast."""
+    return f"voted {one_line_safe(item_id)}: {value}, trust {trust}, {status.value}"
+
+
 def kb_confirm(item_id: str, directory: DirOption = Path(".")) -> None:
     """Confirm a contested item you are the topic owner of: it returns to active and its
-    votes reset."""
+    votes reset. In remote mode the team server confirms it, as you."""
+
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        path = "/v1/items/" + segment(item_id) + "/confirm"
+        confirmed = model(remote.post(path, {}), Citation)
+        typer.echo(_confirmed_line(confirmed.id))
+        return 0
+
+    if _with_remote(directory, remote_body, not_found=item_id):
+        return
 
     def body(solo: Solo) -> int:
         # Confirming classifies nothing, so the context has no spend to keep.
@@ -341,10 +476,15 @@ def kb_confirm(item_id: str, directory: DirOption = Path(".")) -> None:
         confirmed = confirm(
             solo.store, item_id, person_id=solo.person_id, context=context, actor=solo.person_id
         )
-        typer.echo(f"confirmed {confirmed.core.id}")
+        typer.echo(_confirmed_line(confirmed.core.id))
         return 0
 
     _with_solo(directory, body)
+
+
+def _confirmed_line(item_id: str) -> str:
+    """The line `kb confirm` prints for an item confirmed."""
+    return f"confirmed {one_line_safe(item_id)}"
 
 
 def kb_retract(item_id: str, directory: DirOption = Path(".")) -> None:
@@ -353,7 +493,9 @@ def kb_retract(item_id: str, directory: DirOption = Path(".")) -> None:
     who reads its scope, are the person of its person scope, or are an admin. What it
     superseded is restored, what it was linked to is re-checked, and co-contributors who
     read it are notified. An item merged into another is retracted from it, its merged
-    entry's author counting as its author."""
+    entry's author counting as its author. In remote mode the team server retracts it, as
+    you; an id it does not hold that this machine's store does (an item from before you
+    joined the team) is retracted here, as without a server."""
 
     def body(solo: Solo) -> int:
         target_id = _merged_target(solo, item_id)
@@ -362,18 +504,86 @@ def kb_retract(item_id: str, directory: DirOption = Path(".")) -> None:
             report = retract(
                 solo.store, item_id, person_id=solo.person_id, context=context, actor=solo.person_id
             )
-        if target_id is not None:
-            typer.echo(
-                f"retracted {item_id} (merged into {target_id}): {report.tombstones} tombstones"
-            )
-            return 0
-        typer.echo(
-            f"retracted {item_id}: {report.unlinked} links removed, "
-            f"restored {report.restored or 'nothing'}, rechecked {len(report.rechecked)}, "
-            f"notified {len(report.notified)}"
+        lines = _withdrawal_lines(
+            "retracted",
+            item_id,
+            merged=target_id is not None,
+            merged_into=target_id,
+            tombstones=report.tombstones,
+            unlinked=report.unlinked,
+            restored=report.restored,
+            rechecked=len(report.rechecked),
+            notified=len(report.notified),
+            deferred=len(report.deferred),
         )
-        if report.deferred:
-            typer.echo(f"deferred re-checks: {len(report.deferred)}")
+        for line in lines:
+            typer.echo(line)
         return 0
 
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        def on_server() -> int:
+            path = "/v1/items/" + segment(item_id) + "/retract"
+            _echo_summary("retracted", model(remote.post(path, {}), WithdrawalSummary))
+            return 0
+
+        return _erase_remote_or_local(solo, item_id, on_server, body)
+
+    if _with_remote(directory, remote_body, not_found=item_id):
+        return
     _with_solo(directory, body)
+
+
+def _withdrawal_lines(
+    verb: Literal["forgot", "retracted"],
+    item_id: str,
+    *,
+    merged: bool,
+    merged_into: str | None,
+    tombstones: int,
+    unlinked: int,
+    restored: Sequence[str],
+    rechecked: int,
+    notified: int,
+    deferred: int,
+) -> list[str]:
+    """The lines `kb forget` (`verb` "forgot") and `kb retract` ("retracted") print, locally
+    and in remote mode.
+
+    An id erased from the item it was merged into prints its stones, naming that item when
+    `merged_into` does (the server names it only to a reader of its scope). Otherwise the
+    withdrawal's counts follow, a forget's stones first (a retraction's own stones on a row
+    are not counted), then a line of deferred re-checks when there were any.
+    """
+    shown = one_line_safe(item_id)
+    if merged:
+        into = (
+            "merged entry" if merged_into is None else f"merged into {one_line_safe(merged_into)}"
+        )
+        return [f"{verb} {shown} ({into}): {tombstones} tombstones"]
+    stones = f"{tombstones} tombstones, " if verb == "forgot" else ""
+    ids = [one_line_safe(each) for each in restored]
+    lines = [
+        f"{verb} {shown}: {stones}{unlinked} links removed, restored {ids or 'nothing'}, "
+        f"rechecked {rechecked}, notified {notified}"
+    ]
+    if deferred:
+        lines.append(f"deferred re-checks: {deferred}")
+    return lines
+
+
+def _echo_summary(verb: Literal["forgot", "retracted"], summary: WithdrawalSummary) -> None:
+    """Print `_withdrawal_lines` for a withdrawal the team server answered."""
+    lines = _withdrawal_lines(
+        verb,
+        summary.item_id,
+        merged=summary.merged,
+        merged_into=summary.merged_into,
+        tombstones=summary.tombstones,
+        unlinked=summary.unlinked,
+        restored=summary.restored,
+        rechecked=summary.rechecked,
+        notified=summary.notified,
+        deferred=summary.deferred,
+    )
+    for line in lines:
+        typer.echo(line)

@@ -245,5 +245,11 @@ def pkce_pair() -> tuple[str, str]:
     base64url of the verifier's SHA-256.
     """
     verifier = secrets.token_urlsafe(32)
+    return verifier, s256(verifier)
+
+
+def s256(verifier: str) -> str:
+    """The PKCE S256 challenge of `verifier` (RFC 7636): the unpadded base64url of its
+    SHA-256."""
     digest = hashlib.sha256(verifier.encode()).digest()
-    return verifier, base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()

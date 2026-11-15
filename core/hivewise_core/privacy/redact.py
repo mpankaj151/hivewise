@@ -37,6 +37,7 @@ from typing import NamedTuple
 from pydantic import BaseModel, ConfigDict
 
 from hivewise_core.errors import RedactionError
+from hivewise_core.sanitize import one_line_safe
 
 Span = tuple[int, int]
 Finder = Callable[[re.Match[str]], list[Span]]
@@ -455,3 +456,12 @@ def redact_text(text: str, *, blocklist: Sequence[str] = ()) -> Redaction:
         failure = type(exc).__name__
     # Raised outside the handler so the original exception is not attached as context.
     raise RedactionError(f"redaction failed: {failure}")
+
+
+def redact_line(text: str | None, *, blocklist: Sequence[str]) -> str | None:
+    """`text` as the deterministic rules and `blocklist` leave it (`redact_text`), as one
+    safe line; None for None and for text that leaves nothing. The one rule a key
+    revocation's reason is stored by, by `kb key revoke` and the server alike."""
+    if text is None:
+        return None
+    return one_line_safe(redact_text(text, blocklist=blocklist).text) or None

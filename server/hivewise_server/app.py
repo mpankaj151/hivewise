@@ -50,13 +50,20 @@ from hivewise_server.principals import Caller, Unauthenticated, resolve_caller
 from hivewise_server.routes import (
     Handler,
     auth,
+    cli,
+    disputes,
     enrol,
+    held,
+    items,
     keys,
+    notices,
     persons,
     push,
     review,
     serving,
+    status,
     tokens,
+    tombstones,
 )
 from hivewise_server.tokens import TOKEN_PREFIX, authenticate_token, parse_token
 
@@ -342,9 +349,16 @@ def build_app(ctx: ServerContext, *, host: str | None = None, port: int | None =
     _serve_tools(mcp, ctx)
     routes = [
         *auth.ROUTES,
+        *cli.ROUTES,
         *tokens.ROUTES,
         *serving.ROUTES,
         *review.ROUTES,
+        *disputes.ROUTES,
+        *items.ROUTES,
+        *held.ROUTES,
+        *notices.ROUTES,
+        *status.ROUTES,
+        *tombstones.ROUTES,
         *enrol.ROUTES,
         *keys.ROUTES,
         *push.ROUTES,

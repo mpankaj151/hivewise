@@ -224,3 +224,5 @@ __marimo__/
 *.sqlite-wal
 *.sqlite-shm
 kb.toml
+# The Compose deployment's kb.toml files hold no secret and are part of the repository.
+!deploy/compose/**/kb.toml

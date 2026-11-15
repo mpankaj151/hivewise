@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import sys
 import time
 from collections import Counter
@@ -47,9 +48,10 @@ from hivewise_core.schema import (
     Status,
     new_item_id,
 )
-from hivewise_core.serving import _shadowed, kb_brief
+from hivewise_core.serving import Citation, _shadowed, kb_brief
 from hivewise_core.store import SearchQuery
-from hivewise_core.withdrawal import forget_item
+from hivewise_core.wire import TeamStatus, WithdrawalSummary
+from hivewise_core.withdrawal import forget_item, orphaned_held
 from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
     _BLOCKED,
@@ -57,7 +59,9 @@ from hivewise_harvester.cli._common import (
     JsonOption,
     _check_person_input,
     _classifier,
+    _erase_remote_or_local,
     _hit_dict,
+    _host,
     _key_status,
     _merged_target,
     _not_enrolled,
@@ -65,14 +69,18 @@ from hivewise_harvester.cli._common import (
     _push_after_accept,
     _push_failure,
     _push_line,
+    _remote_failure,
     _returned_line,
     _text_leaves_machine,
     _Unanswered,
+    _with_remote,
     _with_solo,
     _withdrawal_classifier,
 )
 from hivewise_harvester.cli.review_cmd import _expire, review_app, write_line
 from hivewise_harvester.cli.team_cmd import (
+    _echo_summary,
+    _withdrawal_lines,
     disputes,
     kb_confirm,
     kb_feedback,
@@ -82,7 +90,7 @@ from hivewise_harvester.cli.team_cmd import (
 )
 from hivewise_harvester.harvest import build_connectors, build_roles, load_status
 from hivewise_harvester.harvest import harvest as run_harvest
-from hivewise_harvester.hook import render_brief, session_start
+from hivewise_harvester.hook import remote_brief, render_brief, session_start
 from hivewise_harvester.keys import (
     DEVICE_KEY_FILENAME,
     enrolment_url,
@@ -91,6 +99,29 @@ from hivewise_harvester.keys import (
     sign_items,
 )
 from hivewise_harvester.push import queue_sink, queued, refused_count, rejected_ids, team_mode
+from hivewise_harvester.remote import (
+    LOGIN_WAIT,
+    REMOTE_TIMEOUT,
+    CliSession,
+    CliToken,
+    PendingLogin,
+    Remote,
+    RemoteError,
+    challenge_for,
+    forget_pending,
+    forget_session,
+    load_pending,
+    load_session,
+    model,
+    models,
+    open_remote,
+    remote_mode,
+    save_pending,
+    save_session,
+    segment,
+    send,
+    sync_tombstones,
+)
 from hivewise_harvester.solo import Solo, rewrite_solo_identity, set_team_server_url
 
 __all__ = ["app", "write_line"]
@@ -299,13 +330,32 @@ def search(
 ) -> None:
     """Search the knowledge base by keyword and meaning. The query is searched, and so
     embedded, as the deterministic redaction rules and [privacy] blocklist leave it; if
-    redaction fails nothing is searched and it exits 1."""
+    redaction fails nothing is searched and it exits 1. In remote mode the team server
+    searches what you read there, and its results carry no score."""
+    # A date with no offset is UTC.
+    when = as_of.replace(tzinfo=UTC) if as_of and as_of.tzinfo is None else as_of
+
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        # A RedactionError stops the search before anything is sent.
+        query = redact_text(text, blocklist=solo.config.privacy.blocklist).text
+        sent = {"query": query, "k": k, "as_of": None if when is None else when.isoformat()}
+        citations = models(remote.post("/v1/search", sent), Citation)
+        if as_json:
+            typer.echo(json.dumps([c.model_dump(mode="json") for c in citations], indent=2))
+            return 0
+        if not citations:
+            typer.echo("no results")
+        for citation in citations:
+            typer.echo(_result_line(citation.status, citation.id, citation.claim))
+        return 0
+
+    if _with_remote(directory, remote_body):
+        return
 
     def body(solo: Solo) -> int:
         # A RedactionError stops the search before the store sees the query, reported as
         # kb add reports it.
         query = redact_text(text, blocklist=solo.config.privacy.blocklist).text
-        when = as_of.replace(tzinfo=UTC) if as_of and as_of.tzinfo is None else as_of
         # Of a duplicate pair both found, only the wider or earlier copy, as kb_search shows.
         hits = _shadowed(solo.store.search(SearchQuery(text=query, k=k, as_of=when), solo.reader))
         if as_json:
@@ -315,13 +365,18 @@ def search(
             typer.echo("no results")
             return 0
         for hit in hits:
-            typer.echo(
-                f"{hit.score:6.3f}  {hit.item.status.value:<10} "
-                f"{hit.item.core.id}  {one_line_safe(hit.item.core.claim)}"
-            )
+            item = hit.item
+            line = _result_line(item.status, item.core.id, item.core.claim)
+            typer.echo(f"{hit.score:6.3f}  {line}")
         return 0
 
     _with_solo(directory, body)
+
+
+def _result_line(status: Status, item_id: str, claim: str) -> str:
+    """One search result as `kb search` prints it, after the score a local search shows. In
+    remote mode the id is the server's text, so it prints as one safe line too."""
+    return f"{status.value:<10} {one_line_safe(item_id)}  {one_line_safe(claim)}"
 
 
 _REJECT = "reject_"
@@ -343,7 +398,12 @@ def status(
     ingest rejections by reason, what the team server rejected of your pushes, the push
     queue and the items it returned for re-review, the disputes no one is eligible to own,
     for an admin the contested items no listed expert is eligible for, the flagged feedback
-    notes, how many notices wait for you, and how many held items your keys signed."""
+    notes, how many notices wait for you, how many held items your keys signed, for an
+    admin the held items whose key's person cannot read them, and in remote mode whether
+    you are signed in to the team server, never the session itself. Signed in, the team
+    server's view for you follows: its item counts in the scopes you read, your kb_add queue
+    and expired documents there, and its disputes, contested items, flagged notes, notices
+    and held items as those lines count them here."""
 
     def body(solo: Solo) -> int:
         # The audit is read before this run writes anything, so the last activity it reports
@@ -363,8 +423,18 @@ def status(
             if context.graph.is_admin(solo.person_id)
             else []
         )
+        # Held items whose key's person cannot read them wait for no one: only an admin who
+        # reads them may decline them, so only an admin is shown them.
+        orphaned = (
+            orphaned_held(solo.store, graph=context.graph, reader=solo.reader)
+            if context.graph.is_admin(solo.person_id)
+            else []
+        )
         meta = solo.store.get_meta()
         leaves = _text_leaves_machine(solo.config)
+        remote = remote_mode(solo.config)
+        session = _signed_in(solo) if remote else None
+        server = _server_status(solo) if remote else None
         harvested = load_status(solo.directory)
         documents = review.queue(solo.store, reviewer=solo.reader.person_id)
         queue = {
@@ -372,7 +442,9 @@ def status(
             "candidates": sum(len(doc.items) for doc in documents),
             "flagged": sum(len(doc.flagged) for doc in documents),
             "pending_write": sum(len(doc.pending_write) for doc in documents),
-            "expired": len(review.expired_documents(solo.store, reader=solo.reader)),
+            "expired": len(
+                review.expired_documents(solo.store, reader=solo.reader, only=team.own_rows(solo))
+            ),
         }
         batches = queued(solo)
         push_queue: dict[str, Any] = {
@@ -390,14 +462,22 @@ def status(
             if item.core.approval is None
         }
         returned = sum(1 for item_id in harvested.returned_for_review if item_id in waiting)
+        # The team store is many people's: its counts are the operator's scopes', with no
+        # one's review queue, its newest audit row is any scope's activity, so none is shown,
+        # and only the operator's own rejections are theirs.
+        own_audit = audit
+        if solo.on_team_store:
+            own_audit = [event for event in audit if event.actor == solo.person_id]
         # The team store is named by its adapter, and its DSN's variable on the text line:
         # never the DSN, which can carry a password.
         report: dict[str, Any] = {
             "store": "postgres" if solo.on_team_store else str(directory / solo.config.store.path),
             "embedding": {"model": meta.embedding_model, "dimension": meta.embedding_dimension},
-            "counts": solo.store.counts_by_status(),
+            "counts": solo.store.counts_by_status(solo.reader if solo.on_team_store else None),
             "pending_candidates": queue["candidates"],
-            "last_activity": audit[-1].time.isoformat() if audit else None,
+            "last_activity": (
+                audit[-1].time.isoformat() if audit and not solo.on_team_store else None
+            ),
             "sources": {
                 name: health.model_dump(mode="json") for name, health in harvested.sources.items()
             },
@@ -406,7 +486,7 @@ def status(
             "queue": queue,
             "text_leaves_machine": leaves,
             # The M3a sections start here, in their fixed order; each is always present.
-            "rejections": _rejections([event.action for event in audit]),
+            "rejections": _rejections([event.action for event in own_audit]),
             "server_rejections": dict(sorted(harvested.server_rejections.items())),
             "push_queue": push_queue,
             "returned_for_review": returned,
@@ -417,10 +497,25 @@ def status(
             "flagged_notes": len(flagged_notes(solo.store, reader=solo.reader)),
             "notices": len(solo.store.list_notices(solo.person_id)),
             "held": len(review.held(solo.store, person_id=solo.person_id, reader=solo.reader)),
+            "held_orphaned": [item.core.id for item in orphaned],
+            # The session itself is never shown: only whom it is for, and until when.
+            "signed_in": None
+            if session is None
+            else {
+                "server": one_line_safe(_host(session.server_url)),
+                "person_id": session.person_id,
+                "expires_at": session.expires_at.isoformat(),
+            },
+            "server": _server_report(server),
+            "tombstones_until": (
+                None
+                if harvested.tombstones_until is None
+                else harvested.tombstones_until.isoformat()
+            ),
         }
         if as_json:
             typer.echo(json.dumps(report, indent=2))
-            return 0
+            return _server_failure(solo, server)
         if solo.on_team_store:
             typer.echo(f"store: postgres ({solo.config.store.dsn_env})")
         else:
@@ -447,6 +542,16 @@ def status(
             f"{queue['expired']} expired"
         )
         typer.echo("text leaves this machine: " + ("; ".join(leaves) if leaves else "no"))
+        if remote:
+            signed = report["signed_in"]
+            typer.echo(
+                "signed in: no (run kb login)"
+                if signed is None
+                else f"signed in: {signed['server']} as {one_line_safe(signed['person_id'])} "
+                f"until {signed['expires_at']}"
+            )
+        if report["tombstones_until"] is not None:
+            typer.echo(f"tombstone sync: until {report['tombstones_until']}")
         # The M3a sections follow, in their fixed order, each omitted when it is empty.
         if report["rejections"]:
             typer.echo("rejections:")
@@ -472,21 +577,112 @@ def status(
                 f"returned for re-review: {returned} items the server rejected for now; "
                 "run kb review"
             )
-        if report["disputes_without_owner"]:
-            unowned = " ".join(report["disputes_without_owner"])
-            typer.echo(f"disputes without an eligible owner: {unowned}")
-        if report["contested_unlisted"]:
-            contested = " ".join(report["contested_unlisted"])
-            typer.echo(f"contested without a listed expert: {contested}")
-        if report["flagged_notes"]:
-            typer.echo(f"flagged feedback notes: {report['flagged_notes']}")
-        if report["notices"]:
-            typer.echo(f"notices: {report['notices']}")
-        if report["held"]:
-            typer.echo(f"held: {report['held']}")
-        return 0
+        for line in _team_lines(
+            disputes_without_owner=report["disputes_without_owner"],
+            contested_unlisted=report["contested_unlisted"],
+            flagged_notes=report["flagged_notes"],
+            notices=report["notices"],
+            held=report["held"],
+            held_orphaned=report["held_orphaned"],
+        ):
+            typer.echo(line)
+        if isinstance(server, TeamStatus):
+            for line in _server_lines(solo.config.team.server_url or "", server):
+                typer.echo(line)
+        return _server_failure(solo, server)
 
     _with_solo(directory, body)
+
+
+def _team_lines(
+    *,
+    disputes_without_owner: list[str],
+    contested_unlisted: list[str],
+    flagged_notes: int,
+    notices: int,
+    held: int,
+    held_orphaned: list[str],
+) -> list[str]:
+    """The team-state lines `kb status` prints, for this machine's store and for the team
+    server's view alike, each omitted when it is empty or zero; every id one safe line."""
+
+    def ids(values: list[str]) -> str:
+        return " ".join(one_line_safe(value) for value in values)
+
+    lines: list[str] = []
+    if disputes_without_owner:
+        lines.append(f"disputes without an eligible owner: {ids(disputes_without_owner)}")
+    if contested_unlisted:
+        lines.append(f"contested without a listed expert: {ids(contested_unlisted)}")
+    if flagged_notes:
+        lines.append(f"flagged feedback notes: {flagged_notes}")
+    if notices:
+        lines.append(f"notices: {notices}")
+    if held:
+        lines.append(f"held: {held}")
+    if held_orphaned:
+        lines.append(f"held without a reader to re-approve: {ids(held_orphaned)}")
+    return lines
+
+
+def _server_status(solo: Solo) -> TeamStatus | RemoteError | None:
+    """The team server's view for the signed-in person (GET /v1/status), or the RemoteError
+    it failed with; None with no session.json, which is no server part and no failure."""
+    try:
+        with open_remote(solo) as remote:
+            return model(remote.get("/v1/status"), TeamStatus)
+    except RemoteError as exc:
+        return None if exc.code == "not_signed_in" else exc
+
+
+def _server_report(server: TeamStatus | RemoteError | None) -> dict[str, Any] | None:
+    """`kb status --json`'s `server`: the team server's view, null signed out, or the one
+    word its failure was."""
+    if isinstance(server, RemoteError):
+        return {"error": one_line_safe(server.code)}
+    return None if server is None else server.model_dump(mode="json")
+
+
+def _server_lines(server_url: str, view: TeamStatus) -> list[str]:
+    """The server block `kb status` prints after its local sections: the server's host,
+    its item counts, your queue there, then its team-state lines (`_team_lines`). Every
+    text the server sent is one safe line."""
+    queue = view.queue
+    return [
+        f"server: {one_line_safe(_host(server_url))}",
+        *(f"  {one_line_safe(name)}: {count}" for name, count in view.counts.items()),
+        f"server queue: {queue.documents} documents, {queue.candidates} candidates "
+        f"({queue.flagged} flagged), {queue.expired} expired",
+        *_team_lines(
+            disputes_without_owner=view.disputes_without_owner,
+            contested_unlisted=view.contested_unlisted,
+            flagged_notes=view.flagged_notes,
+            notices=view.notices,
+            held=view.held,
+            held_orphaned=view.held_orphaned,
+        ),
+    ]
+
+
+def _server_failure(solo: Solo, server: TeamStatus | RemoteError | None) -> int:
+    """`kb status`'s exit code once its output is printed: 0, or for a server part that
+    failed, its `_remote_failure` line on stderr and that line's code."""
+    if not isinstance(server, RemoteError):
+        return 0
+    line, code = _remote_failure(server, solo.config.team.server_url or "", not_found=None)
+    typer.echo(line, err=True)
+    return code
+
+
+def _signed_in(solo: Solo) -> CliSession | None:
+    """The saved session remote commands would send, when there is one: saved for `[team]
+    server_url` and the `[solo]` person (`open_remote`'s rule). Its expiry is the server's to
+    judge, so an expired one still counts."""
+    session = load_session(solo.directory)
+    server_url = (solo.config.team.server_url or "").rstrip("/")
+    if session is None or (session.server_url, session.person_id) != (server_url, solo.person_id):
+        return None
+    return session
 
 
 @app.command()
@@ -502,7 +698,9 @@ def forget(
     scope, are the person of its person scope, or are an admin (--everyone: only such an
     expert or an admin). What it superseded is restored, what it was linked to is
     re-checked, and co-contributors who read it are notified. An item merged into another is
-    erased from it, its merged entry's author counting as its author."""
+    erased from it, its merged entry's author counting as its author. In remote mode the team
+    server erases it, as you; an id it does not hold that this machine's store does (an item
+    from before you joined the team) is erased here, as without a server."""
 
     def body(solo: Solo) -> int:
         target_id = _merged_target(solo, item_id)
@@ -516,20 +714,33 @@ def forget(
                 context=context,
                 actor=solo.person_id,
             )
-        if target_id is not None:
-            typer.echo(
-                f"forgot {item_id} (merged into {target_id}): {erasure.tombstones} tombstones"
-            )
-            return 0
-        typer.echo(
-            f"forgot {item_id}: {erasure.tombstones} tombstones, {erasure.unlinked} links removed, "
-            f"restored {withdrawal.restored or 'nothing'}, rechecked {len(withdrawal.rechecked)}, "
-            f"notified {len(withdrawal.notified)}"
+        lines = _withdrawal_lines(
+            "forgot",
+            item_id,
+            merged=target_id is not None,
+            merged_into=target_id,
+            tombstones=erasure.tombstones,
+            unlinked=erasure.unlinked,
+            restored=withdrawal.restored,
+            rechecked=len(withdrawal.rechecked),
+            notified=len(withdrawal.notified),
+            deferred=len(withdrawal.deferred),
         )
-        if withdrawal.deferred:
-            typer.echo(f"deferred re-checks: {len(withdrawal.deferred)}")
+        for line in lines:
+            typer.echo(line)
         return 0
 
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        def on_server() -> int:
+            path = "/v1/items/" + segment(item_id) + "/forget"
+            summary = model(remote.post(path, {"everyone": everyone}), WithdrawalSummary)
+            _echo_summary("forgot", summary)
+            return 0
+
+        return _erase_remote_or_local(solo, item_id, on_server, body)
+
+    if _with_remote(directory, remote_body, not_found=item_id):
+        return
     _with_solo(directory, body)
 
 
@@ -544,10 +755,20 @@ def brief(
     as_json: JsonOption = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Show a project's recent decisions, open questions and active disputes."""
+    """Show a project's recent decisions, open questions and active disputes. In remote mode
+    the team server's brief, of what you read there; the project is sent as the
+    deterministic redaction rules and [privacy] blocklist leave it."""
+    chosen = project_for_cwd(os.getcwd()) if project is None else project
+
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        result = remote_brief(remote, chosen, blocklist=solo.config.privacy.blocklist)
+        typer.echo(result.model_dump_json(indent=2) if as_json else render_brief(result))
+        return 0
+
+    if _with_remote(directory, remote_body):
+        return
 
     def body(solo: Solo) -> int:
-        chosen = project_for_cwd(os.getcwd()) if project is None else project
         result = kb_brief(
             solo.store,
             reader=solo.reader,
@@ -786,7 +1007,143 @@ def enrol(
     _with_solo(directory, body)
 
 
+_NO_LOGIN = "no sign-in in progress; run kb login"
+
+
+@app.command()
+def login(
+    code: Annotated[
+        str | None,
+        typer.Option("--code", help="The code the sign-in page showed", show_default=False),
+    ] = None,
+    directory: DirOption = Path("."),
+) -> None:
+    """Sign in to the team server ([team] server_url) as the [solo] person, so the team's
+    commands run there as you. Without --code this prints a link: open it signed in, then
+    run kb login --code with the code the page shows, within 10 minutes. The session is
+    kept in session.json, readable by you alone, and never printed; the server decides when
+    it expires."""
+    try:
+        config = load_config(directory)
+    except HivewiseError as exc:  # as _with_solo reports one
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    if not config.team.server_url:
+        _usage("kb login needs [team] server_url")
+    # The form open_remote compares a saved session's server URL with.
+    server_url = config.team.server_url.rstrip("/")
+    if code is None:
+        verifier = secrets.token_urlsafe(32)
+        pending = PendingLogin(
+            server_url=server_url, created_at=datetime.now(UTC), verifier=verifier
+        )
+        try:
+            save_pending(directory, pending)
+        except OSError as exc:
+            typer.echo(f"login.json not written ({type(exc).__name__})", err=True)
+            raise typer.Exit(1) from None
+        typer.echo("open this link signed in, then run kb login --code <the code it shows>:")
+        typer.echo(f"{server_url}/auth/cli?challenge={challenge_for(verifier)}")
+        return
+    given = code
+
+    def body(solo: Solo) -> int:
+        return _login_with_code(solo, server_url, given)
+
+    _with_solo(directory, body)
+
+
+def _login_with_code(solo: Solo, server_url: str, code: str) -> int:
+    """`kb login --code`: trade the code and the sign-in's verifier for a session, and keep
+    it when it is the `[solo]` person's."""
+    pending = load_pending(solo.directory)
+    if (
+        pending is None
+        or pending.server_url != server_url
+        or datetime.now(UTC) - pending.created_at > LOGIN_WAIT
+    ):
+        typer.echo(_NO_LOGIN, err=True)
+        return 1
+    try:
+        with httpx.Client(timeout=REMOTE_TIMEOUT) as http:
+            answered = send(
+                http,
+                "POST",
+                f"{server_url}/auth/cli/token",
+                json={"code": code, "verifier": pending.verifier},
+            )
+        token = model(answered, CliToken)
+    except RemoteError as exc:
+        if exc.status == 400:  # the code is spent for this sign-in, whatever it was
+            forget_pending(solo.directory)
+            typer.echo("the code was not accepted; run kb login again", err=True)
+            return 1
+        line, exit_code = _remote_failure(exc, server_url, not_found=None)
+        typer.echo(line, err=True)
+        return exit_code
+    if token.person_id != solo.person_id:
+        typer.echo(
+            f"signed in as {one_line_safe(token.person_id)}, but [solo] person_id is "
+            f"{one_line_safe(solo.person_id)}; run the kb enrol line /me shows, then kb login",
+            err=True,
+        )
+        return 1
+    session = CliSession(
+        server_url=server_url,
+        person_id=token.person_id,
+        origin=token.origin,
+        expires_at=token.expires_at,
+        session=token.session,
+    )
+    save_session(solo.directory, session)
+    forget_pending(solo.directory)
+    typer.echo(
+        f"signed in to {one_line_safe(_host(server_url))} as {one_line_safe(token.person_id)} "
+        f"until {token.expires_at.isoformat()}"
+    )
+    return 0
+
+
+@app.command()
+def logout(directory: DirOption = Path(".")) -> None:
+    """Forget this install's signed-in session (session.json). Nothing is sent: the team
+    server lets the session lapse at its expiry."""
+    saved = load_session(directory)
+    if not forget_session(directory):
+        typer.echo("not signed in")
+        return
+    server_url = "" if saved is None else saved.server_url
+    if saved is None:  # a session.json that did not load: name the server kb.toml does
+        try:
+            server_url = load_config(directory).team.server_url or ""
+        except HivewiseError:
+            server_url = ""
+    typer.echo(f"signed out of {one_line_safe(_host(server_url))}")
+
+
 _NO_TEAM = "kb push needs [team] server_url"
+
+
+def _sync_tombstones(solo: Solo, *, err: bool) -> None:
+    """`kb push`'s and `kb harvest`'s tombstone sync in remote mode (`sync_tombstones`),
+    best-effort: it prints how many local copies it removed, when any, on stderr with `err`
+    (so --json output on stdout still parses). Without session.json it is skipped silently;
+    any other failure prints one line naming its code or type on stderr, and no exit code
+    changes."""
+    if not remote_mode(solo.config):
+        return
+    try:
+        with open_remote(solo) as remote:
+            removed = sync_tombstones(solo, remote)
+    except RemoteError as exc:
+        if exc.code != "not_signed_in":
+            typer.echo(f"tombstone sync skipped ({one_line_safe(exc.code)})", err=True)
+        return
+    except (HivewiseError, OSError) as exc:  # a local file or row it could not update
+        typer.echo(f"tombstone sync skipped ({type(exc).__name__})", err=True)
+        return
+    if removed:
+        typer.echo(f"removed {removed} local copies of forgotten items", err=err)
 
 
 @app.command(name="push")
@@ -794,7 +1151,9 @@ def push_command(as_json: JsonOption = False, directory: DirOption = Path(".")) 
     """Send the push queue to the team server ([team] server_url), oldest batch first, each
     signed as a whole by this device's key, and show what the server wrote, merged, rejected
     and blocked. A batch stays queued until the server answers it; one the server refuses as
-    invalid moves to push-queue/refused. Exits 1 when a push fails."""
+    invalid moves to push-queue/refused. Exits 1 when a push fails. Signed in to the team
+    server, it then removes this machine's copies of the items forgotten there since the
+    last sync, best-effort (its line on stderr under --json)."""
 
     def body(solo: Solo) -> int:
         if not team_mode(solo):
@@ -811,10 +1170,12 @@ def push_command(as_json: JsonOption = False, directory: DirOption = Path(".")) 
             returned = _returned_line(report)
             if returned is not None:
                 typer.echo(returned)
-        if report.error is None:
-            return 0
-        typer.echo(_push_failure(solo, record.key_id, report.error, otherwise=None), err=True)
-        return 1
+        code = 0
+        if report.error is not None:
+            typer.echo(_push_failure(solo, record.key_id, report.error, otherwise=None), err=True)
+            code = 1
+        _sync_tombstones(solo, err=as_json)
+        return code
 
     _with_solo(directory, body)
 
@@ -831,11 +1192,14 @@ def harvest_command(
     ] = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Harvest sessions and memory files into the review queue."""
+    """Harvest sessions and memory files into the review queue. Signed in to the team
+    server, it first removes this machine's copies of the items forgotten there since the
+    last sync, best-effort; a dry run does not."""
 
     def body(solo: Solo) -> int:
         connectors = build_connectors(solo.config, only=source or ())
         if not dry_run:
+            _sync_tombstones(solo, err=False)
             _expire(solo)
         result = run_harvest(
             solo,

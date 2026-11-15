@@ -6,12 +6,12 @@ verified over the object as received, less its signature, and never over a re-du
 pydantic would write a UTC time as `...Z` where the member wrote `+00:00`, and an Item dump
 adds `content_hash`. Then every item is an Item, or the request is a bad body, before any is
 handled. Each item is then bound to the key's person and refused, audited
-`reject_<reason>` and never ingested, when it carries U+0000, the kb-add or kb-rule marker,
-a ruling source or a source type no member path writes (`MEMBER_SOURCE_TYPES`), the
-open_question kind or a server-managed field other than as the member's accept path leaves
-it, or no approval, or names another approver, author or author name than the key's person,
-or an id the server holds as a candidate. Every other item goes through ingest, whose step
-1 verifies its own signature.
+`reject_<reason>` and never ingested, when it carries U+0000, an id not of the item-id shape
+(`ITEM_ID_PATTERN`), the kb-add or kb-rule marker, a ruling source or a source type no
+member path writes (`MEMBER_SOURCE_TYPES`), the open_question kind or a server-managed
+field other than as the member's accept path leaves it, or no approval, or names another
+approver, author or author name than the key's person, or an id the server holds as a
+candidate. Every other item goes through ingest, whose step 1 verifies its own signature.
 
 Every field outside the signed core is the server's (spec Item schema), so a pushed item
 carries the core, its signature and signer key id, and only the flags the member's own
@@ -53,7 +53,7 @@ from hivewise_core.keys import (
 )
 from hivewise_core.privacy.pipeline import MEMBER_SOURCE_TYPES, PIPELINE_FLAGS
 from hivewise_core.records import KeyRecord, Person
-from hivewise_core.schema import Item, Kind, Status, normalise_claim
+from hivewise_core.schema import ITEM_ID_PATTERN, Item, Kind, Status, normalise_claim
 from hivewise_core.scopes import ScopeGraph
 from hivewise_server.context import ServerContext
 from hivewise_server.errors import BodyInvalid
@@ -167,6 +167,10 @@ class _Binding:
         core = item.core
         if holds_nul(_strings(received)):
             return "nul_character"  # Postgres TEXT and JSONB cannot hold it
+        if re.fullmatch(ITEM_ID_PATTERN, core.id) is None:
+            # Every route answers an id of another shape as absent, so no one could forget,
+            # retract, confirm or settle the item, and its raw text would reach terminals.
+            return "id_shape"
         if is_kb_add(item):
             return "kb_add_marker"  # a kb_add candidate is server-side in team mode
         if is_kb_rule(item):
@@ -285,7 +289,9 @@ def _handle(
         except StoreError as exc:
             raise StoreError(type(exc).__name__) from exc
         return result
-    item_id = None if "\x00" in item.core.id else item.core.id  # the audit log is Postgres too
+    # The audit log names ids only: an id of another shape (a NUL among them; the log is
+    # Postgres too) is audited naming no item.
+    item_id = item.core.id if re.fullmatch(ITEM_ID_PATTERN, item.core.id) else None
     audit(store, action=f"reject_{refusal}", item_id=item_id, actor=person_id, now=ctx.clock())
     return WriteResult(id=item.core.id, outcome=WriteOutcome.REJECTED, reason=refusal)
 

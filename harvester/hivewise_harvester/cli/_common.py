@@ -15,15 +15,17 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from hivewise_connectors.sessions.facets import latest_facet_model, session_browser_present
 from hivewise_core.classify import ClassifyRole
-from hivewise_core.config import Config, build_classifier
-from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound
+from hivewise_core.config import Config, build_classifier, load_config
+from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound, RedactionError
 from hivewise_core.ingest import check_person_input
 from hivewise_core.ingest_context import INGEST_READER
 from hivewise_core.records import KeyRecord
+from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Kind
 from hivewise_harvester.harvest import load_status, save_status
 from hivewise_harvester.keys import is_enrolled
 from hivewise_harvester.push import PushReport, push_all
+from hivewise_harvester.remote import Remote, RemoteError, open_remote, remote_mode
 from hivewise_harvester.solo import Solo, open_solo
 
 DirOption = Annotated[
@@ -42,7 +44,18 @@ def _with_solo(directory: Path, body: Callable[[Solo], int]) -> None:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     try:
-        code = body(solo)
+        code = _run_local(solo, body)
+    finally:
+        solo.store.close()
+    if code:
+        raise typer.Exit(code)
+
+
+def _run_local(solo: Solo, body: Callable[[Solo], int]) -> int:
+    """`body(solo)`'s exit code, as the local path runs it: a NotFound, a NotAuthorised or
+    any other HivewiseError prints its line on stderr and exits 1."""
+    try:
+        return body(solo)
     except NotFound as exc:
         typer.echo(f"not found: {exc}", err=True)
         raise typer.Exit(1) from exc
@@ -52,10 +65,105 @@ def _with_solo(directory: Path, body: Callable[[Solo], int]) -> None:
     except HivewiseError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
+
+
+def _erase_remote_or_local(
+    solo: Solo,
+    item_id: str,
+    remote_erase: Callable[[], int],
+    local_erase: Callable[[Solo], int],
+) -> int:
+    """A remote `kb forget` or `kb retract` of `item_id`: `remote_erase()`, the team server's
+    erasure; and when the server answers not found but this machine's own store holds the
+    id (a row, or a merged entry), `local_erase` on it exactly as the local path runs it.
+
+    Those are a member's pre-team items, which live only here, and a person can always erase
+    their own (spec Erasure). No further request is sent, and the store is the member's own,
+    so no existence oracle arises. An id held in neither place keeps the server's not found.
+    """
+    try:
+        return remote_erase()
+    except RemoteError as exc:
+        if exc.status != 404 or not _held_locally(solo, item_id):
+            raise
+    return _run_local(solo, local_erase)
+
+
+def _held_locally(solo: Solo, item_id: str) -> bool:
+    """Whether this machine's store holds `item_id` as a row or a merged entry: what the
+    local `kb forget` and `kb retract` erase."""
+    if solo.store.get(item_id, INGEST_READER) is not None:
+        return True
+    return solo.store.merged_entry(item_id) is not None
+
+
+def _with_remote(
+    directory: Path, body: Callable[[Solo, Remote], int], *, not_found: str | None = None
+) -> bool:
+    """Run `body` against the team server when the install is in remote mode; whether it
+    was. Outside remote mode it returns False and runs nothing, so the command runs locally.
+
+    The config, and the install, are reported as `_with_solo` reports them. A RemoteError
+    prints `_remote_failure`'s line on stderr and exits with its code (`not_found` is the
+    argument a 404 names); a RedactionError prints its type and exits 1, nothing sent. A
+    non-zero code from `body` exits with it, and any other HivewiseError is reported as
+    `_with_solo` reports one.
+    """
+    try:
+        config = load_config(directory)
+    except HivewiseError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    if not remote_mode(config):
+        return False
+    server_url = config.team.server_url or ""
+    try:
+        solo = open_solo(directory)
+    except HivewiseError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    try:
+        with open_remote(solo) as remote:
+            code = body(solo, remote)
+    except RemoteError as exc:
+        line, code = _remote_failure(exc, server_url, not_found=not_found)
+        typer.echo(line, err=True)
+        raise typer.Exit(code) from None
+    except RedactionError:
+        typer.echo(RedactionError.__name__, err=True)
+        raise typer.Exit(1) from None
+    except HivewiseError as exc:  # as _with_solo reports one
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
     finally:
         solo.store.close()
     if code:
         raise typer.Exit(code)
+    return True
+
+
+def _remote_failure(exc: RemoteError, server_url: str, *, not_found: str | None) -> tuple[str, int]:
+    """The stderr line and exit code for a remote command that failed with `exc`. Every
+    value in the line is one safe line, and the server is named by its host alone."""
+    host = one_line_safe(_host(server_url))
+    code = one_line_safe(exc.code)
+    if exc.code == "not_signed_in":
+        return f"not signed in to {host}; run kb login", 1
+    if exc.code in ("other_server", "other_person") or exc.status == 401:
+        return f"your sign-in to {host} is no longer valid; run kb login", 1
+    if exc.status == 404:
+        return ("not found" if not_found is None else f"not found: {one_line_safe(not_found)}"), 1
+    if exc.status == 403:
+        return f"not allowed: {code}", 1
+    if exc.status == 400:
+        return one_line_safe(exc.detail or exc.code), 2
+    if exc.status == 409:
+        return f"server refused: {code}", 1
+    if exc.status == 503:
+        return f"server unavailable: {code}", 1
+    if exc.status is not None:
+        return f"server answered {exc.status}", 1
+    return f"server unreachable ({code})", 1
 
 
 def _merged_target(solo: Solo, item_id: str) -> str | None:
@@ -273,6 +381,12 @@ def _text_leaves_machine(config: Config) -> list[str]:
         leaves.append(
             "approved items (claims, excerpts, source links, projects) are pushed to "
             f"{_host(config.team.server_url)} by kb push"
+        )
+    if remote_mode(config):
+        leaves.append(
+            "kb's remote commands send their arguments (search queries, projects, feedback "
+            "notes, ruling claims, revocation reasons) to "
+            f"{_host(config.team.server_url or '')}"
         )
     if models.embed.provider != "fake":
         # `kb search` embeds its query text with the same model as the claims (295).

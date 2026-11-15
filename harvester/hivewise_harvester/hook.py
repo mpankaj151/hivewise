@@ -4,18 +4,23 @@ The brief is the one place a stored claim lands in an agent's context unasked, s
 rendered as data: a header saying so, then one data block in which each item is one safe
 line. It is capped under Claude Code's 10000-character limit on `additionalContext`, above
 which the text is replaced by a file path and a 2000-character preview.
+
+In remote mode the brief is the team server's, asked for as the signed-in person.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 from hivewise_core.errors import HivewiseError
 from hivewise_core.models import data_block
+from hivewise_core.privacy.redact import redact_text
 from hivewise_core.project import project_for_cwd
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.serving import Brief, Citation, kb_brief
+from hivewise_harvester.remote import HOOK_TIMEOUT, Remote, model, open_remote, remote_mode
 from hivewise_harvester.solo import open_solo
 
 BRIEF_MAX = 8000
@@ -73,12 +78,24 @@ def render_brief(brief: Brief) -> str:
     return _render(kept, cut=True)
 
 
+def remote_brief(remote: Remote, project: str | None, *, blocklist: Sequence[str]) -> Brief:
+    """POST /v1/brief's brief for `project` as `remote`'s person. The project is sent as the
+    deterministic redaction rules and `blocklist` leave it; a RedactionError sends nothing."""
+    sent = None if project is None else redact_text(project, blocklist=blocklist).text
+    return model(remote.post("/v1/brief", {"project": sent}), Brief)
+
+
 def session_start(stdin: str, *, directory: Path) -> str:
     """The SessionStart hook's stdout for the input `stdin`: one JSON object, or "".
 
     The brief is for the project of the input's `cwd`, on every `source`. "" when there is
     nothing to brief, when `stdin` is not a JSON object naming a directory as `cwd`, or on
     any HivewiseError, a missing kb.toml or a store that will not open included.
+
+    In remote mode the brief is `[team] server_url`'s, each connect, write and read wait
+    bounded by HOOK_TIMEOUT. There a RemoteError (no session, a refused one, a server down
+    or slow, a body that is not a brief) or a RedactionError propagates, for the CLI wrapper
+    to report on stderr; it never fails the session.
     """
     try:
         event = json.loads(stdin)
@@ -93,14 +110,19 @@ def session_start(stdin: str, *, directory: Path) -> str:
     except HivewiseError:
         return ""
     try:
-        brief = kb_brief(
-            solo.store,
-            reader=solo.reader,
-            project=project,
-            source_authority=solo.config.ingest.source_authority,
-        )
-    except HivewiseError:
-        return ""
+        if remote_mode(solo.config):
+            with open_remote(solo, timeout=HOOK_TIMEOUT) as remote:
+                brief = remote_brief(remote, project, blocklist=solo.config.privacy.blocklist)
+        else:
+            try:
+                brief = kb_brief(
+                    solo.store,
+                    reader=solo.reader,
+                    project=project,
+                    source_authority=solo.config.ingest.source_authority,
+                )
+            except HivewiseError:
+                return ""
     finally:
         solo.store.close()
     if not (brief.decisions or brief.open_questions or brief.disputes):

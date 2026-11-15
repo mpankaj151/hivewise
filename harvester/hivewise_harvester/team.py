@@ -20,6 +20,7 @@ from hivewise_core.errors import ConfigError
 from hivewise_core.ingest_context import IngestContext
 from hivewise_core.owners import OwnersFile
 from hivewise_core.records import Dispute, Person
+from hivewise_core.schema import Item
 from hivewise_core.scopes import ScopeGraph
 from hivewise_harvester.solo import NOT_A_TEAM_PERSON, Solo
 
@@ -122,6 +123,20 @@ def adopt_legacy_pairs(solo: Solo) -> list[Dispute]:
         return []
     context = ingest_context(solo, build_classifier(solo.config))
     return adopt_legacy_disagreements(solo.store, context=context, actor=solo.person_id)
+
+
+def own_rows(solo: Solo) -> Callable[[Item], bool] | None:
+    """The test that keeps the `[solo]` person's own items: None off the team store, where
+    every item is theirs. On the team store the expired items in the scopes they read are
+    many members' review queues, of which only the items they authored are theirs."""
+    if not solo.on_team_store:
+        return None
+    person_id = solo.person_id
+
+    def authored(item: Item) -> bool:
+        return item.core.author.person_id == person_id
+
+    return authored
 
 
 def readable_disputes(solo: Solo) -> list[Dispute]:

@@ -10,6 +10,7 @@ Review is a human step: the queue holds claims and excerpts no person has review
 injection-suspect ones among them, so listing, accepting and rejecting need the person in
 person. The server reviews only `kb_add` candidates in scopes the reviewer reads now; any
 other candidate on the team store is reviewed through the CLI that holds its author's key.
+The expired ones a person lists and requeues are only their own `kb_add` candidates (`mine`).
 """
 
 from __future__ import annotations
@@ -24,7 +25,15 @@ from hivewise_core import serving
 from hivewise_core.feedback import FeedbackResult, kb_feedback
 from hivewise_core.ingest_context import is_kb_add
 from hivewise_core.records import Principal
-from hivewise_core.review import AcceptReport, QueueDocument, accept, queue, reject
+from hivewise_core.review import (
+    AcceptReport,
+    QueueDocument,
+    accept,
+    expired_documents,
+    queue,
+    reject,
+    requeue,
+)
 from hivewise_core.schema import Author, Item, Kind, Scope
 from hivewise_core.serving import ANSWER_K_MAX, AddResult, Answer, Brief, Citation
 from hivewise_core.store import SEARCH_MAX
@@ -86,6 +95,32 @@ class AcceptArgs(_Args):
 
 class RejectArgs(_Args):
     item_ids: list[str]
+
+
+class RequeueArgs(_Args):
+    """What to requeue: an expired item id, a document key or a document link."""
+
+    target: str
+
+
+class EmptyArgs(_Args):
+    """No arguments: the body of a POST whose path names everything it acts on is `{}`."""
+
+
+class ForgetArgs(_Args):
+    """A forget's one option: also block the claim for every author (`kb forget
+    --everyone`)."""
+
+    everyone: bool = False
+
+
+class RuleArgs(_Args):
+    """A ruling's one outcome: the member to keep, or the claim that replaces every member, or
+    the claim on which the members hold in different contexts."""
+
+    keep: str | None = None
+    replace: str | None = None
+    contexts: str | None = None
 
 
 def holds_nul(texts: Iterable[str | None]) -> bool:
@@ -251,6 +286,17 @@ def reviewable(caller: Caller) -> Callable[[Item], bool]:
     return passes
 
 
+def human_person(
+    ctx: ServerContext, caller: Caller, action: str, *, related_id: str | None = None
+) -> str:
+    """The person the caller is in person, else `humans_only`, audited `refused_<action>`
+    with `related_id`, before anything is read or written. A human-only route calls it first,
+    in its own acting block (`run_path_handler`, `run_handler`'s `human_action`)."""
+    if not caller.is_human or caller.person_id is None:
+        forbid(ctx, caller, "humans_only", action=action, related_id=related_id)
+    return caller.person_id
+
+
 def _reviewer(
     ctx: ServerContext,
     caller: Caller,
@@ -258,9 +304,7 @@ def _reviewer(
 ) -> str:
     """The person reviewing: the caller in person, else `humans_only`, audited
     `refused_<action>`, with nothing listed, approved or discarded."""
-    if not caller.is_human or caller.person_id is None:
-        forbid(ctx, caller, "humans_only", action=action)
-    return caller.person_id
+    return human_person(ctx, caller, action)
 
 
 def review_list(ctx: ServerContext, caller: Caller) -> list[QueueDocument]:
@@ -293,4 +337,36 @@ def review_reject(ctx: ServerContext, caller: Caller, args: RejectArgs) -> list[
     reviewer = _reviewer(ctx, caller, "review_reject")
     return reject(
         ctx.store, args.item_ids, reviewer=reviewer, actor=caller.actor, only=reviewable(caller)
+    )
+
+
+def mine(caller: Caller) -> Callable[[Item], bool]:
+    """Whether an item is one of the caller's own kb_add candidates, in a scope the caller
+    reads now: the expired items the caller lists and requeues on the server. Another
+    person's, in a scope both read, is answered as an absent one."""
+
+    def passes(item: Item) -> bool:
+        return (
+            is_kb_add(item)
+            and item.core.author.person_id == caller.person_id
+            and caller.reader.can_read(item.core.scope)
+        )
+
+    return passes
+
+
+def review_expired(ctx: ServerContext, caller: Caller) -> list[QueueDocument]:
+    """The caller's own expired kb_add candidates (`mine`), grouped as the queue is. Its
+    route refuses anyone but a person in person first (action `review_expired`)."""
+    return expired_documents(ctx.store, reader=caller.reader, only=mine(caller))
+
+
+def review_requeue(ctx: ServerContext, caller: Caller, args: RequeueArgs) -> list[str]:
+    """Move the caller's own expired kb_add candidates the target names back into their
+    queue; the ids moved. A target naming none of them is `NotFound`, another person's
+    included; text holding U+0000 is refused first (`ValueError`). Its route refuses anyone
+    but a person in person before the body is read (action `review_requeue`)."""
+    refuse_nul("requeue target", (args.target,))
+    return requeue(
+        ctx.store, args.target, reader=caller.reader, actor=caller.actor, only=mine(caller)
     )

@@ -4,12 +4,16 @@ Each module lists its routes in `ROUTES`, which `build_app` registers. A handler
 `async def` and calls the store inline, never awaiting between store calls: the store sees
 the event loop's one thread. It reads the context from `request.app.state.ctx`. A serving or
 review route answers through `run_handler`, which keeps the order every JSON route runs in,
-and `envelope`, the `data` envelope every serving answer is in.
+and `envelope`, the `data` envelope every serving answer is in. A human-only POST on one id
+in its path answers through `run_path_handler`, which refuses a non-human first and answers a
+malformed path id as an absent one (`path_id`); a human-only GET answers through
+`run_read_handler`, which refuses a non-human the same way.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import sys
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 
@@ -17,8 +21,11 @@ from pydantic import BaseModel
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from hivewise_core.errors import NotFound
+from hivewise_core.schema import ITEM_ID_PATTERN
 from hivewise_server.context import ServerContext
 from hivewise_server.errors import BodyInvalid, BodyTooLarge, ContentTypeError
+from hivewise_server.handlers import human_person
 from hivewise_server.principals import Caller, resolve_caller
 
 Handler = Callable[[Request], Awaitable[Response]]
@@ -144,20 +151,95 @@ def envelope(result: Result, *, status_code: int = 200) -> JSONResponse:
     return JSONResponse({"data": data}, status_code=status_code)
 
 
+def _id_shaped(request: Request, name: str) -> str | None:
+    """The path parameter `name` when it has an item id's shape (`ITEM_ID_PATTERN`), else
+    None, so no other text a caller put in the path reaches the ids-only audit log."""
+    value = request.path_params.get(name)
+    if isinstance(value, str) and re.fullmatch(ITEM_ID_PATTERN, value):
+        return value
+    return None
+
+
+def path_id(request: Request, name: str) -> str:
+    """The path parameter `name`, an item, dispute or token id; NotFound for anything else
+    (the answer an absent id gets), raised before any store call."""
+    value = _id_shaped(request, name)
+    if value is None:
+        raise NotFound("not found")
+    return value
+
+
+def _human(ctx: ServerContext, caller: Caller, action: str, related_id: str | None) -> str:
+    """`human_person` in its own acting block, which holds no await, so a refusal's audit row
+    carries the caller's on-behalf-of stamp."""
+    with caller.acting(ctx.store):
+        return human_person(ctx, caller, action, related_id=related_id)
+
+
 async def run_handler[M: BaseModel](
     request: Request,
     model: type[M],
     handler: Callable[[ServerContext, Caller, M], Result],
     *,
     status_code: int = 200,
+    human_action: str | None = None,
 ) -> Response:
     """Answer `request` with `handler`'s result, in the one order every route keeps: resolve
     the caller (its own reads and audits run here), read the body as `model` (the only
     await), then call the handler inside the caller's one acting block, which no await
-    interrupts, so no other request runs under its on-behalf-of stamp."""
+    interrupts, so no other request runs under its on-behalf-of stamp.
+
+    With `human_action`, the route is human-only: anyone but a person in person is refused
+    `humans_only` (audited `refused_<human_action>`) right after the caller is resolved,
+    before the body is read."""
     ctx = ctx_of(request)
     caller = resolve_caller(request, ctx=ctx)
+    if human_action is not None:
+        _human(ctx, caller, human_action, None)
     args = await json_body(request, model)
     with caller.acting(ctx.store):
         result = handler(ctx, caller, args)
+    return envelope(result, status_code=status_code)
+
+
+async def run_read_handler(
+    request: Request,
+    handler: Callable[[ServerContext, Caller, str], Result],
+    *,
+    human_action: str,
+) -> Response:
+    """Answer a human-only GET with `handler(ctx, caller, person)`'s result: resolve the
+    caller; refuse anyone but a person in person `humans_only`, audited
+    `refused_<human_action>`, in its own acting block; then call the handler in the caller's
+    one acting block. A GET has no body, so nothing is awaited."""
+    ctx = ctx_of(request)
+    caller = resolve_caller(request, ctx=ctx)
+    person = _human(ctx, caller, human_action, None)
+    with caller.acting(ctx.store):
+        result = handler(ctx, caller, person)
+    return envelope(result)
+
+
+async def run_path_handler[M: BaseModel](
+    request: Request,
+    model: type[M],
+    handler: Callable[[ServerContext, Caller, str, str, M], Result],
+    *,
+    param: str,
+    human_action: str,
+    status_code: int = 200,
+) -> Response:
+    """Answer a human-only POST on the id in path parameter `param` with `handler`'s result,
+    in a fixed order: resolve the caller; refuse anyone but a person in person `humans_only`,
+    audited `refused_<human_action>` naming the path id only when it has an id's shape, in
+    its own acting block; answer a path id without that shape as an absent one (`path_id`);
+    read the body as `model` (the only await); then call `handler(ctx, caller, person, id,
+    args)` in the caller's one acting block. A handler makes no human check of its own."""
+    ctx = ctx_of(request)
+    caller = resolve_caller(request, ctx=ctx)
+    person = _human(ctx, caller, human_action, _id_shaped(request, param))
+    target = path_id(request, param)
+    args = await json_body(request, model)
+    with caller.acting(ctx.store):
+        result = handler(ctx, caller, person, target, args)
     return envelope(result, status_code=status_code)

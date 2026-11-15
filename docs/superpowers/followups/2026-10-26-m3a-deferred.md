@@ -89,7 +89,7 @@ M3a built the team semantics on the existing adapters. M3b (next) builds the tea
 
 - The M3b push endpoint refuses any pushed item whose `author.harvester_id` is the `kb-add` marker (recorded in the plan's Scope split). (done M3b)
 - The core keeps precise `NotAuthorised` errors; the M3b server maps `NotAuthorised` to the same response as `NotFound` at the transport boundary, so a remote caller cannot learn whether an id exists (recorded in the plan's Scope split). (done M3b-1 for every route this part serves; the M3b-2 endpoints apply the same mapping)
-- Carry to M3b (followups doc): under a restricted reader, a held item whose key person cannot read its scope is neither listed nor counted by review.held, and only that person may decline it — make it discoverable to an admin (carried to M3b-2); a re-approved item keeps the revoked key's signature, signer_key_id and original approval, its new provenance recorded only by the reapprove audit — decide how a server re-verification treats it. (decided M3b, see the plan's Global Constraints)
+- Carry to M3b (followups doc): under a restricted reader, a held item whose key person cannot read its scope is neither listed nor counted by review.held, and only that person may decline it — make it discoverable to an admin (carried to M3b-2) (done M3b-2: orphaned_held and an admin's decline, Task 2); a re-approved item keeps the revoked key's signature, signer_key_id and original approval, its new provenance recorded only by the reapprove audit — decide how a server re-verification treats it. (decided M3b, see the plan's Global Constraints)
 - Carry to M3b (followups doc): can_erase lets an author retract/forget their own item in a scope they can no longer read (the spec erase list allows the author), which can close a team dispute; decide whether the author needs current read access. (decided M3b, see the plan's Global Constraints)
 
 ## Deferred minors from the task reviews
@@ -145,7 +145,7 @@ The whole-branch reviewer triaged these. The fix wave took the ones it named (th
 - Task 9: minor (deferred): the blank-claim check duplicates check_person_input's claim half (disputes.py:310-311 vs ingest.py:135-136); move it to the ingest_context leaf.
 - Task 9: minor (deferred, M3b): rule reads the open dispute and members before its batch; under a concurrent server re-read inside the batch. (decided M3b, see the plan's Global Constraints)
 - Task 9: minor (deferred): no CLI test of a successful --contexts ruling; test_cli.py ~2041 lines with untyped helpers (_dispute, _solo_disputes).
-- Task 10: minor (deferred, plan round 23 / M3b): confirm reveals existence (NotFound vs NotAuthorised); M3b maps it at the transport. (carried to M3b-2: the confirm endpoint applies the http_error mapping of Task 6)
+- Task 10: minor (deferred, plan round 23 / M3b): confirm reveals existence (NotFound vs NotAuthorised); M3b maps it at the transport. (carried to M3b-2: the confirm endpoint applies the http_error mapping of Task 6) (done M3b-2: /v1/items/{id}/confirm answers through http_error, Task 7)
 - Task 10: minor (deferred): _row duplicated verbatim in feedback.py:61-66 and disputes.py:61-66 (and inline at ingest.py:280-282); move to the ingest_context leaf.
 - Task 10: minor (deferred): MCP test pins only record_vote's actor as the agent principal, not refused_feedback's.
 - Task 10: minor (deferred, spec consequence): confirm's clear_votes deletes flagged notes; the audit log keeps ids only.

@@ -1,0 +1,13 @@
+.venv
+.git
+**/__pycache__
+.claude
+docs
+**/tests
+# Not needed in the image either: local caches, the build notes, and any Compose .env,
+# which holds the deployment's secrets.
+.superpowers
+.mypy_cache
+.pytest_cache
+.ruff_cache
+**/.env

@@ -24,6 +24,7 @@ from ulid import ULID
 import hivewise_server.main
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import (
+    CONFIG_FILENAME,
     Config,
     build_classifier,
     build_embedder,
@@ -44,6 +45,7 @@ from hivewise_core.models import Completion, OfflineCompleter, TokenBudget, Usag
 from hivewise_core.owners import OwnersFile
 from hivewise_core.privacy.pipeline import Roles
 from hivewise_core.records import (
+    AuditEvent,
     Dispute,
     KeyRecord,
     Notice,
@@ -63,7 +65,7 @@ from hivewise_core.schema import (
     Status,
     new_item_id,
 )
-from hivewise_core.store import Reader, SearchHit, SearchQuery
+from hivewise_core.store import Reader, SearchHit, SearchQuery, Store
 from hivewise_core.testing.factories import ALICE, BOB, T0, TEAM_PERSONS, make_item, make_key
 from hivewise_harvester import cli, review, team
 from hivewise_harvester.cli import _common, app
@@ -75,7 +77,13 @@ from hivewise_harvester.keys import (
     is_enrolled,
     record_enrolment,
 )
-from hivewise_harvester.solo import PUSH_QUEUE_DIR, Solo, open_solo, rewrite_solo_identity
+from hivewise_harvester.solo import (
+    PUSH_QUEUE_DIR,
+    Solo,
+    open_solo,
+    rewrite_solo_identity,
+    set_team_server_url,
+)
 from hivewise_postgres.store import PgStore
 from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_sqlite.store import SqliteStore
@@ -1252,6 +1260,51 @@ def test_status_lists_every_path_text_leaves_the_machine(tmp_path: Path) -> None
     ]
     for hidden in ("ops-user", "hunter2", "7443", "classify-path", "8000"):
         assert hidden not in line
+
+
+_REMOTE_LEAVES = (
+    "kb's remote commands send their arguments (search queries, projects, feedback notes, "
+    "ruling claims, revocation reasons) to kb.example.com"
+)
+
+
+def test_text_leaves_machine_names_the_remote_commands_in_remote_mode(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    code, out = run("init", "--dir", d)
+    assert code == 0, out
+
+    def leaves() -> list[str]:
+        code, out = run("status", "--json", "--dir", d)
+        assert code == 0, out
+        listed: list[str] = json.loads(out)["text_leaves_machine"]
+        return listed
+
+    assert _REMOTE_LEAVES not in leaves()
+    set_team_server_url(tmp_path, "https://user:pw@kb.example.com:8443/base")
+    listed = leaves()
+    assert _REMOTE_LEAVES in listed
+    assert listed.index(_REMOTE_LEAVES) == listed.index(_PUSH_LEAVES_EXAMPLE) + 1
+    code, text = run("status", "--dir", d)
+    [line] = [each for each in text.splitlines() if each.startswith("text leaves this machine: ")]
+    assert f"{_PUSH_LEAVES_EXAMPLE}; {_REMOTE_LEAVES}" in line
+    for hidden in ("user:", "pw@", "8443", "/base"):
+        assert hidden not in line
+    # The operator's own team store is never remote mode: no store is opened here.
+    path = tmp_path / CONFIG_FILENAME
+    text = path.read_text()
+    assert 'adapter = "sqlite"' in text
+    path.write_text(text.replace('adapter = "sqlite"', 'adapter = "postgres"'))
+    config = load_config(tmp_path)
+    assert config.team.server_url is not None
+    on_postgres = _common._text_leaves_machine(config)
+    assert any(line.startswith("approved items") for line in on_postgres)  # still read
+    assert not any(line.startswith("kb's remote commands") for line in on_postgres)
+
+
+_PUSH_LEAVES_EXAMPLE = (
+    "approved items (claims, excerpts, source links, projects) are pushed to kb.example.com "
+    "by kb push"
+)
 
 
 # --- device keys and the solo person -------------------------------------------------------
@@ -2537,6 +2590,51 @@ def test_kb_key_revoke_with_compromise_time_then_review_held_and_reapprove(tmp_p
     assert run("review", "held", "--dir", d) == (0, "")
 
 
+def test_kb_review_held_and_status_show_an_admin_the_orphaned_held_items(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, 'scope = "person:solo"', 'scope = "team:platform"')
+    # Bob reads only team:finance, yet his key signed a team:platform item a compromise held:
+    # no one can re-approve it, so it is an admin's who reads its scope to find and decline.
+    bobs = make_key("p2", key_id="k-bob")
+    held = make_item(
+        Status.HELD,
+        claim="Deploys freeze on Fridays.",
+        author=BOB,
+        scope=Scope(kind="team", id="platform"),
+    ).replace(signer_key_id=bobs.key_id)
+    solo = open_solo(tmp_path)
+    try:
+        bob = Person(person_id="p2", display_name="Bob", teams=["finance"])
+        solo.store.put_person(bob, actor="t")
+        solo.store.put_key(bobs, actor="t")
+        solo.store.insert([held], actor="t")
+    finally:
+        solo.store.close()
+    item_id = held.core.id
+
+    code, out = run("review", "held", "--dir", d)
+    assert (code, out) == (
+        0,
+        f"held whose key's person cannot read them:\n  {item_id}  Deploys freeze on Fridays.\n",
+    )
+    code, out = run("status", "--dir", d)
+    assert code == 0 and f"held without a reader to re-approve: {item_id}" in out.splitlines()
+    code, out = run("status", "--json", "--dir", d)
+    report = json.loads(out)
+    assert (report["held"], report["held_orphaned"]) == (0, [item_id])
+    keys = list(report)
+    assert keys.index("held_orphaned") == keys.index("held") + 1
+
+    _set_admin(tmp_path, admin=False)
+
+    assert run("review", "held", "--dir", d) == (0, "")
+    code, out = run("status", "--dir", d)
+    assert code == 0 and not [line for line in out.splitlines() if line.startswith("held without")]
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["held_orphaned"] == []
+
+
 def test_kb_review_decline_and_a_reapproval_that_declines(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2853,6 +2951,104 @@ def test_a_postgres_kb_toml_reads_only_the_operators_scopes(
                 "",
                 f"{_NOT_A_PERSON}\n",
             ), command
+
+
+def _expired_kb_add(author: Author, link: str) -> Item:
+    """A kb_add candidate in team:platform that expired unreviewed, `author`'s."""
+    return make_item(
+        Status.CANDIDATE,
+        claim=f"Deploys are reviewed by {author.display_name}.",
+        author=author,
+        sources=[Source(type="kb_add", link=link, excerpt="reviewed", captured_at=T0)],
+    )
+
+
+@pytest.mark.parametrize("adapter_dir", ["sqlite", "postgres"], indirect=True)
+def test_team_store_status_counts_only_the_operators_scopes(
+    adapter_dir: Path,
+) -> None:  # Review Focus 3
+    d = str(adapter_dir)
+    on_team_store = load_config(adapter_dir).store.adapter == "postgres"
+    bob_kb_add = Author(person_id="p2", display_name="Bob", harvester_id="kb-add")
+    others = _expired_kb_add(bob_kb_add, "session://bob")
+    finance = make_item(
+        claim="Finance deploys run on Monday.", author=BOB, scope=Scope(kind="team", id="finance")
+    )
+    platform = make_item(claim="Platform deploys run on Tuesday.", author=ALICE)
+
+    def rejection(actor: str) -> AuditEvent:
+        return AuditEvent(
+            time=datetime.now(UTC),
+            actor=actor,
+            on_behalf_of=None,
+            action="reject_unsigned",
+            item_id=None,
+        )
+
+    def seed(*expired: Item, insert: Sequence[Item] = (), audit: Sequence[AuditEvent] = ()) -> None:
+        store: Store = _team_store(adapter_dir) if on_team_store else open_solo(adapter_dir).store
+        with closing(store):
+            if on_team_store:
+                # adapter_dir stores the operator in no team, and the CLI never writes persons
+                # on the team store: the operator's sign-in, now as a platform member.
+                operator = Person.build(
+                    person_id="solo", display_name="Me", teams=["platform"], org="acme", admin=True
+                )
+                store.put_person(operator, actor="solo")
+            if insert:
+                store.insert(list(insert), actor="seed")
+            for item in expired:
+                store.put_candidate(item)
+                store.update_state(item.core.id, status=Status.EXPIRED, actor="review")
+            for event in audit:
+                store.append_audit(event)
+
+    seed(others, insert=[finance, platform], audit=[rejection("p2")])
+
+    code, out = run("status", "--json", "--dir", d)
+    assert code == 0, out
+    report = json.loads(out)
+    if not on_team_store:
+        # Off the team store every row is the operator's own, and counts as before.
+        assert report["counts"] == {"active": 2, "expired": 1}
+        assert isinstance(report["last_activity"], str)
+        assert report["rejections"] == {"unsigned": 1}
+        return
+
+    # The operator reads team:platform, not team:finance, and another person's expired kb_add
+    # candidate is that person's queue, not the operator's.
+    assert report["counts"] == {"active": 1}
+    assert report["last_activity"] is None
+    assert report["queue"]["expired"] == 0
+    assert report["rejections"] == {}
+    result = runner.invoke(app, ["status", "--dir", d])
+    assert result.exit_code == 0, result.output
+    counted = [line for line in result.stdout.splitlines() if line.startswith("  ")]
+    assert counted[0] == "  active: 1"
+    assert not any(line.startswith(("  active: 2", "  expired:")) for line in counted)
+    code, lines, err = _review("list", "--dir", d)
+    assert (code, err) == (0, "")
+    assert not any(line.startswith("expired documents:") for line in lines)
+    assert not any("session://bob" in line for line in lines)
+    code, lines, err = _review("requeue", others.core.id, "--dir", d)
+    assert (code, lines, err.splitlines()) == (1, [], [f"not found: {others.core.id}"])
+
+    # The positive control: an expired candidate the operator authored, and a rejection the
+    # operator's own write met, are the operator's.
+    mine = _expired_kb_add(
+        Author(person_id="solo", display_name="Me", harvester_id="kb-add"), "session://mine"
+    )
+    seed(mine, audit=[rejection("solo")])
+    code, out = run("status", "--json", "--dir", d)
+    assert code == 0, out
+    report = json.loads(out)
+    assert (report["counts"], report["queue"]["expired"]) == ({"active": 1}, 1)
+    assert report["rejections"] == {"unsigned": 1}
+    code, lines, err = _review("list", "--dir", d)
+    assert (code, err) == (0, "")
+    assert "expired documents: 1 (kb review requeue KEY)" in lines
+    listed = [line for line in lines if line.startswith("  ")]
+    assert len(listed) == 1 and listed[0].endswith("session://mine"), lines
 
 
 def test_review_reject_and_edit_find_candidates_under_an_empty_solo_person_id(
@@ -3683,52 +3879,6 @@ def test_kb_push_without_team_mode_exits_2(tmp_path: Path, monkeypatch: pytest.M
         "error": None,
     }
     assert server.requests == []
-
-
-def test_team_mode_key_revoke_refuses_and_changes_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    d = str(tmp_path)
-    assert run("init", "--dir", d)[0] == 0
-    code, out = run("key", "list", "--dir", d)
-    assert code == 0
-    key_id = out.split()[0]
-    _rewrite_config(tmp_path, _TEAM_LINE, 'server_url = "http://kb.test/"')
-    server = _PushServer(monkeypatch)
-    keys = sorted(path.name for path in tmp_path.glob(f"{DEVICE_KEY_FILENAME}*"))
-    opened: list[Path] = []
-
-    def no_store(directory: Path) -> Solo:
-        opened.append(directory)
-        raise AssertionError("kb key revoke opened the store")
-
-    before = _snapshot(tmp_path)
-    monkeypatch.setattr(_common, "open_solo", no_store)
-    for args in (["--compromised-since", "2026-10-27T09:00:00+00:00"], []):
-        result = _invoke("key", "revoke", key_id, *args, "--dir", d)
-        assert (result.exit_code, result.stdout) == (1, ""), result.output
-        assert isinstance(result.exception, SystemExit)
-        assert result.stderr.startswith("kb key revoke does not reach http://kb.test from")
-        assert f"POST http://kb.test/v1/keys/{key_id}/revoke" in result.stderr
-        assert f"kb key revoke {key_id} [--compromised-since TIME]" in result.stderr
-        assert '[store] adapter = "postgres"' in result.stderr
-        assert result.stderr.endswith("then run kb enrol\n")
-    assert opened == [] and server.requests == []
-    monkeypatch.undo()
-    assert _snapshot(tmp_path) == before
-    solo = open_solo(tmp_path)
-    try:
-        record = solo.store.get_key(key_id)
-        assert record is not None and (record.revoked_at, record.compromised_since) == (None, None)
-    finally:
-        solo.store.close()
-    assert sorted(path.name for path in tmp_path.glob(f"{DEVICE_KEY_FILENAME}*")) == keys
-    # A malformed --compromised-since is still refused first, and a broken kb.toml is named.
-    result = _invoke("key", "revoke", key_id, "--compromised-since", "2026-10-27", "--dir", d)
-    assert result.exit_code == 2
-    (tmp_path / "kb.toml").write_text("[store\n")
-    result = _invoke("key", "revoke", key_id, "--dir", d)
-    assert result.exit_code == 1 and "kb.toml" in result.stderr
 
 
 # --- kb server ----------------------------------------------------------------------------

@@ -11,7 +11,11 @@ else a document link; an item id stands for a document holding that item alone.
 queue at all: `accept` and `reject` resolve their targets against that queue, so a candidate
 `only` refuses is never approved, written or discarded, and a target naming only it is
 answered as an absent one is. The server passes it to review just the `kb_add` candidates
-whose scope the reviewer reads; the CLI never does.
+whose scope the reviewer reads. `expired_documents`, `find_document`'s expired lookup and
+`requeue` take it too, for the expired items: on the team store the CLI passes
+`team.own_rows`, so an operator sees and revives only their own expired items, not the
+other members' in the scopes they read. Off the team store the CLI passes none.
+`expire_candidates` takes it as well: the server's sweep passes `is_kb_add`, the CLI none.
 
 `accept` approves every unapproved candidate a target names, except an injection-suspect
 one unless `include_flagged`, then writes the document's approved candidates through
@@ -131,15 +135,23 @@ def resolve(documents: Sequence[QueueDocument], target: str) -> QueueDocument | 
 
 
 def expire_candidates(
-    store: Store, *, reviewer: str, now: datetime, window: timedelta, actor: str
+    store: Store,
+    *,
+    reviewer: str,
+    now: datetime,
+    window: timedelta,
+    actor: str,
+    only: Callable[[Item], bool] | None = None,
 ) -> list[str]:
-    """Move each unapproved candidate that has waited longer than `window` to EXPIRED.
+    """Move each of the reviewer's unapproved candidates that passes `only` and has waited
+    longer than `window` to EXPIRED. The server passes `is_kb_add`, so it never expires a
+    candidate the CLI harvested onto the team store; the CLI passes none.
 
     An approved candidate is pending write and never expires. The ids moved, in id order.
     """
     cutoff = now - window
     expired = []
-    for item in store.list_candidates(reviewer):
+    for item in _queued(store, reviewer, only):
         item_id = item.core.id
         if item.core.approval is not None or candidate_created_at(item) >= cutoff:
             continue
@@ -151,10 +163,12 @@ def expire_candidates(
     return expired
 
 
-def expired_documents(store: Store, *, reader: Reader) -> list[QueueDocument]:
-    """The expired items `reader` can read, grouped like the queue."""
+def expired_documents(
+    store: Store, *, reader: Reader, only: Callable[[Item], bool] | None = None
+) -> list[QueueDocument]:
+    """The expired items `reader` can read that pass `only`, grouped like the queue."""
     hits = store.search(SearchQuery(statuses={Status.EXPIRED}, k=SEARCH_MAX), reader)
-    return _documents(hit.item for hit in hits)
+    return _documents(hit.item for hit in hits if only is None or only(hit.item))
 
 
 def held(store: Store, *, person_id: str, reader: Reader) -> list[Item]:
@@ -166,25 +180,42 @@ def held(store: Store, *, person_id: str, reader: Reader) -> list[Item]:
     return sorted(signed, key=lambda item: item.core.id)
 
 
-def find_document(store: Store, target: str, *, reviewer: str, reader: Reader) -> QueueDocument:
-    """What `target` names in the queue, else among the expired documents (R37).
+def find_document(
+    store: Store,
+    target: str,
+    *,
+    reviewer: str,
+    reader: Reader,
+    only: Callable[[Item], bool] | None = None,
+) -> QueueDocument:
+    """What `target` names in the queue, else among the expired documents `only` passes
+    (R37).
 
     Raises `NotFound` when it names neither.
     """
     document = resolve(queue(store, reviewer=reviewer), target)
     if document is None:
-        document = resolve(expired_documents(store, reader=reader), target)
+        document = resolve(expired_documents(store, reader=reader, only=only), target)
     if document is None:
         raise NotFound(target)
     return document
 
 
-def requeue(store: Store, target: str, *, reader: Reader, actor: str) -> list[str]:
-    """Move every expired item `target` names back to CANDIDATE; the ids moved.
+def requeue(
+    store: Store,
+    target: str,
+    *,
+    reader: Reader,
+    actor: str,
+    only: Callable[[Item], bool] | None = None,
+) -> list[str]:
+    """Move every expired item `target` names among those `only` passes back to CANDIDATE;
+    the ids moved.
 
-    Raises `NotFound` when no expired item matches.
+    Raises `NotFound` when no such expired item matches: an item `only` refuses is answered
+    as an absent one is.
     """
-    document = resolve(expired_documents(store, reader=reader), target)
+    document = resolve(expired_documents(store, reader=reader, only=only), target)
     if document is None:
         raise NotFound(target)
     ids = [item.core.id for item in document.items]

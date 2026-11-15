@@ -1,21 +1,16 @@
-import secrets
-import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
 import pytest
-from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
-from psycopg.rows import dict_row
 
 from hivewise_core.errors import EmbedderMismatch, StoreError
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.testing.factories import SOLO, FakeClock, make_item
 from hivewise_postgres.connection import apply_migrations, open_connection
 from hivewise_postgres.store import PgStore
+from hivewise_postgres.testing import owner_with_schema, plain_connection
 
 # Every table 0001_init.sql creates, and the ones a restricted setting may read rows of.
 TABLES = {
@@ -45,16 +40,6 @@ READABLE = {
     "dispute_items",
     "votes",
 }
-
-_CREATE_APP_ROLE = (
-    "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hivewise_app') "
-    "THEN CREATE ROLE hivewise_app NOLOGIN; END IF; END $$;"
-)
-
-
-def _plain(dsn: str) -> psycopg.Connection[dict[str, Any]]:
-    """A connection as the DSN's user, with no role switch, for looking at what was built."""
-    return psycopg.connect(dsn, autocommit=True, row_factory=dict_row)
 
 
 def _stored_version(conn: psycopg.Connection[dict[str, Any]]) -> str | None:
@@ -137,7 +122,7 @@ def test_ensure_meta_fixes_the_embedding_dimension(pg_schema_dsn: str) -> None:
 
     with pytest.raises(EmbedderMismatch):
         PgStore(pg_schema_dsn, Other(16))
-    conn = _plain(pg_schema_dsn)
+    conn = plain_connection(pg_schema_dsn)
     try:
         row = conn.execute(
             "SELECT format_type(atttypid, atttypmod) AS type FROM pg_attribute "
@@ -162,7 +147,7 @@ def test_timestamps_come_back_in_utc_whatever_the_server_zone(pg_schema_dsn: str
     params["options"] = f"{params.get('options', '')} -c TimeZone=Europe/London".strip()
     london = make_conninfo("", **params)
     noon = datetime(2026, 7, 1, 12, tzinfo=UTC)
-    plain = _plain(london)
+    plain = plain_connection(london)
     try:
         row = plain.execute("SELECT %s::timestamptz AS t", (noon,)).fetchone()
         assert row is not None and row["t"] == noon
@@ -196,7 +181,7 @@ def test_the_store_runs_as_hivewise_app(pg_schema_dsn: str) -> None:
 
 def test_a_hivewise_app_that_bypasses_row_security_is_refused(pg_schema_dsn: str) -> None:
     PgStore(pg_schema_dsn, FakeEmbedder(16)).close()  # the role now exists
-    admin = _plain(pg_schema_dsn)
+    admin = plain_connection(pg_schema_dsn)
     try:
         row = admin.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone()
         if row is None or not row["rolsuper"]:
@@ -213,56 +198,10 @@ def test_a_hivewise_app_that_bypasses_row_security_is_refused(pg_schema_dsn: str
         admin.close()
 
 
-@contextmanager
-def _owner(pg_dsn: str, *, schema_named_after_it: bool) -> Iterator[tuple[str, str]]:
-    """A LOGIN role that is neither a superuser nor CREATEROLE, a member of hivewise_app, and
-    a schema it owns: yields the schema and a DSN that signs in as the role. With
-    `schema_named_after_it` the schema bears the role's name and the DSN carries no options,
-    so the role's default search_path finds it; otherwise the DSN selects the schema. The
-    schema and the role are dropped afterwards."""
-    admin = _plain(pg_dsn)
-    owner = f"hw_owner_{uuid.uuid4().hex}"
-    schema = owner if schema_named_after_it else f"hw_{uuid.uuid4().hex}"
-    try:
-        row = admin.execute(
-            "SELECT rolsuper OR rolcreaterole AS creates FROM pg_roles WHERE rolname = current_user"
-        ).fetchone()
-        if row is None or not row["creates"]:
-            pytest.skip("the DSN user may not create roles")
-        # The operator's once-per-database step, first: the owner may not create the
-        # extension, so the test never leans on an earlier test having done it.
-        admin.execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
-        admin.execute(_CREATE_APP_ROLE)
-        password = secrets.token_hex(16)  # synthetic, minted for this test
-        admin.execute(
-            sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
-                sql.Identifier(owner), sql.Literal(password)
-            )
-        )
-        admin.execute(sql.SQL("GRANT hivewise_app TO {}").format(sql.Identifier(owner)))
-        admin.execute(
-            sql.SQL("CREATE SCHEMA {} AUTHORIZATION {}").format(
-                sql.Identifier(schema), sql.Identifier(owner)
-            )
-        )
-        params = {**conninfo_to_dict(pg_dsn), "user": owner, "password": password}
-        params.pop("options", None)
-        if not schema_named_after_it:
-            params["options"] = f"-c search_path={schema},public"
-        yield schema, make_conninfo("", **params)
-    finally:
-        admin.execute("SET lock_timeout = '10s'")
-        admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
-        if admin.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (owner,)).fetchone():
-            admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(owner)))
-            admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(owner)))
-        admin.close()
-
-
 def test_a_non_superuser_owner_migrates_and_reopens(pg_dsn: str) -> None:
     # A member owner: on PostgreSQL 16 and later it may not grant hivewise_app to itself, so
     # the migration's grant block must leave the grant alone.
-    with _owner(pg_dsn, schema_named_after_it=False) as (_, dsn):
+    with owner_with_schema(pg_dsn, schema_named_after_it=False) as (_, dsn):
         item = make_item()
         first = PgStore(dsn, FakeEmbedder(16))
         try:
@@ -282,8 +221,8 @@ def test_a_non_superuser_owner_migrates_and_reopens(pg_dsn: str) -> None:
 def test_an_owner_whose_schema_bears_its_name_keeps_its_tables_after_set_role(
     pg_dsn: str,
 ) -> None:
-    with _owner(pg_dsn, schema_named_after_it=True) as (schema, dsn):
-        own = _plain(dsn)
+    with owner_with_schema(pg_dsn, schema_named_after_it=True) as (schema, dsn):
+        own = plain_connection(dsn)
         try:
             path = own.execute("SHOW search_path").fetchone()
         finally:
@@ -293,7 +232,7 @@ def test_an_owner_whose_schema_bears_its_name_keeps_its_tables_after_set_role(
         item = make_item()
         first = PgStore(dsn, FakeEmbedder(16))
         try:
-            own = _plain(dsn)
+            own = plain_connection(dsn)
             try:
                 found = own.execute(
                     "SELECT to_regclass(%s) IS NOT NULL AS found", (f"{schema}.items",)

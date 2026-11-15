@@ -430,6 +430,38 @@ def test_push_refuses_the_kb_add_marker(  # Review Focus 3
     assert store.counts_by_status() == {"active": 1}
 
 
+def test_push_refuses_an_item_id_not_of_the_item_id_shape(
+    client: TestClient, store: Store, clock: FakeClock
+) -> None:
+    """An id no route could name (every route answers a non-ITEM_ID_PATTERN path id 404) is
+    refused `id_shape`, audited naming no item, and stored nowhere; a well-formed id beside it
+    is written."""
+    persons(store)
+    alice = _Member(store, clock, "p1", "Alice")
+    real = new_item_id()
+    malformed = [
+        "\x1b[2J\x1b[31mFAKE" + "A" * 13,  # 26 characters, an ANSI escape among them
+        real.lower(),  # Crockford base32 is upper case
+        "U" + real[1:],  # U is not a Crockford digit
+    ]
+    assert all(len(bad) == 26 for bad in malformed)
+    claims = ("Deploys happen on Monday.", "Deploys happen on Friday.", "Builds run nightly.")
+    # Each is signed over its own id, so only the id's shape can refuse it.
+    shaped = [alice.signed(claim, id=bad) for claim, bad in zip(claims, malformed, strict=True)]
+    good = alice.signed("Deploys happen on Tuesday.")
+    since = len(store.query_audit())
+    results = _results(alice.push(client, [*shaped, good], sent_at=clock.now))
+    assert results == [
+        *[(bad, "rejected", "id_shape") for bad in malformed],
+        (good.core.id, "written", None),
+    ]
+    assert audit_rows(store, since)[: len(malformed)] == [
+        ("reject_id_shape", "p1", None, None) for _ in malformed
+    ]
+    assert all(store.get(bad, INGEST_READER) is None for bad in malformed)
+    assert store.counts_by_status() == {"active": 1}
+
+
 def test_push_refuses_every_managed_field_but_the_member_pipeline_flags(
     client: TestClient, store: Store, clock: FakeClock
 ) -> None:

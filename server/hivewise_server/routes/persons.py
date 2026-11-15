@@ -14,7 +14,8 @@ writer lock, so two servers' writes never together break a check either passed a
 A speaker name is linked only by a confirmation that names it, never by matching an item's
 author, and names compare normalised, as the push binding compares them. One another stored
 person holds, as a display name or a confirmed speaker name, is that person's (the push
-binding refuses it to anyone else), so only an admin confirms it.
+binding refuses it to anyone else), so only an admin confirms it. Nor does an admin rename
+anyone to it: display names stay unique, as sign-in makes them.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ from hivewise_core.schema import normalise_claim
 from hivewise_core.scopes import ScopeGraph
 from hivewise_server.context import ServerContext
 from hivewise_server.handlers import refuse_nul
-from hivewise_server.identity import DISPLAY_NAME_LIMIT
+from hivewise_server.identity import DISPLAY_NAME_LIMIT, name_held
 from hivewise_server.principals import Caller, forbid, resolve_caller
 from hivewise_server.routes import RouteSpec, ctx_of, envelope, run_handler
 
@@ -278,6 +279,8 @@ def _update(
     with ctx.store.batch():
         person, others = _fresh(ctx, person_id)
         new = _updated(person, body)
+        if body.display_name is not None and name_held(others, normalise_claim(new.display_name)):
+            raise ValueError("display name is held by another person")
         try:
             ScopeGraph.from_persons([*others, new])
         except ConfigError:
@@ -290,16 +293,6 @@ def _update(
         # Routing runs again when scope membership changes (spec Topic owners).
         reroute_open_disputes(ctx.store, context=ctx.ingest_context(), actor=caller.actor)
     return _shown(caller, new)
-
-
-def _holds(persons: Sequence[Person], wanted: str) -> bool:
-    """Whether any of `persons` holds the normalised name `wanted` as a display name or a
-    confirmed speaker name, each normalised as the push binding compares them."""
-    return any(
-        normalise_claim(held) == wanted
-        for person in persons
-        for held in (person.display_name, *person.identities.speaker_names)
-    )
 
 
 def _confirm(
@@ -317,7 +310,7 @@ def _confirm(
         names = person.identities.speaker_names
         if any(normalise_claim(each) == wanted for each in names):
             return _shown(caller, person)  # already linked, in some spelling
-        if not caller.admin and _holds(others, wanted):
+        if not caller.admin and name_held(others, wanted):
             refusal = "the speaker name is another person's"
         elif len(names) >= SPEAKER_NAMES_MAX:
             refusal = f"a person has at most {SPEAKER_NAMES_MAX} speaker names"
@@ -395,9 +388,10 @@ async def update(request: Request) -> Response:
     the display name is cut to TEXT_LIMIT characters, while an identifier (a team, the org,
     `slack_user_id`, `git_email`) longer than that is refused (400, audited), never cut.
     Taking `admin` away marks the person `admin_demoted`, so a listed email's sign-in does
-    not grant it back. A change that would put one team in two orgs, or leave no admin, as
-    the store holds the persons inside the write's batch, is refused with nothing written. A
-    change of teams or org routes every open dispute again, at once.
+    not grant it back. A change that would give the person a display name another person
+    holds (`name_held`), put one team in two orgs, or leave no admin, as the store holds the
+    persons inside the write's batch, is refused with nothing written. A change of teams or
+    org routes every open dispute again, at once.
     """
     person_id = request.path_params["person_id"]
     return await run_handler(request, UpdatePersonBody, partial(_update, person_id=person_id))

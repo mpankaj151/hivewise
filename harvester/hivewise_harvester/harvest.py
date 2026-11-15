@@ -77,6 +77,9 @@ class HarvestStatus(BaseModel):
     # later, push.RETURNED_REASONS), each once, pruned on each save to those still queued
     # unapproved.
     returned_for_review: list[str] = []
+    # Where the next tombstone sync asks from: the `until` of the last page the team server
+    # answered (remote.sync_tombstones); None until a sync has run.
+    tombstones_until: datetime | None = None
 
 
 class SourceRun(BaseModel):
