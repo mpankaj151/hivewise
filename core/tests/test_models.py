@@ -1012,18 +1012,87 @@ _UNSUPPORTED = {
 }
 
 
-def _assert_fits_structured_outputs(node: dict[str, Any]) -> None:
+def _assert_fits_structured_outputs(node: object) -> None:
+    """Every dict and list anywhere in the schema, whatever key holds it: no rejected
+    keyword, and every object schema closed."""
+    if isinstance(node, list):
+        for each in node:
+            _assert_fits_structured_outputs(each)
+        return
+    if not isinstance(node, dict):
+        return
     assert not _UNSUPPORTED & node.keys()
-    if node.get("type") == "object":
+    kind = node.get("type")
+    if kind == "object" or (isinstance(kind, list) and "object" in kind) or "properties" in node:
         assert node["additionalProperties"] is False
-    for key in ("properties", "$defs"):
-        for sub in node.get(key, {}).values():
-            _assert_fits_structured_outputs(sub)
-    if isinstance(node.get("items"), dict):
-        _assert_fits_structured_outputs(node["items"])
-    for key in ("anyOf", "allOf"):
-        for sub in node.get(key, []):
-            _assert_fits_structured_outputs(sub)
+    for value in node.values():
+        _assert_fits_structured_outputs(value)
+
+
+def test_structured_output_schema_walks_one_of_and_prefix_items_and_list_types() -> None:
+    schema: dict[str, Any] = {
+        "type": ["object", "null"],
+        "properties": {
+            "pick": {
+                "oneOf": [
+                    {"type": "string", "maxLength": 3},
+                    {"type": "object", "properties": {"n": {"type": "integer", "maximum": 9}}},
+                ]
+            },
+            "pair": {
+                "type": "array",
+                "prefixItems": [{"type": "string", "minLength": 1}, {"type": ["object", "null"]}],
+                "maxItems": 2,
+            },
+        },
+    }
+    out = structured_output_schema(schema)
+    assert out == {
+        "type": ["object", "null"],
+        "additionalProperties": False,
+        "properties": {
+            "pick": {
+                "oneOf": [
+                    {"type": "string"},
+                    {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {"n": {"type": "integer"}},
+                    },
+                ]
+            },
+            "pair": {
+                "type": "array",
+                "prefixItems": [
+                    {"type": "string"},
+                    {"type": ["object", "null"], "additionalProperties": False},
+                ],
+            },
+        },
+    }
+    _assert_fits_structured_outputs(out)
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ({"stop_reason": "refusal"}, "refused by the model"),
+        ({"stop_reason": "refusal", "content": "PRIVATE-TEXT"}, "refused by the model"),
+        ({"stop_reason": "max_tokens", "content": None}, "cut off at the output limit"),
+        (
+            {"stop_reason": "model_context_window_exceeded", "content": [_text('{"a": ')]},
+            "cut off at the output limit",
+        ),
+        ({"stop_reason": "model_context_window_exceeded"}, "cut off at the output limit"),
+    ],
+    ids=["refusal-no-content", "refusal-bad-content", "max-tokens-null", "window", "window-bare"],
+)
+def test_anthropic_stop_reason_wins_over_missing_content(body: dict[str, Any], reason: str) -> None:
+    with pytest.raises(CompletionInvalid) as info:
+        _anthropic(lambda r: httpx.Response(200, json=body)).complete_json(ANTHROPIC_PROMPT, {})
+    echoed = "PRIVATE-TEXT" in str(info.value)
+    assert not echoed
+    assert info.value.reason == reason and info.value.usage == ANTHROPIC_ESTIMATED
 
 
 def test_structured_output_schema_fits_every_role_schema() -> None:

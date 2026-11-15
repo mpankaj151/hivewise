@@ -291,9 +291,32 @@ def test_an_anthropic_role_keeps_an_explicit_base_url(tmp_path: Path) -> None:
     )
     role = load_config(tmp_path).models.classify
     assert role.base_url == "https://gateway.example.com/anthropic"
-    # Even one that names the OpenAI-compatible default: it was set, so it is kept.
-    explicit = RoleConfig(provider="anthropic", base_url="http://localhost:11434/v1")
-    assert explicit.base_url == "http://localhost:11434/v1"
+    # The OpenAI-compatible default is never an Anthropic base, written out or not: posting
+    # the key there would send it over plain HTTP to whatever listens on the port.
+    written = RoleConfig(provider="anthropic", base_url="http://localhost:11434/v1")
+    assert written.base_url == "https://api.anthropic.com"
+    # Another provider keeps it as given.
+    assert RoleConfig(provider="openai", base_url="http://localhost:11434/v1").base_url == (
+        "http://localhost:11434/v1"
+    )
+
+
+def test_a_kb_init_role_switched_to_anthropic_talks_to_the_anthropic_api(
+    tmp_path: Path,
+) -> None:
+    # kb init writes base_url into every role; switching only the provider is enough.
+    old = (
+        "[models.classify]\n"
+        "# Labels an approved item against each similar item already kept.\n"
+        'provider = "fake"'
+    )
+    text = default_config_toml()
+    assert old in text
+    (tmp_path / CONFIG_FILENAME).write_text(text.replace(old, old.replace('"fake"', '"anthropic"')))
+    models = load_config(tmp_path).models
+    assert models.classify.provider == "anthropic"
+    assert models.classify.base_url == "https://api.anthropic.com"
+    assert models.extract.base_url == "http://localhost:11434/v1"
 
 
 def test_build_completer_anthropic_reads_the_key_from_the_named_env_var(

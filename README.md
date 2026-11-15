@@ -38,7 +38,7 @@ Upgrading from M2a: `kb init` now writes `clis = ["claude", "codex", "copilot", 
 
 ## Model providers
 
-Each completion role (`[models.extract]`, `[models.redact]`, `[models.screen]`, `[models.classify]` and `[models.answer]`) sets its own `provider`: `"fake"`, the offline rules, the default; `"openai"`, any OpenAI-compatible server, such as Ollama or vLLM, at `base_url`; or `"anthropic"`, Claude through Anthropic's Messages API. An `"anthropic"` role with no `base_url` line talks to `https://api.anthropic.com`; one with a `base_url` uses it as given, so delete the line `kb init` wrote, or set it, when you switch a role to `"anthropic"`. For example, a Claude classify role:
+Each completion role (`[models.extract]`, `[models.redact]`, `[models.screen]`, `[models.classify]` and `[models.answer]`) sets its own `provider`: `"fake"`, the offline rules, the default; `"openai"`, any OpenAI-compatible server, such as Ollama or vLLM, at `base_url`; or `"anthropic"`, Claude through Anthropic's Messages API. An `"anthropic"` role talks to `https://api.anthropic.com`, so switching the `provider` line `kb init` wrote is enough: its `base_url`, the local default `http://localhost:11434/v1`, counts as unset for Anthropic, and never receives the key. Any other `base_url`, such as a gateway, is used as given. For example, a Claude classify role:
 
 ```toml
 [models.classify]

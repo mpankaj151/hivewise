@@ -463,10 +463,13 @@ def _strict_schema(node: dict[str, Any]) -> dict[str, Any]:
             }
     if isinstance(out.get("items"), dict):
         out["items"] = _strict_schema(out["items"])
-    for key in ("anyOf", "allOf"):
+    for key in ("anyOf", "allOf", "oneOf", "prefixItems"):
         if isinstance(out.get(key), list):
             out[key] = [_strict_schema(sub) if isinstance(sub, dict) else sub for sub in out[key]]
-    if out.get("type") == "object" or "properties" in out:
+    kind = out.get("type")
+    if kind == "object" or (isinstance(kind, list) and "object" in kind) or "properties" in out:
+        # A dict[str, X] field, whose additionalProperties is a schema, is not supported by
+        # structured outputs: it is overwritten here, so the model can only answer {}.
         out["additionalProperties"] = False
     return out
 
@@ -475,9 +478,10 @@ def structured_output_schema(schema: dict[str, Any]) -> dict[str, Any]:
     """A deep copy of ``schema`` that Anthropic's structured outputs accept.
 
     The keywords they reject are removed at every level (``properties``, ``items``,
-    ``anyOf``, ``allOf``, ``$defs``), and every object schema gets
-    ``additionalProperties: false``. The constraints removed are not lost: each role
-    validates the answer with its own model after the completion returns.
+    ``anyOf``, ``allOf``, ``oneOf``, ``prefixItems``, ``$defs``), and every object schema,
+    including a ``type`` list naming "object", gets ``additionalProperties: false``. The
+    constraints removed are not lost: each role validates the answer with its own model
+    after the completion returns.
     """
     return _strict_schema(copy.deepcopy(schema))
 
@@ -485,14 +489,15 @@ def structured_output_schema(schema: dict[str, Any]) -> dict[str, Any]:
 def _message_answer(reply: dict[str, Any]) -> dict[str, Any] | str:
     """The text blocks of a Messages reply as one JSON object, or the fixed reason there is
     none. Thinking blocks, and any other block that is not text, are skipped."""
-    content = reply.get("content")
-    if not isinstance(content, list):
-        return "no content"
+    # The stop reason first: it says why the content is missing or partial.
     match reply.get("stop_reason"):
-        case "max_tokens":
+        case "max_tokens" | "model_context_window_exceeded":
             return _CUT_OFF
         case "refusal":
             return "refused by the model"
+    content = reply.get("content")
+    if not isinstance(content, list):
+        return "no content"
     text = "".join(
         block["text"]
         for block in content
