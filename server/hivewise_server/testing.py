@@ -18,7 +18,7 @@ import html
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
@@ -33,16 +33,18 @@ from starlette.types import ASGIApp, Message, Receive, Send
 from starlette.types import Scope as AsgiScope
 
 from hivewise_core.classify import ClassifyRole
+from hivewise_core.ingest import WriteOutcome
 from hivewise_core.ingest_context import INGEST_READER, IngestContext
 from hivewise_core.models import OfflineCompleter, TokenBudget
 from hivewise_core.owners import OwnersFile
 from hivewise_core.records import Person, Principal, TokenRecord
-from hivewise_core.schema import Item, Status
+from hivewise_core.schema import Author, Item, Scope, Status
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import TEAM_PERSONS
 from hivewise_core.testing.oidc import FakeIssuer
-from hivewise_core.testing.scope_leaks import _vote
+from hivewise_core.testing.scope_leaks import Seeded, _push, _vote
+from hivewise_core.withdrawal import compromise_key
 
 if TYPE_CHECKING:
     # typer 0.27 vendors click, so its CliRunner's Result is typer's own, not click's.
@@ -116,6 +118,20 @@ def persons(store: Store, *people: Person) -> list[Person]:
     return stored
 
 
+def _context(store: Store, now: Callable[[], datetime] | None) -> IngestContext:
+    """A context over the scope graph of the persons the store holds, with no listed experts,
+    whose classifier calls every pair unrelated; on `now`, the wall clock unless given."""
+    context = IngestContext(
+        classifier=ClassifyRole(OfflineCompleter(), TokenBudget("classify", None)),
+        shortlist_k=10,
+        graph=ScopeGraph.from_persons(store.list_persons()),
+        owners=OwnersFile.empty(),
+    )
+    if now is not None:
+        context.now = now
+    return context
+
+
 def contested(
     store: Store,
     item_id: str,
@@ -132,20 +148,72 @@ def contested(
     is the clock core's own audit rows and notices are stamped with, the wall clock unless
     given (the server tests pass their `clock`).
     """
-    context = IngestContext(
-        classifier=ClassifyRole(OfflineCompleter(), TokenBudget("classify", None)),
-        shortlist_k=10,
-        graph=ScopeGraph.from_persons(store.list_persons()),
-        owners=OwnersFile.empty(),
-    )
-    if now is not None:
-        context.now = now
+    context = _context(store, now)
     for voter in voters:
         _vote(store, context, item_id, Principal(id=voter, person_id=voter, kind="human"))
     item = store.get(item_id, INGEST_READER)
     if item is None or item.status is not Status.CONTESTED:
         raise AssertionError("the votes left the item uncontested")
     return item
+
+
+def held_by(
+    store: Store,
+    seeded: Seeded,
+    *,
+    count: int,
+    scope: str = "team:platform",
+    signer: str = "p1",
+    now: Callable[[], datetime] | None = None,
+) -> list[str]:
+    """Hold `count` new items the signer's seeded key signed: each is pushed as review leaves
+    it (the scope-leak contract's `_push`), in `scope`, authored and approved by the signer,
+    and then the key is revoked with `compromised_since` just before the first of them, as
+    `kb key revoke --compromised-since` does. Their ids, in push order.
+
+    The signer must read `scope`, so each push is written. Their key is revoked afterwards,
+    so a second call for the same signer pushes nothing it can sign. `now` is the clock
+    core's own audit rows and notices are stamped with, the wall clock unless given (the
+    server tests pass their `clock`). An item the hold leaves out is an AssertionError.
+    """
+    context = _context(store, now)
+    person = store.get_person(signer)
+    if person is None:
+        raise AssertionError(f"no stored person {signer}")
+    author = Author(person_id=signer, display_name=person.display_name, harvester_id=f"h-{signer}")
+    ids: list[str] = []
+    for n in range(count):
+        result = _push(
+            store,
+            seeded,
+            context,
+            approver=signer,
+            claim=f"Held claim {n} of {signer}: builds pin toolchain {n}.",
+            scope=Scope.parse(scope),
+            author=author,
+        )
+        if result.outcome is not WriteOutcome.WRITTEN:
+            raise AssertionError(f"push {n} was {result.outcome.value}")
+        ids.append(result.id)
+    times: list[datetime] = []
+    for item_id in ids:
+        item = store.get(item_id, INGEST_READER)
+        if item is None or item.ingested_at is None:
+            raise AssertionError("a pushed item has no ingest time")
+        times.append(item.ingested_at)
+    _, record = seeded.keys[signer]
+    report = compromise_key(
+        store,
+        record.key_id,
+        compromised_since=min(times) - timedelta(seconds=1),
+        reason=None,
+        person_id=signer,
+        context=context,
+        actor=signer,
+    )
+    if sorted(report.held) != sorted(ids):
+        raise AssertionError("the revocation held other items than those pushed")
+    return ids
 
 
 def _issue(

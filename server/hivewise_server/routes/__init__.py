@@ -6,7 +6,8 @@ the event loop's one thread. It reads the context from `request.app.state.ctx`. 
 review route answers through `run_handler`, which keeps the order every JSON route runs in,
 and `envelope`, the `data` envelope every serving answer is in. A human-only POST on one id
 in its path answers through `run_path_handler`, which refuses a non-human first and answers a
-malformed path id as an absent one (`path_id`).
+malformed path id as an absent one (`path_id`); a human-only GET answers through
+`run_read_handler`, which refuses a non-human the same way.
 """
 
 from __future__ import annotations
@@ -199,6 +200,24 @@ async def run_handler[M: BaseModel](
     with caller.acting(ctx.store):
         result = handler(ctx, caller, args)
     return envelope(result, status_code=status_code)
+
+
+async def run_read_handler(
+    request: Request,
+    handler: Callable[[ServerContext, Caller, str], Result],
+    *,
+    human_action: str,
+) -> Response:
+    """Answer a human-only GET with `handler(ctx, caller, person)`'s result: resolve the
+    caller; refuse anyone but a person in person `humans_only`, audited
+    `refused_<human_action>`, in its own acting block; then call the handler in the caller's
+    one acting block. A GET has no body, so nothing is awaited."""
+    ctx = ctx_of(request)
+    caller = resolve_caller(request, ctx=ctx)
+    person = _human(ctx, caller, human_action, None)
+    with caller.acting(ctx.store):
+        result = handler(ctx, caller, person)
+    return envelope(result)
 
 
 async def run_path_handler[M: BaseModel](

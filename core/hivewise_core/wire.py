@@ -5,8 +5,11 @@ than vanishing from its output.
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel
 
+from hivewise_core.schema import Status
 from hivewise_core.serving import Citation
 
 
@@ -48,3 +51,40 @@ class WithdrawalSummary(BaseModel):
     rechecked: int
     notified: int
     deferred: int
+
+
+class HeldView(BaseModel):
+    """GET /v1/review/held: the held items the caller's keys signed that the caller reads,
+    by id, and, for an admin only, the held items they read that no key's person can settle
+    (`orphaned_held`), which only an admin may decline; empty for anyone else."""
+
+    held: list[Citation]
+    orphaned: list[Citation]
+
+
+class HeldOutcome(BaseModel):
+    """What one re-approval or decline of a held item did, as POST
+    /v1/review/held/{item_id}/reapprove and /decline answer it.
+
+    A re-approval that failed its checks declines the item instead: `outcome` "declined"
+    with its `reason`. `status` is the re-approved item's status after its re-check, None
+    for a decline. `notified` counts every co-contributor sent a notice, each of whom reads
+    the item's scope; `deferred` counts only the deferred re-checks whose rows the caller
+    reads."""
+
+    item_id: str
+    outcome: Literal["reapproved", "declined"]
+    status: Status | None
+    reason: str | None
+    notified: int
+    deferred: int
+
+
+class FlaggedNote(BaseModel):
+    """A feedback vote whose note the screen flagged, on a live item the caller reads, as GET
+    /v1/review/notes lists it: the note as stored, redacted when the vote was cast."""
+
+    item_id: str
+    principal_id: str
+    value: Literal["helpful", "wrong"]
+    note: str | None
