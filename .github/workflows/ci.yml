@@ -33,3 +33,32 @@ jobs:
       - run: uv run python -m hivewise_evals --threshold 1.0
       - name: corpus gates (scripted classifier; privacy, injections, conflict outcomes, disputes, cross-scope leaks)
         run: uv run python -m hivewise_evals --suite corpus
+  compose-e2e:
+    runs-on: ubuntu-latest
+    # Compose interpolates the whole file for every subcommand, logs and down included, and
+    # an unset :? variable fails the command, so both are set for the job. Synthetic values.
+    env:
+      POSTGRES_PASSWORD: e2e-postgres
+      HIVEWISE_SESSION_SECRET: e2e-session-secret-0123456789abcdefghij
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - name: compose up
+        run: docker compose -p hivewise-m3b2-e2e -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml up -d --build --wait --wait-timeout 300
+      - name: end to end against the stack
+        shell: bash
+        env:
+          HIVEWISE_COMPOSE_URL: http://localhost:8787
+          HIVEWISE_COMPOSE_ISSUER: http://localhost:9000
+        run: |
+          uv run pytest server/tests/test_compose_e2e.py -v -rs | tee e2e.log
+          grep -q "1 passed" e2e.log
+      - name: compose logs
+        if: failure()
+        run: docker compose -p hivewise-m3b2-e2e -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml logs
+      - name: compose down
+        if: always()
+        run: docker compose -p hivewise-m3b2-e2e -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml down -v

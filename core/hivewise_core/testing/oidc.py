@@ -138,6 +138,9 @@ class FakeIssuer:
             return self._exchange(dict(parse_qsl(request.content.decode())))
         return httpx.Response(404, json={"error": "not_found"})
 
+    # Public, so the HTTP wrapper `hivewise_server.testing_issuer` answers through it.
+    handle = _handle
+
     def _exchange(self, form: dict[str, str]) -> httpx.Response:
         """A known code's one id token; any other code is `invalid_grant`."""
         granted = self._grants.pop(form.get("code", ""), None)

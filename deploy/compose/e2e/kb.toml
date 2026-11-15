@@ -1,0 +1,57 @@
+# The compose-e2e run's kb.toml, mounted in place of kb.toml by docker-compose.e2e.yml: the
+# production kb.toml with [oidc] naming the test-only fake issuer and one admin email, and
+# nothing else changed. Never deploy it: that issuer signs anyone in. No secret is written
+# here: the Postgres DSN, the session secret and the OIDC client secret come only from the
+# environment variables each *_env line names, which docker-compose.yml sets.
+
+[store]
+adapter = "postgres"  # kb server refuses SQLite, which serves a single user
+dsn_env = "HIVEWISE_PG_DSN"  # environment variable holding the Postgres DSN
+app_role = "hivewise_app"  # one role per deployment when several share a Postgres cluster
+
+[server]
+host = "0.0.0.0"  # listen on every interface inside the container
+port = 8787
+public_url = "http://localhost:8787"  # the URL people and kb CLIs reach the server at
+session_secret_env = "HIVEWISE_SESSION_SECRET"  # at least 32 bytes
+session_hours = 12
+admin_emails = ["admin@example.test"]  # verified emails that sign in as admins
+
+[oidc]
+# The fake issuer docker-compose.e2e.yml runs (python -m hivewise_server.testing_issuer).
+issuer = "http://fake-issuer:9000"
+client_id = "hivewise-e2e"
+client_secret_env = "HIVEWISE_OIDC_CLIENT_SECRET"
+
+# The model roles the server runs. "fake" is offline and deterministic; "openai" works with
+# any OpenAI-compatible endpoint. A key is read only from the variable api_key_env names.
+# Extract and redact run on each member's machine during kb harvest, never here.
+
+[models.embed]
+# Embeds every item for search; the dimension is fixed once the store holds items.
+provider = "fake"
+model = "fake-hash-v1"
+dimension = 64
+base_url = "http://localhost:11434/v1"
+api_key_env = "HIVEWISE_EMBED_API_KEY"
+
+[models.classify]
+# Labels an approved item against each similar item already kept.
+provider = "fake"
+model = "offline-rules-v1"
+base_url = "http://localhost:11434/v1"
+api_key_env = "HIVEWISE_MODEL_API_KEY"
+
+[models.screen]
+# Flags text that tries to give the model instructions: kb_add claims and feedback notes.
+provider = "fake"
+model = "offline-rules-v1"
+base_url = "http://localhost:11434/v1"
+api_key_env = "HIVEWISE_MODEL_API_KEY"
+
+[models.answer]
+# Answers kb_answer questions from the retrieved items.
+provider = "fake"
+model = "offline-rules-v1"
+base_url = "http://localhost:11434/v1"
+api_key_env = "HIVEWISE_MODEL_API_KEY"

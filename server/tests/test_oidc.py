@@ -9,11 +9,13 @@ import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
+from starlette.testclient import TestClient
 
 from hivewise_core.config import OidcConfig
 from hivewise_core.testing.factories import FakeClock
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_server.oidc import OidcClient, OidcError, pkce_pair
+from hivewise_server.testing_issuer import issuer_app
 
 REDIRECT_URI = "https://kb.test/auth/callback"
 
@@ -287,3 +289,59 @@ def test_authorization_url_carries_pkce_state_and_nonce(oidc: OidcClient) -> Non
     assert challenge == base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
     assert "=" not in challenge
     assert pkce_pair()[0] != verifier
+
+
+def test_the_issuer_app_serves_discovery_jwks_grants_and_tokens() -> None:
+    """The fake issuer over HTTP, as the compose-e2e job serves it: each answer is the one
+    `FakeIssuer.handle` gives for the issuer's own URL, under whatever Host it is asked."""
+    issuer = FakeIssuer("http://fake-issuer:9000", client_id="hivewise-e2e")
+    app = issuer_app(issuer)
+    with TestClient(app) as client:  # Host "testserver"
+        discovery = client.get("/.well-known/openid-configuration")
+        assert discovery.status_code == 200, discovery.text
+        assert discovery.json() == issuer.discovery()
+        assert discovery.json()["issuer"] == "http://fake-issuer:9000"
+        jwks = client.get("/jwks")
+        assert jwks.status_code == 200, jwks.text
+        [key] = jwks.json()["keys"]
+        verifying = jwt.PyJWKSet.from_dict(jwks.json())[key["kid"]]
+
+        minted = client.post("/mint", json={"sub": "s", "email": "s@example.test"})
+        assert minted.status_code == 200, minted.text
+        claims = jwt.decode(
+            minted.json()["token"],
+            verifying,
+            algorithms=["RS256"],
+            audience="hivewise-e2e",
+            issuer="http://fake-issuer:9000",
+        )
+        assert (claims["sub"], claims["email"], claims["email_verified"]) == (
+            "s",
+            "s@example.test",
+            True,
+        )
+
+        granted = client.post("/grant", json={"sub": "s", "nonce": "n-1", "name": "S"})
+        assert granted.status_code == 200, granted.text
+        code = granted.json()["code"]
+        exchanged = client.post("/token", data={"grant_type": "authorization_code", "code": code})
+        assert exchanged.status_code == 200, exchanged.text
+        id_token = jwt.decode(
+            exchanged.json()["id_token"],
+            verifying,
+            algorithms=["RS256"],
+            audience="hivewise-e2e",
+            issuer="http://fake-issuer:9000",
+        )
+        assert (id_token["sub"], id_token["nonce"], id_token["name"]) == ("s", "n-1", "S")
+        # The code is spent, and a body that is not the route's is refused.
+        spent = client.post("/token", data={"grant_type": "authorization_code", "code": code})
+        assert (spent.status_code, spent.json()) == (400, {"error": "invalid_grant"})
+        assert client.post("/grant", json={"sub": "s"}).status_code == 400
+        assert client.post("/mint", content=b"not json").status_code == 400
+        assert client.get("/authorize").status_code == 404
+    # Another Host is answered alike: the issuer's URL, never the request's, is matched.
+    for base_url in ("http://127.0.0.1:9000", "http://localhost:9000"):
+        with TestClient(app, base_url=base_url) as other:
+            answered = other.get("/.well-known/openid-configuration")
+            assert answered.json()["issuer"] == "http://fake-issuer:9000"

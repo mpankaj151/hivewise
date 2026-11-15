@@ -1,0 +1,29 @@
+# The compose-e2e override: a test-only fake OIDC issuer, and the server's kb.toml pointed
+# at it. Test-only: never deploy it, since the fake issuer signs anyone in.
+#
+#   docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml up -d --build --wait
+services:
+  fake-issuer:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile
+    entrypoint: ["python", "-m", "hivewise_server.testing_issuer"]
+    command: ["--issuer", "http://fake-issuer:9000", "--client-id", "hivewise-e2e", "--host", "0.0.0.0", "--port", "9000"]
+    ports:
+      - "9000:9000"
+    healthcheck:
+      # The slim image has no curl.
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9000/.well-known/openid-configuration', timeout=3).status == 200 else 1)"
+      interval: 5s
+      retries: 20
+
+  server:
+    volumes:
+      - ./e2e/kb.toml:/config/kb.toml:ro
+    depends_on:
+      fake-issuer:
+        condition: service_healthy
