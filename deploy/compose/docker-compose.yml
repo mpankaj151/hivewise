@@ -32,7 +32,9 @@ services:
     volumes:
       - ./kb.toml:/config/kb.toml:ro
     ports:
-      - "8787:8787"
+      # Plain HTTP, so on loopback only: a TLS-terminating reverse proxy on this host serves
+      # [server] public_url (see README, Team tier with Docker Compose).
+      - "127.0.0.1:8787:8787"
     depends_on:
       postgres:
         condition: service_healthy

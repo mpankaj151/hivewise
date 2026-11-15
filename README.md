@@ -311,12 +311,17 @@ Staging's DSN then names the login `kb_staging`, whose default search path (`"$u
 `deploy/compose` runs the team tier: `kb server`, built from this repository by `deploy/compose/Dockerfile`, over Postgres with pgvector. Every image is pinned by exact tag: `pgvector/pgvector:0.8.7-pg17` for Postgres, and for the server `python:3.12.16-slim-bookworm` with uv from `ghcr.io/astral-sh/uv:0.9.30`. The server image installs the `kb` CLI with the `server` extra and no dev dependencies, and runs `kb server --dir /config` as the unprivileged uid 10001.
 
 1. Copy `deploy/compose/.env.example` to `deploy/compose/.env`, which git ignores, and replace each `change-me`: `POSTGRES_PASSWORD` (URL-safe characters only, since the server's DSN carries it), `HIVEWISE_SESSION_SECRET` (at least 32 bytes, such as the output of `openssl rand -base64 48`) and `HIVEWISE_OIDC_CLIENT_SECRET` (empty when your issuer gives the client none). Never commit `.env`.
-2. Edit `deploy/compose/kb.toml`, mounted read-only at `/config/kb.toml`: set `[oidc] issuer` and `client_id` to the client registered for the server, whose redirect URI is `<public_url>/auth/callback`, and set `[server] public_url` and `admin_emails`. It holds no secret: every secret comes from the environment that `docker-compose.yml` sets from `.env`. The repository tracks it (`.gitignore` negates `deploy/compose/**/kb.toml`), so keep your deployment's copy out of your commits.
+2. Put a TLS-terminating reverse proxy in front of the server, and configure it before anything starts. The server listens on plain HTTP on port 8787, and `docker-compose.yml` publishes that port on `127.0.0.1` only (`"127.0.0.1:8787:8787"` under `ports`), so only a proxy on the same host reaches it. Have the proxy rate-limit as Running it (under Team server) says. Then edit `deploy/compose/kb.toml`, mounted read-only at `/config/kb.toml`:
+   - set `[server] public_url` to the proxy's https URL, never `http://localhost:8787`: the `[oidc] issuer` and the server URL members give `kb enrol` must be https;
+   - set `[oidc] issuer` and `client_id` to the client registered for the server, whose redirect URI is `<public_url>/auth/callback`;
+   - set `[server] admin_emails`.
+
+   It holds no secret: every secret comes from the environment that `docker-compose.yml` sets from `.env`. The repository tracks it (`.gitignore` negates `deploy/compose/**/kb.toml`), so keep your deployment's copy out of your commits.
 3. From the repository root, run `docker compose -f deploy/compose/docker-compose.yml up -d --build --wait`.
 
 Postgres counts as healthy once `pg_isready -h 127.0.0.1` answers over TCP, and the server waits for that, connecting once at start-up; the server counts as healthy once `/healthz` answers 200. The store lives in the `pgdata` volume, so `docker compose down` keeps it and `down -v` deletes it. Compose's Postgres serves this one deployment, on the default `app_role`, as a cluster of its own (see Postgres).
 
-The server listens on plain HTTP on port 8787. Put a TLS-terminating reverse proxy in front of it, rate-limiting as Running it (under Team server) says, publish the port only to the proxy (such as `127.0.0.1:8787:8787` under `ports`), and set `[server] public_url` to the proxy's https URL: the `[oidc] issuer` and the server URL members give `kb enrol` must be https. To upgrade, change the pinned tags in the Dockerfile and `docker-compose.yml`, then run the `up` command again; the store migrates on its first open.
+A proxy on another host needs the port published to that host's interface alone, never on every interface. To upgrade, change the pinned tags in the Dockerfile and `docker-compose.yml`, then run the `up` command again; the store migrates on its first open.
 
 `deploy/compose/docker-compose.e2e.yml` and `deploy/compose/e2e/kb.toml` are the CI end-to-end run's override, with a fake OIDC issuer that signs anyone in: never deploy them (see CONTRIBUTING.md).
 
