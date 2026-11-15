@@ -49,7 +49,7 @@ from hivewise_core.schema import (
 )
 from hivewise_core.serving import _shadowed, kb_brief
 from hivewise_core.store import SearchQuery
-from hivewise_core.withdrawal import forget_item
+from hivewise_core.withdrawal import forget_item, orphaned_held
 from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
     _BLOCKED,
@@ -343,7 +343,8 @@ def status(
     ingest rejections by reason, what the team server rejected of your pushes, the push
     queue and the items it returned for re-review, the disputes no one is eligible to own,
     for an admin the contested items no listed expert is eligible for, the flagged feedback
-    notes, how many notices wait for you, and how many held items your keys signed."""
+    notes, how many notices wait for you, how many held items your keys signed, and for an
+    admin the held items whose key's person cannot read them."""
 
     def body(solo: Solo) -> int:
         # The audit is read before this run writes anything, so the last activity it reports
@@ -360,6 +361,13 @@ def status(
             unlisted_contested(
                 solo.store, owners=context.owners, graph=context.graph, reader=solo.reader
             )
+            if context.graph.is_admin(solo.person_id)
+            else []
+        )
+        # Held items whose key's person cannot read them wait for no one: only an admin who
+        # reads them may decline them, so only an admin is shown them.
+        orphaned = (
+            orphaned_held(solo.store, graph=context.graph, reader=solo.reader)
             if context.graph.is_admin(solo.person_id)
             else []
         )
@@ -427,6 +435,7 @@ def status(
             "flagged_notes": len(flagged_notes(solo.store, reader=solo.reader)),
             "notices": len(solo.store.list_notices(solo.person_id)),
             "held": len(review.held(solo.store, person_id=solo.person_id, reader=solo.reader)),
+            "held_orphaned": [item.core.id for item in orphaned],
         }
         if as_json:
             typer.echo(json.dumps(report, indent=2))
@@ -494,6 +503,8 @@ def status(
             typer.echo(f"notices: {report['notices']}")
         if report["held"]:
             typer.echo(f"held: {report['held']}")
+        if report["held_orphaned"]:
+            typer.echo(f"held without a reader to re-approve: {' '.join(report['held_orphaned'])}")
         return 0
 
     _with_solo(directory, body)

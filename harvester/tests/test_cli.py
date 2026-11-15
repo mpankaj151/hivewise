@@ -2538,6 +2538,51 @@ def test_kb_key_revoke_with_compromise_time_then_review_held_and_reapprove(tmp_p
     assert run("review", "held", "--dir", d) == (0, "")
 
 
+def test_kb_review_held_and_status_show_an_admin_the_orphaned_held_items(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, 'scope = "person:solo"', 'scope = "team:platform"')
+    # Bob reads only team:finance, yet his key signed a team:platform item a compromise held:
+    # no one can re-approve it, so it is an admin's who reads its scope to find and decline.
+    bobs = make_key("p2", key_id="k-bob")
+    held = make_item(
+        Status.HELD,
+        claim="Deploys freeze on Fridays.",
+        author=BOB,
+        scope=Scope(kind="team", id="platform"),
+    ).replace(signer_key_id=bobs.key_id)
+    solo = open_solo(tmp_path)
+    try:
+        bob = Person(person_id="p2", display_name="Bob", teams=["finance"])
+        solo.store.put_person(bob, actor="t")
+        solo.store.put_key(bobs, actor="t")
+        solo.store.insert([held], actor="t")
+    finally:
+        solo.store.close()
+    item_id = held.core.id
+
+    code, out = run("review", "held", "--dir", d)
+    assert (code, out) == (
+        0,
+        f"held whose key's person cannot read them:\n  {item_id}  Deploys freeze on Fridays.\n",
+    )
+    code, out = run("status", "--dir", d)
+    assert code == 0 and f"held without a reader to re-approve: {item_id}" in out.splitlines()
+    code, out = run("status", "--json", "--dir", d)
+    report = json.loads(out)
+    assert (report["held"], report["held_orphaned"]) == (0, [item_id])
+    keys = list(report)
+    assert keys.index("held_orphaned") == keys.index("held") + 1
+
+    _set_admin(tmp_path, admin=False)
+
+    assert run("review", "held", "--dir", d) == (0, "")
+    code, out = run("status", "--dir", d)
+    assert code == 0 and not [line for line in out.splitlines() if line.startswith("held without")]
+    code, out = run("status", "--json", "--dir", d)
+    assert json.loads(out)["held_orphaned"] == []
+
+
 def test_kb_review_decline_and_a_reapproval_that_declines(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

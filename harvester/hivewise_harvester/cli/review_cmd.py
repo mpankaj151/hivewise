@@ -16,7 +16,13 @@ from hivewise_core.feedback import flagged_notes
 from hivewise_core.ingest import WriteOutcome, WriteResult
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Kind
-from hivewise_core.withdrawal import WithdrawalReport, decline, dismiss, reapprove
+from hivewise_core.withdrawal import (
+    WithdrawalReport,
+    decline,
+    dismiss,
+    orphaned_held,
+    reapprove,
+)
 from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
     DirOption,
@@ -135,11 +141,22 @@ def review_dismiss(notice_id: str, directory: DirOption = Path(".")) -> None:
 @review_app.command(name="held")
 def review_held(directory: DirOption = Path(".")) -> None:
     """List the held items your keys signed: a key revoked with --compromised-since holds
-    what it signed after that time, until you re-approve or decline each."""
+    what it signed after that time, until you re-approve or decline each. An admin also
+    sees the held items they read whose key's person cannot read them, which only an admin
+    may decline."""
 
     def body(solo: Solo) -> int:
         for item in review.held(solo.store, person_id=solo.person_id, reader=solo.reader):
             typer.echo(f"{item.core.id}  {one_line_safe(item.core.claim)}")
+        # Listing classifies nothing, so the context has no spend to keep.
+        graph = team.ingest_context(solo, build_classifier(solo.config)).graph
+        if not graph.is_admin(solo.person_id):
+            return 0
+        orphans = orphaned_held(solo.store, graph=graph, reader=solo.reader)
+        if orphans:
+            typer.echo("held whose key's person cannot read them:")
+        for item in orphans:
+            typer.echo(f"  {item.core.id}  {one_line_safe(item.core.claim)}")
         return 0
 
     _with_solo(directory, body)
@@ -172,8 +189,9 @@ def review_reapprove(item_id: str, directory: DirOption = Path(".")) -> None:
 
 @review_app.command(name="decline")
 def review_decline(item_id: str, directory: DirOption = Path(".")) -> None:
-    """Decline a held item your key signed: it is removed, with no tombstone, and
-    co-contributors who read it are notified."""
+    """Decline a held item your key signed, or, as an admin who reads it, one whose key's
+    person cannot read it: it is removed, with no tombstone, and co-contributors who read
+    it are notified."""
 
     def body(solo: Solo) -> int:
         with _withdrawal_classifier(solo) as classifier:

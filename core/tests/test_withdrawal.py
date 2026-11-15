@@ -68,6 +68,8 @@ from hivewise_core.withdrawal import (
     decline,
     dismiss,
     forget_item,
+    key_person,
+    orphaned_held,
     reapprove,
     retract,
 )
@@ -1321,3 +1323,96 @@ def test_decline_refuses_an_item_that_is_not_held(store: Store, clock: FakeClock
         reapprove(store, new_item_id(), person_id="p1", context=context, actor="p1")
     with pytest.raises(NotFound):
         decline(store, new_item_id(), person_id="p1", context=context, actor="p1")
+
+
+# --- held items no reader can settle: an admin's to find and decline -------------------------
+
+ROOT_PERSON = Person(
+    person_id="p0", display_name="Root", teams=["platform"], org="acme", admin=True
+)  # an admin who reads team:platform
+BOB_ON_PLATFORM = BOB_PERSON.replace(teams=["platform"])
+
+
+def _orphaned_by_bob(store: Store, clock: FakeClock) -> tuple[Item, ScopeGraph, IngestContext]:
+    """Bob, then in team:platform, signs a team:platform item; his key is revoked compromised
+    since before it, so it is held; then Bob moves out of team:platform. The held item, the
+    graph after the move and a context over it (Eve, an admin in no team, included)."""
+    before = _context(clock, persons=(ALICE_PERSON, BOB_ON_PLATFORM, CAROL_PERSON, ROOT_PERSON))
+    bobs = _enrolled(store, "p2", key_id="k-bob")
+    held = _held(store, clock, before, "Deploys freeze on Fridays.", bobs, author=BOB)
+    clock.tick(hours=1)
+    after = _context(
+        clock, persons=(ALICE_PERSON, BOB_PERSON, CAROL_PERSON, ROOT_PERSON, EVE_PERSON)
+    )
+    return held, after.graph, after
+
+
+def test_orphaned_held_lists_held_items_whose_key_person_cannot_read_them(
+    store: Store, clock: FakeClock
+) -> None:
+    orphan, graph, context = _orphaned_by_bob(store, clock)
+    # Alice's own held item: she still reads team:platform, so it is hers to settle.
+    alices = _enrolled(store, "p1", key_id="k-alice")
+    settled_by_alice = _held(store, clock, context, "Deploys need two approvals.", alices)
+    # A held item whose key record is gone (never stored here) has no key's person at all.
+    gone = make_key("p3", key_id="k-gone")
+    keyless = _signed(store, "Releases are tagged.", gone, status=Status.HELD)
+
+    expected = sorted([orphan.core.id, keyless.core.id])
+    as_root = orphaned_held(store, graph=graph, reader=graph.reader("p0"))
+    assert [item.core.id for item in as_root] == expected
+    # The listing is not the admin gate (the CLI's and the route's is): any reader of the
+    # scope gets the same list.
+    as_alice = orphaned_held(store, graph=graph, reader=graph.reader("p1"))
+    assert [item.core.id for item in as_alice] == expected
+    assert settled_by_alice.core.id not in expected
+    # Bob, now in team:finance only, reads none of them.
+    assert orphaned_held(store, graph=graph, reader=graph.reader("p2")) == []
+    assert key_person(store, orphan) == "p2"
+    assert key_person(store, settled_by_alice) == "p1"
+    assert key_person(store, keyless) is None
+
+
+def test_an_admin_declines_an_orphaned_held_item_but_not_one_its_key_person_reads(
+    store: Store, clock: FakeClock
+) -> None:
+    orphan, _, context = _orphaned_by_bob(store, clock)
+    alices = _enrolled(store, "p1", key_id="k-alice")
+    alices_held = _held(store, clock, context, "Deploys need two approvals.", alices)
+    orphan_id = orphan.core.id
+
+    # Every refusal runs first, since the decline removes the row. Re-approval stays the
+    # key's person's: root may not re-approve the orphaned item.
+    with pytest.raises(NotAuthorised):
+        reapprove(store, orphan_id, person_id="p0", context=context, actor="p0")
+    assert _got(store, orphan_id).status is Status.HELD
+    assert _actions(store, orphan_id).count("refused_reapprove") == 1
+    # An admin who cannot read the scope is refused, as any non-reader is.
+    with pytest.raises(NotAuthorised):
+        decline(store, orphan_id, person_id="p5", context=context, actor="p5")
+    assert _got(store, orphan_id).status is Status.HELD
+    # A reader of the scope who is no admin is refused too.
+    with pytest.raises(NotAuthorised):
+        decline(store, orphan_id, person_id="p3", context=context, actor="p3")
+    assert _got(store, orphan_id).status is Status.HELD
+    assert _actions(store, orphan_id).count("refused_decline") == 2
+    # A held item whose key's person still reads its scope is that person's alone.
+    with pytest.raises(NotAuthorised):
+        decline(store, alices_held.core.id, person_id="p0", context=context, actor="p0")
+    assert _got(store, alices_held.core.id).status is Status.HELD
+    assert _actions(store, alices_held.core.id).count("refused_decline") == 1
+    clock.tick(hours=1)
+
+    report = decline(store, orphan_id, person_id="p0", context=context, actor="p0")
+
+    assert isinstance(report, WithdrawalReport) and report.reject_reason is None
+    assert store.get(orphan_id, SOLO) is None
+    assert all(stone is None for stone in _stones(store, orphan))
+    deleted = [
+        (event.actor, event.item_id)
+        for event in store.query_audit(item_id=orphan_id)
+        if event.action == "delete_item"
+    ]
+    assert deleted == [("p0", orphan_id)]
+    assert "decline" not in _actions(store, orphan_id)
+    assert _got(store, alices_held.core.id).status is Status.HELD
