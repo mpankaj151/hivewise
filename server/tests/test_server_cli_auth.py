@@ -1,4 +1,4 @@
-"""The CLI sign-in handoff: GET /auth/cli shows a signed-in person a one-time code sealed to
+"""The CLI sign-in handoff: GET /auth/cli shows a signed-in person a short-lived code sealed to
 the CLI's S256 challenge, and POST /auth/cli/token turns that code and its verifier into a
 session. Then `kb login` and `kb logout` end to end against the app, the member's httpx.Client
 being the app's own TestClient.
@@ -357,7 +357,8 @@ def test_member_kb_never_fails_naming_a_secret(
         return str(raised.value)
 
     # The positive control: a line holding no secret is shown.
-    assert failure("review", "show", "nothing-here") == "kb exited 1, not 0: not found: nothing-here"
+    shown = failure("review", "show", "nothing-here")
+    assert shown == "kb exited 1, not 0: not found: nothing-here"
     shown = failure("review", "show", planted)
     leaked = planted in shown
     assert not leaked

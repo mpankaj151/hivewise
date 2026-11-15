@@ -9,9 +9,9 @@ handled. Each item is then bound to the key's person and refused, audited
 `reject_<reason>` and never ingested, when it carries U+0000, an id not of the item-id shape
 (`ITEM_ID_PATTERN`), the kb-add or kb-rule marker, a ruling source or a source type no
 member path writes (`MEMBER_SOURCE_TYPES`), the open_question kind or a server-managed
-field other than as the member's accept path leaves it, or no approval, or names another approver, author or author name than the key's person,
-or an id the server holds as a candidate. Every other item goes through ingest, whose step
-1 verifies its own signature.
+field other than as the member's accept path leaves it, or no approval, or names another
+approver, author or author name than the key's person, or an id the server holds as a
+candidate. Every other item goes through ingest, whose step 1 verifies its own signature.
 
 Every field outside the signed core is the server's (spec Item schema), so a pushed item
 carries the core, its signature and signer key id, and only the flags the member's own

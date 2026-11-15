@@ -1,7 +1,7 @@
 """Sealed values: a JSON payload signed with HMAC-SHA256 under the session secret.
 
 The session cookie, the sign-in state, the enrol page's form value, an on-behalf-of grant
-and the CLI sign-in's one-time code are each sealed for one purpose, and a value unseals only
+and the CLI sign-in's short-lived code are each sealed for one purpose, and a value unseals only
 for the purpose it was sealed for, so none passes as another. Pure: the caller passes the
 secret and the time.
 """

@@ -465,8 +465,7 @@ def test_remote_forget_and_retract_erase_a_pre_team_local_item(
     since = len(kb.requests)
     out = kb("retract", retracted.core.id)
     assert out.stdout.splitlines() == [
-        f"retracted {retracted.core.id}: 0 links removed, restored nothing, rechecked 0, "
-        "notified 0"
+        f"retracted {retracted.core.id}: 0 links removed, restored nothing, rechecked 0, notified 0"
     ]
     assert [path for path, _ in kb.requests[since:]] == [_retract_path(retracted.core.id)]
 

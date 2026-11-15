@@ -2,7 +2,7 @@
 
 Self-hosted team knowledge base harvested from AI sessions, meetings, chat and agent memory, served to any LLM or agent over MCP and HTTP.
 
-Status: M3b-2 Remote team, complete when CI is green: every team `kb` command runs against `kb server` over HTTP for a member without database access, signed in through `kb login` (see Remote commands on a member machine), with server-side expiry of the `kb_add` queue (see The server's kb_add queue), member-local tombstone sync (see Tombstone sync), per-deployment Postgres app roles (see Sharing a Postgres cluster) and the Docker Compose team tier (see Team tier with Docker Compose). It builds on M3b-1's team substrate: the Postgres store with row-level security, `kb server` with OIDC sign-in, agent tokens, bots and on-behalf-of grants, the five tools over MCP and HTTP, device key enrolment and the signed member push (see Team server, Postgres and Team mode on a member machine). M3a's team semantics run unchanged on it. The 85% conflict-accuracy exit is measured with a real classify model outside CI (see Evals), and each milestone records it in its deferral record under [docs/superpowers/followups/](docs/superpowers/followups/).
+Status: M3b-2 Remote team, complete when CI is green: every team `kb` command runs against `kb server` over HTTP for a member without database access, signed in through `kb login` (see Remote commands on a member machine), with server-side expiry of the `kb_add` queue (see The server's kb_add queue), member-local tombstone sync (see Tombstone sync), per-deployment Postgres app roles (see Sharing a Postgres cluster) and the Docker Compose team tier (see Team tier with Docker Compose). It builds on M3b-1's team substrate: the Postgres store with row-level security, `kb server` with OIDC sign-in, agent tokens, bots and on-behalf-of grants, the five tools over MCP and HTTP, device key enrolment and the signed member push (see Team server, Postgres and Team mode on a member machine). M3a's team semantics run unchanged on it. The 85% conflict-accuracy exit is measured with a real classify model outside CI (see Evals), and each milestone records it in its deferral record: M3b-2's is [docs/superpowers/followups/2026-11-15-m3b2-deferred.md](docs/superpowers/followups/2026-11-15-m3b2-deferred.md).
 
 - Design: [docs/superpowers/specs/2026-10-10-hivewise-design.md](docs/superpowers/specs/2026-10-10-hivewise-design.md)
 - Licence: Apache-2.0
@@ -286,16 +286,16 @@ A forgotten item's row is deleted with its index entries, but Postgres has no se
 Several deployments (staging and production, or two teams) can share one Postgres cluster only when each has both of these of its own:
 
 1. its own `[store] app_role`, the role its store runs as;
-2. its own DSN login user: a distinct, non-superuser login that owns its own schema and is granted only its own app role.
+2. its own DSN login user: a distinct, non-superuser login that owns its own schema and is granted its own app role and no other deployment's.
 
 Two deployments are isolated only with both. The same login across deployments is not isolated, whatever their `app_role`s say: the store grants its role to the DSN's user, so one login shared by two deployments owns both schemas and holds both roles, and can `SET ROLE` or `RESET ROLE` into the other's rows. No setting makes it so.
 
 Every deployment on a shared cluster, the first included, must set a non-default `app_role`. The first migration (`0001_init.sql`) still creates `hivewise_app` and grants it to every migrating owner, so a deployment left on the default `hivewise_app` is readable by every other deployment's owner on the cluster through `SET ROLE hivewise_app`. A deployment that keeps the default needs a cluster of its own (see Postgres).
 
-The operator's admin connection (a superuser) sets each deployment up once, before its first `kb server` or `kb` command: it creates the deployment's app role and grants it only to that deployment's login, since a non-superuser login without `CREATEROLE` cannot create it, and from PostgreSQL 16 only a superuser or a holder of `ADMIN OPTION` may grant it. The login also needs membership in `hivewise_app`, which the first migration requires; every open of a store with its own role takes `hivewise_app`'s privileges on that schema away. For example, with `[store] app_role = "kb_staging_app"` in staging's `kb.toml`:
+The operator's admin connection (a superuser) sets each deployment up once, before its first `kb server` or `kb` command: it creates the deployment's app role and grants it only to that deployment's login, since a non-superuser login without `CREATEROLE` cannot create it, and from PostgreSQL 16 only a superuser or a holder of `ADMIN OPTION` may grant it. The login also needs membership in `hivewise_app`, which the first migration requires; every open of a store with its own role takes `hivewise_app`'s privileges on that schema away. For example, with `[store] app_role = "kb_staging_app"` in staging's `kb.toml`, connected to the deployment's database (the one its DSN names), since an extension is installed per database:
 
 ```sql
-CREATE EXTENSION IF NOT EXISTS vector;  -- once per database
+CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;  -- once per database
 CREATE ROLE hivewise_app NOLOGIN;  -- once per cluster, unless it exists
 CREATE ROLE kb_staging_app NOLOGIN;
 CREATE ROLE kb_staging LOGIN PASSWORD '<password>';
@@ -345,7 +345,7 @@ To sign in:
 
 1. Sign in to the server in a browser and run the `kb enrol` line `/me` shows (see Team mode on a member machine), so `[solo] person_id` names you.
 2. Run `kb login`. It keeps a fresh secret verifier in `login.json` beside `kb.toml` (readable by you alone) and prints a link to the server's `/auth/cli` page.
-3. Open the link in the browser you signed in with. The page shows a one-time code, which the server accepts for 5 minutes and only with that verifier.
+3. Open the link in the browser you signed in with. The page shows your sign-in code, which the server accepts for 5 minutes and only with that verifier.
 4. Within 10 minutes of `kb login`, run `kb login --code CODE`. It trades the code and the verifier for a session, keeps it in `session.json` beside `kb.toml` (mode 0600) and prints `signed in to HOST as PERSON_ID until TIME`. A code the server refuses prints `the code was not accepted; run kb login again` and exits 1. A session for anyone but the `[solo]` person is refused and not kept.
 
 The session is never printed, and is sent only as the `hw_session` cookie, with the `Origin` the server named, to `[team] server_url`: a `session.json` saved for another server URL or another person sends no request. It lasts `[server] session_hours` (12), as a browser session does, and the server's clock decides: once it lapses, a remote command prints `your sign-in to HOST is no longer valid; run kb login`. `kb logout` deletes `session.json` only and sends nothing, since the server keeps no record of sessions. A stolen `session.json` therefore acts as you, admin rights included, until it expires: keep the `kb.toml` directory private to you.

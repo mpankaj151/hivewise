@@ -1,7 +1,7 @@
 """The CLI sign-in handoff: GET /auth/cli and POST /auth/cli/token.
 
 `kb login` keeps a fresh PKCE verifier on the member's machine and prints a link naming its
-S256 challenge. The person opens it signed in, and the page shows a one-time code: their
+S256 challenge. The person opens it signed in, and the page shows a sign-in code: their
 person id and that challenge, sealed for the purpose "cli" for CLI_CODE_TTL. They paste it
 into the terminal, and the CLI posts the code with the verifier, which only it holds; the
 exchange answers a session sealed exactly as the browser's, which the CLI sends as the
@@ -47,7 +47,7 @@ _CLI_PAGE = """<!doctype html>
 <body>
 <h1>Sign in kb on your machine</h1>
 <p>signed in as {name} ({person_id})</p>
-<p>Your one-time code: <code id="cli-code">{code}</code></p>
+<p>Your sign-in code, valid for 5 minutes: <code id="cli-code">{code}</code></p>
 <p>paste it into the terminal where you ran kb login: kb login --code {code}</p>
 <p>if you did not just run kb login, close this page</p>
 </body>
@@ -76,7 +76,8 @@ def _page(ctx: ServerContext, person: Person, challenge: str) -> str:
 
 
 async def cli_page(request: Request) -> Response:
-    """GET /auth/cli?challenge=C: the signed-in person's one-time code for C.
+    """GET /auth/cli?challenge=C: the signed-in person's sign-in code for C, valid for
+    CLI_CODE_TTL.
 
     A challenge that is not an S256 output is 400 `ValidationError`, and a request carrying
     an Authorization header 400 `session_only`, the cookie unread. Without a session the
