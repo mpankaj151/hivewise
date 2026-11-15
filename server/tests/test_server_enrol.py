@@ -456,6 +456,15 @@ def test_keys_api_lists_mine_and_revokes_through_compromise_key(
         [row] = [e for e in store.query_audit()[seen:] if e.action == "refused_revoke_key"]
         assert (row.item_id, row.related_id) == (None, first.key_id), label
         assert row.on_behalf_of == ("p1" if label == "on behalf of" else None), label
+        # The human check runs before the body is read, as run_path_handler orders it: a
+        # malformed body from anyone but a person in person is humans_only too, not a 400.
+        for malformed in (b"{not json", b'{"reason": 7}', b'{"extra": "x"}'):
+            refused = client.post(
+                f"/v1/keys/{first.key_id}/revoke",
+                content=malformed,
+                headers={**headers, "Content-Type": "application/json"},
+            )
+            assert (refused.status_code, refused.json()) == (403, {"error": "humans_only"}), label
     assert revoked_at(first.key_id) is None
 
     # The key's person revokes it with a compromise time: what it signed since is held.
