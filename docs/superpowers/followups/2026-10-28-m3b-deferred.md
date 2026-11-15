@@ -142,7 +142,7 @@ Plan-loop controller rulings:
 - CARRY to Task 3 dispatch: plan text (Task 1 Interfaces :137/:139, Task 3 Consumes :253) predates the fix — PgStore must inherit core ActingFor (store.py) for acting_for/_stamped and call insert_outcome(stored, incoming, earlier=staged) with no copied rule. **(done in Task 3.)**
 - Task 3: carry to Task 13 README: dead tuples remain until VACUUM; the search_path pin; the migrating user's privileges. **(done in Task 13.)**
 - Task 4: carry to Task 9: on the team store with [solo] person_id "" the reader is the harvester id while candidates are authored under "", so the queue shows nothing — Task 9's ULID identity must make this configuration impossible or refused. **(done in Task 9: refused on the team store.)**
-- Task 4: carry to the server-side status work (M3b-2 / final review): kb status on the team store prints counts_by_status and last_activity across every scope (aggregates over scopes the operator may not read; plan-mandated no change). **(open: M3b-2's remote kb status.)**
+- Task 4: carry to the server-side status work (M3b-2 / final review): kb status on the team store prints counts_by_status and last_activity across every scope (aggregates over scopes the operator may not read; plan-mandated no change). **(open: M3b-2's remote kb status.)** (done M3b-2: counts_by_status(reader), Tasks 1 and 11)
 - Task 5: carry to Tasks 6 and 7: sign_in runs inside its own store.batch() (one person per subject under concurrent servers) and must never be called inside another batch. **(held in Tasks 6 and 7.)**
 - Task 5: carry to Task 6: callback tests assert the posted code_verifier/redirect_uri via issuer.requests (FakeIssuer accepts any); explicit timeout on the OidcClient httpx.Client. **(done in Task 6.)**
 - Task 5: carry to Task 13 README: the admin-email match is exact and case-sensitive. **(done in Task 13.)**
@@ -155,12 +155,12 @@ Plan-loop controller rulings:
 - Task 10: carry to Task 12: id_conflict/noop on push reveals that an id exists in a scope the pusher cannot read (needs a known ULID); add a line to the server leak review. **(done in Task 12: answered noop naming nothing; the held-versus-absent residual for a known ULID is an accepted ruling.)**
 - Task 10: carry to Task 12/13: run /v1/push on PgStore (all push-route tests are MemoryStore; the NUL and StoreError->409 rationale is about Postgres). **(done in Task 12.)**
 - Task 11: carry to Task 12: run the persons routes (and their listing visibility) in the Postgres-parametrised server leak suite; PATCH a person and confirm a speaker name on PgStore. **(done in Task 12.)**
-- Task 11: carry (M3b-2/M4): self-linked slack_user_id and git_email have no uniqueness or proof of ownership; resolve before any task consumes them to attribute authors. **(open: M3b-2 or M4, before anything attributes authors by Slack id or email.)**
+- Task 11: carry (M3b-2/M4): self-linked slack_user_id and git_email have no uniqueness or proof of ownership; resolve before any task consumes them to attribute authors. **(open: M3b-2 or M4, before anything attributes authors by Slack id or email.)** (decided M3b-2: deferred to M4, where the Slack app first reads them; see the plan's Global Constraints)
 - Task 12: carry to the whole-branch review (DoS): one unauthenticated push within MAX_BODY_BYTES can cost ~0.7-1.3 s of synchronous event-loop CPU and up to +891 MiB peak (1.4M empty dicts/lists or 2.1M zeros in items) — same for every key id, so not an oracle; an item-count cap before validation, a lower limit, or rate limiting would cut it. **(done in the final fix wave: MAX_JSON_NODES, MAX_PUSH_ITEMS and the README's reverse-proxy and rate-limit guidance.)**
 - Task 13: carry to the PR: confirm on the CI run that adapters/postgres and the server postgres parameter ran (not skipped) against pg17 + pgvector 0.8.7. **(open: check the PR's CI run.)**
 
-- Final review I4: per-deployment Postgres role names (instead of the cluster-wide `hivewise_app`), so several deployments can share one cluster safely. **(open: M3b-2; the README says one cluster per deployment until then.)**
-- Final review M4: display names from IdP claims can collide with name-keyed tombstones (sign-in never checks whether another person holds the name). **(open: a spec question for M3b-2 — disambiguate at sign-in, or key name stones only for authors with no person_id.)**
+- Final review I4: per-deployment Postgres role names (instead of the cluster-wide `hivewise_app`), so several deployments can share one cluster safely. **(open: M3b-2; the README says one cluster per deployment until then.)** (done M3b-2: [store] app_role, Task 4)
+- Final review M4: display names from IdP claims can collide with name-keyed tombstones (sign-in never checks whether another person holds the name). **(open: a spec question for M3b-2 — disambiguate at sign-in, or key name stones only for authors with no person_id.)** (decided M3b-2: disambiguate at sign-in, Task 3)
 
 ## Deferred minors from the task reviews
 
@@ -218,7 +218,7 @@ The whole-branch reviewer triaged these; the fix wave took the ones it named. Th
 - Task 8: minor (deferred): no test accepts a bot-authored kb_add through its owner; no HTTP test of include_flagged.
 - Task 9: minor (deferred): a same-person re-post moves enrolled_at and replaces device_label (upserted_key takes incoming fields); a re-post on a revoked key answers enrolled; the test runs on a frozen clock.
 - Task 9: minor (deferred): untested CLI branches — wait expiry, non-200/non-JSON status answer, httpx.InvalidURL mapping.
-- Task 9: minor (deferred): the revocation-reason rule (redact then one_line_safe) is written twice (keys.py:96-97, team_cmd.py:120-121).
+- Task 9: minor (deferred): the revocation-reason rule (redact then one_line_safe) is written twice (keys.py:96-97, team_cmd.py:120-121). (done M3b-2: redact_line, Task 8)
 - Task 9: minor (deferred): holds_nul/refuse_nul live in handlers.py but routes/enrol.py and routes/keys.py import them (move to a small validation module).
 - Task 9: minor (deferred): cli/__init__.py grew to 756 lines (plan-mandated; an enrol_cmd.py would match review_cmd/team_cmd).
 - Task 9: minor (deferred): the label denylist can be bypassed (diacritic letter 3F9A-acute, a letter used as separator, reversed code, spelled-out digits); the module docstring overclaims (never shows the 4 characters) — NFKD then drop category M before the lookalike table, soften the docstring.
