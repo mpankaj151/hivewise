@@ -1416,3 +1416,35 @@ def test_an_admin_declines_an_orphaned_held_item_but_not_one_its_key_person_read
     assert deleted == [("p0", orphan_id)]
     assert "decline" not in _actions(store, orphan_id)
     assert _got(store, alices_held.core.id).status is Status.HELD
+
+
+def test_an_admin_declining_an_orphan_they_co_contributed_to_is_not_notified(
+    store: Store, clock: FakeClock
+) -> None:
+    # The runner is never notified of their own action, whoever's key signed the item.
+    orphan, _, context = _orphaned_by_bob(store, clock)
+    root = Author(person_id="p0", display_name="Root", harvester_id="h0")
+    for author, corroborator in ((root, "p0"), (CAROL, "p3")):
+        name = author.display_name.lower()
+        source = Source(
+            type="session",
+            link=f"https://example.test/{name}",
+            excerpt=f"{name} said so",
+            captured_at=T0,
+        )
+        store.merge(
+            orphan.core.id,
+            new_item_id(),
+            [source],
+            corroborator,
+            author=author,
+            content_hash=orphan.content_hash,
+            actor="t",
+        )
+    clock.tick(hours=1)
+
+    report = decline(store, orphan.core.id, person_id="p0", context=context, actor="p0")
+
+    assert report.notified == ["p3"]
+    assert store.list_notices("p0") == []
+    assert [notice.kind for notice in store.list_notices("p3")] == [NoticeKind.CO_CONTRIBUTOR]

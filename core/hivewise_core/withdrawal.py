@@ -883,7 +883,8 @@ def reapprove(
         problem = "tombstone"
     if problem is not None:
         audit(store, action=f"reject_{problem}", item_id=item_id, actor=actor, now=context.now())
-        declined = _decline(store, item_id, context=context, actor=actor)
+        # The re-approver passed _check_signer without admin_orphan: the key's person.
+        declined = _decline(store, item_id, runner=person_id, context=context, actor=actor)
         return declined.model_copy(update={"reject_reason": problem})
     flags = [flag for flag in item.flags if flag != KEY_COMPROMISED]
     with store.batch():
@@ -923,29 +924,32 @@ def decline(
         actor=actor,
         admin_orphan=True,
     )
-    return _decline(store, item_id, context=context, actor=actor)
+    return _decline(store, item_id, runner=person_id, context=context, actor=actor)
 
 
-def _decline(store: Store, item_id: str, *, context: IngestContext, actor: str) -> WithdrawalReport:
-    """Decline the held item: its write phase in one batch, then its re-checks."""
+def _decline(
+    store: Store, item_id: str, *, runner: str, context: IngestContext, actor: str
+) -> WithdrawalReport:
+    """Decline the held item for `runner`, the person who declined it: its write phase in
+    one batch, then its re-checks."""
     with store.batch():
-        report, ids = _decline_writes(store, item_id, context=context, actor=actor)
+        report, ids = _decline_writes(store, item_id, runner=runner, context=context, actor=actor)
     rechecked, deferred = recheck_all(store, ids, context=context, actor=actor)
     return report.model_copy(update={"rechecked": rechecked, "deferred": deferred})
 
 
 def _decline_writes(
-    store: Store, item_id: str, *, context: IngestContext, actor: str
+    store: Store, item_id: str, *, runner: str, context: IngestContext, actor: str
 ) -> tuple[WithdrawalReport, list[str]]:
     """The decline's write phase: the report, its co-contributors notified, and the ids to
     re-check. Called only inside a batch.
 
     The item's row goes with its links, merged entries and votes (`delete_item`), and with
     every notice naming it, its held notice included; then each co-contributor who reads it
-    is notified from their own merged entry, the key's person, who declined it, aside.
+    is notified from their own merged entry, `runner`, who declined it (the key's person, or
+    an admin declining an item no key's person can settle), aside.
     """
     item = _row(store, item_id)  # read before the deletion: its merged entries go with it
-    runner = key_person(store, item)
 
     def _remove() -> list[str]:
         store.delete_item(item_id, actor=actor)
