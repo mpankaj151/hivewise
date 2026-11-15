@@ -50,6 +50,7 @@ from hivewise_server.principals import Caller, Unauthenticated, resolve_caller
 from hivewise_server.routes import (
     Handler,
     auth,
+    cli,
     enrol,
     keys,
     persons,
@@ -342,6 +343,7 @@ def build_app(ctx: ServerContext, *, host: str | None = None, port: int | None =
     _serve_tools(mcp, ctx)
     routes = [
         *auth.ROUTES,
+        *cli.ROUTES,
         *tokens.ROUTES,
         *serving.ROUTES,
         *review.ROUTES,

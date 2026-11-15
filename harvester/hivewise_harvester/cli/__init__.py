@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import sys
 import time
 from collections import Counter
@@ -58,6 +59,7 @@ from hivewise_harvester.cli._common import (
     _check_person_input,
     _classifier,
     _hit_dict,
+    _host,
     _key_status,
     _merged_target,
     _not_enrolled,
@@ -65,6 +67,7 @@ from hivewise_harvester.cli._common import (
     _push_after_accept,
     _push_failure,
     _push_line,
+    _remote_failure,
     _returned_line,
     _text_leaves_machine,
     _Unanswered,
@@ -91,6 +94,24 @@ from hivewise_harvester.keys import (
     sign_items,
 )
 from hivewise_harvester.push import queue_sink, queued, refused_count, rejected_ids, team_mode
+from hivewise_harvester.remote import (
+    LOGIN_WAIT,
+    REMOTE_TIMEOUT,
+    CliSession,
+    CliToken,
+    PendingLogin,
+    RemoteError,
+    challenge_for,
+    forget_pending,
+    forget_session,
+    load_pending,
+    load_session,
+    model,
+    remote_mode,
+    save_pending,
+    save_session,
+    send,
+)
 from hivewise_harvester.solo import Solo, rewrite_solo_identity, set_team_server_url
 
 __all__ = ["app", "write_line"]
@@ -343,8 +364,9 @@ def status(
     ingest rejections by reason, what the team server rejected of your pushes, the push
     queue and the items it returned for re-review, the disputes no one is eligible to own,
     for an admin the contested items no listed expert is eligible for, the flagged feedback
-    notes, how many notices wait for you, how many held items your keys signed, and for an
-    admin the held items whose key's person cannot read them."""
+    notes, how many notices wait for you, how many held items your keys signed, for an
+    admin the held items whose key's person cannot read them, and in remote mode whether
+    you are signed in to the team server, never the session itself."""
 
     def body(solo: Solo) -> int:
         # The audit is read before this run writes anything, so the last activity it reports
@@ -373,6 +395,8 @@ def status(
         )
         meta = solo.store.get_meta()
         leaves = _text_leaves_machine(solo.config)
+        remote = remote_mode(solo.config)
+        session = _signed_in(solo) if remote else None
         harvested = load_status(solo.directory)
         documents = review.queue(solo.store, reviewer=solo.reader.person_id)
         queue = {
@@ -436,6 +460,14 @@ def status(
             "notices": len(solo.store.list_notices(solo.person_id)),
             "held": len(review.held(solo.store, person_id=solo.person_id, reader=solo.reader)),
             "held_orphaned": [item.core.id for item in orphaned],
+            # The session itself is never shown: only whom it is for, and until when.
+            "signed_in": None
+            if session is None
+            else {
+                "server": one_line_safe(_host(session.server_url)),
+                "person_id": session.person_id,
+                "expires_at": session.expires_at.isoformat(),
+            },
         }
         if as_json:
             typer.echo(json.dumps(report, indent=2))
@@ -466,6 +498,14 @@ def status(
             f"{queue['expired']} expired"
         )
         typer.echo("text leaves this machine: " + ("; ".join(leaves) if leaves else "no"))
+        if remote:
+            signed = report["signed_in"]
+            typer.echo(
+                "signed in: no (run kb login)"
+                if signed is None
+                else f"signed in: {signed['server']} as {one_line_safe(signed['person_id'])} "
+                f"until {signed['expires_at']}"
+            )
         # The M3a sections follow, in their fixed order, each omitted when it is empty.
         if report["rejections"]:
             typer.echo("rejections:")
@@ -508,6 +548,17 @@ def status(
         return 0
 
     _with_solo(directory, body)
+
+
+def _signed_in(solo: Solo) -> CliSession | None:
+    """The saved session remote commands would send, when there is one: saved for `[team]
+    server_url` and the `[solo]` person (`open_remote`'s rule). Its expiry is the server's to
+    judge, so an expired one still counts."""
+    session = load_session(solo.directory)
+    server_url = (solo.config.team.server_url or "").rstrip("/")
+    if session is None or (session.server_url, session.person_id) != (server_url, solo.person_id):
+        return None
+    return session
 
 
 @app.command()
@@ -805,6 +856,120 @@ def enrol(
             return 1
 
     _with_solo(directory, body)
+
+
+_NO_LOGIN = "no sign-in in progress; run kb login"
+
+
+@app.command()
+def login(
+    code: Annotated[
+        str | None,
+        typer.Option("--code", help="The code the sign-in page showed", show_default=False),
+    ] = None,
+    directory: DirOption = Path("."),
+) -> None:
+    """Sign in to the team server ([team] server_url) as the [solo] person, so the team's
+    commands run there as you. Without --code this prints a link: open it signed in, then
+    run kb login --code with the code the page shows, within 10 minutes. The session is
+    kept in session.json, readable by you alone, and never printed; the server decides when
+    it expires."""
+    try:
+        config = load_config(directory)
+    except HivewiseError as exc:  # as _with_solo reports one
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    if not config.team.server_url:
+        _usage("kb login needs [team] server_url")
+    # The form open_remote compares a saved session's server URL with.
+    server_url = config.team.server_url.rstrip("/")
+    if code is None:
+        verifier = secrets.token_urlsafe(32)
+        pending = PendingLogin(
+            server_url=server_url, created_at=datetime.now(UTC), verifier=verifier
+        )
+        try:
+            save_pending(directory, pending)
+        except OSError as exc:
+            typer.echo(f"login.json not written ({type(exc).__name__})", err=True)
+            raise typer.Exit(1) from None
+        typer.echo("open this link signed in, then run kb login --code <the code it shows>:")
+        typer.echo(f"{server_url}/auth/cli?challenge={challenge_for(verifier)}")
+        return
+    given = code
+
+    def body(solo: Solo) -> int:
+        return _login_with_code(solo, server_url, given)
+
+    _with_solo(directory, body)
+
+
+def _login_with_code(solo: Solo, server_url: str, code: str) -> int:
+    """`kb login --code`: trade the code and the sign-in's verifier for a session, and keep
+    it when it is the `[solo]` person's."""
+    pending = load_pending(solo.directory)
+    if (
+        pending is None
+        or pending.server_url != server_url
+        or datetime.now(UTC) - pending.created_at > LOGIN_WAIT
+    ):
+        typer.echo(_NO_LOGIN, err=True)
+        return 1
+    try:
+        with httpx.Client(timeout=REMOTE_TIMEOUT) as http:
+            answered = send(
+                http,
+                "POST",
+                f"{server_url}/auth/cli/token",
+                json={"code": code, "verifier": pending.verifier},
+            )
+        token = model(answered, CliToken)
+    except RemoteError as exc:
+        if exc.status == 400:  # the code is spent for this sign-in, whatever it was
+            forget_pending(solo.directory)
+            typer.echo("the code was not accepted; run kb login again", err=True)
+            return 1
+        line, exit_code = _remote_failure(exc, server_url, not_found=None)
+        typer.echo(line, err=True)
+        return exit_code
+    if token.person_id != solo.person_id:
+        typer.echo(
+            f"signed in as {one_line_safe(token.person_id)}, but [solo] person_id is "
+            f"{one_line_safe(solo.person_id)}; run the kb enrol line /me shows, then kb login",
+            err=True,
+        )
+        return 1
+    session = CliSession(
+        server_url=server_url,
+        person_id=token.person_id,
+        origin=token.origin,
+        expires_at=token.expires_at,
+        session=token.session,
+    )
+    save_session(solo.directory, session)
+    forget_pending(solo.directory)
+    typer.echo(
+        f"signed in to {one_line_safe(_host(server_url))} as {one_line_safe(token.person_id)} "
+        f"until {token.expires_at.isoformat()}"
+    )
+    return 0
+
+
+@app.command()
+def logout(directory: DirOption = Path(".")) -> None:
+    """Forget this install's signed-in session (session.json). Nothing is sent: the team
+    server lets the session lapse at its expiry."""
+    saved = load_session(directory)
+    if not forget_session(directory):
+        typer.echo("not signed in")
+        return
+    server_url = "" if saved is None else saved.server_url
+    if saved is None:  # a session.json that did not load: name the server kb.toml does
+        try:
+            server_url = load_config(directory).team.server_url or ""
+        except HivewiseError:
+            server_url = ""
+    typer.echo(f"signed out of {one_line_safe(_host(server_url))}")
 
 
 _NO_TEAM = "kb push needs [team] server_url"

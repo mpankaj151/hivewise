@@ -4,15 +4,22 @@ whichever loaded last). Fixtures stay in server/tests/conftest.py.
 
 Every value here is synthetic: the session secret, the OIDC tokens the fake issuer signs, and
 the tokens and grants the server under test issues.
+
+hivewise-server declares neither the harvester nor typer nor click (the harvester depends on
+the server, through its `server` extra), so the member CLI helpers import them inside the
+helper that runs them, never at module level.
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import re
 from collections.abc import Callable, Sequence
-from typing import Any
-from urllib.parse import parse_qs
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, urlsplit
 
 import httpx2
 from mcp.client import Client
@@ -20,11 +27,17 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.types import TextContent
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
+from starlette.types import ASGIApp, Message, Receive, Send
+from starlette.types import Scope as AsgiScope
 
 from hivewise_core.records import Person, TokenRecord
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import TEAM_PERSONS
 from hivewise_core.testing.oidc import FakeIssuer
+
+if TYPE_CHECKING:
+    # typer 0.27 vendors click, so its CliRunner's Result is typer's own, not click's.
+    from typer.testing import Result
 
 # A synthetic 36-byte session secret: never a real one.
 SESSION_SECRET = "test-session-secret-0123456789abcdef"
@@ -189,3 +202,162 @@ def mcp_call(
         return content.text
 
     return portal.call(_call)
+
+
+# --- the member CLI against the app ----------------------------------------------------------
+
+# The line `kb login` prints its link after, and the code the sign-in page shows.
+_LOGIN_LINE = "open this link signed in, then run kb login --code <the code it shows>:"
+_CLI_CODE = re.compile(r'id="cli-code">([^<]+)<')
+
+
+class UnclosedClient:
+    """The TestClient as the harvester's `httpx.Client`: entering it gives the TestClient, and
+    leaving or closing it does nothing, since entering or closing the TestClient itself would
+    start a second lifespan (mcp's session manager runs once) and then shut the app down.
+    Every other attribute is the TestClient's."""
+
+    def __init__(self, client: TestClient) -> None:
+        self._client = client
+
+    def __enter__(self) -> TestClient:
+        return self._client
+
+    def __exit__(self, *exc_info: object) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+
+@dataclass
+class Recorded:
+    """What the app saw, whoever asked: each request's path and header names, each request
+    body it read, and each response body it sent."""
+
+    requests: list[tuple[str, frozenset[str]]] = field(default_factory=list)
+    bodies: list[bytes] = field(default_factory=list)
+    request_bodies: list[bytes] = field(default_factory=list)
+
+
+class Recording:
+    """ASGI middleware filling `Recorded` for every HTTP request: the test's own, the member
+    CLI's through the TestClient, and mcp_call's."""
+
+    def __init__(self, app: ASGIApp, *, recorded: Recorded) -> None:
+        self.app = app
+        self.recorded = recorded
+
+    async def __call__(self, scope: AsgiScope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        names = frozenset(name.decode("latin-1").lower() for name, _ in scope["headers"])
+        self.recorded.requests.append((scope["path"], names))
+
+        async def receiving() -> Message:
+            message = await receive()
+            if message["type"] == "http.request":
+                self.recorded.request_bodies.append(message.get("body", b""))
+            return message
+
+        async def recording(message: Message) -> None:
+            if message["type"] == "http.response.body":
+                self.recorded.bodies.append(message.get("body", b""))
+            await send(message)
+
+        await self.app(scope, receiving, recording)
+
+
+class MemberKb:
+    """The kb CLI over a member directory, its httpx.Client the browser's TestClient (patch
+    `httpx.Client` to `UnclosedClient(client)`), keeping every stdout and stderr it prints
+    in `printed` and every request `recorded` saw during its calls in `requests`."""
+
+    def __init__(
+        self, directory: Path, client: TestClient, recorded: Recorded | None = None
+    ) -> None:
+        self.directory = directory
+        self.client = client
+        self.recorded = recorded
+        self.printed: list[str] = []
+        self.requests: list[tuple[str, frozenset[str]]] = []
+
+    def __call__(self, *args: str, code: int = 0) -> Result:
+        """Run `kb ARGS --dir DIR`, which must exit `code`.
+
+        The member's CLI is not the browser: its requests carry neither the browser's
+        session cookie nor its Origin, so no route it calls can lean on either. The cookie
+        jar is emptied (a later browser step signs in again) and the Origin header is put
+        back afterwards."""
+        from typer.testing import CliRunner
+
+        from hivewise_harvester.cli import app as cli_app
+
+        self.client.cookies.clear()
+        origin = self.client.headers.pop("origin", None)
+        start = 0 if self.recorded is None else len(self.recorded.requests)
+        try:
+            result = CliRunner().invoke(cli_app, [*args, "--dir", str(self.directory)])
+        finally:
+            if origin is not None:
+                self.client.headers["origin"] = origin
+        if self.recorded is not None:
+            self.requests += self.recorded.requests[start:]
+        self.printed += [result.stdout, result.stderr]
+        assert result.exit_code == code, result.output
+        return result
+
+
+def member_directory(root: Path, person: Person) -> Path:
+    """A member install for `person` in `root / member-<the person id's last 6>`: `kb init`,
+    `[team] server_url` the TestClient's http://testserver, and `[solo]` naming the person
+    and their person scope.
+
+    `[solo]` is written directly, past `rewrite_solo_identity`'s ULID check, so the seeded
+    persons p0 to p4 get member directories too.
+    """
+    from typer.testing import CliRunner
+
+    from hivewise_harvester import solo
+    from hivewise_harvester.cli import app as cli_app
+
+    directory = root / f"member-{person.person_id[-6:]}"
+    result = CliRunner().invoke(cli_app, ["init", "--dir", str(directory)])
+    assert result.exit_code == 0, result.output
+    solo.set_team_server_url(directory, "http://testserver")
+    solo._write_table(
+        directory,
+        "solo",
+        {
+            "person_id": person.person_id,
+            "display_name": person.display_name,
+            "scope": f"person:{person.person_id}",
+        },
+    )
+    return directory
+
+
+def cli_login(
+    kb: MemberKb,
+    client: TestClient,
+    signed_in: Callable[..., Person],
+    sub: str,
+    *,
+    code: int = 0,
+) -> None:
+    """`kb login` end to end: the CLI prints its link, `sub` signs in through the browser
+    and opens it, and the CLI is given the code the page shows, `kb login --code` exiting
+    `code`."""
+    lines = kb("login").stdout.splitlines()
+    link = lines[lines.index(_LOGIN_LINE) + 1]
+    signed_in(sub)  # the browser's jar now holds that person's session
+    target = urlsplit(link)
+    page = client.get(f"{target.path}?{target.query}")
+    assert page.status_code == 200, page.text
+    found = _CLI_CODE.search(page.text)
+    assert found is not None, "the sign-in page shows no code"
+    kb("login", "--code", found.group(1), code=code)

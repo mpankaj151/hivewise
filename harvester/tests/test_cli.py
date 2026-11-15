@@ -24,6 +24,7 @@ from ulid import ULID
 import hivewise_server.main
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import (
+    CONFIG_FILENAME,
     Config,
     build_classifier,
     build_embedder,
@@ -76,7 +77,13 @@ from hivewise_harvester.keys import (
     is_enrolled,
     record_enrolment,
 )
-from hivewise_harvester.solo import PUSH_QUEUE_DIR, Solo, open_solo, rewrite_solo_identity
+from hivewise_harvester.solo import (
+    PUSH_QUEUE_DIR,
+    Solo,
+    open_solo,
+    rewrite_solo_identity,
+    set_team_server_url,
+)
 from hivewise_postgres.store import PgStore
 from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_sqlite.store import SqliteStore
@@ -1253,6 +1260,51 @@ def test_status_lists_every_path_text_leaves_the_machine(tmp_path: Path) -> None
     ]
     for hidden in ("ops-user", "hunter2", "7443", "classify-path", "8000"):
         assert hidden not in line
+
+
+_REMOTE_LEAVES = (
+    "kb's remote commands send their arguments (search queries, projects, feedback notes, "
+    "ruling claims, revocation reasons) to kb.example.com"
+)
+
+
+def test_text_leaves_machine_names_the_remote_commands_in_remote_mode(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    code, out = run("init", "--dir", d)
+    assert code == 0, out
+
+    def leaves() -> list[str]:
+        code, out = run("status", "--json", "--dir", d)
+        assert code == 0, out
+        listed: list[str] = json.loads(out)["text_leaves_machine"]
+        return listed
+
+    assert _REMOTE_LEAVES not in leaves()
+    set_team_server_url(tmp_path, "https://user:pw@kb.example.com:8443/base")
+    listed = leaves()
+    assert _REMOTE_LEAVES in listed
+    assert listed.index(_REMOTE_LEAVES) == listed.index(_PUSH_LEAVES_EXAMPLE) + 1
+    code, text = run("status", "--dir", d)
+    [line] = [each for each in text.splitlines() if each.startswith("text leaves this machine: ")]
+    assert f"{_PUSH_LEAVES_EXAMPLE}; {_REMOTE_LEAVES}" in line
+    for hidden in ("user:", "pw@", "8443", "/base"):
+        assert hidden not in line
+    # The operator's own team store is never remote mode: no store is opened here.
+    path = tmp_path / CONFIG_FILENAME
+    text = path.read_text()
+    assert 'adapter = "sqlite"' in text
+    path.write_text(text.replace('adapter = "sqlite"', 'adapter = "postgres"'))
+    config = load_config(tmp_path)
+    assert config.team.server_url is not None
+    on_postgres = _common._text_leaves_machine(config)
+    assert any(line.startswith("approved items") for line in on_postgres)  # still read
+    assert not any(line.startswith("kb's remote commands") for line in on_postgres)
+
+
+_PUSH_LEAVES_EXAMPLE = (
+    "approved items (claims, excerpts, source links, projects) are pushed to kb.example.com "
+    "by kb push"
+)
 
 
 # --- device keys and the solo person -------------------------------------------------------
