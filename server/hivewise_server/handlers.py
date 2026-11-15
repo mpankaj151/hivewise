@@ -88,6 +88,19 @@ class RejectArgs(_Args):
     item_ids: list[str]
 
 
+class EmptyArgs(_Args):
+    """No arguments: the body of a POST whose path names everything it acts on is `{}`."""
+
+
+class RuleArgs(_Args):
+    """A ruling's one outcome: the member to keep, or the claim that replaces every member, or
+    the claim on which the members hold in different contexts."""
+
+    keep: str | None = None
+    replace: str | None = None
+    contexts: str | None = None
+
+
 def holds_nul(texts: Iterable[str | None]) -> bool:
     """Whether any text holds U+0000, which Postgres TEXT and JSONB can neither store nor
     query with. Every route and tool refuses such caller text before it reaches the store."""
@@ -251,6 +264,17 @@ def reviewable(caller: Caller) -> Callable[[Item], bool]:
     return passes
 
 
+def human_person(
+    ctx: ServerContext, caller: Caller, action: str, *, related_id: str | None = None
+) -> str:
+    """The person the caller is in person, else `humans_only`, audited `refused_<action>`
+    with `related_id`, before anything is read or written. A human-only route calls it first,
+    in its own acting block (`run_path_handler`, `run_handler`'s `human_action`)."""
+    if not caller.is_human or caller.person_id is None:
+        forbid(ctx, caller, "humans_only", action=action, related_id=related_id)
+    return caller.person_id
+
+
 def _reviewer(
     ctx: ServerContext,
     caller: Caller,
@@ -258,9 +282,7 @@ def _reviewer(
 ) -> str:
     """The person reviewing: the caller in person, else `humans_only`, audited
     `refused_<action>`, with nothing listed, approved or discarded."""
-    if not caller.is_human or caller.person_id is None:
-        forbid(ctx, caller, "humans_only", action=action)
-    return caller.person_id
+    return human_person(ctx, caller, action)
 
 
 def review_list(ctx: ServerContext, caller: Caller) -> list[QueueDocument]:

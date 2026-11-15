@@ -17,6 +17,7 @@ import hashlib
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
@@ -30,10 +31,17 @@ from starlette.testclient import TestClient
 from starlette.types import ASGIApp, Message, Receive, Send
 from starlette.types import Scope as AsgiScope
 
-from hivewise_core.records import Person, TokenRecord
+from hivewise_core.classify import ClassifyRole
+from hivewise_core.ingest_context import INGEST_READER, IngestContext
+from hivewise_core.models import OfflineCompleter, TokenBudget
+from hivewise_core.owners import OwnersFile
+from hivewise_core.records import Person, Principal, TokenRecord
+from hivewise_core.schema import Item, Status
+from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import TEAM_PERSONS
 from hivewise_core.testing.oidc import FakeIssuer
+from hivewise_core.testing.scope_leaks import _vote
 
 if TYPE_CHECKING:
     # typer 0.27 vendors click, so its CliRunner's Result is typer's own, not click's.
@@ -105,6 +113,38 @@ def persons(store: Store, *people: Person) -> list[Person]:
     for person in stored:
         store.put_person(person, actor="test")
     return stored
+
+
+def contested(
+    store: Store,
+    item_id: str,
+    voters: Sequence[str],
+    *,
+    now: Callable[[], datetime] | None = None,
+) -> Item:
+    """Contest `item_id`: a human "wrong" vote from each person in `voters`, cast as `kb
+    feedback` casts it (the scope-leak contract's `_vote`), over the scope graph of the
+    persons the store holds and no listed experts; the item as it then stands.
+
+    Each voter must read the item's scope, and there must be at least the default contested
+    threshold (3) of them: an item the votes leave uncontested is an AssertionError. `now`
+    is the clock core's own audit rows and notices are stamped with, the wall clock unless
+    given (the server tests pass their `clock`).
+    """
+    context = IngestContext(
+        classifier=ClassifyRole(OfflineCompleter(), TokenBudget("classify", None)),
+        shortlist_k=10,
+        graph=ScopeGraph.from_persons(store.list_persons()),
+        owners=OwnersFile.empty(),
+    )
+    if now is not None:
+        context.now = now
+    for voter in voters:
+        _vote(store, context, item_id, Principal(id=voter, person_id=voter, kind="human"))
+    item = store.get(item_id, INGEST_READER)
+    if item is None or item.status is not Status.CONTESTED:
+        raise AssertionError("the votes left the item uncontested")
+    return item
 
 
 def _issue(
