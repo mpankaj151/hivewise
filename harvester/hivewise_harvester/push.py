@@ -38,7 +38,7 @@ from __future__ import annotations
 import logging
 import os
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,7 +53,7 @@ from hivewise_core.errors import CandidateError, ConfigError, HivewiseError, Sto
 from hivewise_core.ingest import WriteOutcome, WriteResult
 from hivewise_core.ingest_context import INGEST_READER, is_kb_add
 from hivewise_core.keys import sign_payload
-from hivewise_core.schema import Item
+from hivewise_core.schema import Item, Status
 from hivewise_harvester.harvest import _write_atomically, load_status, save_status
 from hivewise_harvester.solo import PUSH_QUEUE_DIR, Solo
 
@@ -61,6 +61,7 @@ __all__ = [
     "PUSH_QUEUE_DIR",
     "PushBatch",
     "PushReport",
+    "drop_tombstoned",
     "enqueue",
     "payload",
     "push_all",
@@ -147,9 +148,8 @@ def _private_dir(path: Path) -> Path:
     return path
 
 
-def _batch_paths(solo: Solo) -> list[Path]:
-    """The queued batch files, by name: the top level only, so a refused batch is not one."""
-    folder = _folder(solo)
+def _batch_files(folder: Path) -> list[Path]:
+    """The batch files directly in `folder`, by name; never a temporary file."""
     if not folder.is_dir():
         return []
     return sorted(
@@ -157,6 +157,11 @@ def _batch_paths(solo: Solo) -> list[Path]:
         for path in folder.glob("*.json")
         if path.is_file() and not path.name.startswith(".")  # never a temporary file
     )
+
+
+def _batch_paths(solo: Solo) -> list[Path]:
+    """The queued batch files, by name: the top level only, so a refused batch is not one."""
+    return _batch_files(_folder(solo))
 
 
 def _batch_id(solo: Solo) -> str:
@@ -231,6 +236,69 @@ def rejected_ids(solo: Solo) -> list[str]:
         if batch is not None:
             ids.extend(item.core.id for item in batch.items)
     return ids
+
+
+def drop_tombstoned(solo: Solo, item_ids: Collection[str]) -> int:
+    """Remove every local copy carrying one of `item_ids`, forgotten or retracted on the team
+    server; how many copies went, each counted once: a local candidate row (discarded), a
+    local expired row (deleted, with no tombstone: a returned candidate keeps its id, so it
+    may have expired here, where `kb review requeue` would revive it), and each item of a
+    queued batch, a refused batch or a kept rejected batch. Such a file is rewritten
+    atomically without those items, or removed once none is left.
+
+    The ids are also pruned from harvest-status.json's returned-for-review list, which only
+    names a returned candidate row, so they are not counted. A batch file that cannot be read
+    is left as it is, logged by its error type.
+    """
+    wanted = set(item_ids)
+    if not wanted:
+        return 0
+    removed = 0
+    for item_id in sorted(wanted):
+        row = solo.store.get(item_id, INGEST_READER)
+        if row is None:
+            continue
+        if row.status is Status.CANDIDATE:
+            solo.store.discard_candidate(item_id, actor=solo.person_id)
+            removed += 1
+        elif row.status is Status.EXPIRED:
+            solo.store.delete_item(item_id, actor=solo.person_id)
+            removed += 1
+    folder = _folder(solo)
+    for path in [
+        *_batch_files(folder),
+        *_batch_files(folder / REFUSED_DIR),
+        *_batch_files(folder / REJECTED_DIR),
+    ]:
+        removed += _drop_from(path, wanted)
+    status = load_status(solo.directory)
+    kept = [item_id for item_id in status.returned_for_review if item_id not in wanted]
+    if kept != status.returned_for_review:
+        status.returned_for_review = kept
+        save_status(solo.directory, status)
+    return removed
+
+
+def _drop_from(path: Path, wanted: set[str]) -> int:
+    """Rewrite the batch in `path` without the items `wanted` names, or remove it when none
+    is left; how many items went. A file another push removed meanwhile counts none."""
+    try:
+        batch = _read(path)
+    except HivewiseError as exc:  # StoreError included
+        logger.warning("push batch not checked for forgotten items (%s)", type(exc).__name__)
+        return 0
+    if batch is None:
+        return 0
+    left = [item for item in batch.items if item.core.id not in wanted]
+    dropped = len(batch.items) - len(left)
+    if not dropped:
+        return 0
+    if left:
+        kept = batch.model_copy(update={"items": left})
+        _write_atomically(path, kept.model_dump_json(indent=2) + "\n")
+    else:
+        path.unlink(missing_ok=True)
+    return dropped
 
 
 def queue_sink(solo: Solo, key_id: str) -> Callable[[Sequence[Item]], list[WriteResult]]:

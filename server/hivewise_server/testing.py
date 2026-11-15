@@ -32,18 +32,19 @@ from starlette.testclient import TestClient
 from starlette.types import ASGIApp, Message, Receive, Send
 from starlette.types import Scope as AsgiScope
 
-from hivewise_core.classify import ClassifyRole
+from hivewise_core.classify import ClassifyLabel, ClassifyRole
+from hivewise_core.config import CONFIG_FILENAME
 from hivewise_core.ingest import WriteOutcome
 from hivewise_core.ingest_context import INGEST_READER, IngestContext
 from hivewise_core.models import OfflineCompleter, TokenBudget
 from hivewise_core.owners import OwnersFile
 from hivewise_core.records import Person, Principal, TokenRecord
-from hivewise_core.schema import Author, Item, Scope, Status
+from hivewise_core.schema import Approval, Author, Item, Scope, Status
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Store
-from hivewise_core.testing.factories import TEAM_PERSONS, FakeClock
+from hivewise_core.testing.factories import ALICE, BOB, T0, TEAM_PERSONS, FakeClock, make_item
 from hivewise_core.testing.oidc import FakeIssuer
-from hivewise_core.testing.scope_leaks import Seeded, _push, _vote
+from hivewise_core.testing.scope_leaks import ACME, FINANCE, Seeded, _Labels, _push, _vote
 from hivewise_core.withdrawal import compromise_key
 
 if TYPE_CHECKING:
@@ -126,11 +127,15 @@ def persons(store: Store, *people: Person) -> list[Person]:
     return stored
 
 
-def _context(store: Store, now: Callable[[], datetime] | None) -> IngestContext:
+def _context(
+    store: Store, now: Callable[[], datetime] | None, *, labels: _Labels | None = None
+) -> IngestContext:
     """A context over the scope graph of the persons the store holds, with no listed experts,
-    whose classifier calls every pair unrelated; on `now`, the wall clock unless given."""
+    whose classifier labels each pair as `labels` does, else calls every pair unrelated; on
+    `now`, the wall clock unless given."""
+    completer = OfflineCompleter() if labels is None else labels
     context = IngestContext(
-        classifier=ClassifyRole(OfflineCompleter(), TokenBudget("classify", None)),
+        classifier=ClassifyRole(completer, TokenBudget("classify", None)),
         shortlist_k=10,
         graph=ScopeGraph.from_persons(store.list_persons()),
         owners=OwnersFile.empty(),
@@ -222,6 +227,50 @@ def held_by(
     if sorted(report.held) != sorted(ids):
         raise AssertionError("the revocation held other items than those pushed")
     return ids
+
+
+def cross_scope_supersede(
+    store: Store, seeded: Seeded, clock: Callable[[], datetime]
+) -> tuple[str, str]:
+    """p1's push of an org:acme item that supersedes a team:finance item p2 authored and
+    approved, which p1 cannot read: (the org item's id, the finance item's id).
+
+    The finance item is kept first, valid from T0; the org push (the scope-leak contract's
+    `_push`, signed with p1's seeded key) is valid a day later, and the classifier labels
+    that pair `supersedes` and every other unrelated. Across scopes only the narrower item
+    changes, so the finance item becomes superseded, audited `supersede` with actor p1 on
+    its id: a row of p1's that names another person's item. `clock` is the clock core's own
+    audit rows are stamped with (the server tests pass their `clock`). Anything else is an
+    AssertionError.
+    """
+    finance = make_item(
+        Status.ACTIVE,
+        claim="Finance invoices close on the fifth.",
+        scope=FINANCE,
+        author=BOB,
+        approval=Approval(approver="p2", approved_at=clock()),
+    )
+    store.insert([finance], actor="seed")
+    labels = _Labels({finance.core.claim: ClassifyLabel.SUPERSEDES})
+    result = _push(
+        store,
+        seeded,
+        _context(store, clock, labels=labels),
+        approver="p1",
+        claim="Acme invoices close on the tenth.",
+        scope=ACME,
+        author=ALICE,
+        valid_from=T0 + timedelta(days=1),
+    )
+    if result.outcome is not WriteOutcome.WRITTEN:
+        raise AssertionError(f"the org push was {result.outcome.value}")
+    superseded = store.get(finance.core.id, INGEST_READER)
+    if superseded is None or superseded.status is not Status.SUPERSEDED:
+        raise AssertionError("the org push left the finance item unsuperseded")
+    rows = [(e.action, e.actor) for e in store.query_audit(item_id=finance.core.id)]
+    if ("supersede", "p1") not in rows:
+        raise AssertionError("no supersede row of p1's names the finance item")
+    return result.id, finance.core.id
 
 
 def _issue(
@@ -481,6 +530,35 @@ def cli_login(
     found = _CLI_CODE.search(page.text)
     assert found is not None, "the sign-in page shows no code"
     kb("login", "--code", found.group(1), code=code)
+
+
+def point_harvest_sources(directory: Path, root: Path) -> Path:
+    """Point a member install's harvest sources away from `~`, as `test_cli._harvest_dir`
+    does: its kb.toml's Claude projects, Codex sessions and session-browser directories
+    become `root / "claude"`, `root / "codex"` and `root / "session-browser"` (absent, so
+    empty), and its memory root the empty directory `root / "memory"`, which it creates and
+    returns."""
+    path = directory / CONFIG_FILENAME
+    text = path.read_text()
+    memory = root / "memory"
+    memory.mkdir()
+    for old, new in (
+        (
+            'claude_projects_dir = "~/.claude/projects"',
+            f'claude_projects_dir = "{root / "claude"}"',
+        ),
+        ('codex_sessions_dir = "~/.codex/sessions"', f'codex_sessions_dir = "{root / "codex"}"'),
+        (
+            'session_browser_dir = "~/.session-browser"',
+            f'session_browser_dir = "{root / "session-browser"}"',
+        ),
+        ('roots = ["~/.claude/projects/*/memory"]', f'roots = ["{memory}"]'),
+    ):
+        if old not in text:
+            raise AssertionError(f"kb.toml has no line {old}")
+        text = text.replace(old, new)
+    path.write_text(text)
+    return memory
 
 
 def cli_enrol(kb: MemberKb, client: TestClient, signed_in: Callable[..., Person], sub: str) -> str:

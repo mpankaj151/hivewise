@@ -63,6 +63,7 @@ from hivewise_server.routes import (
     serving,
     status,
     tokens,
+    tombstones,
 )
 from hivewise_server.tokens import TOKEN_PREFIX, authenticate_token, parse_token
 
@@ -357,6 +358,7 @@ def build_app(ctx: ServerContext, *, host: str | None = None, port: int | None =
         *held.ROUTES,
         *notices.ROUTES,
         *status.ROUTES,
+        *tombstones.ROUTES,
         *enrol.ROUTES,
         *keys.ROUTES,
         *push.ROUTES,

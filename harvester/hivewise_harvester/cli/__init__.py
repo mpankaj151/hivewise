@@ -119,6 +119,7 @@ from hivewise_harvester.remote import (
     save_session,
     segment,
     send,
+    sync_tombstones,
 )
 from hivewise_harvester.solo import Solo, rewrite_solo_identity, set_team_server_url
 
@@ -504,6 +505,11 @@ def status(
                 "expires_at": session.expires_at.isoformat(),
             },
             "server": _server_report(server),
+            "tombstones_until": (
+                None
+                if harvested.tombstones_until is None
+                else harvested.tombstones_until.isoformat()
+            ),
         }
         if as_json:
             typer.echo(json.dumps(report, indent=2))
@@ -542,6 +548,8 @@ def status(
                 else f"signed in: {signed['server']} as {one_line_safe(signed['person_id'])} "
                 f"until {signed['expires_at']}"
             )
+        if report["tombstones_until"] is not None:
+            typer.echo(f"tombstone sync: until {report['tombstones_until']}")
         # The M3a sections follow, in their fixed order, each omitted when it is empty.
         if report["rejections"]:
             typer.echo("rejections:")
@@ -1110,12 +1118,36 @@ def logout(directory: DirOption = Path(".")) -> None:
 _NO_TEAM = "kb push needs [team] server_url"
 
 
+def _sync_tombstones(solo: Solo, *, err: bool) -> None:
+    """`kb push`'s and `kb harvest`'s tombstone sync in remote mode (`sync_tombstones`),
+    best-effort: it prints how many local copies it removed, when any, on stderr with `err`
+    (so --json output on stdout still parses). Without session.json it is skipped silently;
+    any other failure prints one line naming its code or type on stderr, and no exit code
+    changes."""
+    if not remote_mode(solo.config):
+        return
+    try:
+        with open_remote(solo) as remote:
+            removed = sync_tombstones(solo, remote)
+    except RemoteError as exc:
+        if exc.code != "not_signed_in":
+            typer.echo(f"tombstone sync skipped ({one_line_safe(exc.code)})", err=True)
+        return
+    except (HivewiseError, OSError) as exc:  # a local file or row it could not update
+        typer.echo(f"tombstone sync skipped ({type(exc).__name__})", err=True)
+        return
+    if removed:
+        typer.echo(f"removed {removed} local copies of forgotten items", err=err)
+
+
 @app.command(name="push")
 def push_command(as_json: JsonOption = False, directory: DirOption = Path(".")) -> None:
     """Send the push queue to the team server ([team] server_url), oldest batch first, each
     signed as a whole by this device's key, and show what the server wrote, merged, rejected
     and blocked. A batch stays queued until the server answers it; one the server refuses as
-    invalid moves to push-queue/refused. Exits 1 when a push fails."""
+    invalid moves to push-queue/refused. Exits 1 when a push fails. Signed in to the team
+    server, it then removes this machine's copies of the items forgotten there since the
+    last sync, best-effort (its line on stderr under --json)."""
 
     def body(solo: Solo) -> int:
         if not team_mode(solo):
@@ -1132,10 +1164,12 @@ def push_command(as_json: JsonOption = False, directory: DirOption = Path(".")) 
             returned = _returned_line(report)
             if returned is not None:
                 typer.echo(returned)
-        if report.error is None:
-            return 0
-        typer.echo(_push_failure(solo, record.key_id, report.error, otherwise=None), err=True)
-        return 1
+        code = 0
+        if report.error is not None:
+            typer.echo(_push_failure(solo, record.key_id, report.error, otherwise=None), err=True)
+            code = 1
+        _sync_tombstones(solo, err=as_json)
+        return code
 
     _with_solo(directory, body)
 
@@ -1152,11 +1186,14 @@ def harvest_command(
     ] = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Harvest sessions and memory files into the review queue."""
+    """Harvest sessions and memory files into the review queue. Signed in to the team
+    server, it first removes this machine's copies of the items forgotten there since the
+    last sync, best-effort; a dry run does not."""
 
     def body(solo: Solo) -> int:
         connectors = build_connectors(solo.config, only=source or ())
         if not dry_run:
+            _sync_tombstones(solo, err=False)
             _expire(solo)
         result = run_harvest(
             solo,

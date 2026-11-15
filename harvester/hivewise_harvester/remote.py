@@ -20,7 +20,7 @@ import hashlib
 import urllib.parse
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +28,9 @@ import httpx
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 
 from hivewise_core.config import Config
-from hivewise_harvester.harvest import _write_atomically
+from hivewise_core.wire import TombstonePage
+from hivewise_harvester.harvest import _write_atomically, load_status, save_status
+from hivewise_harvester.push import drop_tombstoned
 from hivewise_harvester.solo import Solo
 
 # The signed-in session, and the sign-in in progress, in the install's directory.
@@ -42,6 +44,8 @@ REMOTE_TIMEOUT = 30.0
 HOOK_TIMEOUT = 5.0
 # The session cookie the server reads.
 _SESSION_COOKIE = "hw_session"
+# Where the first tombstone sync asks from: every stone the server holds.
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 class CliSession(BaseModel):
@@ -265,3 +269,22 @@ def open_remote(solo: Solo, *, timeout: float = REMOTE_TIMEOUT) -> Iterator[Remo
         raise RemoteError("other_person")
     with httpx.Client(timeout=timeout) as client:
         yield Remote(server_url=server_url, session=session, client=client)
+
+
+def sync_tombstones(solo: Solo, remote: Remote) -> int:
+    """Remove this machine's copies of the items forgotten or retracted on the team server
+    since the last sync (spec Erasure: member-local queues and caches); how many went
+    (`push.drop_tombstoned`).
+
+    It asks GET /v1/tombstones from harvest-status.json's `tombstones_until` (every stone,
+    before the first sync), `since` as a query parameter so its offset's "+" is encoded,
+    and saves the page's `until` for the next sync on the status as the file is after the
+    removal, which pruned its returned-for-review ids.
+    """
+    since = load_status(solo.directory).tombstones_until or _EPOCH
+    page = model(remote.get("/v1/tombstones", params={"since": since.isoformat()}), TombstonePage)
+    removed = drop_tombstoned(solo, {entry.item_id for entry in page.tombstones})
+    status = load_status(solo.directory)
+    status.tombstones_until = page.until
+    save_status(solo.directory, status)
+    return removed

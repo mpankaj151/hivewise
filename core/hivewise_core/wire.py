@@ -7,8 +7,9 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel
 
+from hivewise_core.records import TombstoneKind
 from hivewise_core.schema import Status
 from hivewise_core.serving import Citation
 
@@ -119,3 +120,21 @@ class TeamStatus(BaseModel):
     notices: int
     held: int
     held_orphaned: list[str]
+
+
+class TombstoneEntry(BaseModel):
+    """One forgotten or retracted item a member's machine may hold a copy of: its id, the
+    kind of its earliest stone and when that stone was written. Never a keyed hash."""
+
+    item_id: str
+    kind: TombstoneKind
+    time: AwareDatetime
+
+
+class TombstonePage(BaseModel):
+    """GET /v1/tombstones: the stones written from `since` up to `until` (exclusive) whose
+    ids the caller's own audit rows record a copy of, one entry per id, by time. The next
+    sync asks from `until`."""
+
+    tombstones: list[TombstoneEntry]
+    until: AwareDatetime
