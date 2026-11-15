@@ -7,11 +7,20 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.errors import ConfigError
 from hivewise_core.models import (
+    ANTHROPIC_BASE_URL,
+    AnthropicCompleter,
     Completer,
     Embedder,
     FakeEmbedder,
@@ -62,13 +71,22 @@ class EmbedConfig(_Section):
 
 
 class RoleConfig(_Section):
-    """One completion role: extract, redact, screen, classify or answer."""
+    """One completion role: extract, redact, screen, classify or answer.
 
-    provider: Literal["fake", "openai"] = "fake"
+    An "anthropic" role with no `base_url` of its own talks to Anthropic's API.
+    """
+
+    provider: Literal["fake", "openai", "anthropic"] = "fake"
     model: str = "offline-rules-v1"
     base_url: str = "http://localhost:11434/v1"
     api_key_env: str = "HIVEWISE_MODEL_API_KEY"
     max_output_tokens: int = Field(default=2048, ge=64)
+
+    @model_validator(mode="after")
+    def _anthropic_base_url(self) -> RoleConfig:
+        if self.provider == "anthropic" and "base_url" not in self.model_fields_set:
+            self.base_url = ANTHROPIC_BASE_URL
+        return self
 
 
 class ModelsConfig(_Section):
@@ -313,9 +331,10 @@ def _role_toml(role: str, purpose: str) -> str:
     return (
         f"[models.{role}]\n"
         f"# {purpose}\n"
-        'provider = "fake"  # "fake" = offline rules, "openai" = any OpenAI-compatible server\n'
+        'provider = "fake"  # "fake" = offline rules, "openai" = any OpenAI-compatible server,\n'
+        '# "anthropic" = Anthropic\'s Messages API (delete base_url to use api.anthropic.com)\n'
         'model = "offline-rules-v1"  # model name sent to the server\n'
-        'base_url = "http://localhost:11434/v1"  # the server\'s OpenAI-compatible base URL\n'
+        'base_url = "http://localhost:11434/v1"  # the server\'s base URL\n'
         'api_key_env = "HIVEWISE_MODEL_API_KEY"  # environment variable holding the key\n'
         "max_output_tokens = 2048  # longest answer the model may write (at least 64)\n"
         "\n"
@@ -354,6 +373,13 @@ def build_embedder(config: EmbedConfig) -> Embedder:
 def build_completer(config: RoleConfig) -> Completer:
     if config.provider == "fake":
         return OfflineCompleter()
+    if config.provider == "anthropic":
+        return AnthropicCompleter(
+            base_url=config.base_url,
+            model=config.model,
+            api_key=os.environ.get(config.api_key_env),
+            max_output_tokens=config.max_output_tokens,
+        )
     return OpenAICompatibleCompleter(
         base_url=config.base_url,
         model=config.model,

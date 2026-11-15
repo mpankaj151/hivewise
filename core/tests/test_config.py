@@ -22,6 +22,7 @@ from hivewise_core.config import (
 )
 from hivewise_core.errors import ConfigError
 from hivewise_core.models import (
+    AnthropicCompleter,
     FakeEmbedder,
     OfflineCompleter,
     OpenAICompatibleCompleter,
@@ -270,6 +271,69 @@ def test_build_completer_fake_and_openai(monkeypatch: pytest.MonkeyPatch) -> Non
         "api_key": "k-from-env",
         "max_output_tokens": 256,
     }
+
+
+def test_an_anthropic_role_defaults_to_the_anthropic_api(tmp_path: Path) -> None:
+    (tmp_path / CONFIG_FILENAME).write_text(
+        '[models.classify]\nprovider = "anthropic"\nmodel = "claude-opus-5-5"\n'
+    )
+    role = load_config(tmp_path).models.classify
+    assert role.provider == "anthropic" and role.base_url == "https://api.anthropic.com"
+    assert role.api_key_env == "HIVEWISE_MODEL_API_KEY"
+    # Another provider keeps its own default.
+    assert RoleConfig(provider="openai").base_url == "http://localhost:11434/v1"
+
+
+def test_an_anthropic_role_keeps_an_explicit_base_url(tmp_path: Path) -> None:
+    (tmp_path / CONFIG_FILENAME).write_text(
+        '[models.classify]\nprovider = "anthropic"\nmodel = "claude-opus-5-5"\n'
+        'base_url = "https://gateway.example.com/anthropic"\n'
+    )
+    role = load_config(tmp_path).models.classify
+    assert role.base_url == "https://gateway.example.com/anthropic"
+    # Even one that names the OpenAI-compatible default: it was set, so it is kept.
+    explicit = RoleConfig(provider="anthropic", base_url="http://localhost:11434/v1")
+    assert explicit.base_url == "http://localhost:11434/v1"
+
+
+def test_build_completer_anthropic_reads_the_key_from_the_named_env_var(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = "sk-ant-test-0000"
+    monkeypatch.setenv("TEAM_CLAUDE_KEY", key)
+    role = RoleConfig(
+        provider="anthropic",
+        model="claude-opus-5-5",
+        api_key_env="TEAM_CLAUDE_KEY",
+        max_output_tokens=16000,
+    )
+    live = build_completer(role)
+    assert isinstance(live, AnthropicCompleter) and live.model_id == "claude-opus-5-5"
+    assert live.max_output_tokens == 16000
+    leaked = key in repr(live)
+    assert not leaked
+
+    seen: dict[str, Any] = {}
+
+    def record(**kwargs: Any) -> OfflineCompleter:
+        seen.update(kwargs)
+        return OfflineCompleter()
+
+    monkeypatch.setattr(config_module, "AnthropicCompleter", record)
+    build_completer(role)
+    assert seen == {
+        "base_url": "https://api.anthropic.com",
+        "model": "claude-opus-5-5",
+        "api_key": key,
+        "max_output_tokens": 16000,
+    }
+
+
+def test_anthropic_is_no_embed_provider(tmp_path: Path) -> None:
+    # Anthropic has no embeddings endpoint.
+    (tmp_path / CONFIG_FILENAME).write_text('[models.embed]\nprovider = "anthropic"\n')
+    with pytest.raises(ConfigError, match=r"models\.embed\.provider: "):
+        load_config(tmp_path)
 
 
 def test_default_config_toml_parses_to_defaults() -> None:
