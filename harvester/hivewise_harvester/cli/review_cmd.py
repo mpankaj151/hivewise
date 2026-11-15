@@ -84,16 +84,18 @@ def _header(doc: review.QueueDocument) -> str:
 
 def write_line(result: WriteResult) -> str:
     """The line `kb review accept` prints for one write; `queued <id>` for one a team-mode
-    accept queued for kb push."""
+    accept queued for kb push. With --server the ids and the reason are the server's text, so
+    each prints as one safe line."""
+    item_id = one_line_safe(result.id)
     match result.outcome:
         case WriteOutcome.MERGED:
-            return f"merged {result.id} into {result.target_id}"
+            return f"merged {item_id} into {one_line_safe(str(result.target_id))}"
         case WriteOutcome.REJECTED:
-            return f"rejected {result.id}: {result.reason}"
+            return f"rejected {item_id}: {one_line_safe(str(result.reason))}"
         case WriteOutcome.QUEUED:
-            return f"queued {result.id}"
+            return f"queued {item_id}"
         case _:
-            return f"{result.outcome} {result.id}"
+            return f"{result.outcome.value} {item_id}"
 
 
 def _note_line(item_id: str, principal_id: str, value: str, note: str | None) -> str:
@@ -443,8 +445,10 @@ def _show_document(doc: review.QueueDocument, *, as_json: bool) -> None:
     typer.echo(_header(doc))
     for item in doc.items:
         core = item.core
-        flags = f"  flags: {', '.join(item.flags)}" if item.flags else ""
-        typer.echo(f"  {core.id}  [{core.kind}]  {one_line_safe(core.claim)}{flags}")
+        # With --server the item is the server's text: its id and flags print as safe lines.
+        shown = ", ".join(one_line_safe(flag) for flag in item.flags)
+        flags = f"  flags: {shown}" if item.flags else ""
+        typer.echo(f"  {one_line_safe(core.id)}  [{core.kind}]  {one_line_safe(core.claim)}{flags}")
         # The excerpts are what a reviewer checks the claim against (R43).
         for source in core.sources:
             typer.echo(f"    excerpt: {one_line_safe(source.excerpt or '') or 'none'}")
@@ -504,12 +508,15 @@ def _accept_lines(report: review.AcceptReport) -> tuple[list[str], list[str], in
     out = [write_line(result) for result in report.written]
     skipped = report.skipped_flagged
     if skipped:
+        # With --server these ids and the stop are the server's text: each prints as one
+        # safe line.
+        ids = ", ".join(one_line_safe(item_id) for item_id in skipped)
         out.append(
-            f"skipped {len(skipped)} injection-suspect candidates: {', '.join(skipped)}; "
+            f"skipped {len(skipped)} injection-suspect candidates: {ids}; "
             "pass --include-flagged to accept them deliberately"
         )
     if report.stopped is not None:
-        out.append(f"stopped: {report.stopped}")
+        out.append(f"stopped: {one_line_safe(report.stopped)}")
     err = [f"not found: {one_line_safe(missing)}" for missing in report.not_found]
     code = 1 if report.not_found and not (report.written or skipped or report.stopped) else 0
     return out, err, code

@@ -373,8 +373,9 @@ def search(
 
 
 def _result_line(status: Status, item_id: str, claim: str) -> str:
-    """One search result as `kb search` prints it, after the score a local search shows."""
-    return f"{status.value:<10} {item_id}  {one_line_safe(claim)}"
+    """One search result as `kb search` prints it, after the score a local search shows. In
+    remote mode the id is the server's text, so it prints as one safe line too."""
+    return f"{status.value:<10} {one_line_safe(item_id)}  {one_line_safe(claim)}"
 
 
 _REJECT = "reject_"

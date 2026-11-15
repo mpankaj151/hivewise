@@ -22,7 +22,10 @@ from typer.testing import CliRunner
 
 from hivewise_core.config import CONFIG_FILENAME, load_config
 from hivewise_core.errors import RedactionError
+from hivewise_core.review import QueueDocument
+from hivewise_core.schema import Kind, Status
 from hivewise_core.serving import Brief, Citation
+from hivewise_core.testing.factories import T0, make_item
 from hivewise_harvester.cli import app
 from hivewise_harvester.cli._common import _remote_failure, _with_remote
 from hivewise_harvester.remote import (
@@ -361,3 +364,78 @@ def test_with_remote_runs_only_in_remote_mode_and_reports_failures(
     assert capsys.readouterr().err == "not found: ..\n"
     assert exit_code(lambda solo, remote: 2) == 2
     assert server.requests == []
+
+
+# 26 characters, an item id's length, holding an ANSI escape and a newline that would forge a
+# second line; and an OSC sequence that would retitle the terminal.
+HOSTILE_ID = "\x1b[2J\nFORGED" + "Z" * 15
+HOSTILE_FLAG = "\x1b]0;owned\x07flag"
+SAFE_ID = "[2J FORGED" + "Z" * 15
+SAFE_FLAG = "]0;owned flag"
+
+
+def test_server_text_prints_as_one_safe_line(tmp_path: Path, server: _Server) -> None:
+    """A recorded server answer naming a hostile id prints it, wherever it is printed, as one
+    line with no control character: kb review accept and show with --server, and kb search."""
+    _init(tmp_path)
+    save_session(tmp_path, _session(load_config(tmp_path).solo.person_id or ""))
+    assert len(HOSTILE_ID) == 26
+    runner = CliRunner()
+
+    def kb(*args: str) -> list[str]:
+        # color=True: click keeps escape sequences, as a terminal would get them.
+        result = runner.invoke(app, [*args, "--dir", str(tmp_path)], color=True)
+        assert result.exit_code == 0
+        raw = any(c in result.output for c in ("\x1b", "\x07"))
+        assert not raw
+        return result.output.splitlines()
+
+    report = {
+        "written": [
+            {"id": HOSTILE_ID, "outcome": "merged", "target_id": HOSTILE_ID, "reason": None},
+            {"id": HOSTILE_ID, "outcome": "rejected", "target_id": None, "reason": HOSTILE_ID},
+            {"id": HOSTILE_ID, "outcome": "written", "target_id": None, "reason": None},
+        ],
+        "skipped_flagged": [HOSTILE_ID],
+        "not_found": [],
+        "stopped": HOSTILE_ID,
+    }
+    server.answers.append(httpx.Response(200, json={"data": report}))
+    assert kb("review", "accept", "--server", "doc-key") == [
+        f"merged {SAFE_ID} into {SAFE_ID}",
+        f"rejected {SAFE_ID}: {SAFE_ID}",
+        f"written {SAFE_ID}",
+        f"skipped 1 injection-suspect candidates: {SAFE_ID}; "
+        "pass --include-flagged to accept them deliberately",
+        f"stopped: {SAFE_ID}",
+    ]
+
+    item = make_item(Status.CANDIDATE, id=HOSTILE_ID, claim="Deploys happen on Tuesday.")
+    item = item.model_copy(update={"flags": [HOSTILE_FLAG]})
+    document = QueueDocument(
+        key="doc-key",
+        link="https://wiki.example.test/doc",
+        source_type="manual",
+        items=[item],
+        flagged=[],
+        pending_write=[],
+        oldest=T0,
+    )
+    server.answers.append(httpx.Response(200, json={"data": [document.model_dump(mode="json")]}))
+    shown = kb("review", "show", "--server", "doc-key")
+    assert shown[1] == f"  {SAFE_ID}  [fact]  Deploys happen on Tuesday.  flags: {SAFE_FLAG}"
+
+    citation = Citation(
+        id=HOSTILE_ID,
+        claim="Deploys happen on Tuesday.",
+        kind=Kind.FACT,
+        status=Status.ACTIVE,
+        scope="team:platform",
+        project=None,
+        topics=[],
+        flags=[],
+        valid_from=T0,
+        sources=[],
+    )
+    server.answers.append(httpx.Response(200, json={"data": [citation.model_dump(mode="json")]}))
+    assert kb("search", "deploys") == [f"active     {SAFE_ID}  Deploys happen on Tuesday."]
