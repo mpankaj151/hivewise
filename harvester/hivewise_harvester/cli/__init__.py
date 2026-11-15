@@ -48,7 +48,7 @@ from hivewise_core.schema import (
     Status,
     new_item_id,
 )
-from hivewise_core.serving import _shadowed, kb_brief
+from hivewise_core.serving import Citation, _shadowed, kb_brief
 from hivewise_core.store import SearchQuery
 from hivewise_core.withdrawal import forget_item, orphaned_held
 from hivewise_harvester import team
@@ -71,6 +71,7 @@ from hivewise_harvester.cli._common import (
     _returned_line,
     _text_leaves_machine,
     _Unanswered,
+    _with_remote,
     _with_solo,
     _withdrawal_classifier,
 )
@@ -85,7 +86,7 @@ from hivewise_harvester.cli.team_cmd import (
 )
 from hivewise_harvester.harvest import build_connectors, build_roles, load_status
 from hivewise_harvester.harvest import harvest as run_harvest
-from hivewise_harvester.hook import render_brief, session_start
+from hivewise_harvester.hook import remote_brief, render_brief, session_start
 from hivewise_harvester.keys import (
     DEVICE_KEY_FILENAME,
     enrolment_url,
@@ -100,6 +101,7 @@ from hivewise_harvester.remote import (
     CliSession,
     CliToken,
     PendingLogin,
+    Remote,
     RemoteError,
     challenge_for,
     forget_pending,
@@ -107,6 +109,7 @@ from hivewise_harvester.remote import (
     load_pending,
     load_session,
     model,
+    models,
     remote_mode,
     save_pending,
     save_session,
@@ -320,13 +323,32 @@ def search(
 ) -> None:
     """Search the knowledge base by keyword and meaning. The query is searched, and so
     embedded, as the deterministic redaction rules and [privacy] blocklist leave it; if
-    redaction fails nothing is searched and it exits 1."""
+    redaction fails nothing is searched and it exits 1. In remote mode the team server
+    searches what you read there, and its results carry no score."""
+    # A date with no offset is UTC.
+    when = as_of.replace(tzinfo=UTC) if as_of and as_of.tzinfo is None else as_of
+
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        # A RedactionError stops the search before anything is sent.
+        query = redact_text(text, blocklist=solo.config.privacy.blocklist).text
+        sent = {"query": query, "k": k, "as_of": None if when is None else when.isoformat()}
+        citations = models(remote.post("/v1/search", sent), Citation)
+        if as_json:
+            typer.echo(json.dumps([c.model_dump(mode="json") for c in citations], indent=2))
+            return 0
+        if not citations:
+            typer.echo("no results")
+        for citation in citations:
+            typer.echo(_result_line(citation.status, citation.id, citation.claim))
+        return 0
+
+    if _with_remote(directory, remote_body):
+        return
 
     def body(solo: Solo) -> int:
         # A RedactionError stops the search before the store sees the query, reported as
         # kb add reports it.
         query = redact_text(text, blocklist=solo.config.privacy.blocklist).text
-        when = as_of.replace(tzinfo=UTC) if as_of and as_of.tzinfo is None else as_of
         # Of a duplicate pair both found, only the wider or earlier copy, as kb_search shows.
         hits = _shadowed(solo.store.search(SearchQuery(text=query, k=k, as_of=when), solo.reader))
         if as_json:
@@ -336,13 +358,17 @@ def search(
             typer.echo("no results")
             return 0
         for hit in hits:
-            typer.echo(
-                f"{hit.score:6.3f}  {hit.item.status.value:<10} "
-                f"{hit.item.core.id}  {one_line_safe(hit.item.core.claim)}"
-            )
+            item = hit.item
+            line = _result_line(item.status, item.core.id, item.core.claim)
+            typer.echo(f"{hit.score:6.3f}  {line}")
         return 0
 
     _with_solo(directory, body)
+
+
+def _result_line(status: Status, item_id: str, claim: str) -> str:
+    """One search result as `kb search` prints it, after the score a local search shows."""
+    return f"{status.value:<10} {item_id}  {one_line_safe(claim)}"
 
 
 _REJECT = "reject_"
@@ -616,10 +642,20 @@ def brief(
     as_json: JsonOption = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Show a project's recent decisions, open questions and active disputes."""
+    """Show a project's recent decisions, open questions and active disputes. In remote mode
+    the team server's brief, of what you read there; the project is sent as the
+    deterministic redaction rules and [privacy] blocklist leave it."""
+    chosen = project_for_cwd(os.getcwd()) if project is None else project
+
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        result = remote_brief(remote, chosen, blocklist=solo.config.privacy.blocklist)
+        typer.echo(result.model_dump_json(indent=2) if as_json else render_brief(result))
+        return 0
+
+    if _with_remote(directory, remote_body):
+        return
 
     def body(solo: Solo) -> int:
-        chosen = project_for_cwd(os.getcwd()) if project is None else project
         result = kb_brief(
             solo.store,
             reader=solo.reader,

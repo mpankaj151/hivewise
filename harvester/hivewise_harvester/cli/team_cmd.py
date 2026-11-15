@@ -13,22 +13,24 @@ from hivewise_core import serving
 from hivewise_core.config import build_classifier, build_completer, load_config
 from hivewise_core.disputes import RulingOutcome, reroute_open_disputes, rule
 from hivewise_core.errors import HivewiseError, RulingBlocked
-from hivewise_core.feedback import confirm
+from hivewise_core.feedback import FeedbackResult, confirm
 from hivewise_core.models import TokenBudget
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.records import Dispute, KeyRecord, Principal
 from hivewise_core.sanitize import one_line_safe
-from hivewise_core.schema import Item
+from hivewise_core.schema import Item, Status
 from hivewise_core.withdrawal import compromise_key, retract
 from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
     DirOption,
     JsonOption,
     _merged_target,
+    _with_remote,
     _with_solo,
     _withdrawal_classifier,
 )
 from hivewise_harvester.keys import ensure_device_key
+from hivewise_harvester.remote import Remote, model
 from hivewise_harvester.solo import Solo
 
 key_app = typer.Typer(help="Your device signing keys.", no_args_is_help=True)
@@ -303,7 +305,20 @@ def kb_feedback(
     moves the item's trust, and enough people's wrong votes make it contested, which asks
     its topic owner to confirm it. A note is stored as the deterministic redaction rules and
     kb.toml's privacy blocklist leave it, then screened; a flagged one shows in kb review
-    list and kb status, and the vote still counts."""
+    list and kb status, and the vote still counts. In remote mode the vote is cast on the
+    team server, as yourself, the note redacted here first."""
+
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        # A RedactionError stops the vote before anything is sent.
+        blocklist = solo.config.privacy.blocklist
+        redacted = None if note is None else redact_text(note, blocklist=blocklist).text
+        sent = {"item_id": item_id, "value": value, "note": redacted}
+        result = model(remote.post("/v1/feedback", sent), FeedbackResult)
+        typer.echo(_vote_line(result.item_id, value, result.trust, result.status))
+        return 0
+
+    if _with_remote(directory, remote_body, not_found=item_id):
+        return
 
     def body(solo: Solo) -> int:
         config = solo.config
@@ -325,10 +340,15 @@ def kb_feedback(
             context=team.ingest_context(solo, build_classifier(config)),
             actor=person_id,
         )
-        typer.echo(f"voted {result.item_id}: {value}, trust {result.trust}, {result.status.value}")
+        typer.echo(_vote_line(result.item_id, value, result.trust, result.status))
         return 0
 
     _with_solo(directory, body)
+
+
+def _vote_line(item_id: str, value: str, trust: float, status: Status) -> str:
+    """The line `kb feedback` prints for a vote cast."""
+    return f"voted {one_line_safe(item_id)}: {value}, trust {trust}, {status.value}"
 
 
 def kb_confirm(item_id: str, directory: DirOption = Path(".")) -> None:
