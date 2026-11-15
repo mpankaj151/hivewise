@@ -15,7 +15,7 @@ from typing import Any
 import psycopg
 from pgvector.psycopg import register_vector
 from psycopg import sql
-from psycopg.errors import DuplicateObject
+from psycopg.errors import DuplicateObject, UniqueViolation
 from psycopg.rows import dict_row
 
 from hivewise_core.errors import EmbedderMismatch, StoreError
@@ -164,7 +164,7 @@ def grant_app_role(conn: Connection, role: str) -> None:
     In one transaction, under the writer lock (two opens at once would otherwise race on the
     same catalog rows) and the store's own authority:
     1. the role is created NOLOGIN when absent; one another database of the cluster created
-       first (advisory locks are per database) counts as present;
+       first or at the same moment (advisory locks are per database) counts as present;
     2. it is granted the schema, every table and every sequence in it;
     3. it is granted to the DSN user unless that user may already SET ROLE to it: from
        PostgreSQL 16 only a superuser or a holder of ADMIN OPTION may grant it, so a member
@@ -185,7 +185,10 @@ def grant_app_role(conn: Connection, role: str) -> None:
                 try:
                     with conn.transaction():
                         conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(name))
-                except DuplicateObject:
+                except (DuplicateObject, UniqueViolation):
+                    # Created first by an open in another database of the cluster: an
+                    # earlier commit answers DuplicateObject, a true race on the catalog's
+                    # unique index UniqueViolation. Either way the role is present.
                     pass
             row = conn.execute("SELECT current_schema() AS s").fetchone()
             if row is None or row["s"] is None:

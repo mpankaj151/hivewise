@@ -7,36 +7,28 @@ is shared by every run.
 """
 
 import re
-import secrets
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
 from typing import Any
 
 import psycopg
 import pytest
 from psycopg import sql
-from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.errors import InsufficientPrivilege
-from psycopg.rows import dict_row
 
 from hivewise_core.errors import StoreError
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.testing.factories import SOLO, make_item
 from hivewise_postgres.store import PgStore
-from hivewise_postgres.testing import fresh_schema
-
-Conn = psycopg.Connection[dict[str, Any]]
-
-_CREATE_APP_ROLE = (
-    "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hivewise_app') "
-    "THEN CREATE ROLE hivewise_app NOLOGIN; END IF; END $$;"
+from hivewise_postgres.testing import (
+    drop_role,
+    fresh_schema,
+    may_create_roles,
+    owner_with_schema,
+    plain_connection,
 )
 
-
-def _plain(dsn: str) -> Conn:
-    """A connection as the DSN's user, with no role switch."""
-    return psycopg.connect(dsn, autocommit=True, row_factory=dict_row)
+Conn = psycopg.Connection[dict[str, Any]]
 
 
 def _is_superuser(conn: Conn) -> bool:
@@ -44,23 +36,14 @@ def _is_superuser(conn: Conn) -> bool:
     return row is not None and bool(row["rolsuper"])
 
 
-def _drop_role(admin: Conn, role: str) -> None:
-    if admin.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone():
-        admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
-        admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
-
-
 @pytest.fixture
 def app_role(pg_dsn: str) -> Iterator[str]:
     """A fresh role name, `hw_app_<hex>`. Every role whose name starts with it is dropped
     afterwards. Request it before any schema fixture, so its teardown runs after theirs.
     Skips unless the DSN user may create roles."""
-    admin = _plain(pg_dsn)
+    admin = plain_connection(pg_dsn)
     try:
-        row = admin.execute(
-            "SELECT rolsuper OR rolcreaterole AS creates FROM pg_roles WHERE rolname = current_user"
-        ).fetchone()
-        if row is None or not row["creates"]:
+        if not may_create_roles(admin):
             pytest.skip("the DSN user may not create roles")
     except BaseException:
         admin.close()
@@ -75,47 +58,9 @@ def app_role(pg_dsn: str) -> Iterator[str]:
                 "SELECT rolname FROM pg_roles WHERE starts_with(rolname, %s)", (name,)
             ).fetchall()
             for r in rows:
-                _drop_role(admin, str(r["rolname"]))
+                drop_role(admin, str(r["rolname"]))
         finally:
             admin.close()
-
-
-@contextmanager
-def _owner(pg_dsn: str, owner: str, *, app_role: str | None) -> Iterator[tuple[str, str]]:
-    """A LOGIN role named `owner`, neither a superuser nor CREATEROLE, a member of
-    hivewise_app (the migration grants it to every migrating owner, so a member owner must
-    already hold it) and of `app_role` when one is given, owning a schema of its own: yields
-    the schema and a DSN that signs in as it with that schema on its search path. The schema
-    and the login are dropped afterwards."""
-    admin = _plain(pg_dsn)
-    schema = f"hw_{uuid.uuid4().hex}"
-    try:
-        admin.execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
-        admin.execute(_CREATE_APP_ROLE)
-        password = secrets.token_hex(16)  # synthetic, minted for this test
-        admin.execute(
-            sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
-                sql.Identifier(owner), sql.Literal(password)
-            )
-        )
-        admin.execute(sql.SQL("GRANT hivewise_app TO {}").format(sql.Identifier(owner)))
-        if app_role is not None:
-            admin.execute(
-                sql.SQL("GRANT {} TO {}").format(sql.Identifier(app_role), sql.Identifier(owner))
-            )
-        admin.execute(
-            sql.SQL("CREATE SCHEMA {} AUTHORIZATION {}").format(
-                sql.Identifier(schema), sql.Identifier(owner)
-            )
-        )
-        params = {**conninfo_to_dict(pg_dsn), "user": owner, "password": password}
-        params["options"] = f"-c search_path={schema},public"
-        yield schema, make_conninfo("", **params)
-    finally:
-        admin.execute("SET lock_timeout = '10s'")
-        admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
-        _drop_role(admin, owner)
-        admin.close()
 
 
 def _who(conn: Conn) -> str:
@@ -167,14 +112,14 @@ def test_two_deployments_with_their_own_roles_cannot_read_each_other(
     hexid = app_role.removeprefix("hw_app_")
     role_a, role_b = f"{app_role}a", f"{app_role}b"
     owner_a, owner_b = f"hw_owner_{hexid}a", f"hw_owner_{hexid}b"
-    admin = _plain(pg_dsn)
+    admin = plain_connection(pg_dsn)
     try:
         # A non-CREATEROLE owner may not create its role: the operator does, once.
         for role in (role_a, role_b):
             admin.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(role)))
         with (
-            _owner(pg_dsn, owner_a, app_role=role_a) as (schema_a, dsn_a),
-            _owner(pg_dsn, owner_b, app_role=role_b) as (schema_b, dsn_b),
+            owner_with_schema(pg_dsn, name=owner_a, app_role=role_a) as (schema_a, dsn_a),
+            owner_with_schema(pg_dsn, name=owner_b, app_role=role_b) as (schema_b, dsn_b),
         ):
             store_a = PgStore(dsn_a, FakeEmbedder(16), app_role=role_a)
             try:
@@ -209,7 +154,7 @@ def test_the_default_role_is_unchanged_and_a_reopen_keeps_the_configured_role(
         assert _who(default._conn) == "hivewise_app"
     finally:
         default.close()
-    admin = _plain(pg_dsn)
+    admin = plain_connection(pg_dsn)
     try:
         with fresh_schema(pg_dsn) as dsn2:
             # Not created beforehand: a DSN user that may create roles creates it on open.
@@ -231,16 +176,28 @@ def test_the_default_role_is_unchanged_and_a_reopen_keeps_the_configured_role(
         admin.close()
 
 
-def test_a_failed_role_grant_writes_no_secret(app_role: str, pg_dsn: str) -> None:
+@pytest.mark.parametrize("pre_created", [False, True], ids=["absent", "created_not_granted"])
+def test_a_failed_role_grant_writes_no_secret(
+    app_role: str, pg_dsn: str, pre_created: bool
+) -> None:
     owner = f"hw_owner_{app_role.removeprefix('hw_app_')}"
-    with _owner(pg_dsn, owner, app_role=None) as (schema, dsn):
-        # The owner may not create roles, and nobody created this one.
+    with owner_with_schema(pg_dsn, name=owner) as (schema, dsn):
+        if pre_created:
+            # The operator's likely mistake: the role created, but never granted to the
+            # deployment's login. The open fails granting it to the owner, which holds no
+            # ADMIN OPTION on it; the secret must not have been written before that.
+            admin = plain_connection(pg_dsn)
+            try:
+                admin.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(app_role)))
+            finally:
+                admin.close()
+        # Otherwise the owner may not create roles, and nobody created this one.
         with pytest.raises(StoreError, match=r"^postgres: \w+$"):
             PgStore(dsn, FakeEmbedder(16), app_role=app_role)
-        admin = _plain(pg_dsn)
+        admin = plain_connection(pg_dsn)
         try:
-            # As hivewise_app, which kept 0001's grants (the role grant failed at its first
-            # step), under the store's own authority: it would read a secret had one been
+            # As hivewise_app, which kept 0001's grants (the role grant failed and rolled
+            # back), under the store's own authority: it would read a secret had one been
             # written.
             meta = sql.Identifier(schema, "meta")
             with admin.transaction():
@@ -261,7 +218,7 @@ def test_a_failed_role_grant_writes_no_secret(app_role: str, pg_dsn: str) -> Non
 def test_a_role_that_bypasses_row_security_is_refused(
     app_role: str, pg_dsn: str, pg_schema_dsn: str
 ) -> None:
-    admin = _plain(pg_dsn)
+    admin = plain_connection(pg_dsn)
     try:
         if not _is_superuser(admin):
             pytest.skip("creating a BYPASSRLS role needs a superuser DSN")
