@@ -438,11 +438,13 @@ def test_redact_line_is_the_one_reason_rule() -> None:
     planted = "AKIA" + "Q7Z2" * 4
     assert redact_line(None, blocklist=[]) is None
     assert redact_line("  \n", blocklist=[]) is None
+    # Each leak check runs before the equality, so no failure message can print the secret.
     masked = redact_line(f"lost laptop {planted}", blocklist=[])
-    assert masked == "lost laptop [REDACTED:aws-key]"
     leaked = masked is not None and planted in masked
     assert not leaked
+    assert masked == "lost laptop [REDACTED:aws-key]"
     assert redact_line("a\nb", blocklist=[]) == "a b"
-    assert redact_line("left at Priya's\tdesk", blocklist=["Priya"]) == (
-        "left at [REDACTED:blocklist]'s desk"
-    )
+    blocked = redact_line("left at Priya's\tdesk", blocklist=["Priya"])
+    leaked = blocked is not None and "priya" in blocked.lower()
+    assert not leaked
+    assert blocked == "left at [REDACTED:blocklist]'s desk"

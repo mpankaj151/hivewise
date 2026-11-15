@@ -346,15 +346,19 @@ def test_remote_forget_retract_and_keys_from_the_member_cli(
         "--reason",
         f"lost laptop\n{PLANTED}",
     )
+    # Each leak check runs before any equality over the same text, so no failure message can
+    # print the planted key.
+    leaked = PLANTED in revoked.output
+    assert not leaked
     assert revoked.stdout.splitlines() == [
         f"revoked {key_id}; held 0 items, removed 0 merged entries",
         "this device's key is revoked; run kb enrol",
     ]
     stored_key = store.get_key(key_id)
     assert stored_key is not None and stored_key.revoked_at is not None
-    assert stored_key.reason == f"lost laptop {MASKED}"
     leaked = PLANTED in (stored_key.reason or "")
     assert not leaked
+    assert stored_key.reason == f"lost laptop {MASKED}"
     reasons = _bodies_holding(recorded, "reason")
     assert any(MASKED in body for body in reasons)  # the positive control: it was recorded
     leaked = any(PLANTED in body.decode(errors="replace") for body in recorded.request_bodies)
