@@ -14,6 +14,7 @@ import json
 import re
 import secrets
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -100,9 +101,14 @@ def test_the_cli_page_needs_a_session_and_shows_a_code_bound_to_the_challenge(
     seen = len(store.query_audit())
     page = client.get("/auth/cli", params={"challenge": challenge})
     assert page.status_code == 200, page.text
-    assert "<script" not in page.text
-    assert "&lt;i&gt;Al&lt;/i&gt;" in page.text and "<i>Al</i>" not in page.text
-    assert f"signed in as &lt;i&gt;Al&lt;/i&gt; ({person.person_id})" in page.text
+    # The page shows the code: each check of its text is a bare boolean, so no failure
+    # prints it.
+    scripted = "<script" in page.text
+    assert not scripted
+    escaped = "&lt;i&gt;Al&lt;/i&gt;" in page.text and "<i>Al</i>" not in page.text
+    assert escaped
+    named = f"signed in as &lt;i&gt;Al&lt;/i&gt; ({person.person_id})" in page.text
+    assert named
     assert page.headers["cache-control"] == "no-store"
     assert page.headers["content-security-policy"].startswith("default-src 'none'")
     found = _CODE.search(page.text)
@@ -111,7 +117,8 @@ def test_the_cli_page_needs_a_session_and_shows_a_code_bound_to_the_challenge(
     pasted = f"paste it into the terminal where you ran kb login: kb login --code {code}"
     shown = pasted in html.unescape(page.text)
     assert shown  # a bare boolean: a failure never prints the code
-    assert "if you did not just run kb login, close this page" in page.text
+    warned = "if you did not just run kb login, close this page" in page.text
+    assert warned
     # One issue_cli_code row naming the person, and no part of the code or challenge.
     rows = store.query_audit()[seen:]
     assert [(e.action, e.actor, e.item_id, e.related_id) for e in rows] == [
@@ -202,7 +209,9 @@ def test_cli_code_exchange_refuses_foreign_and_stale_codes(
     def refused(presented: str, with_verifier: str = verifier) -> None:
         seen = len(store.query_audit())
         answer = _exchange(client, presented, with_verifier)
-        assert (answer.status_code, answer.json()) == (400, {"error": "cli_code"})
+        # A bare boolean: a code wrongly accepted never prints the session it minted.
+        refused_ok = answer.status_code == 400 and answer.json() == {"error": "cli_code"}
+        assert refused_ok
         assert audit_rows(store, seen) == _REFUSED
 
     refused(code, _verifier())  # another verifier
@@ -222,7 +231,9 @@ def test_cli_code_exchange_refuses_foreign_and_stale_codes(
         content=json.dumps({"code": code, "verifier": verifier}),
         headers={"Content-Type": "text/plain"},
     )
-    assert (plain.status_code, plain.json()) == (415, {"error": "content_type"})
+    # The real code and verifier: a bare boolean, so a wrong acceptance never prints a session.
+    plain_refused = plain.status_code == 415 and plain.json() == {"error": "content_type"}
+    assert plain_refused
     assert not [row for row in audit_rows(store, seen) if row[0] == "cli_sign_in"]
 
 
@@ -321,3 +332,37 @@ def test_kb_login_keeps_the_session_private_and_bound(
     status = kb("status").stdout.splitlines()
     assert "signed in: no (run kb login)" in status
     assert json.loads(kb("status", "--json").stdout)["signed_in"] is None
+
+
+def test_member_kb_never_fails_naming_a_secret(
+    client: TestClient, signed_in: Callable[..., Person], tmp_path: Path
+) -> None:
+    """MemberKb's wrong-exit failure names the exit code and stderr's first line, and
+    withholds that line when it holds the saved session or the --code given."""
+    directory = member_directory(tmp_path, signed_in("sub-1", name="Alice"))
+    kb = MemberKb(directory, client)
+    planted = "PLANTEDSESSIONVALUE"
+    saved = remote.CliSession(
+        server_url="http://testserver",
+        person_id=OTHER,
+        origin="http://testserver",
+        expires_at=datetime(2026, 11, 20, 9, 0, tzinfo=UTC),
+        session=planted,
+    )
+    remote.save_session(directory, saved)
+
+    def failure(*args: str) -> str:
+        with pytest.raises(AssertionError) as raised:
+            kb(*args)  # each exits 1, not the default 0
+        return str(raised.value)
+
+    # The positive control: a line holding no secret is shown.
+    assert failure("review", "show", "nothing-here") == "kb exited 1, not 0: not found: nothing-here"
+    shown = failure("review", "show", planted)
+    leaked = planted in shown
+    assert not leaked
+    assert shown == "kb exited 1, not 0: (withheld)"
+    code = "PLANTEDCODE"
+    shown = failure("login", "--code", code)
+    leaked = code in shown
+    assert not leaked

@@ -40,6 +40,7 @@ from hivewise_core.ingest_context import INGEST_READER, IngestContext
 from hivewise_core.models import OfflineCompleter, TokenBudget
 from hivewise_core.owners import OwnersFile
 from hivewise_core.records import Person, Principal, TokenRecord
+from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Approval, Author, Item, Scope, Status
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Store
@@ -464,7 +465,11 @@ class MemberKb:
         The member's CLI is not the browser: its requests carry neither the browser's
         session cookie nor its Origin, so no route it calls can lean on either. The cookie
         jar is emptied (a later browser step signs in again) and the Origin header is put
-        back afterwards."""
+        back afterwards.
+
+        A wrong exit fails naming the exit code and stderr's first line as one safe line,
+        and that line only when it holds none of the call's secrets (`_secrets`), checked as
+        a bare boolean first: no failure message prints a session, code or verifier."""
         from typer.testing import CliRunner
 
         from hivewise_harvester.cli import app as cli_app
@@ -472,6 +477,7 @@ class MemberKb:
         self.client.cookies.clear()
         origin = self.client.headers.pop("origin", None)
         start = 0 if self.recorded is None else len(self.recorded.requests)
+        before = self._secrets(args)
         try:
             result = CliRunner().invoke(cli_app, [*args, "--dir", str(self.directory)])
         finally:
@@ -480,8 +486,28 @@ class MemberKb:
         if self.recorded is not None:
             self.requests += self.recorded.requests[start:]
         self.printed += [result.stdout, result.stderr]
-        assert result.exit_code == code, result.output
+        if result.exit_code != code:
+            secrets = [*before, *self._secrets(args)]
+            lines = result.stderr.splitlines()
+            first = one_line_safe(lines[0]) if lines else ""
+            leaked = any(secret in first for secret in secrets)
+            shown = "(withheld)" if leaked else first
+            raise AssertionError(f"kb exited {result.exit_code}, not {code}: {shown}")
         return result
+
+    def _secrets(self, args: Sequence[str]) -> list[str]:
+        """Every secret a call could print: the CLI code it was given (`--code`), the
+        verifier login.json holds and the session session.json holds."""
+        from hivewise_harvester.remote import load_pending, load_session
+
+        found = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "--code"]
+        pending = load_pending(self.directory)
+        session = load_session(self.directory)
+        if pending is not None:
+            found.append(pending.verifier)
+        if session is not None:
+            found.append(session.session)
+        return [secret for secret in found if secret]
 
 
 def member_directory(root: Path, person: Person) -> Path:

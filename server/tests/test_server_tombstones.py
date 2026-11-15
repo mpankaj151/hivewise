@@ -505,7 +505,10 @@ def test_kb_push_removes_a_copy_of_an_item_the_operator_erased_and_syncs_from_it
     second = kb("push")
     assert second.stderr == ""
     assert REMOVED not in second.stdout
-    assert _tombstone_sinces(recorded) == [[EPOCH_TEXT], [until.isoformat()]]
+    # Its own line: a failure prints the sinces, never `recorded`, whose queries hold the
+    # sign-in callback's code and state.
+    sinces = _tombstone_sinces(recorded)
+    assert sinces == [[EPOCH_TEXT], [until.isoformat()]]
     after = load_status(kb.directory).tombstones_until
     assert after is not None and after >= until
 
