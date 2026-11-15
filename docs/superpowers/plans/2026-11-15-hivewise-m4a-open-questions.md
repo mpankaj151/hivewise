@@ -204,6 +204,7 @@ harvester/hivewise_harvester/mcp_server.py        the solo kb_ask tool
 harvester/hivewise_harvester/cli/questions_cmd.py NEW: kb ask, kb questions list / confirm / reject
 harvester/hivewise_harvester/cli/__init__.py      registers them; kb status question lines; local kb search keeps to knowledge kinds
 harvester/hivewise_harvester/cli/review_cmd.py    the team-store queue shows only questions the operator reviews
+harvester/hivewise_harvester/cli/team_cmd.py      local kb rule keeps the classify spend of step 7
 harvester/hivewise_harvester/cli/_common.py       the text-leaves line names questions
 harvester/hivewise_harvester/harvest.py           knowledge_holders
 harvester/hivewise_harvester/solo.py              reserves the kb-ask harvester id
@@ -644,7 +645,7 @@ def test_queue_accept_reject_and_expiry_reach_candidates_by_harvester(store) -> 
 Spec Open questions > Matching: "the classify role checks each item against open questions in its own scope and every narrower or wider scope. Only an item in the question's scope or a wider scope can answer it. A match from a narrower item never links answers; the item gets a wider_conflict flag and its author is asked to share a wider-scoped copy." Spec Disputes and rulings: for a ruling "Step 7 still runs." Spec Withdrawal: a re-approved item "runs the re-check and step 7".
 
 **Files:**
-- Modify: `core/hivewise_core/matching.py`, `core/hivewise_core/ingest.py`, `core/hivewise_core/disputes.py`, `core/hivewise_core/withdrawal.py`
+- Modify: `core/hivewise_core/matching.py`, `core/hivewise_core/ingest.py`, `core/hivewise_core/disputes.py`, `core/hivewise_core/withdrawal.py`, `harvester/hivewise_harvester/cli/team_cmd.py`
 - Test: `core/tests/test_matching.py`, `core/tests/test_disputes.py`, `core/tests/test_withdrawal.py`
 
 **Interfaces:**
@@ -661,6 +662,7 @@ Spec Open questions > Matching: "the classify role checks each item against open
   - `ingest._ingest_one`: `match_deferring(store, item.core.id, ...)` when the final result is `WRITTEN`. `match_questions` itself ignores an item written superseded. A `MERGED`, `BLOCKED`, `REJECTED` or `NOOP` result runs none.
   - `disputes.rule`: for the ruling item, after its batch.
   - `withdrawal.reapprove`: for the re-approved item, after `recheck_all`.
+  - The local `kb rule` body (`cli/team_cmd.py:361-363`) builds its context inside `with _classifier(solo) as classifier:` (`cli/_common.py:180`) and passes `team.ingest_context(solo, classifier)`, so step 7's classify spend reaches harvest-status.json; its comment says step 7 may classify the ruling against open questions.
 
 - [ ] **Step 1: Failing tests**
 
@@ -705,7 +707,7 @@ def test_a_reapproved_item_is_matched_against_open_questions(store, clock) -> No
 - [ ] **Step 3:** Implement `match_questions`, `match_deferring` and the three call sites.
 - [ ] **Step 4:** Run the PASS gate → PASS and clean.
 - [ ] **Step 5: Commit**
-  - `git add core/hivewise_core/matching.py core/hivewise_core/ingest.py core/hivewise_core/disputes.py core/hivewise_core/withdrawal.py core/tests/test_matching.py core/tests/test_disputes.py core/tests/test_withdrawal.py`
+  - `git add core/hivewise_core/matching.py core/hivewise_core/ingest.py core/hivewise_core/disputes.py core/hivewise_core/withdrawal.py harvester/hivewise_harvester/cli/team_cmd.py core/tests/test_matching.py core/tests/test_disputes.py core/tests/test_withdrawal.py`
   - `git commit -m "feat(ingest): step 7 proposes each written item to the open questions it answers" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"`
 
 ---
@@ -739,7 +741,7 @@ Spec Open questions > Confirmation and Closing: "A match is only a proposal. The
     6. The answer has no row, is not live, or is in a scope that is neither the question's nor wider: `StoreError("the proposed answer is no longer available")`.
 
     Then one batch: `close_question(store, question, answer, confirmer=person_id, ...)`.
-  - `reject_answer(store, question_id, answer_id, *, person_id, context, actor) -> Item`: checks 1 to 5 as above, auditing `refused_reject_answer`. Then one batch: `update_question` without `answer_id`; audit `reject_answer` (`item_id` the question, `related_id` the answer); and when no proposal is left, the question's open `answer_proposed` notices are dismissed. The question as stored.
+  - `reject_answer(store, question_id, answer_id, *, person_id, context, actor) -> Item`: checks 1 to 5 as above, auditing `refused_reject_answer`. Then one batch: `update_question` without `answer_id`; audit `proposal_rejected` (`item_id` the question, `related_id` the answer; not `reject_answer`, since `kb status` counts every `reject_` action as an ingest rejection); and when no proposal is left, the question's open `answer_proposed` notices are dismissed. The question as stored.
   - `questions_for(store: Store, *, person_id: str, reader: Reader, context: IngestContext) -> list[QuestionView]`: the `ACTIVE` questions in `reader`'s scopes (`store.list_questions(scopes=None if reader.scopes is None else sorted(reader.scopes))`) that `person_id` asked or is assigned, by id. Each listed question is re-read with `store.get(question.core.id, reader)`, one that returns None is dropped, and the view's `question` citation is built from the re-read item. A proposal is listed only when `store.get(answer_id, reader)` returns a live item.
 - Produces, in `wire.py`: `class QuestionView(BaseModel): question: Citation; asked_by: str; assigned_expert: str | None; duplicate_of: str | None; proposals: list[Citation]; confirmable: list[str]`. `confirmable` holds the listed proposals' ids for which `may_confirm` is true.
 - Produces, in `feedback.py`: `kb_feedback` answers an `open_question` item as it answers a candidate: audited `refused_feedback`, then `NotFound(item_id)`, before any vote is recorded. Votes never move a question to `CONTESTED`; it leaves the open set only by closing or by withdrawal.
@@ -767,7 +769,7 @@ def test_confirm_refuses_in_the_order_that_tells_a_stranger_nothing(store, clock
     # carol confirming an already ANSWERED question -> StoreError("question is not open");
     # a proposal whose item was superseded since -> StoreError("the proposed answer is no longer available") and Q still ACTIVE
 def test_reject_answer_drops_one_proposal_and_cancels_the_notice_with_the_last(store, clock) -> None:
-    # two proposals F and G: reject F -> proposed_answers == [G.id], the ANSWER_PROPOSED notice still open, an audit row ("reject_answer", Q.id, F.id);
+    # two proposals F and G: reject F -> proposed_answers == [G.id], the ANSWER_PROPOSED notice still open, an audit row ("proposal_rejected", Q.id, F.id);
     # reject G -> proposed_answers == [] and the notice dismissed; Q stays ACTIVE; a stranger's reject -> NotAuthorised with refused_reject_answer
 def test_questions_for_lists_what_a_person_asked_or_is_assigned(store, clock) -> None:
     # carol asked Q1 (expert p1) with proposal F; alice asked Q2 (no expert); a flagged candidate of carol's; an ANSWERED question of carol's:
@@ -1103,7 +1105,7 @@ Spec Open questions > Confirmation names `kb questions`. Spec Architecture: solo
 
 **Interfaces:**
 - Consumes: `_with_remote(directory, body, *, not_found=None) -> bool`, `_with_solo(directory, body)`, `_classifier(solo)` (the context manager that keeps the classify spend), `team.ingest_context(solo, classifier)`, `Remote.get`, `Remote.post`, `segment`, `model`, `models`, `redact_text`, `one_line_safe`, `build_completer`, `TokenBudget`, `kb_ask`, `AskResult`, `confirm_answer`, `reject_answer`, `questions_for`, `QuestionView`, `question_counts`, `QuestionCounts`, `questions_without_expert`, `reroute_open_questions`, `escalate_due`, `propose` (Task 3), `_team_lines`, `_server_lines`, `MemberKb`, `member_directory`, `cli_login`, and the solo MCP server's `refusals`, `screener` and `screen_budget`; `build_classifier`, `find_document(..., queue_only=, harvester_ids=)` and `review.edit(..., only=, harvester_ids=)` (Task 5), `KB_ASK_HARVESTER_ID`, `is_kb_ask`, `KNOWLEDGE_KINDS`, `team.own_rows`, `team.graph_for`, `Solo.on_team_store`, the harvester conftest's `adapter_dir`, and the server conftest's `recorded` (Task 1).
-- Produces, in `team.py`: `reviewable_here(solo: Solo) -> Callable[[Item], bool] | None`: None off the team store; on it, a test that passes an item that is not `is_kb_ask` only when its `author.person_id` is `solo.person_id` (the pre-M4a own-rows queue, so another member's fact candidate with harvester id `"kb-ask"` never reaches the operator), and passes a `kb_ask` candidate unless its `question_state.assigned_expert` is not `solo.person_id`, or its scope the operator cannot read now (`graph.can_read(solo.person_id, str(item.core.scope))`, with `graph = team.graph_for(solo)` computed once when the test is built). It mirrors the server's `reviewable`, which checks read access when the queue is read.
+- Produces, in `team.py`: `reviewable_here(solo: Solo) -> Callable[[Item], bool] | None`: None off the team store; on it, a test that passes an item that is not `is_kb_ask` only when its `author.person_id` is `solo.person_id` (the pre-M4a own-rows queue, so another member's fact candidate with harvester id `"kb-ask"` never reaches the operator), and passes a `kb_ask` candidate in a scope the operator can read now (`graph.can_read(solo.person_id, str(item.core.scope))`, with `graph = team.graph_for(solo)` computed once when the test is built) whose `question_state.assigned_expert` is `solo.person_id`, or is None while `graph.is_admin(solo.person_id)` and `solo.person_id != item.core.question.asked_by`. It mirrors the server's `reviewable` (Task 11) and `_verify_question`'s admin fallback (Task 4), and checks read access when the queue is read.
 - Produces, CLI, in `questions_cmd.py`, registered in `cli/__init__.py` as `app.command(name="ask")(kb_ask_command)` and `app.add_typer(questions_app, name="questions")`:
   - **`kb ask QUESTION [--scope SCOPE] [--topic TOPIC]... [--where LINK] [--json] [--dir]`**. `--where` defaults to `"kb ask"`. Its lines, each id through `one_line_safe`:
 
@@ -1160,7 +1162,7 @@ def test_the_solo_asker_approves_their_own_flagged_question_only_off_the_team_st
 def test_kb_questions_lists_confirms_and_rejects_locally(tmp_path) -> None:
     # a question asked through the CLI; an ACTIVE fact inserted and proposed for it through open_solo(tmp_path).store, with propose(...) (hivewise_core.testing.questions);
     # kb questions list prints "<id>  asked  expert solo  When is the deploy window?" then "  proposed <answer id>  <claim>  (yours to confirm)";
-    # kb questions reject <id> <answer> prints "rejected <answer> for <id>"; proposed again;
+    # kb questions reject <id> <answer> prints "rejected <answer> for <id>", and kb status --json["rejections"] == {}; proposed again;
     # while the question is still ACTIVE, kb questions confirm <id> <absent id> exits 1 with stderr "not found: <absent id>";
     # kb questions confirm <id> <answer> prints "answered <id> with <answer>"; kb questions list then prints "no open questions";
     # kb questions confirm <id> <answer> again exits 1 with stderr "question is not open"
@@ -1178,6 +1180,8 @@ def test_the_team_store_review_queue_shows_only_flagged_questions_the_operator_r
     # kb review edit <id> --claim "Something else?" prints "not found: <id>" and the stored claim is unchanged;
     # kb status --json["queue"]["flagged"] counts neither; one assigned to the operator is listed, shown, counted and accepted;
     # one assigned to the operator in a scope they have since left (their membership removed in the store) is absent from kb review list and show;
+    # with the operator an admin: another person's flagged question with assigned_expert None in a scope the operator reads is listed and accepted,
+    #   and the operator's own unassigned flagged question is absent from kb review list;
     # another person's fact candidate with harvester id "kb-ask" in a scope the operator reads: absent from kb review list, kb review show prints
     #   "not found: <id>", and kb review accept <id> and kb review reject <id> print "not found: <id>" with the row still CANDIDATE
 def test_local_kb_search_does_not_list_an_open_question(tmp_path) -> None:
@@ -1464,3 +1468,4 @@ No function body is transcribed.
 - Round 3: 7 findings; applied 6, declined 0, rejected 1. Every reader-facing question list (`questions_for`, `questions_without_expert`, `kb_brief`'s open questions) re-reads each listed question through `store.get(id, reader)`, pinned by an RLS-only test in Task 10; the person-scope self-review stands, by the controller's ruling.
 - Round 4: 9 findings; applied 9, declined 0, rejected 0. `list_candidates` gains `reader=`, so every queue that lists other people's flagged questions is a reader-scoped query (SQL clause, and `_scoped(reader)` on Postgres, pinned RLS-only in Task 2), and `kb_ask` infers topics only from the question's scope and wider ones; the local review web page moves to M4b by the M2b ruling.
 - Round 5: 8 findings; applied 8, declined 0, rejected 0. `resettle_question` clears a newly linked duplicate's proposals and its `answer_proposed` notices (Task 8), and the team-store `reviewable_here` passes a non-question candidate only when it is the operator's own (Task 12).
+- Round 6: 3 findings; applied 3, declined 0, rejected 0. A rejected proposal is audited `proposal_rejected`, so `kb status` no longer counts it as an ingest rejection (Task 7).
