@@ -178,7 +178,9 @@ def _merged_target(solo: Solo, item_id: str) -> str | None:
 
 @contextmanager
 def _classifier(solo: Solo) -> Iterator[ClassifyRole]:
-    """The classify role for one `kb review accept` or `kb add` run, with a fresh budget.
+    """The classify role for one `kb review accept`, `kb add` or local `kb rule` run, with a
+    fresh budget. A ruling spends it only in step 7, classifying the ruling against open
+    questions.
 
     Its spend is added to harvest-status.json however the run ends, a stop on the budget or
     a crash included, so `kb status` shows it. The status file is read first, so an

@@ -2153,6 +2153,30 @@ def test_kb_rule_blocked_by_a_tombstone_exits_2_and_says_why(tmp_path: Path) -> 
     assert json.loads(out)["rejections"] == {"tombstone": 2}
 
 
+def test_kb_rule_stops_on_a_malformed_harvest_status_file_before_ruling(tmp_path: Path) -> None:
+    # A local ruling may classify in step 7, so it reads harvest-status.json first, as kb add
+    # and kb review accept do (ruling T6-1). HOME is the conftest's empty temp directory.
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    dispute_id, members = _solo_dispute(tmp_path, "Builds take 5 minutes.", "Builds take 9.")
+    (tmp_path / "harvest-status.json").write_text("not a status file\n")
+
+    result = _rule(dispute_id, "--keep", members[0], "--dir", d)
+
+    assert result.exit_code == 1 and result.stdout == ""
+    assert "is not a harvest status file" in result.stderr
+    assert "Traceback" not in result.output
+    stored = _dispute(tmp_path, dispute_id)
+    assert stored.closed_at is None and stored.ruling_id is None
+    assert {_stored(tmp_path, i).status for i in members} == {Status.DISPUTED}
+    solo = open_solo(tmp_path)
+    try:
+        decisions = solo.store.search(SearchQuery(kinds={Kind.DECISION}), solo.reader)
+    finally:
+        solo.store.close()
+    assert decisions == []
+
+
 def test_kb_rule_settles_a_topic_less_dispute_in_a_team_solo_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

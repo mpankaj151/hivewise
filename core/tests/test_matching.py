@@ -9,6 +9,7 @@ question is flagged `wider_conflict` instead. A failed match leaves the item wri
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -25,7 +26,7 @@ from hivewise_core.matching import (
     route_question,
 )
 from hivewise_core.memory_store import MemoryStore
-from hivewise_core.models import FakeEmbedder, TokenBudget, Usage
+from hivewise_core.models import Completion, FakeEmbedder, TokenBudget, Usage
 from hivewise_core.owners import OwnersEntry, OwnersFile, Routing
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.records import AuditEvent, Notice, NoticeKind, Person
@@ -54,6 +55,7 @@ from hivewise_core.testing.questions import (
     TEAM_PLATFORM,
     Scripted,
     make_question,
+    propose,
     question_context,
 )
 from hivewise_sqlite.store import SqliteStore
@@ -603,3 +605,102 @@ def test_superseded_and_merged_writes_are_not_matched(store: Store, clock: FakeC
     assert result.outcome is WriteOutcome.MERGED
     assert "QuestionMatch" not in scripted.calls
     assert _proposed(store, qid) == [first.core.id]
+
+
+class _Superseding(Scripted):
+    """`Scripted`, except that every `Classification` pair is labelled `supersedes`."""
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        if schema.get("title") == "Classification":
+            self.calls.append("Classification")
+            return Completion(data={"label": "supersedes"}, usage=Usage())
+        return super().complete_json(prompt, schema)
+
+
+def test_a_late_older_item_written_superseded_is_not_matched(
+    store: Store, clock: FakeClock
+) -> None:
+    qid = _asked(store, clock).core.id
+    newer = make_item(Status.ACTIVE, claim="The deploy window moved to Thursday.")
+    newer = newer.model_copy(
+        update={"core": newer.core.model_copy(update={"valid_from": T0 + timedelta(days=7)})}
+    )
+    store.insert([newer], actor="t")
+    older = _fact("The deploy window is Tuesday.")  # valid from T0, a week before
+    scripted = _Superseding(answers={(WINDOW, older.core.claim): 0.9})
+
+    result = _ingest(store, clock, older, scripted)
+
+    assert result == WriteResult(id=older.core.id, outcome=WriteOutcome.WRITTEN)
+    assert _got(store, older.core.id).status is Status.SUPERSEDED
+    assert scripted.calls == ["Classification"]  # no QuestionMatch call
+    assert _proposed(store, qid) == []
+    assert _answer_proposed(store, "p3") == []
+    assert _rows(store, "propose_answer") == []
+
+
+class _ConcurrentRun(Scripted):
+    """`Scripted`, except that before it answers a `QuestionMatch` call it proposes the
+    item for the question through `propose`, as a run racing this one would."""
+
+    def __init__(
+        self, store: Store, question_id: str, item_id: str, clock: FakeClock, **script: Any
+    ) -> None:
+        super().__init__(**script)
+        self._race = (store, question_id, item_id, clock)
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        if schema.get("title") == "QuestionMatch":
+            store, question_id, item_id, clock = self._race
+            propose(store, question_id, item_id, now=clock.now)
+        return super().complete_json(prompt, schema)
+
+
+def test_a_question_proposed_meanwhile_is_not_proposed_again(
+    store: Store, clock: FakeClock
+) -> None:
+    qid = _asked(store, clock).core.id
+    fact = _fact("The deploy window is Tuesday.")
+    scripted = _ConcurrentRun(
+        store, qid, fact.core.id, clock, answers={(WINDOW, fact.core.claim): 0.9}
+    )
+
+    result = _ingest(store, clock, fact, scripted)
+
+    assert result == WriteResult(id=fact.core.id, outcome=WriteOutcome.WRITTEN)
+    assert scripted.calls.count("QuestionMatch") == 1
+    assert _proposed(store, qid) == [fact.core.id]
+    assert len(_rows(store, "propose_answer")) == 1
+
+
+def test_a_failure_inside_the_batch_proposes_nothing(
+    store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window = _asked(store, clock).core.id
+    owner = _asked(store, clock, "Who owns the deploy window?").core.id
+    fact = _fact("The deploy window is Tuesday, and the release team owns it.")
+    answers = {
+        (WINDOW, fact.core.claim): 0.9,
+        ("Who owns the deploy window?", fact.core.claim): 0.9,
+    }
+    # The second question's write in step 7's batch fails, after the first's has been made.
+    update_question = store.update_question
+    writes: list[str] = []
+
+    def failing_second(item_id: str, state: QuestionState, *, actor: str) -> Item:
+        writes.append(item_id)
+        if len(writes) == 2:
+            raise StoreError("scripted")
+        return update_question(item_id, state, actor=actor)
+
+    monkeypatch.setattr(store, "update_question", failing_second)
+
+    result = _ingest(store, clock, fact, Scripted(answers=answers))
+
+    assert result == WriteResult(id=fact.core.id, outcome=WriteOutcome.WRITTEN)
+    assert sorted(writes) == sorted([window, owner])
+    assert _proposed(store, window) == [] and _proposed(store, owner) == []
+    assert _answer_proposed(store, "p3") == []
+    assert _rows(store, "propose_answer") == []
+    assert [row.item_id for row in _rows(store, "match_deferred")] == [fact.core.id]
+    assert _got(store, fact.core.id).status is Status.ACTIVE
