@@ -172,7 +172,7 @@ core/hivewise_core/testing/questions.py           NEW: Scripted, question_contex
 core/hivewise_core/config.py                      QuestionsConfig, Config.questions, TeamConfig.default_scope
 core/hivewise_core/ingest_context.py              KB_ASK_HARVESTER_ID, is_kb_ask, knowledge_holders, WriteOutcome, WriteResult,
                                                   WIDER_CONFLICT, add_flag, notify_wider_conflict, ingestion_order (moved from ingest);
-                                                  IngestContext.escalate_after, auto_close_confidence
+                                                  IngestContext.escalate_after, auto_close_confidence; in_scope (servable's scope rule)
 core/hivewise_core/classify.py                    item_side, QuestionMatch, question_match_prompt, answers_question
 core/hivewise_core/models.py                      OfflineCompleter answers QuestionMatch
 core/hivewise_core/owners.py                      expert_order; _top_author counts knowledge items only
@@ -983,15 +983,16 @@ Spec Serving: `kb_ask(question, scope?, topics?, where)`; `kb_brief` returns "Re
 
 **Files:**
 - Create: `server/tests/test_server_ask.py`
-- Modify: `core/hivewise_core/serving.py`, `server/hivewise_server/handlers.py`, `server/hivewise_server/routes/serving.py`, `server/hivewise_server/routes/push.py`, `server/hivewise_server/app.py`, `server/hivewise_server/testing.py`, `harvester/hivewise_harvester/solo.py`
+- Modify: `core/hivewise_core/ingest_context.py` (`servable`), `core/hivewise_core/serving.py`, `server/hivewise_server/handlers.py`, `server/hivewise_server/routes/serving.py`, `server/hivewise_server/routes/push.py`, `server/hivewise_server/app.py`, `server/hivewise_server/testing.py`, `harvester/hivewise_harvester/solo.py`
 - Test: `server/tests/test_server_ask.py`, `core/tests/test_serving.py`, `adapters/postgres/tests/test_pg_rls.py`, `server/tests/test_server_push.py`, `harvester/tests/test_cli.py`
 
 **Interfaces:**
 - Consumes: `kb_ask(...) -> AskResult` and `TOPIC_MAX` (Task 5), `_add_scope`, `_author`, `refuse_nul`, `forbid`, `run_handler`, `_refusals`, `caller_of`, `ScopeArg`, `ServerContext.ingest_context()`, `ctx.screener`, `ctx.screen_budget`, `Store.list_questions`, `Store.links_to`, `_citation`, `_dispute_scopes`, `_UNBRIEFED`, `duplicate_target`, `questions_for` (Task 7), `questions_without_expert` (Task 9), `question_context` and `make_question` (Task 3), `test_pg_rls.py`'s `_SeesAll`, `mcp_call`, `person_bearer`, `agent_token`, `bot_token`, and `add_queued`.
+- Produces, in `ingest_context.py`: `in_scope(item: Item, scope: str | None) -> bool`, `scope is None or str(item.core.scope) == scope`: the scope clause `servable` applies today (`ingest_context.py:143`), lifted out so `servable` calls it first and every scoped serving result shares the one rule.
 - Produces, in `serving.py`:
   - `class AnsweredQuestion(BaseModel): id: str; question: str; scope: str; flags: list[str]` (each text, and each flag, one safe line), and `Citation.answers: list[AnsweredQuestion] = Field(default_factory=list)`.
-  - `answered_questions(store: Store, item: Item, *, reader: Reader) -> list[AnsweredQuestion]`: the `ANSWERED` questions this item answers that `reader` can read, by id. The ids are the targets of the item's `ANSWERS` links, plus each `from_id` in `store.links_to(item.core.id)` whose type is `ANSWERED_BY`. Each is read with `store.get(question_id, reader)`, and one that returns None is left out. `flags` is the re-read question's `flags`, so a flagged question approved by its reviewer keeps its `injection_suspect` mark wherever its text is served. A question served as a `Citation` of its own (`kb_search` with `open_question` in `kinds`, `kb_brief`'s `open_questions`) carries its flags through `_citation`, as every item does.
-  - `kb_search` and `kb_answer` fill `answers` on each citation they return. Every other producer of a `Citation` leaves it empty.
+  - `answered_questions(store: Store, item: Item, *, reader: Reader, scope: str | None) -> list[AnsweredQuestion]`: the `ANSWERED` questions this item answers that `reader` can read and that `in_scope(question, scope)` keeps, by id, so a scoped call names no question from outside its scope, as `servable(..., scope=scope)` holds a dispute's other side to it; `scope=None` keeps the reader filter alone. `servable` itself is not the test, since `ANSWERED` is not a servable status. The ids are the targets of the item's `ANSWERS` links, plus each `from_id` in `store.links_to(item.core.id)` whose type is `ANSWERED_BY`. Each is read with `store.get(question_id, reader)`, and one that returns None is left out. `flags` is the re-read question's `flags`, so a flagged question approved by its reviewer keeps its `injection_suspect` mark wherever its text is served. A question served as a `Citation` of its own (`kb_search` with `open_question` in `kinds`, `kb_brief`'s `open_questions`) carries its flags through `_citation`, as every item does.
+  - `kb_search` and `kb_answer` fill `answers` on each citation they return, passing their own `scope` to `answered_questions`. Every other producer of a `Citation` leaves it empty.
   - `ASK` (the `kb_answer` "unknown" suggestion, D25) becomes `"Nothing in the knowledge base answers this; open a question with kb_ask, or add what a person who knows says with kb_add."`. A test that pins the old text is updated to it.
   - `kb_search` searches `set(KNOWLEDGE_KINDS)` when `kinds` is None; a caller who names `open_question` in `kinds` gets questions. `kb_answer`'s search always carries `kinds=set(KNOWLEDGE_KINDS)`.
   - `kb_brief`'s `open_questions`: over `store.list_questions(scopes=_dispute_scopes(reader, scope))`, each re-read with `store.get(question.core.id, reader)` and dropped when that returns None, the re-read questions with no `duplicate_of` link that `_briefed` keeps (it drops a flagged one), newest first by `(ingested_at, id)`, then the first `_BRIEF_QUESTIONS = 10`. Both filters run before the cap, so the brief lists 10 whenever 10 are eligible. They are not filtered by `project` or `since`. `Brief`'s docstring loses "No open questions until M4."
@@ -1016,6 +1017,10 @@ def test_search_and_answer_keep_to_knowledge_and_name_the_questions_an_item_answ
     # a fact G answering Q3, an ANSWERED question flagged ["injection_suspect"] (approved by its reviewer): G's citation.answers == [AnsweredQuestion(id=Q3.id,
     #   question=Q3's claim, scope="team:platform", flags=["injection_suspect"])] from kb_search and from kb_answer alike;
     # for a reader who reads org:acme but not team:platform, an org item answering a platform question (ANSWERED_BY) has answers == [];
+    # the same org:acme item O answering an ANSWERED team:platform question QP (ANSWERED_BY on QP): positive control first,
+    #   kb_search(store, reader=PLATFORM, query=...) with no scope gives O's citation answers == [AnsweredQuestion(id=QP.id, ...)];
+    #   with scope="org:acme" O's citation has answers == [], from kb_search and from kb_answer alike;
+    #   with scope="team:platform", F (ANSWERS link to Q1, same scope) keeps answers == [AnsweredQuestion(id=Q1.id, ...)] from both;
     # kb_answer(...) cites F and never a question, and its citation carries the same answers
 def test_brief_lists_the_ten_newest_open_questions_without_flagged_or_duplicate_ones(store, clock) -> None:
     # 12 ACTIVE platform questions a minute apart, the second-newest linked duplicate_of another and the third-newest flagged injection_suspect
@@ -1057,7 +1062,7 @@ def test_brief_over_http_lists_the_open_question_to_readers_only(client, issuer,
 - [ ] **Step 3:** Implement the serving changes, the handler, the route, the tool and the test helper.
 - [ ] **Step 4:** Run the PASS gate → PASS and clean.
 - [ ] **Step 5: Commit**
-  - `git add core/hivewise_core/serving.py core/tests/test_serving.py adapters/postgres/tests/test_pg_rls.py server/hivewise_server/handlers.py server/hivewise_server/routes/serving.py server/hivewise_server/routes/push.py server/hivewise_server/app.py server/hivewise_server/testing.py server/tests/test_server_ask.py server/tests/test_server_push.py harvester/hivewise_harvester/solo.py harvester/tests/test_cli.py`
+  - `git add core/hivewise_core/ingest_context.py core/hivewise_core/serving.py core/tests/test_serving.py adapters/postgres/tests/test_pg_rls.py server/hivewise_server/handlers.py server/hivewise_server/routes/serving.py server/hivewise_server/routes/push.py server/hivewise_server/app.py server/hivewise_server/testing.py server/tests/test_server_ask.py server/tests/test_server_push.py harvester/hivewise_harvester/solo.py harvester/tests/test_cli.py`
   - `git commit -m "feat(server): kb_ask over MCP and HTTP; open questions in the brief" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"`
 
 ---
@@ -1300,7 +1305,7 @@ def test_a_notice_about_a_question_never_reaches_a_non_reader(self, store, seede
     # Q answered after carol left platform: store.list_notices("p3") gains no QUESTION_ANSWERED notice (post_notice's guard)
 def test_a_narrower_item_never_answers_and_an_answer_is_named_only_to_readers(self, store, seeded, clock) -> None:
     # an org:acme question O (bob); alice's team:platform fact scripted to answer it: O.proposed_answers == [], the fact is flagged wider_conflict;
-    # a platform question answered by an org item: answered_questions(store, <the org item>, reader=<bob's>) == [] and reader=<carol's> names it
+    # a platform question answered by an org item: answered_questions(store, <the org item>, reader=<bob's>, scope=None) == [] and reader=<carol's> names it
 
 # server/tests/test_server_leaks_questions.py
 def test_question_routes_answer_unreadable_absent_and_malformed_ids_alike(client, issuer, store, seeded) -> None:  # Review Focus 1
@@ -1545,3 +1550,4 @@ No function body is transcribed.
 - Round 12: 3 findings; applied 3, declined 0, rejected 0. `expert_order` appends the scope's no-listed-expert fallback (sole reader, else top author among readers) after the eligible listed experts, so a question whose only listed expert is its asker goes to that fallback before the admin list (Task 4, Global Constraints).
 - Round 13: 3 findings; applied 3, declined 0, rejected 0. `assign_expert` audits `assign_expert` whenever the stored expert changes, and `escalate_due` counts its window from that row too, so a rerouted or resettled question is not escalated in the sweep that assigned it (Tasks 4 and 9).
 - Round F1: 2 findings; applied 2, declined 0, rejected 0. The local review queue, `kb review show` and `edit`, `kb status`'s queue count and (off the team store) `_expire` read the `kb-ask` harvester branch in both modes, so a solo install's flagged question is reviewable under an empty `[solo] person_id` (Task 12); `review.edit` refuses to change a question's kind (Task 5).
+- Round F2: 1 finding; applied 1, declined 0, rejected 0. `answered_questions` takes the call's `scope` and keeps a question only under `in_scope`, the scope rule `servable` now shares from `ingest_context.py`, so a scoped `kb_search` or `kb_answer` (M4c's mapped-channel thread reply) names no question from outside its scope (Task 10).
