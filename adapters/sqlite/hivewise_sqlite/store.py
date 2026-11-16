@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -76,9 +76,11 @@ from hivewise_core.schema import (
     Author,
     Corroboration,
     Item,
+    Kind,
     Link,
     LinkType,
     MergedSource,
+    QuestionState,
     SignedCore,
     Source,
     Status,
@@ -400,12 +402,41 @@ class SqliteStore(ActingFor):
             )
         return edited
 
-    def list_candidates(self, reviewer: str) -> list[Item]:
+    def list_candidates(
+        self,
+        reviewer: str | None,
+        *,
+        harvester_ids: Sequence[str] = (),
+        reader: Reader | None = None,
+    ) -> list[Item]:
+        branches: list[str] = []
+        params: list[Any] = [Status.CANDIDATE.value]
+        if reviewer is not None:
+            branches.append("author_person_id = ?")
+            params.append(reviewer)
+        scopes = None if reader is None or reader.scopes is None else sorted(reader.scopes)
+        # A restricted reader with no scopes reads nothing by harvester id.
+        if harvester_ids and scopes != []:
+            marks = _marks(len(harvester_ids))
+            branch = f"json_extract(core_json, '$.author.harvester_id') IN ({marks})"
+            params.extend(harvester_ids)
+            if scopes is not None:
+                branch += f" AND scope IN ({_marks(len(scopes))})"
+                params.extend(scopes)
+            branches.append(f"({branch})")
+        if not branches:
+            return []
         rows = self._conn.execute(
-            "SELECT * FROM items WHERE status = ? AND author_person_id = ? ORDER BY id",
-            (Status.CANDIDATE.value, reviewer),
+            f"SELECT * FROM items WHERE status = ? AND ({' OR '.join(branches)}) ORDER BY id",
+            params,
         ).fetchall()
-        return [self._load(r, None) for r in rows]
+        # A row the reviewer branch lists keeps every link, as before. One reached only by
+        # harvester id is loaded for the reader, so it names no link end the reader cannot read.
+        listed: list[Item] = []
+        for r in rows:
+            by_reviewer = reviewer is not None and r["author_person_id"] == reviewer
+            listed.append(self._load(r, None if by_reviewer else reader))
+        return listed
 
     def discard_candidate(self, item_id: str, *, actor: str) -> None:
         with self._tx():
@@ -545,6 +576,16 @@ class SqliteStore(ActingFor):
             changed = item.replace(**update)
             self._write(changed)
             self._audit_write(actor, audit_action, item_id)
+        return changed
+
+    def update_question(self, item_id: str, state: QuestionState, *, actor: str) -> Item:
+        with self._tx():
+            item = self._load(self._require(item_id), None)
+            if item.core.kind is not Kind.OPEN_QUESTION:
+                raise StoreError("update_question takes an open_question item")
+            changed = item.replace(question_state=state)
+            self._write(changed)
+            self._audit_write(actor, "update_question", item_id)
         return changed
 
     # --- reads ---------------------------------------------------------------------
@@ -713,7 +754,7 @@ class SqliteStore(ActingFor):
         rows = self._conn.execute(
             "SELECT id, trust, ingested_at FROM items WHERE id != ? "
             f"AND status IN ({_marks(len(statuses))}) AND scope IN ({_marks(len(scopes))}) "
-            "ORDER BY ingested_at DESC, id",
+            "AND kind <> 'open_question' ORDER BY ingested_at DESC, id",
             [item.core.id, *statuses, *scopes],
         ).fetchall()
         vector = self._embedder.embed([item.core.claim])[0]
@@ -985,6 +1026,24 @@ class SqliteStore(ActingFor):
             (content_hash, scope, *live),
         ).fetchall()
         return [self._load(r, None) for r in rows]
+
+    def list_questions(
+        self,
+        *,
+        scopes: Sequence[str] | None,
+        statuses: Collection[Status] = frozenset({Status.ACTIVE}),
+    ) -> list[Item]:
+        wanted = sorted(s.value for s in statuses)
+        if not wanted or (scopes is not None and not scopes):
+            return []
+        where = f"kind = ? AND status IN ({_marks(len(wanted))})"
+        params: list[Any] = [Kind.OPEN_QUESTION.value, *wanted]
+        if scopes is not None:
+            in_scopes = sorted(set(scopes))
+            where += f" AND scope IN ({_marks(len(in_scopes))})"
+            params.extend(in_scopes)
+        rows = self._conn.execute(f"SELECT * FROM items WHERE {where} ORDER BY id", params)
+        return [self._load(r, None) for r in rows.fetchall()]
 
     # --- persons and keys ------------------------------------------------------------------
 

@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from hivewise_core.schema import (
     EXCERPT_MAX,
     ITEM_ID_PATTERN,
+    KNOWLEDGE_KINDS,
     SCHEMA_VERSION,
     Approval,
     Author,
@@ -235,3 +236,8 @@ def test_json_schema_names_every_signed_field() -> None:
         "sources",
         "extraction_confidence",
     }
+
+
+def test_knowledge_kinds_are_every_kind_but_the_question() -> None:
+    assert set(Kind) - {Kind.OPEN_QUESTION} == KNOWLEDGE_KINDS
+    assert LinkType("answered_by") is LinkType.ANSWERED_BY

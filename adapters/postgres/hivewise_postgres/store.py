@@ -25,12 +25,12 @@ transaction, so the outermost transaction of a write is always a write.
 The scope setting: `_scoped(reader)` sets `hivewise.scopes` for the transaction, to '*' for no
 reader or an unrestricted one and to the reader's scopes joined by chr(31) otherwise, and
 restores the previous value afterwards. `_tx()` enters `_scoped(None)` first, so every
-mutator, and every read but the four below, runs as the store's own authority, after
+mutator, and every read but the five below, runs as the store's own authority, after
 core's checks, and passes the `_write` policies. `get`, `search`, `history` and
-`counts_by_status` given a reader run their queries inside `_scoped(reader)` and keep the
-same scope filters in Python and in SQL that the SQLite adapter runs: row-level security
-enforces the reader's scopes a second time, never instead, and catches a filter the Python
-forgot.
+`counts_by_status` given a reader, and `list_candidates`' harvester_ids branch, run their
+queries inside `_scoped(reader)` and keep the same scope filters in Python and in SQL that
+the SQLite adapter runs: row-level security enforces the reader's scopes a second time,
+never instead, and catches a filter the Python forgot.
 
 Errors: every psycopg.Error leaving a `_tx()` becomes StoreError("postgres: <type>"), naming
 neither the SQL nor the values, which a driver message can quote.
@@ -55,7 +55,7 @@ Thread use: one connection, used by one thread at a time.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -92,9 +92,11 @@ from hivewise_core.schema import (
     Author,
     Corroboration,
     Item,
+    Kind,
     Link,
     LinkType,
     MergedSource,
+    QuestionState,
     SignedCore,
     Source,
     Status,
@@ -474,13 +476,43 @@ class PgStore(ActingFor):
             )
         return edited
 
-    def list_candidates(self, reviewer: str) -> list[Item]:
+    def list_candidates(
+        self,
+        reviewer: str | None,
+        *,
+        harvester_ids: Sequence[str] = (),
+        reader: Reader | None = None,
+    ) -> list[Item]:
+        listed: dict[str, Item] = {}
         with self._tx(write=False):
-            rows = self._conn.execute(
-                "SELECT * FROM items WHERE status = %s AND author_person_id = %s ORDER BY id",
-                (Status.CANDIDATE.value, reviewer),
-            ).fetchall()
-            return [self._load(r, None) for r in rows]
+            if reviewer is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM items WHERE status = %s AND author_person_id = %s ORDER BY id",
+                    (Status.CANDIDATE.value, reviewer),
+                ).fetchall()
+                listed.update((r["id"], self._load(r, None)) for r in rows)
+            scopes = self._candidate_scopes(reader)
+            if harvester_ids and scopes != []:
+                where = "status = %s AND core_json -> 'author' ->> 'harvester_id' = ANY(%s::text[])"
+                params: list[Any] = [Status.CANDIDATE.value, list(harvester_ids)]
+                if scopes is not None:
+                    where += " AND scope = ANY(%s::text[])"
+                    params.append(scopes)
+                # Under the reader's scope setting, so row-level security keeps its scopes a
+                # second time; the clause above is the first.
+                with self._scoped(reader):
+                    rows = self._conn.execute(
+                        f"SELECT * FROM items WHERE {where} ORDER BY id", params
+                    ).fetchall()
+                    for r in rows:
+                        if r["id"] not in listed:
+                            listed[r["id"]] = self._load(r, reader)
+        return [listed[item_id] for item_id in sorted(listed)]
+
+    def _candidate_scopes(self, reader: Reader | None) -> list[str] | None:
+        """The scopes list_candidates' harvester_ids branch keeps, in SQL: the restricted
+        reader's, sorted, or None for no clause (no reader, or an unrestricted one)."""
+        return None if reader is None or reader.scopes is None else sorted(reader.scopes)
 
     def discard_candidate(self, item_id: str, *, actor: str) -> None:
         with self._tx(write=True):
@@ -623,6 +655,16 @@ class PgStore(ActingFor):
             changed = item.replace(**update)
             self._write(changed)
             self._audit_write(actor, audit_action, item_id)
+        return changed
+
+    def update_question(self, item_id: str, state: QuestionState, *, actor: str) -> Item:
+        with self._tx(write=True):
+            item = self._load(self._require(item_id), None)
+            if item.core.kind is not Kind.OPEN_QUESTION:
+                raise StoreError("update_question takes an open_question item")
+            changed = item.replace(question_state=state)
+            self._write(changed)
+            self._audit_write(actor, "update_question", item_id)
         return changed
 
     # --- reads ---------------------------------------------------------------------
@@ -795,7 +837,7 @@ class PgStore(ActingFor):
             rows = self._conn.execute(
                 "SELECT id, trust, ingested_at FROM items WHERE id <> %s "
                 "AND status = ANY(%s::text[]) AND scope = ANY(%s::text[]) "
-                "ORDER BY ingested_at DESC NULLS LAST, id",
+                "AND kind <> 'open_question' ORDER BY ingested_at DESC NULLS LAST, id",
                 (item.core.id, statuses, list(scopes)),
             ).fetchall()
             # Ingest-internal and never served, so the reader is unrestricted.
@@ -1076,6 +1118,26 @@ class PgStore(ActingFor):
                 "SELECT * FROM items WHERE content_hash = %s AND scope = %s "
                 "AND status = ANY(%s::text[]) ORDER BY id",
                 (content_hash, scope, live),
+            ).fetchall()
+            return [self._load(r, None) for r in rows]
+
+    def list_questions(
+        self,
+        *,
+        scopes: Sequence[str] | None,
+        statuses: Collection[Status] = frozenset({Status.ACTIVE}),
+    ) -> list[Item]:
+        wanted = sorted(s.value for s in statuses)
+        if not wanted or (scopes is not None and not scopes):
+            return []
+        where = "kind = %s AND status = ANY(%s::text[])"
+        params: list[Any] = [Kind.OPEN_QUESTION.value, wanted]
+        if scopes is not None:
+            where += " AND scope = ANY(%s::text[])"
+            params.append(sorted(set(scopes)))
+        with self._tx(write=False):
+            rows = self._conn.execute(
+                f"SELECT * FROM items WHERE {where} ORDER BY id", params
             ).fetchall()
             return [self._load(r, None) for r in rows]
 

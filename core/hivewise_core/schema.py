@@ -55,6 +55,12 @@ class Kind(StrEnum):
     OPEN_QUESTION = "open_question"
 
 
+# The kinds that hold knowledge: every kind but the question.
+KNOWLEDGE_KINDS: frozenset[Kind] = frozenset(
+    {Kind.FACT, Kind.DECISION, Kind.HOW_TO, Kind.PREFERENCE}
+)
+
+
 class Status(StrEnum):
     CANDIDATE = "candidate"
     EXPIRED = "expired"
@@ -83,6 +89,8 @@ class LinkType(StrEnum):
     # say the wider item supersedes or refines the narrower one that holds the link.
     SUPERSEDED_BY = "superseded_by"
     REFINED_BY = "refined_by"
+    # Stored on a question, pointing at the wider item that answers it.
+    ANSWERED_BY = "answered_by"
 
 
 def _require_aware(value: datetime) -> datetime:
