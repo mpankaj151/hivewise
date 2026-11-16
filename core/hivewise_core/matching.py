@@ -469,10 +469,29 @@ def _keep_or_route(
     store: Store, question: Item, routing: Routing, *, context: IngestContext, actor: str
 ) -> None:
     """Keep the question's assigned expert while they still read its scope; otherwise apply
-    `routing`, each skipped expert audited. Inside the caller's batch."""
+    `routing`, each skipped expert audited. Inside the caller's batch.
+
+    A kept expert who holds no open `question_assigned` notice about it, as after a close
+    dismissed theirs, and is not its asker, is sent one (ruling T8-1), even when they
+    withdrew its answer: the question waits for them again. It is posted here, never
+    through `assign_expert`, which would dismiss and repost it on every re-check. When the
+    routed expert is the one already assigned (no one, for an unrouted question), nothing
+    is written or audited, so a repeated re-check writes nothing.
+    """
     state = question.question_state or QuestionState()
     expert = state.assigned_expert
-    if expert is not None and context.graph.can_read(expert, str(question.core.scope)):
+    question_id = question.core.id
+    scope = str(question.core.scope)
+    if expert is not None and context.graph.can_read(expert, scope):
+        if expert != _asker(question) and not has_open_notice(
+            store, question_id, NoticeKind.QUESTION_ASSIGNED, recipient=expert
+        ):
+            notice = notice_for_item(
+                question, kind=NoticeKind.QUESTION_ASSIGNED, recipient=expert, now=context.now()
+            )
+            post_notice(store, notice, graph=context.graph, scope=scope, actor=actor)
+        return
+    if routing.owner == expert:
         return
     audit_skipped(store, routing, context=context, actor=actor)
     assign_expert(store, question, routing.owner, context=context, actor=actor)
@@ -488,8 +507,10 @@ def resettle_question(store: Store, question: Item, *, context: IngestContext, a
     its routing (`route_question`); then one batch this opens reads both again, so it is
     never called inside one, and acts on what still holds:
 
-    - No duplicate: it keeps an assigned expert who still reads its scope, else it is
-      assigned the routed one, each skipped expert audited.
+    - No duplicate: it keeps an assigned expert who still reads its scope, who is sent a
+      `question_assigned` notice when they hold none; else it is assigned the routed one,
+      each skipped expert audited, unless that is who it has already (no one included),
+      when nothing is written.
     - A duplicate ingested earlier (`ingestion_order`): the question links `duplicate_of`
       it and is unassigned.
     - A duplicate ingested later: that one links `duplicate_of` the question and is

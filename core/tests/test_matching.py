@@ -984,6 +984,13 @@ def test_a_reopened_question_gathers_a_later_questions_duplicates(
     assert _assigned_to(store, "p3") == []
     assert _links(_got(store, c.core.id)) == [(LinkType.DUPLICATE_OF, a.core.id)]
     assert store.links_to(b.core.id) == []
+    # A's kept expert is asked again, though they withdrew its answer (ruling T8-1); its
+    # asker, Carol, is told nothing.
+    assert _assigned_to(store, "p1") == [a.core.id]
+    assert [n for n in store.list_notices("p3") if n.item_id == a.core.id] == []
+    # A second re-check adds no notice.
+    resettle_question(store, _got(store, a.core.id), context=context, actor="t")
+    assert _assigned_to(store, "p1") == [a.core.id]
 
     # A new answer, confirmed by A's asker, closes all three, each with one answers link.
     answer = _kept(store, "The deploy window is Tuesday at nine.")
@@ -994,8 +1001,9 @@ def test_a_reopened_question_gathers_a_later_questions_duplicates(
         assert _answers_links(store, each.core.id) == [(answer.core.id, LinkType.ANSWERS)]
 
 
+@pytest.mark.parametrize("first", ["wider", "same"])
 def test_a_reclosed_question_holds_one_answers_link_of_the_right_direction(
-    store: Store, clock: FakeClock
+    store: Store, clock: FakeClock, first: str
 ) -> None:
     context = _context(clock, "p1")
     question = _opened(store, context, WINDOW, asker=CAROL)
@@ -1003,23 +1011,29 @@ def test_a_reclosed_question_holds_one_answers_link_of_the_right_direction(
     duplicate = _opened(store, context, WINDOW, asker=ALICE)  # the same text: a duplicate
     did = duplicate.core.id
     wider = _kept(store, "Across acme the deploy window is Tuesday.", scope=ACME)
-    _confirmed(store, context, question, wider)
+    same = _kept(store, "The deploy window is Tuesday.")
+    # Closed with one answer, which is retracted, then closed again with the other.
+    expected = {wider.core.id: LinkType.ANSWERED_BY, same.core.id: LinkType.ANSWERS}
+    order = [wider, same] if first == "wider" else [same, wider]
+    withdrawn, final = order
+    _confirmed(store, context, question, withdrawn)
     for each in (qid, did):
-        assert _answers_links(store, each) == [(wider.core.id, LinkType.ANSWERED_BY)]
+        assert _answers_links(store, each) == [(withdrawn.core.id, expected[withdrawn.core.id])]
 
-    retract(store, wider.core.id, person_id="p1", context=context, actor="p1")
+    retract(store, withdrawn.core.id, person_id="p1", context=context, actor="p1")
 
     for each in (qid, did):
         assert _got(store, each).status is Status.ACTIVE
         assert _answers_links(store, each) == []
     assert _links(_got(store, did)) == [(LinkType.DUPLICATE_OF, qid)]
 
-    same = _kept(store, "The deploy window is Tuesday.")
-    _confirmed(store, context, _got(store, qid), same)
+    _confirmed(store, context, _got(store, qid), final)
 
     for each in (qid, did):
         assert _got(store, each).status is Status.ANSWERED
-        assert _answers_links(store, each) == [(same.core.id, LinkType.ANSWERS)]
+        assert _answers_links(store, each) == [(final.core.id, expected[final.core.id])]
+    if final is wider:  # nothing is written to the wider item
+        assert _got(store, wider.core.id).links == []
 
 
 def test_resettle_leaves_a_linked_or_closed_question_alone(store: Store, clock: FakeClock) -> None:
@@ -1038,6 +1052,23 @@ def test_resettle_leaves_a_linked_or_closed_question_alone(store: Store, clock: 
 
     assert len(store.query_audit()) == rows
     assert len(scripted.calls) == calls
+
+
+def test_rechecking_an_unrouted_question_writes_nothing(store: Store, clock: FakeClock) -> None:
+    # Alice is the one listed expert and the asker: passed over, so no one is routed.
+    context = _context(clock, "p1")
+    question = _opened(store, context, WINDOW, asker=ALICE)
+    assert _state(store, question.core.id).assigned_expert is None
+    assert _skipped(store) == ["p1"]
+
+    for _ in range(3):
+        rows = len(store.query_audit())
+        resettle_question(store, _got(store, question.core.id), context=context, actor="t")
+        added = store.query_audit()[rows:]
+        assert [e.action for e in added if e.action in ("update_question", "expert_skipped")] == []
+
+    assert _skipped(store) == ["p1"]
+    assert store.list_notices("p1") == []
 
 
 def test_reopen_and_drop_proposals_touch_only_the_questions_they_concern(
