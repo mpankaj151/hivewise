@@ -71,7 +71,9 @@ rejection or no-op runs no step 7, and an item written superseded answers nothin
 
 `recheck` re-runs steps 4 to 6 for an item that already has a row, when withdrawal restores
 or unlinks it: the same shortlist and acts, except that a same-scope duplicate never merges
-but links the later-ingested item `duplicate_of` the earlier one.
+but links the later-ingested item `duplicate_of` the earlier one. An open question is
+re-checked by `matching.resettle_question` instead, which settles its duplicate link and
+its expert as step 7 does.
 
 An approved `open_question` item is written by `_ingest_question`, which skips steps 3 to
 6: a question is never merged, superseded or disputed, and never a neighbour. Step 1 checks
@@ -113,6 +115,7 @@ from hivewise_core.matching import (
     assign_expert,
     find_duplicate_question,
     match_deferring,
+    resettle_question,
     route_question,
 )
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
@@ -549,7 +552,13 @@ def recheck(store: Store, item: Item, *, context: IngestContext, actor: str) -> 
     first, outside any batch; the acts then run in one batch this opens, so it is never
     called inside one. `BudgetExhausted` and any other failure propagate before that batch
     writes anything, or roll it back.
+
+    An open question has no neighbours: it is handed to `resettle_question`, which settles
+    its duplicate link and its expert, and nothing else runs for it.
     """
+    if item.core.kind is Kind.OPEN_QUESTION:
+        resettle_question(store, item, context=context, actor=actor)
+        return
     pairs = list(_classified(store, item, context))
     newer = _superseding(item, pairs, context.graph)
     with store.batch():

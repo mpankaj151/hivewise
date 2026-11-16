@@ -7,7 +7,11 @@ narrower scope that it answers, and the asker is told once; a narrower item that
 question is flagged `wider_conflict` instead. A failed match leaves the item written.
 
 Closing: a question closes with every open duplicate of it, each linked to the answer and
-its asker told; auto-close, off by default, closes a question at or above its threshold."""
+its asker told; auto-close, off by default, closes a question at or above its threshold.
+
+Reopening and re-checking: a reopened question keeps no answers link, so a re-close holds
+exactly one; a re-checked question links to the earliest surviving duplicate, or is routed
+and gathers the later duplicates; a linked or closed one is left alone."""
 
 from __future__ import annotations
 
@@ -20,19 +24,28 @@ import pytest
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.errors import BudgetExhausted, StoreError
 from hivewise_core.ingest import WriteOutcome, WriteResult, ingest
-from hivewise_core.ingest_context import INGEST_READER, WIDER_CONFLICT, IngestContext
+from hivewise_core.ingest_context import (
+    INGEST_READER,
+    WIDER_CONFLICT,
+    IngestContext,
+    notice_for_item,
+)
 from hivewise_core.matching import (
     QUESTION_SOURCE,
     close_question,
+    drop_proposals,
     duplicate_target,
     flagged_reviewer,
     match_questions,
+    reopen_question,
+    resettle_question,
     route_question,
 )
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Completion, FakeEmbedder, TokenBudget, Usage
 from hivewise_core.owners import OwnersEntry, OwnersFile, Routing
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
+from hivewise_core.questions import confirm_answer
 from hivewise_core.records import AuditEvent, Notice, NoticeKind, Person
 from hivewise_core.review import accept
 from hivewise_core.schema import (
@@ -44,6 +57,7 @@ from hivewise_core.schema import (
     QuestionState,
     Scope,
     Status,
+    new_item_id,
 )
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Store
@@ -62,6 +76,7 @@ from hivewise_core.testing.questions import (
     propose,
     question_context,
 )
+from hivewise_core.withdrawal import forget_item, retract
 from hivewise_sqlite.store import SqliteStore
 
 CAROL = Author(person_id="p3", display_name="Carol", harvester_id="h3")
@@ -836,3 +851,233 @@ def test_auto_close_closes_at_or_above_the_threshold_and_is_off_by_default(
     assert (LinkType.ANSWERS, qid) in _links(_got(store, exact.core.id))
     assert _answered_notices(store, "p3") == [qid]
     assert _answer_proposed(store, "p3") == []
+
+
+# --- reopening and re-checking ---------------------------------------------------------------
+
+DAY = "Which day do we deploy?"
+DEPLOY_DAY = "Which deploy day is it?"
+
+
+def _opened(store: Store, context: IngestContext, text: str, *, asker: Author) -> Item:
+    """`asker`'s question in team:platform, ingested; the question as stored."""
+    question = make_question(text, asker=asker)
+    [result] = ingest(store, [question], actor="t", context=context)
+    assert result.outcome is WriteOutcome.WRITTEN
+    return _got(store, question.core.id)
+
+
+def _kept(store: Store, claim: str, *, scope: Scope = TEAM_PLATFORM) -> Item:
+    """Alice's active fact, already kept; the fact as stored."""
+    fact = make_item(Status.ACTIVE, claim=claim, scope=scope)
+    store.insert([fact], actor="ingest")
+    return _got(store, fact.core.id)
+
+
+def _confirmed(store: Store, context: IngestContext, question: Item, answer: Item) -> None:
+    """Propose `answer` for the question and have Carol, its asker, confirm it."""
+    propose(store, question.core.id, answer.core.id, now=context.now())
+    confirm_answer(
+        store, question.core.id, answer.core.id, person_id="p3", context=context, actor="p3"
+    )
+
+
+def _answers_links(store: Store, question_id: str) -> list[tuple[str, LinkType]]:
+    """Every answers link to the question, and every answered_by link from it, as (the
+    answer's id, the type)."""
+    to_it = [
+        (from_id, link_type)
+        for from_id, link_type in store.links_to(question_id)
+        if link_type is LinkType.ANSWERS
+    ]
+    from_it = [
+        (link.to_id, link.type)
+        for link in _got(store, question_id).links
+        if link.type is LinkType.ANSWERED_BY
+    ]
+    return [*to_it, *from_it]
+
+
+def _three(
+    store: Store, clock: FakeClock, first: str, second: str, third: str
+) -> tuple[Item, Item, Item, IngestContext]:
+    """Alice's question `first`, then Carol's `second` and Alice's `third` a minute apart,
+    each linked duplicate_of the first, the two later ones scripted as duplicates of each
+    other too; the three as stored, and their context (p1 the listed expert)."""
+    scripted = Scripted(duplicates=[(second, first), (third, first), (second, third)])
+    context = _context(clock, "p1", scripted=scripted)
+    question = _opened(store, context, first, asker=ALICE)
+    clock.tick(minutes=1)
+    one = _opened(store, context, second, asker=CAROL)
+    clock.tick(minutes=1)
+    two = _opened(store, context, third, asker=ALICE)
+    assert duplicate_target(one) == duplicate_target(two) == question.core.id
+    return question, one, two, context
+
+
+def test_forgetting_a_question_relinks_its_surviving_duplicates_to_the_earliest(
+    store: Store, clock: FakeClock
+) -> None:
+    question, d1, d2, context = _three(store, clock, WINDOW, DAY, DEPLOY_DAY)
+
+    _, report = forget_item(
+        store, question.core.id, person_id="p1", everyone=False, context=context, actor="p1"
+    )
+
+    assert sorted(report.rechecked) == sorted([d1.core.id, d2.core.id])
+    assert _got(store, d1.core.id).links == []
+    assert _state(store, d1.core.id).assigned_expert == "p1"
+    assert _assigned_to(store, "p1") == [d1.core.id]
+    assert _links(_got(store, d2.core.id)) == [(LinkType.DUPLICATE_OF, d1.core.id)]
+    assert _state(store, d2.core.id).assigned_expert is None
+
+    # The same outcome when the later duplicate is re-checked first.
+    hotfix, e1, e2, context = _three(
+        store,
+        clock,
+        "Who approves a hotfix?",
+        "Who signs off on a hotfix?",
+        "Who signs a hotfix off?",
+    )
+    store.forget(hotfix.core.id, actor="p1")
+    for each in (e2, e1):
+        resettle_question(store, _got(store, each.core.id), context=context, actor="p1")
+
+    assert _got(store, e1.core.id).links == []
+    assert _state(store, e1.core.id).assigned_expert == "p1"
+    assert _assigned_to(store, "p1") == [d1.core.id, e1.core.id]
+    assert _links(_got(store, e2.core.id)) == [(LinkType.DUPLICATE_OF, e1.core.id)]
+    assert _state(store, e2.core.id).assigned_expert is None
+
+
+def test_a_reopened_question_gathers_a_later_questions_duplicates(
+    store: Store, clock: FakeClock
+) -> None:
+    scripted = Scripted(duplicates=[(WINDOW, DAY), (DEPLOY_DAY, DAY)])
+    context = _context(clock, "p1", "p3", scripted=scripted)
+    a = _opened(store, context, WINDOW, asker=CAROL)
+    fact = _kept(store, "The deploy window is Tuesday.")
+    _confirmed(store, context, a, fact)
+    clock.tick(minutes=1)
+    # Asked while A is answered, so no duplicate of it: routed to p3, past its asker p1.
+    b = _opened(store, context, DAY, asker=ALICE)
+    assert b.links == []
+    assert _state(store, b.core.id).assigned_expert == "p3"
+    clock.tick(minutes=1)
+    c = _opened(store, context, DEPLOY_DAY, asker=CAROL)
+    assert duplicate_target(c) == b.core.id
+    stale = _kept(store, "Deploys happen weekly.")
+    propose(store, b.core.id, stale.core.id, now=clock.now)
+    notice = notice_for_item(b, kind=NoticeKind.ANSWER_PROPOSED, recipient="p1", now=clock.now)
+    store.put_notice(notice, actor="t")
+    clock.tick(hours=1)
+
+    forget_item(store, fact.core.id, person_id="p1", everyone=False, context=context, actor="p1")
+
+    assert _got(store, a.core.id).status is Status.ACTIVE
+    assert _state(store, a.core.id).assigned_expert == "p1"
+    assert _got(store, a.core.id).links == []
+    assert _links(_got(store, b.core.id)) == [(LinkType.DUPLICATE_OF, a.core.id)]
+    b_state = _state(store, b.core.id)
+    assert (b_state.assigned_expert, b_state.proposed_answers) == (None, [])
+    assert _answer_proposed(store, "p1") == []
+    assert _assigned_to(store, "p3") == []
+    assert _links(_got(store, c.core.id)) == [(LinkType.DUPLICATE_OF, a.core.id)]
+    assert store.links_to(b.core.id) == []
+
+    # A new answer, confirmed by A's asker, closes all three, each with one answers link.
+    answer = _kept(store, "The deploy window is Tuesday at nine.")
+    _confirmed(store, context, _got(store, a.core.id), answer)
+
+    for each in (a, b, c):
+        assert _got(store, each.core.id).status is Status.ANSWERED
+        assert _answers_links(store, each.core.id) == [(answer.core.id, LinkType.ANSWERS)]
+
+
+def test_a_reclosed_question_holds_one_answers_link_of_the_right_direction(
+    store: Store, clock: FakeClock
+) -> None:
+    context = _context(clock, "p1")
+    question = _opened(store, context, WINDOW, asker=CAROL)
+    qid = question.core.id
+    duplicate = _opened(store, context, WINDOW, asker=ALICE)  # the same text: a duplicate
+    did = duplicate.core.id
+    wider = _kept(store, "Across acme the deploy window is Tuesday.", scope=ACME)
+    _confirmed(store, context, question, wider)
+    for each in (qid, did):
+        assert _answers_links(store, each) == [(wider.core.id, LinkType.ANSWERED_BY)]
+
+    retract(store, wider.core.id, person_id="p1", context=context, actor="p1")
+
+    for each in (qid, did):
+        assert _got(store, each).status is Status.ACTIVE
+        assert _answers_links(store, each) == []
+    assert _links(_got(store, did)) == [(LinkType.DUPLICATE_OF, qid)]
+
+    same = _kept(store, "The deploy window is Tuesday.")
+    _confirmed(store, context, _got(store, qid), same)
+
+    for each in (qid, did):
+        assert _got(store, each).status is Status.ANSWERED
+        assert _answers_links(store, each) == [(same.core.id, LinkType.ANSWERS)]
+
+
+def test_resettle_leaves_a_linked_or_closed_question_alone(store: Store, clock: FakeClock) -> None:
+    scripted = Scripted()
+    context = _context(clock, "p1", scripted=scripted)
+    _opened(store, context, WINDOW, asker=CAROL)
+    linked = _opened(store, context, WINDOW, asker=ALICE)  # the same text: a duplicate
+    assert duplicate_target(linked) is not None
+    answered = make_question("Who signs off a release?", asker=CAROL, status=Status.ANSWERED)
+    store.insert([answered], actor="t")
+    calls = len(scripted.calls)
+    rows = len(store.query_audit())
+
+    for each in (linked, answered):
+        resettle_question(store, _got(store, each.core.id), context=context, actor="t")
+
+    assert len(store.query_audit()) == rows
+    assert len(scripted.calls) == calls
+
+
+def test_reopen_and_drop_proposals_touch_only_the_questions_they_concern(
+    store: Store, clock: FakeClock
+) -> None:
+    context = _context(clock, "p1")
+    fact = _kept(store, "The deploy window is Tuesday.")
+    other = _kept(store, "The deploy window opens at nine.")
+    active = _opened(store, context, WINDOW, asker=CAROL)
+    rows = len(store.query_audit())
+    with store.batch():
+        for absent_or_open in (new_item_id(), fact.core.id, active.core.id):
+            assert reopen_question(store, absent_or_open, context=context, actor="t") is False
+    assert len(store.query_audit()) == rows
+
+    # Two proposals, one of them the fact: the other stays, and so does the notice.
+    both = _opened(store, context, "Who signs off a release?", asker=CAROL)
+    for proposal in (fact, other):
+        propose(store, both.core.id, proposal.core.id, now=clock.now)
+    # Bob's question in finance, which no one in platform reads: the sweep finds it too.
+    finance = make_question(
+        "When does finance deploy?",
+        asker=BOB,
+        scope=FINANCE,
+        status=Status.ACTIVE,
+        question_state=QuestionState(proposed_answers=[fact.core.id]),
+    )
+    store.insert([finance], actor="t")
+    for question, asker in ((both, "p3"), (finance, "p2")):
+        notice = notice_for_item(
+            question, kind=NoticeKind.ANSWER_PROPOSED, recipient=asker, now=clock.now
+        )
+        store.put_notice(notice, actor="t")
+
+    with store.batch():
+        changed = drop_proposals(store, fact.core.id, context=context, actor="t")
+
+    assert changed == sorted([both.core.id, finance.core.id])
+    assert _proposed(store, both.core.id) == [other.core.id]
+    assert [n.item_id for n in _answer_proposed(store, "p3")] == [both.core.id]
+    assert _proposed(store, finance.core.id) == []
+    assert _answer_proposed(store, "p2") == []
+    assert _proposed(store, active.core.id) == []

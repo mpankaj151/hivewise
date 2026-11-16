@@ -7,8 +7,9 @@ in two phases with a hard boundary between them:
 
 - The write phase, `_withdraw_writes`: plain store calls and no model call, always inside its
   caller's one batch, with the caller's own change (a retraction, an erasure, a hold) as its
-  `remove` step. It unlinks the item, takes it out of every open dispute, and restores each
-  item it superseded that no other live item still supersedes. So the change is durable
+  `remove` step. It unlinks the item, takes it out of every open dispute, reopens each
+  question it answered and takes it out of every proposal list, and restores each item it
+  superseded that no other live item still supersedes. So the change is durable
   before anything is classified: an erasure never fails because the classify budget is spent.
 - The re-check phase, `recheck_all`: after that batch commits and outside any batch, every
   other end of a removed link that is live is re-checked (`ingest.recheck`), each in a batch
@@ -56,7 +57,7 @@ from hivewise_core.ingest_context import (
     post_notice,
     tombstoned,
 )
-from hivewise_core.matching import match_deferring
+from hivewise_core.matching import drop_proposals, match_deferring, reopen_question
 from hivewise_core.owners import OwnersFile
 from hivewise_core.privacy.pipeline import KEY_COMPROMISED
 from hivewise_core.records import (
@@ -68,7 +69,15 @@ from hivewise_core.records import (
     forget_keys,
     keyed_hash,
 )
-from hivewise_core.schema import LIVE_STATUSES, Author, Item, MergedSource, Source, Status
+from hivewise_core.schema import (
+    LIVE_STATUSES,
+    Author,
+    Item,
+    LinkType,
+    MergedSource,
+    Source,
+    Status,
+)
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import (
     SEARCH_MAX,
@@ -174,8 +183,13 @@ def _withdraw_writes[T](
     1. Unlink: every link left to or from the item is removed (`store.forget` and
        `delete_item` drop a removed row's links themselves), and the item leaves every open
        dispute it was in (`leave_open_disputes`).
-    2. Questions: reopening a question whose confirmed answer was the item, and taking it
-       out of proposed answers, is M4's, with `kb_ask`; until then it does nothing.
+    2. Questions: each question the item answered, gathered before `remove()` (the targets
+       of its `answers` links, and each question whose `answered_by` link points at it), is
+       reopened (`reopen_question`): an answered one returns to active, its answers links
+       gone and `answered_by` and `closed_at` cleared. That covers every duplicate that
+       closed with it, since each was linked to the item too. Then the item leaves every
+       active question's proposed answers, and a question left with none has its open
+       `answer_proposed` notices dismissed (`drop_proposals`).
     3. Restore: each item it superseded that is still superseded but that no live item
        supersedes any more (`still_superseded`) returns to active with valid_to cleared, or
        to contested when its votes meet the threshold (`settle_live`); one `remove()`
@@ -183,22 +197,35 @@ def _withdraw_writes[T](
        contested the same way. One left active has its open `contested` notices dismissed.
 
     The ids to re-check are the other ends live after the restore; one still superseded by
-    another live item, retracted, held or a candidate is skipped.
+    another live item, retracted, held or a candidate is skipped. They include each
+    reopened question, and each active question that lost its `duplicate_of` link to a
+    withdrawn question, so its re-check (`resettle_question`) links it to the earliest
+    survivor or routes it.
     """
     item = _row(store, item_id)
+    incoming = store.links_to(item_id)
     ends = list(
         dict.fromkeys(
             [
                 *(link.to_id for link in item.links),
-                *(from_id for from_id, _ in store.links_to(item_id)),
+                *(from_id for from_id, _ in incoming),
             ]
         )
+    )
+    answered = sorted(
+        {
+            *(link.to_id for link in item.links if link.type is LinkType.ANSWERS),
+            *(from_id for from_id, link_type in incoming if link_type is LinkType.ANSWERED_BY),
+        }
     )
     before = {end_id: _status(store, end_id) for end_id in ends}
     predecessors = superseded_predecessors(store, item)
     result = remove()
     unlinked = _unlink_remaining(store, item_id, actor=actor)
     left, closed = leave_open_disputes(store, item_id, context=context, actor=actor)
+    for question_id in answered:
+        reopen_question(store, question_id, context=context, actor=actor)
+    drop_proposals(store, item_id, context=context, actor=actor)
     for end_id in predecessors:
         _restore(store, end_id, was=before.get(end_id), context=context, actor=actor)
     after = {end_id: _status(store, end_id) for end_id in ends}

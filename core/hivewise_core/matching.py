@@ -24,9 +24,16 @@ the question is answered and linked to the answer, and so is every open duplicat
 each asker told. Auto-close, off unless `[questions] auto_close_confidence` is set, closes a
 question at step 7 with no confirmation.
 
-Only `match_questions` opens a batch, one, for its writes, so neither it nor
-`match_deferring` is ever called inside one; every other read here runs outside one, and
-`assign_expert` and `close_question` write inside their caller's.
+A withdrawn answer undoes that (spec Withdrawal step 2): `reopen_question` returns a
+question it closed to active with its answers link gone, and `drop_proposals` takes it out
+of every proposal list. A re-check of a question (`resettle_question`) settles its
+duplicate link and its expert again, as at ingest, so a question left without its
+`duplicate_of` target links to the earliest survivor or is routed.
+
+Only `match_questions` and `resettle_question` open a batch, one each, for their writes, so
+neither they nor `match_deferring` are ever called inside one; every other read here runs
+outside one, and `assign_expert`, `close_question`, `reopen_question` and `drop_proposals`
+write inside their caller's.
 """
 
 from __future__ import annotations
@@ -39,6 +46,7 @@ from hivewise_core.ingest_context import (
     IngestContext,
     add_flag,
     audit,
+    audit_skipped,
     dismiss_item_notices,
     has_open_notice,
     ingestion_order,
@@ -361,6 +369,153 @@ def close_question(
     for each in closing:
         _close_one(store, each, answer, confirmer=confirmer, context=context, actor=actor)
     return [each.core.id for each in closing]
+
+
+def reopen_question(store: Store, question_id: str, *, context: IngestContext, actor: str) -> bool:
+    """Undo a close, inside the caller's batch: whether the question was reopened (spec
+    Withdrawal step 2; Status lifecycle `answered -> active`).
+
+    Only an `answered` open question is reopened; any other row, or none, is left alone.
+    Every link a close writes goes, so a later close never stacks a second one: each
+    `answers` link to the question and each `answered_by` link from it. The question
+    returns to active, audited `reopen`, its state's `answered_by` and `closed_at` cleared
+    and the rest kept. No notice is written: its asker sees it open again in `kb questions`.
+    """
+    question = store.get(question_id, INGEST_READER)
+    if (
+        question is None
+        or question.core.kind is not Kind.OPEN_QUESTION
+        or question.status is not Status.ANSWERED
+    ):
+        return False
+    for link in question.links:
+        if link.type is LinkType.ANSWERED_BY:
+            store.unlink(question_id, LinkType.ANSWERED_BY, link.to_id, actor=actor)
+    for from_id, link_type in store.links_to(question_id):
+        if link_type is LinkType.ANSWERS:
+            store.unlink(from_id, LinkType.ANSWERS, question_id, actor=actor)
+    reopened = store.update_state(
+        question_id, status=Status.ACTIVE, audit_action="reopen", actor=actor
+    )
+    state = reopened.question_state or QuestionState()
+    store.update_question(
+        question_id,
+        state.model_copy(update={"answered_by": None, "closed_at": None}),
+        actor=actor,
+    )
+    return True
+
+
+def drop_proposals(store: Store, item_id: str, *, context: IngestContext, actor: str) -> list[str]:
+    """Take a withdrawn item out of every active question's `proposed_answers`, inside the
+    caller's batch; the ids of the questions changed, in id order.
+
+    A reader-free core sweep (`list_questions(scopes=None)`), so a proposal made under an
+    older scope graph, to an asker who has since left the item's scope, is still found. A
+    question left with no proposal has its open `answer_proposed` notices dismissed: the
+    confirmation it asked for is cancelled.
+    """
+    now = context.now()
+    changed: list[str] = []
+    for question in store.list_questions(scopes=None):
+        state = question.question_state
+        if state is None or item_id not in state.proposed_answers:
+            continue
+        question_id = question.core.id
+        left = [each for each in state.proposed_answers if each != item_id]
+        store.update_question(
+            question_id, state.model_copy(update={"proposed_answers": left}), actor=actor
+        )
+        if not left:
+            dismiss_item_notices(
+                store, question_id, NoticeKind.ANSWER_PROPOSED, now=now, actor=actor
+            )
+        changed.append(question_id)
+    return changed
+
+
+def _unsettled(question: Item) -> bool:
+    """Whether a re-check has work for the question: an active open question with no
+    `duplicate_of` link."""
+    return (
+        question.core.kind is Kind.OPEN_QUESTION
+        and question.status is Status.ACTIVE
+        and duplicate_target(question) is None
+    )
+
+
+def _link_duplicate(
+    store: Store, later: Item, earlier: Item, *, context: IngestContext, actor: str
+) -> None:
+    """Link `later` duplicate_of `earlier`, inside the caller's batch. A duplicate is neither
+    routed nor matched while its link stands, so `later` loses its expert and that notice,
+    its proposals and its open `answer_proposed` notices; each question linked duplicate_of
+    `later` is moved to `earlier`, so no duplicate is left on a chain."""
+    later_id, earlier_id = later.core.id, earlier.core.id
+    store.link(later_id, LinkType.DUPLICATE_OF, earlier_id, actor=actor)
+    unassigned = assign_expert(store, later, None, context=context, actor=actor)
+    state = unassigned.question_state or QuestionState()
+    store.update_question(later_id, state.model_copy(update={"proposed_answers": []}), actor=actor)
+    dismiss_item_notices(
+        store, later_id, NoticeKind.ANSWER_PROPOSED, now=context.now(), actor=actor
+    )
+    for from_id, link_type in store.links_to(later_id):
+        if link_type is LinkType.DUPLICATE_OF:
+            store.unlink(from_id, LinkType.DUPLICATE_OF, later_id, actor=actor)
+            store.link(from_id, LinkType.DUPLICATE_OF, earlier_id, actor=actor)
+
+
+def _keep_or_route(
+    store: Store, question: Item, routing: Routing, *, context: IngestContext, actor: str
+) -> None:
+    """Keep the question's assigned expert while they still read its scope; otherwise apply
+    `routing`, each skipped expert audited. Inside the caller's batch."""
+    state = question.question_state or QuestionState()
+    expert = state.assigned_expert
+    if expert is not None and context.graph.can_read(expert, str(question.core.scope)):
+        return
+    audit_skipped(store, routing, context=context, actor=actor)
+    assign_expert(store, question, routing.owner, context=context, actor=actor)
+
+
+def resettle_question(store: Store, question: Item, *, context: IngestContext, actor: str) -> None:
+    """What a re-check does for an open question (spec Ingest > Re-check): settle its
+    duplicate link and its expert, as a new question's are settled at ingest.
+
+    Nothing runs unless it is active with no `duplicate_of` link: a duplicate waits on the
+    question it links to, and a closed question is not routed. Outside any batch it finds a
+    duplicate (`find_duplicate_question`, the classify role's calls among it) and computes
+    its routing (`route_question`); then one batch this opens reads both again, so it is
+    never called inside one, and acts on what still holds:
+
+    - No duplicate: it keeps an assigned expert who still reads its scope, else it is
+      assigned the routed one, each skipped expert audited.
+    - A duplicate ingested earlier (`ingestion_order`): the question links `duplicate_of`
+      it and is unassigned.
+    - A duplicate ingested later: that one links `duplicate_of` the question and is
+      unassigned, and the question is then settled as with no duplicate.
+
+    The newly linked question also loses its proposals and its open `answer_proposed`
+    notices, and every question linked `duplicate_of` it moves to the earlier one.
+    `BudgetExhausted` and any other failure propagate before the batch writes anything.
+    """
+    if not _unsettled(question):
+        return
+    found = find_duplicate_question(store, question, context=context)
+    routing = route_question(store, question, context=context)
+    with store.batch():
+        current = store.get(question.core.id, INGEST_READER)
+        if current is None or not _unsettled(current):
+            return
+        duplicate = None if found is None else store.get(found.core.id, INGEST_READER)
+        if duplicate is not None and not _unsettled(duplicate):
+            duplicate = None
+        if duplicate is not None and ingestion_order(duplicate) < ingestion_order(current):
+            _link_duplicate(store, current, duplicate, context=context, actor=actor)
+            return
+        if duplicate is not None:
+            _link_duplicate(store, duplicate, current, context=context, actor=actor)
+        _keep_or_route(store, current, routing, context=context, actor=actor)
 
 
 def match_questions(store: Store, item: Item, *, context: IngestContext, actor: str) -> list[str]:

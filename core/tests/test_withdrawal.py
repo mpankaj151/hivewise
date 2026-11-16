@@ -4,6 +4,10 @@ either, never the routing fallback; co-contributors are notified from their own 
 only, and only when they read the item; a re-check that fails is deferred, never undoing the
 erasure; and a notice is dismissed only by its recipient or the solo person.
 
+A withdrawn answer, forgotten, retracted or held, reopens every question it closed and
+leaves every proposal list, its pending confirmation notices dismissed; a reopened question
+whose expert left is routed again by its re-check.
+
 A compromised key's later items are held and withdrawn and its later merged entries removed;
 the key's person re-approves or declines each held item, and no one else may do either."""
 
@@ -25,6 +29,7 @@ from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Completion, FakeEmbedder, TokenBudget, Usage, data_payload
 from hivewise_core.owners import OwnersEntry, OwnersFile, route
 from hivewise_core.privacy.pipeline import KEY_COMPROMISED
+from hivewise_core.questions import confirm_answer
 from hivewise_core.records import (
     KeyRecord,
     Notice,
@@ -41,6 +46,7 @@ from hivewise_core.schema import (
     Item,
     Link,
     LinkType,
+    QuestionState,
     Scope,
     Source,
     Status,
@@ -59,7 +65,7 @@ from hivewise_core.testing.factories import (
     make_item,
     make_key,
 )
-from hivewise_core.testing.questions import Scripted, make_question, question_context
+from hivewise_core.testing.questions import Scripted, make_question, propose, question_context
 from hivewise_core.trust import compute_trust
 from hivewise_core.withdrawal import (
     CompromiseReport,
@@ -1472,3 +1478,197 @@ def test_an_admin_declining_an_orphan_they_co_contributed_to_is_not_notified(
     assert report.notified == ["p3"]
     assert store.list_notices("p0") == []
     assert [notice.kind for notice in store.list_notices("p3")] == [NoticeKind.CO_CONTRIBUTOR]
+
+
+# --- step 2: the questions a withdrawn answer leaves ------------------------------------------
+
+WINDOW = "When is the deploy window?"
+PERSON_P3 = Scope(kind="person", id="p3")
+ERIN_PERSON = Person(person_id="p5", display_name="Erin", teams=["platform"], org="acme")
+
+
+def _question_context(
+    clock: FakeClock,
+    *,
+    persons: Sequence[Person] = PERSONS,
+    owners: OwnersFile | None = None,
+) -> IngestContext:
+    """A question context over `persons`, classifying with a fresh `Scripted`."""
+    return question_context(clock, graph=ScopeGraph.from_persons(persons), owners=owners)
+
+
+def _asked(store: Store, context: IngestContext, text: str, *, asker: Author = CAROL) -> Item:
+    """`asker`'s question in team:platform, ingested; the question as stored."""
+    question = make_question(text, asker=asker)
+    [result] = ingest(store, [question], actor="t", context=context)
+    assert result.outcome is WriteOutcome.WRITTEN
+    return _got(store, question.core.id)
+
+
+def _closed_by(store: Store, context: IngestContext, question: Item, answer: Item) -> None:
+    """Propose `answer` for the question and have its asker, Carol, confirm it."""
+    propose(store, question.core.id, answer.core.id, now=context.now())
+    confirm_answer(
+        store, question.core.id, answer.core.id, person_id="p3", context=context, actor="p3"
+    )
+
+
+def _awaiting(store: Store, question: Item) -> None:
+    """An undismissed answer_proposed notice about the question, to its asker, Carol."""
+    notice = notice_for_item(
+        question, kind=NoticeKind.ANSWER_PROPOSED, recipient="p3", now=T0 + timedelta(hours=1)
+    )
+    store.put_notice(notice, actor="t")
+
+
+def _open_notices(store: Store, item_id: str, kind: NoticeKind) -> list[Notice]:
+    return [
+        notice
+        for notice in store.notices_for(item_id)
+        if notice.kind is kind and notice.dismissed_at is None
+    ]
+
+
+def _links(item: Item) -> list[tuple[LinkType, str]]:
+    return [(link.type, link.to_id) for link in item.links]
+
+
+def _state(store: Store, item_id: str) -> QuestionState:
+    state = _got(store, item_id).question_state
+    assert state is not None
+    return state
+
+
+def test_withdrawing_an_answer_reopens_its_questions_and_drops_its_proposals(
+    store: Store, clock: FakeClock
+) -> None:  # Review Focus 3
+    context = _question_context(clock)
+    fact = _kept(store, "The deploy window is Tuesday.")
+    question = _asked(store, context, WINDOW)
+    qid = question.core.id
+    duplicate = _asked(store, context, WINDOW, asker=ALICE)  # the same text: a duplicate
+    did = duplicate.core.id
+    assert _links(duplicate) == [(LinkType.DUPLICATE_OF, qid)]
+    _closed_by(store, context, question, fact)
+    assert {_got(store, qid).status, _got(store, did).status} == {Status.ANSWERED}
+    # A second open question with the fact among its proposals, its asker told.
+    logs = _asked(store, context, "Where do deploy logs go?")
+    propose(store, logs.core.id, fact.core.id, now=clock.now)
+    _awaiting(store, logs)
+    # Carol's own question, with the fact proposed while she was in platform.
+    own = make_question(
+        "Who reads the deploy logs?",
+        asker=CAROL,
+        scope=PERSON_P3,
+        status=Status.ACTIVE,
+        question_state=QuestionState(proposed_answers=[fact.core.id]),
+    )
+    store.insert([own], actor="t")
+    _awaiting(store, own)
+    clock.tick(hours=1)
+
+    # Carol has left platform by the time Alice forgets the fact.
+    left = (ALICE_PERSON, BOB_PERSON, CAROL_PERSON.model_copy(update={"teams": []}))
+    forget_item(
+        store,
+        fact.core.id,
+        person_id="p1",
+        everyone=False,
+        context=_question_context(clock, persons=left),
+        actor="p1",
+    )
+
+    reopened = _got(store, qid)
+    assert reopened.status is Status.ACTIVE
+    state = _state(store, qid)
+    assert (state.answered_by, state.closed_at) == (None, None)
+    assert reopened.links == []
+    assert store.links_to(qid) == [(did, LinkType.DUPLICATE_OF)]  # no answers link is left
+    assert _got(store, did).status is Status.ACTIVE
+    assert _links(_got(store, did)) == [(LinkType.DUPLICATE_OF, qid)]
+    duplicate_state = _state(store, did)
+    assert (duplicate_state.assigned_expert, duplicate_state.answered_by) == (None, None)
+    for each in (logs, own):
+        assert _state(store, each.core.id).proposed_answers == []
+        assert _open_notices(store, each.core.id, NoticeKind.ANSWER_PROPOSED) == []
+    reopens = [event.item_id for event in store.query_audit() if event.action == "reopen"]
+    assert sorted(reopens) == sorted([qid, did])
+    with pytest.raises(NotFound) as raised:
+        confirm_answer(
+            store, logs.core.id, fact.core.id, person_id="p3", context=context, actor="p3"
+        )
+    assert str(raised.value) == fact.core.id
+
+
+def test_a_retracted_and_a_held_answer_reopen_alike(store: Store, clock: FakeClock) -> None:
+    context = _question_context(clock)
+    fact = _kept(store, "The deploy window is Tuesday.")
+    question = _asked(store, context, WINDOW)
+    _closed_by(store, context, question, fact)
+
+    retract(store, fact.core.id, person_id="p1", context=context, actor="p1")
+
+    assert _got(store, question.core.id).status is Status.ACTIVE
+    assert store.links_to(question.core.id) == []
+
+    key = _enrolled(store)
+    clock.tick(hours=1)
+    signed = _signed(store, "The release manager signs off a release.", key)
+    since = clock.now - timedelta(seconds=1)
+    release = _asked(store, context, "Who signs off a release?")
+    _closed_by(store, context, release, signed)
+    assert _got(store, release.core.id).status is Status.ANSWERED
+
+    _compromise(store, key, since, context)
+
+    assert _got(store, signed.core.id).status is Status.HELD
+    assert _got(store, release.core.id).status is Status.ACTIVE
+    assert store.links_to(release.core.id) == []
+    assert _state(store, release.core.id).answered_by is None
+
+
+def test_a_wider_answer_withdrawn_reopens_the_narrower_question(
+    store: Store, clock: FakeClock
+) -> None:
+    context = _question_context(clock)
+    wider = _kept(store, "Across acme the deploy window is Tuesday.", scope=ACME)
+    question = _asked(store, context, WINDOW)
+    qid = question.core.id
+    _closed_by(store, context, question, wider)
+    assert _links(_got(store, qid)) == [(LinkType.ANSWERED_BY, wider.core.id)]
+
+    retract(store, wider.core.id, person_id="p1", context=context, actor="p1")
+
+    reopened = _got(store, qid)
+    assert reopened.status is Status.ACTIVE
+    assert reopened.links == []
+    assert _state(store, qid).closed_at is None
+
+
+def test_a_reopened_question_is_routed_again_when_its_expert_left(
+    store: Store, clock: FakeClock
+) -> None:
+    store.put_person(ERIN_PERSON, actor="t")
+    owners = OwnersFile(entries=[OwnersEntry(topic="deploys", experts=["p5", "p1"])])
+    context = _question_context(clock, persons=(*PERSONS, ERIN_PERSON), owners=owners)
+    fact = _kept(store, "The deploy window is Tuesday.")
+    question = _asked(store, context, WINDOW)
+    qid = question.core.id
+    assert _state(store, qid).assigned_expert == "p5"
+    _closed_by(store, context, question, fact)
+    clock.tick(hours=1)
+
+    # Erin is gone from the graph when Alice forgets the answer.
+    without_erin = _question_context(clock, owners=owners)
+    _, report = forget_item(
+        store, fact.core.id, person_id="p1", everyone=False, context=without_erin, actor="p1"
+    )
+
+    assert report.rechecked == [qid]
+    assert _state(store, qid).assigned_expert == "p1"
+    assigned = [
+        notice.item_id
+        for notice in store.list_notices("p1")
+        if notice.kind is NoticeKind.QUESTION_ASSIGNED
+    ]
+    assert assigned == [qid]
