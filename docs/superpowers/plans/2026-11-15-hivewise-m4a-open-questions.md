@@ -679,7 +679,7 @@ Spec Open questions > Matching: "the classify role checks each item against open
 ```python
 # core/tests/test_matching.py
 def test_a_matching_item_is_proposed_to_the_asker(store, clock) -> None:
-    # carol's question Q in team:platform (assigned to p3 or not); alice's fact F "The deploy window is Tuesday." ingested with
+    # carol's question Q in team:platform (its expert p1 through owners `"deploys" -> ["p1"]`, or none); alice's fact F "The deploy window is Tuesday." ingested with
     # Scripted(answers={(Q.claim, F.claim): 0.9}) -> result WRITTEN; Q.question_state.proposed_answers == [F.id]; Q is still ACTIVE with no answers link;
     # store.list_notices("p3") holds one ANSWER_PROPOSED notice with item_id Q.id; an audit row ("propose_answer", item_id Q.id, related_id F.id);
     # a second matching fact G -> proposed_answers == [F.id, G.id] and still exactly one undismissed ANSWER_PROPOSED notice;
@@ -775,7 +775,10 @@ def test_confirm_refuses_in_the_order_that_tells_a_stranger_nothing(store, clock
     # an absent question id -> NotFound; a fact's id as the question -> NotFound;
     # a flagged CANDIDATE question and an EXPIRED one in team:platform, confirmed and rejected by carol (a reader) -> NotFound each, no audit row added;
     # bob (finance) confirming a platform question -> NotAuthorised with refused_confirm_answer, before its status is looked at (the same for an ANSWERED one);
-    # carol confirming an id that was never proposed -> NotFound; alice (a reader, neither asker nor expert) -> NotAuthorised;
+    # carol confirming an id that was never proposed -> NotFound;
+    # its own setup: Person(person_id="p5", display_name="Erin", teams=["platform"], org="acme") put in the store and the context's graph,
+    #   owners "deploys" -> ["p5"], so carol's Q has expert p5, and alice's fact F proposed for it:
+    #   alice (a reader, neither asker nor expert) confirming F -> NotAuthorised with one refused_confirm_answer row;
     # carol confirming an already ANSWERED question -> StoreError("question is not open");
     # a proposal whose item was superseded since -> StoreError("the proposed answer is no longer available") and Q still ACTIVE
 def test_reject_answer_drops_one_proposal_and_cancels_the_notice_with_the_last(store, clock) -> None:
@@ -1498,3 +1501,4 @@ No function body is transcribed.
 - Round 7: 3 findings; applied 3, declined 0, rejected 0. `flagged_reviewer` returns a `Routing` whose `skipped` lists the listed experts who cannot read the scope, so a flagged question's skips are audited at open (Task 5) and at reroute (Task 9) as an active question's are.
 - Round 8: 3 findings; applied 3, declined 0, rejected 0. Task 5's harvester review test gives its reject and expiry cases their own kb-ask questions and accepts the remaining one under `team_graph()`.
 - Round 9: 3 findings; applied 3, declined 0, rejected 0. A question is never routed to its own asker: in a team or org scope `route_question`, `escalate_due` and reroute pass over the asker (logged `expert_skipped`) and fall to the admin list, and in the asker's own person scope it has no expert (Global Constraints, Tasks 4, 9, 11 and 12).
+- Round 10: 2 findings; applied 2, declined 0, rejected 0. Task 7's confirm-order test gives the "neither asker nor expert" case its own setup (expert p5 "Erin"), and Task 6 drops the stale "assigned to p3" setup.
