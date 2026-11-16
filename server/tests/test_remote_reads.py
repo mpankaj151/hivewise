@@ -14,7 +14,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from hivewise_core.ingest_context import INGEST_READER
@@ -24,12 +23,9 @@ from hivewise_core.serving import Brief, Citation
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import ALICE_PERSON, BOB_PERSON, make_item
 from hivewise_harvester.hook import render_brief
-from hivewise_server.app import build_app
-from hivewise_server.context import ServerContext
 from hivewise_server.testing import (
     MemberKb,
     Recorded,
-    Recording,
     UnclosedClient,
     cli_login,
     member_directory,
@@ -42,20 +38,6 @@ PROJECT = "github.com/acme/app"
 # A synthetic AKIA-shaped key, which redaction masks as [REDACTED:aws-key].
 PLANTED = "AKIASYNTHETIC0000001"
 MASKED = "[REDACTED:aws-key]"
-
-
-@pytest.fixture
-def recorded() -> Recorded:
-    """Every request the app has seen and every request body it has read, in order."""
-    return Recorded()
-
-
-@pytest.fixture
-def app(ctx: ServerContext, recorded: Recorded) -> Starlette:
-    """The server's app, recording what it sees into `recorded`."""
-    built = build_app(ctx)
-    built.add_middleware(Recording, recorded=recorded)
-    return built
 
 
 def _seed(store: Store, claim: str, scope: Scope, **core: object) -> Item:

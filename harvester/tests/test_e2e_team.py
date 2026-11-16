@@ -88,7 +88,7 @@ class _Kb:
         found: list[tuple[str, str, str]] = []
         for line in self("search", query):
             match = _HIT.match(line)
-            assert match is not None, line
+            assert match is not None
             found.append((match[1], match[2], match[3]))
         return found
 

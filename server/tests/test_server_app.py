@@ -49,6 +49,7 @@ from hivewise_core.testing.factories import (
     make_item,
 )
 from hivewise_core.testing.oidc import FakeIssuer
+from hivewise_core.testing.scope_leaks import Seeded
 from hivewise_harvester.push import PUSH_BATCH_ITEMS, PushBatch, payload
 from hivewise_postgres.store import PgStore
 from hivewise_postgres.testing import require_dsn
@@ -70,6 +71,7 @@ from hivewise_server.routes import (
 from hivewise_server.session import seal, unseal
 from hivewise_server.testing import (
     SESSION_SECRET,
+    Recorded,
     agent_token,
     audit_rows,
     bearer,
@@ -213,6 +215,22 @@ def test_healthz_needs_no_auth_and_me_needs_a_session(client: TestClient) -> Non
     unauthenticated = client.post("/mcp", json={})
     assert unauthenticated.status_code == 401
     assert "resource_metadata" not in unauthenticated.headers["www-authenticate"]
+
+
+def test_the_conftest_app_records_every_request(
+    client: TestClient, recorded: Recorded, issuer: FakeIssuer, seeded: Seeded
+) -> None:
+    assert client.get("/healthz").status_code == 200
+    assert "/healthz" in [path for path, _ in recorded.requests]
+    # The refusal comes before the body is read, so no body is recorded for it.
+    refused = client.post("/v1/search", json={"query": "x"})
+    assert refused.status_code == 401
+    assert "/v1/search" in [path for path, _ in recorded.requests]
+    found = client.post(
+        "/v1/search", json={"query": "recorded body"}, headers=person_bearer(issuer, "p1")
+    )
+    assert found.status_code == 200
+    assert any(b"recorded body" in body for body in recorded.request_bodies)
 
 
 def test_healthz_reads_the_store_and_answers_503_when_the_read_fails(

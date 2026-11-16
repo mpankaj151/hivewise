@@ -112,6 +112,20 @@ def queued_ids(client: TestClient, headers: dict[str, str]) -> list[str]:
     return ids
 
 
+def add_queued(client: TestClient, headers: dict[str, str], claim: str, **body: Any) -> str:
+    """POST /v1/add, which must queue the claim: the candidate's id. Each claim gets its own
+    source link, so each candidate is a document of its own."""
+    link = f"https://wiki.example.test/{len(claim)}/{claim.split()[0].lower()}"
+    response = client.post(
+        "/v1/add", json={"claim": claim, "source_link": link, **body}, headers=headers
+    )
+    assert response.status_code == 201, response.text
+    data = response.json()["data"]
+    assert data["outcome"] == "queued"
+    assert isinstance(data["id"], str)
+    return data["id"]
+
+
 def person_token(issuer: FakeIssuer, sub: str, **claims: Any) -> str:
     """An OIDC bearer for `sub`: the fake issuer's token, for the client id."""
     return issuer.token(sub, **claims)
@@ -555,7 +569,7 @@ def cli_login(
     signed_in(sub)  # the browser's jar now holds that person's session
     target = urlsplit(link)
     page = client.get(f"{target.path}?{target.query}")
-    assert page.status_code == 200, page.text
+    assert page.status_code == 200
     found = CLI_CODE.search(page.text)
     assert found is not None, "the sign-in page shows no code"
     kb("login", "--code", found.group(1), code=code)
@@ -611,14 +625,14 @@ def cli_enrol(
     TestClient or a real browser's httpx.Client on the server's origin."""
     [line, link] = kb("enrol", *first, "--wait", "0").stdout.splitlines()
     found = ENROL_LINE.fullmatch(line)
-    assert found is not None, line
+    assert found is not None
     key_id = found.group(1)
     if signed_in is not None:
         assert sub is not None, "signed_in needs sub"
         signed_in(sub)  # the browser's jar now holds that person's session
     target = urlsplit(link)
     page = client.get(f"{target.path}?{target.query}")
-    assert page.status_code == 200, page.text
+    assert page.status_code == 200
     hidden = {name: html.unescape(value) for name, value in HIDDEN.findall(page.text)}
     confirmed = client.post("/enrol", data={**hidden, "confirm": key_id[-4:]})
     assert confirmed.status_code == 200, confirmed.text

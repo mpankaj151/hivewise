@@ -188,7 +188,7 @@ def test_the_compose_team_tier_harvests_approves_ingests_and_serves_an_agent(
         assert pending is not None
         kb.secrets.append(pending.verifier)
         page = as_alice.get(lines[lines.index(LOGIN_LINE) + 1])
-        assert page.status_code == 200, page.text
+        assert page.status_code == 200
         shown = CLI_CODE.search(page.text)
         assert shown is not None, "the sign-in page shows no code"
         kb.secrets.append(shown.group(1))

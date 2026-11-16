@@ -40,14 +40,13 @@ from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_harvester.keys import DEVICE_KEY_FILENAME
 from hivewise_harvester.solo import PUSH_QUEUE_DIR, open_solo
 from hivewise_postgres.store import PgStore
-from hivewise_server.app import build_app
 from hivewise_server.context import ServerContext
 from hivewise_server.principals import OBO_HEADER
 from hivewise_server.testing import (
+    HIDDEN,
     SESSION_SECRET,
     MemberKb,
     Recorded,
-    Recording,
     UnclosedClient,
     bearer,
     mcp_call,
@@ -61,7 +60,6 @@ BOT_CLAIM = "The cache TTL on the platform cluster is 30 seconds."
 LATER = "The cache TTL in production is 90 seconds."
 # Far before anything here was ingested, so every item the key signed is held.
 LONG_AGO = "2000-01-01T00:00:00+00:00"
-_HIDDEN = re.compile(r'<input type="hidden" name="(\w+)" value="([^"]*)">')
 _LINK_LINE = re.compile(r"open this link signed in to enrol key (\S+) \(kb-cli\):")
 # The server store tables whose every row is checked for the device key.
 _TABLES = ("items", "keys", "audit", "tokens")
@@ -82,30 +80,16 @@ def ctx(
         yield ServerContext.open(kb_dir, http=http, clock=lambda: datetime.now(UTC), store=store)
 
 
-@pytest.fixture
-def recorded() -> Recorded:
-    """Every request the app has seen and every response body it has sent, in order."""
-    return Recorded()
-
-
-@pytest.fixture
-def app(ctx: ServerContext, recorded: Recorded) -> Starlette:
-    """The server's app, recording what it sees and sends into `recorded`."""
-    built = build_app(ctx)
-    built.add_middleware(Recording, recorded=recorded)
-    return built
-
-
 def _hidden(page: str) -> dict[str, str]:
     """The enrol form's hidden fields, unescaped."""
-    return {name: html.unescape(value) for name, value in _HIDDEN.findall(page)}
+    return {name: html.unescape(value) for name, value in HIDDEN.findall(page)}
 
 
 def _link(lines: list[str]) -> tuple[str, str]:
     """The key id and link `kb enrol` printed, which must be all it printed."""
     [line, link] = lines
     found = _LINK_LINE.fullmatch(line)
-    assert found is not None, line
+    assert found is not None
     key_id = found.group(1)
     assert re.fullmatch(KEY_ID_PATTERN, key_id), key_id
     return key_id, link
@@ -225,7 +209,7 @@ def test_a_member_enrols_pushes_and_an_agent_reads_it_over_mcp_as_its_person_onl
     assert query["person_id"] == [alice.person_id] and key_id_for(query["key"][0]) == key_id
     signed_in("sub-alice")  # the cookie jar holds alice's session for the browser step
     page = client.get(link)
-    assert page.status_code == 200, page.text
+    assert page.status_code == 200
     confirmed = client.post("/enrol", data={**_hidden(page.text), "confirm": key_id[-4:]})
     assert confirmed.status_code == 200, confirmed.text
     assert f"enrolled {key_id} for Alice" in confirmed.text

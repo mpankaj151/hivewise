@@ -11,11 +11,9 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
-from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from hivewise_core.records import Person
@@ -26,14 +24,13 @@ from hivewise_core.testing.factories import ALICE, FakeClock, make_item, team_gr
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import Seeded
 from hivewise_core.wire import QueueCounts, TeamStatus
+from hivewise_harvester.cli import _server_lines
 from hivewise_harvester.remote import load_session, save_session
-from hivewise_server.app import build_app
-from hivewise_server.context import ServerContext
 from hivewise_server.testing import (
     MemberKb,
     Recorded,
-    Recording,
     UnclosedClient,
+    add_queued,
     agent_token,
     audit_rows,
     bearer,
@@ -50,37 +47,11 @@ PLATFORM = Scope(kind="team", id="platform")
 EMPTY_QUEUE = QueueCounts(documents=0, candidates=0, flagged=0, expired=0)
 
 
-@pytest.fixture
-def recorded() -> Recorded:
-    """Every request the app has seen, in order."""
-    return Recorded()
-
-
-@pytest.fixture
-def app(ctx: ServerContext, recorded: Recorded) -> Starlette:
-    """The server's app, recording what it sees into `recorded`."""
-    built = build_app(ctx)
-    built.add_middleware(Recording, recorded=recorded)
-    return built
-
-
 def _status(client: TestClient, headers: dict[str, str]) -> TeamStatus:
     """GET /v1/status, which must answer 200: its TeamStatus."""
     response = client.get(STATUS, headers=headers)
     assert response.status_code == 200, response.text
     return TeamStatus.model_validate(response.json()["data"])
-
-
-def _add(client: TestClient, headers: dict[str, str], claim: str) -> str:
-    """POST /v1/add into team:platform, which must queue the claim: the candidate's id."""
-    link = f"https://wiki.example.test/{len(claim)}/{claim.split()[0].lower()}"
-    body: dict[str, Any] = {"claim": claim, "source_link": link, "scope": str(PLATFORM)}
-    response = client.post("/v1/add", json=body, headers=headers)
-    assert response.status_code == 201, response.text
-    data = response.json()["data"]
-    assert data["outcome"] == "queued"
-    assert isinstance(data["id"], str)
-    return data["id"]
 
 
 def _graph(store: Store) -> ScopeGraph:
@@ -100,8 +71,10 @@ def test_status_counts_only_what_the_caller_reads(  # Review Focus 3
     alice, bob, carol, root = (person_bearer(issuer, p) for p in ("p1", "p2", "p3", "p0"))
     # Two of alice's kb_add candidates in team:platform, which carol reads too: one waiting
     # in alice's queue, one expired.
-    _add(client, alice, "Platform builds pin the toolchain.")
-    lapsed = _add(client, alice, "Platform releases need two approvals.")
+    add_queued(client, alice, "Platform builds pin the toolchain.", scope="team:platform")
+    lapsed = add_queued(
+        client, alice, "Platform releases need two approvals.", scope="team:platform"
+    )
     store.update_state(lapsed, status=Status.EXPIRED, actor="test")
     everything = store.counts_by_status()
     assert (everything["candidate"], everything["expired"]) == (1, 1)
@@ -265,8 +238,6 @@ def test_remote_kb_status_prints_the_server_block(
 
 
 def test_the_server_block_prints_server_text_as_one_safe_line() -> None:
-    from hivewise_harvester.cli import _server_lines
-
     # A newline, an escape sequence and a bidi override, as a hostile server might send.
     hostile = "01ARZ3NDEK\n\x1b[2Jforged‮line"
     view = TeamStatus(

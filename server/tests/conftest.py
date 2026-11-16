@@ -22,7 +22,13 @@ from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_server.app import build_app
 from hivewise_server.context import ServerContext
 from hivewise_server.oidc import OidcClient
-from hivewise_server.testing import SESSION_SECRET, s256_challenge, token_form
+from hivewise_server.testing import (
+    SESSION_SECRET,
+    Recorded,
+    Recording,
+    s256_challenge,
+    token_form,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -126,8 +132,18 @@ def ctx(
 
 
 @pytest.fixture
-def app(ctx: ServerContext) -> Starlette:
-    return build_app(ctx)
+def recorded() -> Recorded:
+    """Every request the app has seen, its query string, each request body it read and each
+    response body it sent, in order."""
+    return Recorded()
+
+
+@pytest.fixture
+def app(ctx: ServerContext, recorded: Recorded) -> Starlette:
+    """The server's app, recording what it sees and sends into `recorded`."""
+    built = build_app(ctx)
+    built.add_middleware(Recording, recorded=recorded)
+    return built
 
 
 @pytest.fixture

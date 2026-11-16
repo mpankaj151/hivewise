@@ -20,7 +20,6 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
-from starlette.applications import Starlette
 from starlette.testclient import TestClient
 from ulid import ULID
 
@@ -38,13 +37,11 @@ from hivewise_harvester.harvest import load_status, save_status
 from hivewise_harvester.push import REJECTED_DIR, PushBatch
 from hivewise_harvester.remote import load_session, save_session
 from hivewise_harvester.solo import PUSH_QUEUE_DIR, open_solo
-from hivewise_server.app import build_app
 from hivewise_server.context import ServerContext
 from hivewise_server.routes.tombstones import TOMBSTONE_SYNC_LAG
 from hivewise_server.testing import (
     MemberKb,
     Recorded,
-    Recording,
     UnclosedClient,
     agent_token,
     audit_rows,
@@ -75,20 +72,6 @@ REMOVED = "removed 1 local copies of forgotten items"
 def clock() -> FakeClock:
     """The wall clock's now, so kb push's wall-clock sent_at falls inside the push window."""
     return wall_clock()
-
-
-@pytest.fixture
-def recorded() -> Recorded:
-    """Every request the app has seen, its query string included, in order."""
-    return Recorded()
-
-
-@pytest.fixture
-def app(ctx: ServerContext, recorded: Recorded) -> Starlette:
-    """The server's app, recording what it sees into `recorded`."""
-    built = build_app(ctx)
-    built.add_middleware(Recording, recorded=recorded)
-    return built
 
 
 def _forget_path(item_id: str) -> str:
