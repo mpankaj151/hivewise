@@ -293,10 +293,11 @@ def test_list_candidates_by_reviewer_and_by_harvester(self, store) -> None:
     # one with author person_id None and harvester_id "source:standup";
     # ids(store.list_candidates("p1")) == [alice's]; ids(store.list_candidates("p1", harvester_ids=["kb-ask"])) == sorted([alice's, bob's]);
     # ids(store.list_candidates(None, harvester_ids=["source:standup"])) == [the third]; store.list_candidates(None) == [];
-    # a candidate matching both ways (ALICE with harvester_id "kb-ask") is listed once; an ACTIVE item with harvester_id "kb-ask" is never listed;
     # with reader: positive control first, ids(store.list_candidates(None, harvester_ids=["kb-ask"], reader=PLATFORM)) holds bob's;
     # store.list_candidates(None, harvester_ids=["kb-ask"], reader=FINANCE) == [];
-    # ids(store.list_candidates("p1", harvester_ids=["kb-ask"], reader=FINANCE)) == [alice's] (the reviewer branch is not scoped by the reader)
+    # ids(store.list_candidates("p1", harvester_ids=["kb-ask"], reader=FINANCE)) == [alice's] (the reviewer branch is not scoped by the reader);
+    # last, after every assertion above: a candidate matching both ways (ALICE with harvester_id "kb-ask") and an ACTIVE item with harvester_id "kb-ask" are added;
+    #   ids(store.list_candidates("p1", harvester_ids=["kb-ask"])) == sorted([alice's, bob's, the both-ways one]) (it is listed once, the ACTIVE item never)
 def test_update_question_replaces_the_state_and_refuses_other_kinds(self, store, clock) -> None:
     # an ACTIVE open_question item (kind OPEN_QUESTION, question=QuestionCore(asked_by="p1", asked_at=T0, origin_link="kb://ask/1"));
     # updated = store.update_question(id, QuestionState(assigned_expert="p3", proposed_answers=[<an id>]), actor="t");
@@ -617,18 +618,21 @@ def test_kb_ask_reports_a_duplicate_and_a_forgotten_question(store, clock) -> No
 def test_a_spent_screen_budget_asks_nothing(store, clock) -> None:
     # a TokenBudget("screen", 0) already exhausted -> BudgetExhausted("screen") and nothing stored
 # harvester/tests/test_review.py
-def test_queue_accept_reject_and_expiry_reach_candidates_by_harvester(store) -> None:
-    # a flagged kb-ask candidate authored by p1 with assigned_expert "p3", and p3's own kb_add candidate:
-    # queue(store, reviewer="p3") lists only p3's own; with harvester_ids=["kb-ask"] it lists both; with only=is_kb_ask it lists the question alone;
-    # queue(store, reviewer="p2", harvester_ids=["kb-ask"], reader=FINANCE) does not list the platform question (the reader scopes the harvester branch);
-    # reject(store, [question id], reviewer="p3", actor="t", harvester_ids=["kb-ask"]) == [question id];
-    # expire_candidates(store, reviewer=None, harvester_ids=["kb-ask"], now=<15 days on>, window=timedelta(days=14), actor="t") expires a second stale question and no kb_add candidate;
+def test_queue_accept_reject_and_expiry_reach_candidates_by_harvester(store, clock) -> None:
+    # all in team:platform: "the question", a flagged kb-ask candidate authored by p1 with assigned_expert "p3", made 1 day before NOW;
+    # "the rejected question" and "the stale question", flagged kb-ask candidates alike, made 1 day and 20 days before NOW; and p3's own kb_add candidate, made 20 days before NOW:
+    # queue(store, reviewer="p3") lists only p3's own; with harvester_ids=["kb-ask"] it lists it and the three questions; with only=is_kb_ask it lists the three questions alone;
+    # queue(store, reviewer="p2", harvester_ids=["kb-ask"], reader=FINANCE) lists none of them (the reader scopes the harvester branch);
+    # reject(store, [the rejected question's id], reviewer="p3", actor="t", harvester_ids=["kb-ask"]) == [that id];
+    # expire_candidates(store, reviewer=None, harvester_ids=["kb-ask"], only=is_kb_ask, now=NOW, window=timedelta(days=14), actor="t") == [the stale question's id]
+    #   (as the server's sweep calls it; the question, 1 day old, is not expired, and the 20-day kb_add candidate is not in the pool: reviewer=None and harvester id "kb-add"); the steps below use the question:
     # find_document(store, <question id>, reviewer="p1", reader=<p1's>, queue_only=<assigned_expert == "p1">, harvester_ids=["kb-ask"]) raises NotFound
     #   although p1 authored it; with reviewer="p3" and queue_only=<assigned_expert == "p3"> it names the question's document;
     # edit(store, <question id>, reviewer="p1", claim="x", kind=None, topics=None, only=<assigned_expert == "p1">, harvester_ids=["kb-ask"]) raises NotFound;
     # a fact candidate authored by p1 with harvester_id "kb-ask" (a pre-M4a solo setting): is_kb_ask(it) is False, and
     #   queue(store, reviewer="p3", harvester_ids=["kb-ask"], only=is_kb_ask) does not list it;
-    # accept(store, [<question id>], reviewer="p3", approver="p3", include_flagged=True, signer=SIGNER, harvester_ids=["kb-ask"], ...) writes it,
+    # accept(store, [<question id>], reviewer="p3", approver="p3", include_flagged=True, signer=SIGNER, harvester_ids=["kb-ask"],
+    #   context=_context(clock, graph=team_graph()), actor="t") writes it,
     #   and the stored question's signature is None and signer_key_id is None
 ```
 
@@ -1175,13 +1179,16 @@ def test_the_solo_kb_ask_tool_opens_a_question_and_refuses_in_team_mode(tmp_path
     # the tool called with {"question": ..., "where": "session://x"} -> structured content with outcome "opened"; the item is in the solo store;
     # with [team] server_url set -> a tool error holding "kb_ask is server-side in team mode; use "
 # harvester/tests/test_cli.py
+@pytest.mark.parametrize("adapter_dir", ["postgres"], indirect=True)
 def test_the_team_store_review_queue_shows_only_flagged_questions_the_operator_reviews(adapter_dir) -> None:
-    # on "postgres" (skips without the DSN): the operator's own flagged question assigned to another person is absent from kb review list,
+    # skips without the DSN; first the [solo] person is put again with teams=["platform"] (admin, as the fixture left it);
+    # the assertions before the admin step concern questions with an assigned_expert, so admin status does not bear on them;
+    # the operator's own flagged question assigned to another person is absent from kb review list,
     # and kb review accept <id> --include-flagged prints "not found: <id>" with the row still CANDIDATE; kb review show <id> prints "not found: <id>";
     # kb review edit <id> --claim "Something else?" prints "not found: <id>" and the stored claim is unchanged;
     # kb status --json["queue"]["flagged"] counts neither; one assigned to the operator is listed, shown, counted and accepted;
     # one assigned to the operator in a scope they have since left (their membership removed in the store) is absent from kb review list and show;
-    # with the operator an admin: another person's flagged question with assigned_expert None in a scope the operator reads is listed and accepted,
+    # with the operator an admin (no change of role): another person's flagged question with assigned_expert None in a scope the operator reads is listed and accepted,
     #   and the operator's own unassigned flagged question is absent from kb review list;
     # another person's fact candidate with harvester id "kb-ask" in a scope the operator reads: absent from kb review list, kb review show prints
     #   "not found: <id>", and kb review accept <id> and kb review reject <id> print "not found: <id>" with the row still CANDIDATE
@@ -1471,3 +1478,4 @@ No function body is transcribed.
 - Round 5: 8 findings; applied 8, declined 0, rejected 0. `resettle_question` clears a newly linked duplicate's proposals and its `answer_proposed` notices (Task 8), and the team-store `reviewable_here` passes a non-question candidate only when it is the operator's own (Task 12).
 - Round 6: 3 findings; applied 3, declined 0, rejected 0. A rejected proposal is audited `proposal_rejected`, so `kb status` no longer counts it as an ingest rejection (Task 7).
 - Round 7: 3 findings; applied 3, declined 0, rejected 0. `flagged_reviewer` returns a `Routing` whose `skipped` lists the listed experts who cannot read the scope, so a flagged question's skips are audited at open (Task 5) and at reroute (Task 9) as an active question's are.
+- Round 8: 3 findings; applied 3, declined 0, rejected 0. Task 5's harvester review test gives its reject and expiry cases their own kb-ask questions and accepts the remaining one under `team_graph()`.
