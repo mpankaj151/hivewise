@@ -6,7 +6,7 @@ import copy
 import secrets
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -40,9 +40,11 @@ from hivewise_core.schema import (
     Author,
     Corroboration,
     Item,
+    Kind,
     Link,
     LinkType,
     MergedSource,
+    QuestionState,
     SignedCore,
     Source,
     Status,
@@ -236,12 +238,26 @@ class MemoryStore(ActingFor):
         )
         return row.item
 
-    def list_candidates(self, reviewer: str) -> list[Item]:
-        return [
-            r.item
-            for r in self._rows.values()
-            if r.item.status == Status.CANDIDATE and r.item.core.author.person_id == reviewer
-        ]
+    def list_candidates(
+        self,
+        reviewer: str | None,
+        *,
+        harvester_ids: Sequence[str] = (),
+        reader: Reader | None = None,
+    ) -> list[Item]:
+        harvesters = set(harvester_ids)
+        listed: list[Item] = []
+        for row in sorted(self._rows.values(), key=lambda r: r.item.core.id):
+            item = row.item
+            if item.status != Status.CANDIDATE:
+                continue
+            if reviewer is not None and item.core.author.person_id == reviewer:
+                listed.append(item)
+            elif item.core.author.harvester_id in harvesters and (
+                reader is None or reader.can_read(item.core.scope)
+            ):
+                listed.append(item if reader is None else self._visible(item, reader))
+        return listed
 
     def discard_candidate(self, item_id: str, *, actor: str) -> None:
         row = self._row(item_id)
@@ -430,6 +446,7 @@ class MemoryStore(ActingFor):
             for r in self._rows.values()
             if r.item.core.id != item.core.id
             and r.item.status in LIVE_STATUSES
+            and r.item.core.kind is not Kind.OPEN_QUESTION
             and str(r.item.core.scope) in wanted
         ]
         vector = self._embedder.embed([item.core.claim])[0]
@@ -450,6 +467,21 @@ class MemoryStore(ActingFor):
                 item.status in LIVE_STATUSES
                 and str(item.core.scope) == scope
                 and item.content_hash == content_hash
+            )
+        )
+
+    def list_questions(
+        self,
+        *,
+        scopes: Sequence[str] | None,
+        statuses: Collection[Status] = frozenset({Status.ACTIVE}),
+    ) -> list[Item]:
+        wanted = None if scopes is None else set(scopes)
+        return self._ingest_view(
+            lambda item: (
+                item.core.kind is Kind.OPEN_QUESTION
+                and item.status in statuses
+                and (wanted is None or str(item.core.scope) in wanted)
             )
         )
 
@@ -501,6 +533,14 @@ class MemoryStore(ActingFor):
             update["flags"] = list(flags)
         row.item = row.item.replace(**update)
         self._audit_write(actor, audit_action, item_id)
+        return row.item
+
+    def update_question(self, item_id: str, state: QuestionState, *, actor: str) -> Item:
+        row = self._row(item_id)
+        if row.item.core.kind is not Kind.OPEN_QUESTION:
+            raise StoreError("update_question takes an open_question item")
+        row.item = row.item.replace(question_state=state)
+        self._audit_write(actor, "update_question", item_id)
         return row.item
 
     # --- history -------------------------------------------------------------------
