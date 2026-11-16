@@ -29,6 +29,7 @@ from hivewise_core.models import (
     OpenAICompatibleEmbedder,
     TokenBudget,
 )
+from hivewise_core.schema import Scope
 from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY
 
 CONFIG_FILENAME = "kb.toml"
@@ -184,14 +185,37 @@ class IngestSettings(_Section):
         return {**DEFAULT_SOURCE_AUTHORITY, **value}
 
 
+class QuestionsConfig(_Section):
+    """Open questions: the days one waits with its expert before it goes to the next
+    (`escalate_days`), and the match confidence at or above which a question closes with no
+    confirmation (`auto_close_confidence`; off when unset)."""
+
+    escalate_days: int = Field(default=3, ge=1)
+    auto_close_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
 class PrivacyConfig(_Section):
     blocklist: list[str] = []
 
 
 class TeamConfig(_Section):
-    """The team server this member pushes to. Unset is solo mode."""
+    """The team server this member pushes to (unset is solo mode), and the scope `kb ask`
+    opens a question in when `--scope` is not given (`default_scope`)."""
 
     server_url: str | None = None
+    default_scope: str | None = None
+
+    @field_validator("default_scope")
+    @classmethod
+    def _a_scope(cls, value: str | None) -> str | None:
+        """A scope `Scope.parse` accepts. The message names no value."""
+        if value is None:
+            return None
+        try:
+            Scope.parse(value)
+        except ValueError:
+            raise ValueError("default_scope is not a scope") from None
+        return value
 
 
 class OidcConfig(_Section):
@@ -235,6 +259,7 @@ class Config(_Section):
     privacy: PrivacyConfig = Field(default_factory=PrivacyConfig)
     ingest: IngestSettings = Field(default_factory=IngestSettings)
     team: TeamConfig = Field(default_factory=TeamConfig)
+    questions: QuestionsConfig = Field(default_factory=QuestionsConfig)
     # Only a server's kb.toml, written by hand, has these.
     server: ServerConfig | None = None
     oidc: OidcConfig | None = None
@@ -326,11 +351,19 @@ def default_config_toml() -> str:
         "slack = 0.4  # Slack messages\n"
         "ruling = 0.9  # a topic owner's kb rule\n"
         "\n"
+        "[questions]\n"
+        "escalate_days = 3  # days an open question waits before it goes to the next expert "
+        "(at least 1)\n"
+        "# auto_close_confidence = 0.9  # close a question with no confirmation when a match "
+        "is this sure; off when unset\n"
+        "\n"
         "[privacy]\n"
         "blocklist = []  # names and words always redacted, whole word, any case\n"
         "\n"
         "[team]\n"
         '# server_url = "https://kb.example.com"  # set to push to a team server\n'
+        '# default_scope = "team:platform"  # the scope kb ask opens a question in when '
+        "--scope is not given\n"
     )
 
 

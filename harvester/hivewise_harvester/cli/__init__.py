@@ -32,7 +32,7 @@ from hivewise_core.disputes import reroute_open_disputes
 from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError
 from hivewise_core.feedback import flagged_notes, unlisted_contested
 from hivewise_core.ingest import WriteOutcome, ingest
-from hivewise_core.ingest_context import tombstoned
+from hivewise_core.ingest_context import knowledge_holders, tombstoned
 from hivewise_core.privacy.pipeline import MANUAL_SOURCE
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.project import normalise_project, project_for_cwd
@@ -244,7 +244,7 @@ def add(
             extraction_confidence=1.0,
         )
         item = Item(core=core, status=Status.CANDIDATE)
-        existing = solo.store.find_by_content_hash(item.content_hash, str(solo.scope))
+        existing = knowledge_holders(solo.store, item.content_hash, str(solo.scope))
         if existing:
             typer.echo(f"already present: {existing[0].core.id}")
             return 0

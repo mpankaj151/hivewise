@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from hivewise_core.classify import ClassifyRole
@@ -98,8 +98,9 @@ def ingest_context(
     now: Callable[[], datetime] | None = None,
 ) -> IngestContext:
     """The context the solo install ingests with: `graph_for` (which upserts the `[solo]`
-    person), the owners file and `[ingest]`, its contested threshold and source authorities
-    included. `now` is the store's clock when given; the current time otherwise."""
+    person), the owners file, `[ingest]`, its contested threshold and source authorities
+    included, and `[questions]`. `now` is the store's clock when given; the current time
+    otherwise."""
     context = IngestContext(
         classifier=classifier,
         shortlist_k=solo.config.ingest.shortlist_k,
@@ -108,6 +109,8 @@ def ingest_context(
         server_side=server_side,
         contested_threshold=solo.config.ingest.contested_threshold,
         source_authority=solo.config.ingest.source_authority,
+        escalate_after=timedelta(days=solo.config.questions.escalate_days),
+        auto_close_confidence=solo.config.questions.auto_close_confidence,
     )
     return context if now is None else dataclasses.replace(context, now=now)
 

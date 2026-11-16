@@ -76,9 +76,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
-from enum import StrEnum
-
-from pydantic import BaseModel
 
 from hivewise_core.classify import ClassifyLabel, classify_pair
 from hivewise_core.disputes import leave_open_disputes, open_or_join
@@ -86,14 +83,18 @@ from hivewise_core.errors import CandidateError, NotFound
 from hivewise_core.ingest_context import (
     INGEST_READER,
     IngestContext,
+    add_flag,
     audit,
     dismiss_item_notices,
-    has_open_notice,
+    ingestion_order,
     is_kb_add,
-    notice_for_item,
-    post_notice,
+    knowledge_holders,
+    notify_wider_conflict,
     tombstoned,
 )
+from hivewise_core.ingest_context import WIDER_CONFLICT as WIDER_CONFLICT
+from hivewise_core.ingest_context import WriteOutcome as WriteOutcome
+from hivewise_core.ingest_context import WriteResult as WriteResult
 from hivewise_core.keys import verify_core
 from hivewise_core.records import NoticeKind
 from hivewise_core.schema import (
@@ -107,25 +108,6 @@ from hivewise_core.schema import (
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import InsertOutcome, Store
 from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY, base_trust, compute_trust
-
-WIDER_CONFLICT = "wider_conflict"  # the flag on the narrower item of a cross-scope conflict
-
-
-class WriteOutcome(StrEnum):
-    WRITTEN = "written"
-    MERGED = "merged"
-    BLOCKED = "blocked"
-    REJECTED = "rejected"
-    NOOP = "noop"
-    QUEUED = "queued"  # a team-mode accept's sink queued it for kb push; nothing written here
-
-
-class WriteResult(BaseModel):
-    id: str
-    outcome: WriteOutcome
-    target_id: str | None = None
-    reason: str | None = None
-
 
 _INSERT_OUTCOMES = {
     InsertOutcome.CREATED: WriteOutcome.WRITTEN,
@@ -253,7 +235,7 @@ def _settle(
         return _reject(store, item, WriteOutcome.BLOCKED, "tombstone", actor=actor, now=now)
     duplicates = [
         found
-        for found in store.find_by_content_hash(item.content_hash, str(item.core.scope))
+        for found in knowledge_holders(store, item.content_hash, str(item.core.scope))
         if found.core.id != item.core.id
     ]
     if duplicates:
@@ -473,7 +455,7 @@ def recheck(store: Store, item: Item, *, context: IngestContext, actor: str) -> 
             if not _same_scope(item, neighbour):
                 _act_across_scopes(store, item, neighbour, label, actor=actor, context=context)
             elif label is ClassifyLabel.DUPLICATE:
-                later, earlier = sorted((item, neighbour), key=_ingestion_order, reverse=True)
+                later, earlier = sorted((item, neighbour), key=ingestion_order, reverse=True)
                 store.link(later.core.id, LinkType.DUPLICATE_OF, earlier.core.id, actor=actor)
             else:
                 _act(
@@ -517,11 +499,6 @@ def _superseding(
         and _newer(neighbour, item)
         and (_same_scope(item, neighbour) or _narrower(item, neighbour, graph) is item)
     ]
-
-
-def _ingestion_order(item: Item) -> tuple[datetime, str]:
-    """When the item was ingested, ties by id. insert stamps every row's ingested_at."""
-    return item.ingested_at or item.core.valid_from, item.core.id
 
 
 def _supersede(
@@ -623,37 +600,9 @@ def _act_across_scopes(
         case ClassifyLabel.SUPERSEDES | ClassifyLabel.CONTRADICTS:
             # The narrower item is newer or tied, or states another fact: it is flagged and
             # its author asked for a wider-scoped copy. No dispute opens across scopes.
-            _add_flag(store, low, WIDER_CONFLICT, actor=actor)
-            _notify_wider_conflict(store, narrower, context=context, actor=actor)
+            add_flag(store, low, WIDER_CONFLICT, actor=actor)
+            notify_wider_conflict(store, narrower, context=context, actor=actor)
         case ClassifyLabel.DIFFERENT_CONTEXT:
             store.link(low, LinkType.RELATED, high, actor=actor)
         case _:  # unrelated
             pass
-
-
-def _notify_wider_conflict(store: Store, item: Item, *, context: IngestContext, actor: str) -> None:
-    """Ask the narrower item's author, by one notice, to share a wider-scoped copy.
-
-    Only an author who reads the item's scope is asked (`post_notice`): notices go only to
-    readers of the item they change, and a linked author of a team item need not be one.
-    None is written while an undismissed one about the item waits.
-    """
-    person_id = item.core.author.person_id
-    if person_id is None or has_open_notice(store, item.core.id, NoticeKind.WIDER_CONFLICT):
-        return
-    notice = notice_for_item(
-        item, kind=NoticeKind.WIDER_CONFLICT, recipient=person_id, now=context.now()
-    )
-    post_notice(store, notice, graph=context.graph, scope=str(item.core.scope), actor=actor)
-
-
-def _add_flag(store: Store, item_id: str, flag: str, *, actor: str) -> None:
-    """Add `flag` to the item's current flags, keeping the rest; once only.
-
-    `update_state(flags=...)` replaces the whole list, so the current one is read first.
-    """
-    item = store.get(item_id, INGEST_READER)
-    if item is None:
-        raise NotFound(item_id)
-    if flag not in item.flags:
-        store.update_state(item_id, flags=[*item.flags, flag], actor=actor)

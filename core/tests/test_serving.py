@@ -75,6 +75,7 @@ from hivewise_core.testing.factories import (
     make_dispute,
     make_item,
 )
+from hivewise_core.testing.questions import make_question
 from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY
 from hivewise_sqlite.store import SqliteStore
 
@@ -1050,6 +1051,21 @@ def test_kb_add_reports_a_claim_already_queued_or_kept_as_present(store: Store) 
     assert present == AddResult(id=kept.core.id, outcome="present", flagged=False)
     assert silent.prompts == []
     assert [c.core.id for c in store.list_candidates("p1")] == [first.id]
+
+
+def test_a_pending_flagged_question_never_holds_a_kb_add_claim(store: Store) -> None:
+    # A flagged question waits in its asker's queue as a candidate; it is no knowledge, so
+    # the same text added as a claim is queued, never reported present.
+    question = make_question(
+        "Deploys happen on Tuesday?",
+        scope=Scope(kind="person", id="p1"),
+        flags=[INJECTION_SUSPECT],
+        approved=False,
+    )
+    store.put_candidate(question)
+    added = _add_as_alice(store, "Deploys happen on Tuesday?")
+    assert added.outcome == "queued" and added.id != question.core.id
+    assert {c.core.id for c in store.list_candidates("p1")} == {question.core.id, added.id}
 
 
 def test_kb_add_marks_its_candidate(store: Store) -> None:

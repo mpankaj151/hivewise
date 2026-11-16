@@ -486,3 +486,48 @@ def test_store_app_role_defaults_and_refuses_unsafe_names(tmp_path: Path) -> Non
         # The message never echoes the value.
         message = str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
         assert not bad or bad not in message, bad
+
+
+def test_questions_settings_default_and_validate(tmp_path: Path) -> None:
+    (tmp_path / CONFIG_FILENAME).write_text(default_config_toml())
+    cfg = load_config(tmp_path)
+    assert (cfg.questions.escalate_days, cfg.questions.auto_close_confidence) == (3, None)
+    assert cfg.team.default_scope is None
+    assert cfg.questions == Config().questions
+    text = default_config_toml()
+    # [questions] comes before [privacy]; default_scope is a commented line under [team].
+    assert text.index("\n[questions]\nescalate_days = 3  # ") < text.index("\n[privacy]\n")
+    assert "\n# auto_close_confidence = 0.9  # " in text
+    team = text[text.index("\n[team]\n") :]
+    assert '\n# default_scope = "team:platform"  # ' in team
+
+    for bad, field in (
+        ("[questions]\nescalate_days = 0\n", r"questions\.escalate_days: "),
+        ("[questions]\nauto_close_confidence = 1.5\n", r"questions\.auto_close_confidence: "),
+        ("[questions]\nauto_close_confidence = -0.1\n", r"questions\.auto_close_confidence: "),
+        ("[questions]\nescalate_after = 3\n", r"questions\.escalate_after: "),
+    ):
+        (tmp_path / CONFIG_FILENAME).write_text(bad)
+        with pytest.raises(ConfigError, match=field):
+            load_config(tmp_path)
+    for bad in ("platform", "team:", "group:platform"):
+        (tmp_path / CONFIG_FILENAME).write_text(f'[team]\ndefault_scope = "{bad}"\n')
+        with pytest.raises(ConfigError, match=r"team\.default_scope: ") as info:
+            load_config(tmp_path)
+        message = str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+        assert "default_scope is not a scope" in message
+        # The message never echoes the value.
+        assert bad not in message, bad
+
+    (tmp_path / CONFIG_FILENAME).write_text(
+        '[team]\ndefault_scope = "team:platform"\n\n'
+        "[questions]\nescalate_days = 5\nauto_close_confidence = 0.9\n"
+    )
+    cfg = load_config(tmp_path)
+    assert cfg.team.default_scope == "team:platform"
+    assert (cfg.questions.escalate_days, cfg.questions.auto_close_confidence) == (5, 0.9)
+    # The commented line, uncommented, sets it, as server_url is set.
+    (tmp_path / CONFIG_FILENAME).write_text(
+        text.replace('# default_scope = "team:platform"', 'default_scope = "team:platform"')
+    )
+    assert load_config(tmp_path).team.default_scope == "team:platform"

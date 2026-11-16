@@ -144,7 +144,8 @@ class OfflineCompleter:
     It reads only the prompt's first data block and answers by the schema's title, so the
     whole loop runs with no network: the screen never flags, extraction keeps the first
     sentence as one fact, model redaction hands the items back unchanged, classify calls
-    every pair unrelated, and an answer quotes the first retrieved citation.
+    every pair unrelated and finds that no item answers a question (`QuestionMatch`), and an
+    answer quotes the first retrieved citation.
     """
 
     model_id = "offline-rules-v1"
@@ -174,6 +175,8 @@ class OfflineCompleter:
                     data = {}
             case "Classification":
                 data = {"label": "unrelated"}
+            case "QuestionMatch":
+                data = {"answers": False, "confidence": 0.0}
             case "ModelAnswer":
                 data = _offline_answer(payload)
             case _:

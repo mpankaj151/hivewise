@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from ulid import ULID
 
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import Config, build_classifier
@@ -24,7 +25,10 @@ from hivewise_core.ingest import (
 )
 from hivewise_core.ingest_context import (
     DISAGREEMENT,
+    KB_ASK_HARVESTER_ID,
     IngestContext,
+    is_kb_ask,
+    knowledge_holders,
     notice_for_item,
     post_notice,
     tombstoned,
@@ -54,6 +58,7 @@ from hivewise_core.schema import (
     Item,
     Link,
     LinkType,
+    QuestionState,
     Scope,
     Source,
     Status,
@@ -74,6 +79,7 @@ from hivewise_core.testing.factories import (
     make_item,
     make_key,
 )
+from hivewise_core.testing.questions import make_question, propose
 from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY
 from hivewise_sqlite.store import SqliteStore
 
@@ -1206,6 +1212,61 @@ def test_no_wider_conflict_notice_for_an_author_who_cannot_read_the_scope(
     assert (got.status, got.flags, got.links) == (Status.ACTIVE, [], [])
 
 
+def test_a_question_with_the_same_text_is_never_a_merge_target(
+    store: Store, clock: FakeClock
+) -> None:
+    # A question is never a merge target (spec Ingest), even with the very claim a fact states.
+    question = make_question("Deploys happen on Tuesday.", status=Status.ACTIVE)
+    store.insert([question], actor="ingest")
+    fact = _signed(store, approved(store))
+    assert fact.content_hash == question.content_hash
+
+    [r] = ingest(store, [fact], actor="t", context=_context(store, clock))
+
+    assert r == WriteResult(id=fact.core.id, outcome=WriteOutcome.WRITTEN)
+    assert _got(store, question.core.id).merged_sources == []
+    holders = knowledge_holders(store, fact.content_hash, "team:platform")
+    assert [held.core.id for held in holders] == [fact.core.id]
+
+
+def test_a_kb_ask_item_is_a_question_with_the_kb_ask_marker() -> None:
+    assert is_kb_ask(make_question())
+    # Before M4a `[solo] harvester_id = "kb-ask"` was allowed, so the marker alone names a
+    # harvested fact candidate, never a question.
+    marked = Author(person_id="p1", display_name="Alice", harvester_id=KB_ASK_HARVESTER_ID)
+    assert not is_kb_ask(make_item(Status.CANDIDATE, author=marked))
+    asked_elsewhere = make_question().core.model_copy(update={"author": ALICE})
+    assert not is_kb_ask(Item(core=asked_elsewhere, status=Status.CANDIDATE))
+
+
+def test_the_shared_propose_helper_appends_and_audits_without_a_notice(
+    store: Store, clock: FakeClock
+) -> None:
+    made = T0 - timedelta(days=20)
+    question = make_question(
+        status=Status.ACTIVE,
+        item_id=str(ULID.from_datetime(made)),
+        question_state=QuestionState(assigned_expert="p3"),
+    )
+    store.insert([question], actor="ingest")
+    first, second = _write_active(store), _write_active(store, claim="Retention is 90 days.")
+
+    propose(store, question.core.id, first.core.id, now=clock.now)
+    stored = propose(store, question.core.id, second.core.id, now=clock.now, actor="p9")
+
+    assert ULID.from_str(question.core.id).datetime == made
+    assert stored.question_state == QuestionState(
+        assigned_expert="p3", proposed_answers=[first.core.id, second.core.id]
+    )
+    proposals = [
+        (event.related_id, event.actor, event.time)
+        for event in store.query_audit(item_id=question.core.id)
+        if event.action == "propose_answer"
+    ]
+    assert proposals == [(first.core.id, "test", clock.now), (second.core.id, "p9", clock.now)]
+    assert store.notices_for(question.core.id) == []
+
+
 def test_post_notice_is_the_one_reader_guard(
     store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1218,8 +1279,8 @@ def test_post_notice_is_the_one_reader_guard(
         calls.append((notice.recipient, notice.kind, written))
         return written
 
-    # ingest imports post_notice by name, so its own name is the one to patch.
-    monkeypatch.setattr("hivewise_core.ingest.post_notice", recording)
+    # notify_wider_conflict lives in ingest_context and imports post_notice there
+    monkeypatch.setattr("hivewise_core.ingest_context.post_notice", recording)
     context = dataclasses.replace(
         _context(store, clock, label="contradicts"),
         graph=ScopeGraph.from_persons([ALICE_PERSON, BOB_PERSON, DAVE]),

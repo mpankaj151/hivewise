@@ -220,8 +220,8 @@ class ServerContext:
 
     def ingest_context(self, *, server_side: bool = False) -> IngestContext:
         """What ingest needs: a classify role with a fresh budget, the graph read now, the
-        owners file as last loaded, `[ingest]`, and the server's clock."""
-        settings = self.config.ingest
+        owners file as last loaded, `[ingest]`, `[questions]`, and the server's clock."""
+        settings, questions = self.config.ingest, self.config.questions
         return IngestContext(
             classifier=build_classifier(self.config),
             shortlist_k=settings.shortlist_k,
@@ -231,6 +231,8 @@ class ServerContext:
             contested_threshold=settings.contested_threshold,
             source_authority=settings.source_authority,
             now=self.clock,
+            escalate_after=timedelta(days=questions.escalate_days),
+            auto_close_confidence=questions.auto_close_confidence,
         )
 
     def person(self, person_id: str) -> Person:

@@ -49,7 +49,14 @@ from hivewise_core.errors import BudgetExhausted, CompletionInvalid, HivewiseErr
 from hivewise_core.feedback import FeedbackResult as FeedbackResult
 from hivewise_core.feedback import kb_feedback as kb_feedback
 from hivewise_core.ingest import check_person_input
-from hivewise_core.ingest_context import DISAGREEMENT, KB_ADD_HARVESTER_ID, servable, tombstoned
+from hivewise_core.ingest_context import (
+    DISAGREEMENT,
+    KB_ADD_HARVESTER_ID,
+    is_kb_ask,
+    knowledge_holders,
+    servable,
+    tombstoned,
+)
 from hivewise_core.models import DATA_CLOSE, DATA_OPEN, Completer, TokenBudget, data_block
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, KEY_COMPROMISED, MANUAL_SOURCE
 from hivewise_core.privacy.redact import MASK_PATTERN, redact_text
@@ -625,14 +632,19 @@ def kb_brief(
 
 
 def _holding(store: Store, content_hash: str, *, scope: Scope, author: Author) -> str | None:
-    """The id of the live item in `scope`, or else of the candidate in `author`'s queue,
-    whose content hash is `content_hash`; None when there is neither."""
-    live = store.find_by_content_hash(content_hash, str(scope))
+    """The id of the live knowledge item in `scope`, or else of the candidate in `author`'s
+    queue, whose content hash is `content_hash`; None when there is neither.
+
+    A question holds no claim: neither a live one nor a pending flagged one in the queue.
+    """
+    live = knowledge_holders(store, content_hash, str(scope))
     if live:
         return live[0].core.id
     # A kb_add candidate waits in its author's queue, so only that queue can hold a retry.
     queued = [] if author.person_id is None else store.list_candidates(author.person_id)
-    return next((c.core.id for c in queued if c.content_hash == content_hash), None)
+    return next(
+        (c.core.id for c in queued if c.content_hash == content_hash and not is_kb_ask(c)), None
+    )
 
 
 def kb_add(

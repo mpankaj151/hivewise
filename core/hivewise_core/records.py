@@ -182,6 +182,10 @@ class NoticeKind(StrEnum):
     CO_CONTRIBUTOR = "co_contributor"
     HELD = "held"
     CONTESTED = "contested"
+    # Each of the question notices names the question in item_id.
+    QUESTION_ASSIGNED = "question_assigned"
+    ANSWER_PROPOSED = "answer_proposed"
+    QUESTION_ANSWERED = "question_answered"
 
 
 class Notice(_Record):
