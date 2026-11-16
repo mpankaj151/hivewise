@@ -1,4 +1,5 @@
-"""owners.toml, and routing to a listed expert, then the sole reader, then the top author."""
+"""owners.toml, routing to a listed expert, then the sole reader, then the top author, and
+the expert order a question escalates through."""
 
 import itertools
 from collections.abc import Iterator
@@ -10,7 +11,7 @@ import pytest
 from hivewise_core.errors import ConfigError
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import FakeEmbedder
-from hivewise_core.owners import OwnersEntry, OwnersFile, Routing, route
+from hivewise_core.owners import OwnersEntry, OwnersFile, Routing, expert_order, route
 from hivewise_core.records import Person
 from hivewise_core.schema import Author, Item, Scope, Status
 from hivewise_core.scopes import ScopeGraph
@@ -22,7 +23,9 @@ from hivewise_core.testing.factories import (
     BOB_PERSON,
     FakeClock,
     make_item,
+    team_graph,
 )
+from hivewise_core.testing.questions import make_question
 from hivewise_sqlite.store import SqliteStore
 
 CAROL = Author(person_id="p3", display_name="Carol", harvester_id="h3")
@@ -292,3 +295,48 @@ def test_a_scope_with_one_reader_routes_to_that_reader_when_no_expert_is_eligibl
         store=store,
     )
     assert listed == Routing(owner="solo", skipped=["p2"])
+
+
+def test_expert_order_lists_eligible_experts_then_the_fallback(store: Store) -> None:
+    g = team_graph()  # p1 and p3 read team:platform; p2 reads team:finance
+
+    def order(owners: OwnersFile, scope: str = "team:platform") -> list[str]:
+        return expert_order(
+            topics=["deploys"],
+            scope=scope,
+            item_scopes=[scope],
+            owners=owners,
+            graph=g,
+            store=store,
+        )
+
+    listed = OwnersFile(entries=[OwnersEntry(topic="deploys", experts=["p2", "p3", "p1"])])
+    # p2 cannot read the scope; two readers and no author on the topic, so no fallback.
+    assert order(listed) == ["p3", "p1"]
+    owner = route(
+        topics=["deploys"],
+        scope="team:platform",
+        item_scopes=["team:platform"],
+        owners=listed,
+        graph=g,
+        store=store,
+    ).owner
+    assert owner == order(listed)[0] == "p3"
+
+    # A question is no authorship: p1's question on the topic does not outweigh p3's one fact,
+    # though a tie would go to p1, the lower id.
+    store.insert([make_question(status=Status.ACTIVE)], actor="ingest")
+    assert order(OwnersFile.empty()) == []
+    _write(store, 1, author=CAROL, topics=["deploys"], scope=PLATFORM_SCOPE)
+    assert order(OwnersFile.empty()) == ["p3"]
+
+    # The fallback follows the listed experts, once.
+    assert order(OwnersFile(entries=[OwnersEntry(topic="deploys", experts=["p1"])])) == [
+        "p1",
+        "p3",
+    ]
+    assert order(OwnersFile(entries=[OwnersEntry(topic="deploys", experts=["p3"])])) == ["p3"]
+
+    # A person scope is its person's; a scope no one reads has no expert at all.
+    assert order(listed, "person:p1") == ["p1"]
+    assert order(listed, "team:ghost") == []

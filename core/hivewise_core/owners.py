@@ -11,6 +11,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from hivewise_core.errors import ConfigError
+from hivewise_core.schema import KNOWLEDGE_KINDS
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import SEARCH_MAX, Reader, SearchQuery, Store
 
@@ -85,8 +86,8 @@ def route(
 
     In a person scope, the person when they read it, else its sole reader, else no one. In any
     other scope, the first listed expert who reads every item scope; else the scope's sole
-    reader; else the reader with the most live items in the scope on any of `topics` (ties by
-    person id); else no one. Routing grants no erasure authority.
+    reader; else the reader with the most live knowledge items in the scope on any of
+    `topics` (ties by person id); else no one. Routing grants no erasure authority.
     """
     readers = graph.readers_of(scope)
     kind, _, ident = scope.partition(":")
@@ -103,6 +104,44 @@ def route(
     return Routing(owner=owner, skipped=skipped)
 
 
+def expert_order(
+    *,
+    topics: Sequence[str],
+    scope: str,
+    item_scopes: Sequence[str],
+    owners: OwnersFile,
+    graph: ScopeGraph,
+    store: Store,
+) -> list[str]:
+    """Everyone `route` could pick, in the order a question escalates through them.
+
+    In a person scope, `route`'s owner alone, or no one. In any other scope, the listed
+    experts who read every item scope, in file order; then the scope's fallback when there
+    is one and it is not listed already: its sole reader, else the top author on `topics`
+    among its readers (spec Topic owners: "the next listed expert, then ... the top author
+    on the topic among readers of the scope"). `route(...).owner` is always the first entry
+    when there is one.
+    """
+    fallback = route(
+        topics=topics,
+        scope=scope,
+        item_scopes=item_scopes,
+        owners=OwnersFile.empty(),
+        graph=graph,
+        store=store,
+    ).owner
+    if scope.partition(":")[0] == "person":
+        return [] if fallback is None else [fallback]
+    order = [
+        expert
+        for expert in owners.experts_for(topics)
+        if all(graph.can_read(expert, s) for s in item_scopes)
+    ]
+    if fallback is not None and fallback not in order:
+        order.append(fallback)
+    return order
+
+
 def _sole(readers: frozenset[str]) -> str | None:
     return next(iter(readers)) if len(readers) == 1 else None
 
@@ -110,11 +149,14 @@ def _sole(readers: frozenset[str]) -> str | None:
 def _top_author(
     topics: Sequence[str], scope: str, readers: frozenset[str], store: Store
 ) -> str | None:
-    """The reader with the most live on-topic items in `scope`, ties by person id."""
+    """The reader with the most live on-topic knowledge items in `scope`, ties by person id.
+
+    A question is no authorship: its asker is not an author on its topics.
+    """
     if not topics:
         return None  # no item is on an empty topic list
     hits = store.search(
-        SearchQuery(scopes={scope}, topics=set(topics), k=SEARCH_MAX),
+        SearchQuery(scopes={scope}, topics=set(topics), kinds=set(KNOWLEDGE_KINDS), k=SEARCH_MAX),
         Reader(person_id="route", scopes=frozenset({scope})),
     )
     authors = (hit.item.core.author.person_id for hit in hits)

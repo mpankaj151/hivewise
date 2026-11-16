@@ -67,9 +67,15 @@ it, pointing at the wider one, which every reader of the narrower one can read:
 or unlinks it: the same shortlist and acts, except that a same-scope duplicate never merges
 but links the later-ingested item `duplicate_of` the earlier one.
 
-Open-question matching (step 7) is deferred to M4 with `kb_ask`: no M2b path creates an
-`open_question` item. A minimum similarity for the shortlist is deferred to M3's tuning on
-the golden corpus, so M2b classifies up to `shortlist_k` pairs.
+An approved `open_question` item is written by `_ingest_question`, which skips steps 3 to
+6: a question is never merged, superseded or disputed, and never a neighbour. Step 1 checks
+its approver (`_verify_question`): its asker, or, for a flagged one, its reviewer, else an
+admin who is not its asker; either must read its scope. Step 2 is the tombstone check. In
+step 7 it is compared with the open questions in its scope (`matching`): a duplicate links
+`duplicate_of` to the earliest one and is not routed; any other is written with a fresh
+question state and assigned to its expert, never its asker. A minimum similarity for the
+shortlist is deferred to M3's tuning on the golden corpus, so M2b classifies up to
+`shortlist_k` pairs.
 """
 
 from __future__ import annotations
@@ -85,6 +91,7 @@ from hivewise_core.ingest_context import (
     IngestContext,
     add_flag,
     audit,
+    audit_skipped,
     dismiss_item_notices,
     ingestion_order,
     is_kb_add,
@@ -96,12 +103,15 @@ from hivewise_core.ingest_context import WIDER_CONFLICT as WIDER_CONFLICT
 from hivewise_core.ingest_context import WriteOutcome as WriteOutcome
 from hivewise_core.ingest_context import WriteResult as WriteResult
 from hivewise_core.keys import verify_core
+from hivewise_core.matching import assign_expert, find_duplicate_question, route_question
+from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.records import NoticeKind
 from hivewise_core.schema import (
     LIVE_STATUSES,
     Item,
     Kind,
     LinkType,
+    QuestionState,
     Status,
     canonical_signed_json,
 )
@@ -368,7 +378,86 @@ def _discard_if_candidate(store: Store, item_id: str, *, actor: str) -> None:
         store.discard_candidate(item_id, actor=actor)
 
 
+def _verify_question(item: Item, context: IngestContext) -> str | None:
+    """Step 1 for an open question: the reason it is rejected, or None when it passes.
+
+    No signature is checked: a question is approved on the server, or by the solo person.
+    The approver must read its scope now. A flagged question's approver must be its
+    reviewer, or, when it has none, an admin who is not its asker; any other question's
+    must be its asker.
+    """
+    core = item.core
+    if core.approval is None or core.question is None:  # refused before anything was written
+        raise CandidateError(f"ingest takes approved questions; {core.id} is not")
+    approver, asker = core.approval.approver, core.question.asked_by
+    if approver not in context.graph.readers_of(str(core.scope)):
+        return "approver_cannot_read_scope"
+    if INJECTION_SUSPECT in item.flags:
+        reviewer = None if item.question_state is None else item.question_state.assigned_expert
+        if reviewer is not None:
+            return None if approver == reviewer else "approver_not_reviewer"
+        admin = context.graph.is_admin(approver) and approver != asker
+        return None if admin else "approver_not_reviewer"
+    return None if approver == asker else "approver_not_asker"
+
+
+def _ingest_question(
+    store: Store, item: Item, *, actor: str, context: IngestContext
+) -> WriteResult:
+    """Write an approved open question: the id pre-step, step 1, step 2, then step 7's
+    duplicate check and routing; steps 3 to 6 never run.
+
+    The duplicate check and routing run between two batches, so no classify call runs
+    under the write lock; the tombstone check runs again in the write batch, since a forget
+    may land meanwhile. A duplicate links `duplicate_of` to the earliest question it
+    repeats and is not routed; any other is assigned to its routed expert, each skipped
+    expert audited. `BudgetExhausted` propagates with nothing written.
+    """
+    with store.batch():
+        now = context.now()
+        settled = _known(store, item, actor=actor, now=now)
+        if settled is None:
+            reason = _verify_question(item, context)
+            if reason is not None:
+                settled = _reject(store, item, WriteOutcome.REJECTED, reason, actor=actor, now=now)
+            elif tombstoned(store, item):
+                settled = _reject(
+                    store, item, WriteOutcome.BLOCKED, "tombstone", actor=actor, now=now
+                )
+    if settled is not None:
+        return settled
+    earlier = find_duplicate_question(store, item, context=context)
+    routing = None if earlier is not None else route_question(store, item, context=context)
+    with store.batch():
+        now = context.now()
+        if tombstoned(store, item):
+            return _reject(store, item, WriteOutcome.BLOCKED, "tombstone", actor=actor, now=now)
+        written = item.model_copy(
+            update={
+                "status": Status.ACTIVE,
+                "trust": base_trust(item, context.source_authority),
+                "question_state": QuestionState(),
+            }
+        )
+        [inserted] = store.insert([written], actor=actor)
+        outcome = _INSERT_OUTCOMES[inserted.outcome]
+        if outcome is WriteOutcome.REJECTED:
+            _discard_if_candidate(store, item.core.id, actor=actor)
+            return WriteResult(id=item.core.id, outcome=outcome, reason=inserted.reason)
+        if outcome is not WriteOutcome.WRITTEN:
+            return WriteResult(id=item.core.id, outcome=outcome)
+        if earlier is not None:
+            store.link(item.core.id, LinkType.DUPLICATE_OF, earlier.core.id, actor=actor)
+        elif routing is not None:  # always, when there is no duplicate
+            audit_skipped(store, routing, context=context, actor=actor)
+            assign_expert(store, written, routing.owner, context=context, actor=actor)
+    target = None if earlier is None else earlier.core.id
+    return WriteResult(id=item.core.id, outcome=WriteOutcome.WRITTEN, target_id=target)
+
+
 def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext) -> WriteResult:
+    if item.core.kind is Kind.OPEN_QUESTION:
+        return _ingest_question(store, item, actor=actor, context=context)
     # Each write group is one batch. The shortlist and classify calls run between them, outside
     # any batch, so a model call never runs under the write lock.
     with store.batch():

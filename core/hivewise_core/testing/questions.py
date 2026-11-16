@@ -18,6 +18,7 @@ from hivewise_core.ingest_context import (
     IngestContext,
     audit,
 )
+from hivewise_core.matching import QUESTION_SOURCE
 from hivewise_core.models import Completion, TokenBudget, Usage, data_payload
 from hivewise_core.owners import OwnersFile
 from hivewise_core.schema import (
@@ -169,7 +170,7 @@ def make_question(
         valid_from_explicit=False,
         sources=[
             Source(
-                type="question",
+                type=QUESTION_SOURCE,
                 link=QUESTION_LINK,
                 excerpt=text[:EXCERPT_MAX],
                 captured_at=asked_at,
