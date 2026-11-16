@@ -279,12 +279,30 @@ def test_kb_ask_infers_topics_from_the_nearest_readable_items(
     blank_topics = _got(store, blank.id).core.topics
     assert blank_topics == ["deploys", "release", "ci"]
     assert not any(zero_width in each for each in [*blank_topics, screen.prompts[0]])
-    # A secret topic is masked, not dropped: the secret itself is stored and screened nowhere.
+    # A topic that is nothing but masks once redacted is dropped too (ruling T5-2): one mask,
+    # or two separated by a space. The secret is stored and screened nowhere.
     key = "AKIA" + "FAKEQUESTION0003"
-    masked = _ask(store, clock, "Who narrows the deploy window?", topics=[key], screen=screen)
+    masked = _ask(
+        store,
+        clock,
+        "Who narrows the deploy window?",
+        topics=[key, f"{key} Zebulon"],
+        screen=screen,
+        blocklist=["Zebulon"],
+    )
     masked_topics = _got(store, masked.id).core.topics
+    assert masked_topics == ["deploys", "release", "ci"]
     leaked = any(key in each for each in [*masked_topics, screen.prompts[1]])
     assert not leaked
+    # A topic with real text beside a mask is kept as redaction left it.
+    beside = _ask(
+        store,
+        clock,
+        "Who guards the deploy window?",
+        topics=["deploys Zebulon"],
+        blocklist=["Zebulon"],
+    )
+    assert _got(store, beside.id).core.topics == ["deploys [REDACTED:blocklist]"]
 
     # Only the question's scope and wider ones are searched, so no tag comes from an item a
     # reader of the question cannot read: alice reads person:p1, carol does not.

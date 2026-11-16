@@ -39,7 +39,7 @@ from hivewise_core.errors import BudgetExhausted, RedactionError
 from hivewise_core.models import Completer, TokenBudget
 from hivewise_core.privacy.extract import ExtractedItem, ExtractionFailure, extract_chunk
 from hivewise_core.privacy.filter import Chunk, chunk_text, clean_text, cut_point
-from hivewise_core.privacy.redact import MASK_PATTERN, redact_text
+from hivewise_core.privacy.redact import only_masks, redact_text
 from hivewise_core.privacy.redact_model import model_redact
 from hivewise_core.privacy.screen import screen_chunk
 from hivewise_core.schema import Author, Item, Scope, SignedCore, Source, Status, new_item_id
@@ -98,11 +98,6 @@ class DocumentResult(BaseModel):
     redaction_verified: bool
     truncated: bool = False
     skipped_empty: int = 0
-
-
-def _only_masks(claim: str) -> bool:
-    """Whether nothing but whitespace is left once every `[REDACTED:<label>]` is removed."""
-    return not MASK_PATTERN.sub("", claim).strip()
 
 
 def _redacted_or_none(value: str, blocklist: Sequence[str]) -> str | None:
@@ -230,7 +225,7 @@ def run_document(
     candidates: list[Item] = []
     skipped = 0
     for item, injection_suspect in zip(redacted.items, suspect, strict=True):
-        if _only_masks(item.claim):
+        if only_masks(item.claim):
             skipped += 1
             continue
         flags: list[str] = []

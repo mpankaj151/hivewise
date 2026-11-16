@@ -36,7 +36,7 @@ from hivewise_core.ingest_context import (
 from hivewise_core.matching import QUESTION_SOURCE, flagged_reviewer
 from hivewise_core.models import Completer, TokenBudget
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
-from hivewise_core.privacy.redact import redact_line, redact_text
+from hivewise_core.privacy.redact import only_masks, redact_line, redact_text
 from hivewise_core.privacy.screen import screen_chunk
 from hivewise_core.schema import (
     EXCERPT_MAX,
@@ -153,13 +153,13 @@ def kb_ask(
        `NotAuthorised`; nothing is redacted, screened or stored.
     2. `ValueError` for an empty or over-long question, an over-long topic or `where`.
     3. The question, `where` and each given topic are redacted deterministically; a topic
-       that cleans to nothing is dropped, and a `where` that does is a `ValueError`. A
-       `RedactionError` propagates.
+       that cleans to nothing, or to nothing but masks (`only_masks`), is dropped, and a
+       `where` that cleans to nothing is a `ValueError`. A `RedactionError` propagates.
     4. A tombstoned question is `blocked`, before the screen sees it.
     5. `BudgetExhausted`, with no call, once `screen_budget` is spent; else the question,
        the given topics and the link are screened together. A screen outage propagates.
     6. When no given topic survives redaction (none given, an empty list, or each one
-       cleaned to nothing), they are inferred (`_inferred_topics`), from the redacted
+       dropped in step 3), they are inferred (`_inferred_topics`), from the redacted
        question alone.
     7. A flagged question is put as an `injection_suspect` candidate in one batch, its
        `assigned_expert` the reviewer: `reviewer` when given (a bot token's owner, or the
@@ -188,10 +188,11 @@ def kb_ask(
     link = redact_line(where, blocklist=blocklist)
     if link is None:
         raise ValueError("where must not be empty")
+    # A topic left as nothing but masks carries no meaning (ruling T5-2): it is dropped.
     cleaned = [
         topic
         for topic in (redact_line(each, blocklist=blocklist) for each in given)
-        if topic is not None
+        if topic is not None and not only_masks(topic)
     ]
 
     now = context.now()

@@ -458,6 +458,11 @@ def redact_text(text: str, *, blocklist: Sequence[str] = ()) -> Redaction:
     raise RedactionError(f"redaction failed: {failure}")
 
 
+def only_masks(text: str) -> bool:
+    """Whether nothing but whitespace is left once every `[REDACTED:<label>]` is removed."""
+    return not MASK_PATTERN.sub("", text).strip()
+
+
 def redact_line(text: str | None, *, blocklist: Sequence[str]) -> str | None:
     """`text` as the deterministic rules and `blocklist` leave it (`redact_text`), as one
     safe line; None for None and for text that leaves nothing. The one rule a key
