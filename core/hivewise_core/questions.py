@@ -11,6 +11,11 @@ question reads.
 A flagged question is written as a candidate, never as an active item: it waits as
 `injection_suspect` for its reviewer, unrouted, unmatched and unbriefed. Any other is
 approved by its asker and opened through `ingest`, which deduplicates and routes it.
+
+A proposed answer is confirmed (`confirm_answer`) by the asker at once, or by the assigned
+expert once the escalation window has passed since it was proposed, and the question
+closes; either may reject it instead (`reject_answer`). `questions_for` is what a person
+sees of the questions they asked or are assigned, each read through their reader.
 """
 
 from __future__ import annotations
@@ -22,7 +27,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from hivewise_core.errors import BudgetExhausted, NotAuthorised, StoreError
+from hivewise_core.errors import BudgetExhausted, NotAuthorised, NotFound, StoreError
 from hivewise_core.ingest import ingest
 from hivewise_core.ingest_context import (
     INGEST_READER,
@@ -31,13 +36,20 @@ from hivewise_core.ingest_context import (
     WriteOutcome,
     audit,
     audit_skipped,
+    dismiss_item_notices,
     tombstoned,
 )
-from hivewise_core.matching import QUESTION_SOURCE, flagged_reviewer
+from hivewise_core.matching import (
+    QUESTION_SOURCE,
+    close_question,
+    duplicate_target,
+    flagged_reviewer,
+)
 from hivewise_core.models import Completer, TokenBudget
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.privacy.redact import only_masks, redact_line, redact_text
 from hivewise_core.privacy.screen import screen_chunk
+from hivewise_core.records import NoticeKind
 from hivewise_core.schema import (
     EXCERPT_MAX,
     KNOWLEDGE_KINDS,
@@ -54,7 +66,9 @@ from hivewise_core.schema import (
     Status,
     new_item_id,
 )
+from hivewise_core.serving import _citation
 from hivewise_core.store import Reader, SearchQuery, Store
+from hivewise_core.wire import QuestionView
 
 QUESTION_MAX = 500  # characters of question text, after strip(); a longer one is refused
 TOPIC_MAX = 64  # characters of one given topic
@@ -256,3 +270,257 @@ def kb_ask(
     state = None if stored is None else stored.question_state
     expert = None if state is None else state.assigned_expert
     return AskResult(id=result.id, outcome="opened", flagged=False, assigned_expert=expert)
+
+
+# The statuses a confirm or reject looks past the existence check for: every other status
+# (a flagged candidate, an expired one) answers as an absent id.
+_CONFIRMABLE = frozenset({Status.ACTIVE, Status.ANSWERED})
+_NOT_ASKER_OR_EXPERT = "not the question's asker or its expert"
+_UNAVAILABLE = "the proposed answer is no longer available"
+
+
+def _state(question: Item) -> QuestionState:
+    return question.question_state or QuestionState()
+
+
+def proposed_at(store: Store, question_id: str, answer_id: str) -> datetime | None:
+    """When `answer_id` was last proposed for the question: the time of the latest
+    `propose_answer` audit row about the question that names it; None when there is none."""
+    times = [
+        event.time
+        for event in store.query_audit(item_id=question_id)
+        if event.action == "propose_answer" and event.related_id == answer_id
+    ]
+    return max(times, default=None)
+
+
+def may_confirm(
+    store: Store, question: Item, answer_id: str, *, person_id: str, context: IngestContext
+) -> bool:
+    """Whether `person_id` may confirm (or reject) `answer_id` for the question now.
+
+    Its asker may at once. Its assigned expert may once `context.escalate_after` has passed
+    since the answer was proposed (`proposed_at`), never without such a row. No one else.
+    """
+    core = question.core.question
+    if core is not None and person_id == core.asked_by:
+        return True
+    if person_id != _state(question).assigned_expert:
+        return False
+    proposed = proposed_at(store, question.core.id, answer_id)
+    return proposed is not None and context.now() - proposed >= context.escalate_after
+
+
+def _checked(
+    store: Store,
+    question_id: str,
+    answer_id: str,
+    *,
+    person_id: str,
+    context: IngestContext,
+    actor: str,
+    refusal: str,
+) -> Item:
+    """The question as stored, once a confirm or reject of `answer_id` by `person_id` has
+    passed checks 1 to 5 of `confirm_answer`. Each refusal audited `refusal` is written
+    before its raise and outside any batch."""
+    question = store.get(question_id, INGEST_READER)
+    if (
+        question is None
+        or question.core.kind is not Kind.OPEN_QUESTION
+        or question.status not in _CONFIRMABLE
+    ):
+        raise NotFound(question_id)
+    if not context.graph.can_read(person_id, str(question.core.scope)):
+        audit(store, action=refusal, item_id=question_id, actor=actor, now=context.now())
+        raise NotAuthorised(_NOT_ASKER_OR_EXPERT)
+    if question.status is not Status.ACTIVE:
+        raise StoreError("question is not open")
+    if answer_id not in _state(question).proposed_answers:
+        raise NotFound(answer_id)
+    if not may_confirm(store, question, answer_id, person_id=person_id, context=context):
+        audit(store, action=refusal, item_id=question_id, actor=actor, now=context.now())
+        raise NotAuthorised(_NOT_ASKER_OR_EXPERT)
+    return question
+
+
+def _still_open(store: Store, question_id: str, answer_id: str) -> Item:
+    """The question read again under the write lock: still active and still proposed the
+    answer. Its refusals write no audit row, since they are inside the batch."""
+    question = store.get(question_id, INGEST_READER)
+    if question is None or question.status is not Status.ACTIVE:
+        raise StoreError("question is not open")
+    if answer_id not in _state(question).proposed_answers:
+        raise NotFound(answer_id)
+    return question
+
+
+def _available(
+    store: Store, question: Item, answer_id: str, *, person_id: str, context: IngestContext
+) -> Item:
+    """The proposed answer, read through `person_id`'s reader: live, and in the question's
+    scope or a wider one. Else `StoreError(_UNAVAILABLE)`, the same for an answer that has
+    no row, is no longer live, or is in a scope the person cannot read, so the refusal
+    tells nothing of an item they cannot read."""
+    answer = store.get(answer_id, context.graph.reader(person_id))
+    if answer is None or answer.status not in LIVE_STATUSES:
+        raise StoreError(_UNAVAILABLE)
+    answer_scope = str(answer.core.scope)
+    question_scope = str(question.core.scope)
+    if answer_scope != question_scope and not context.graph.is_wider(answer_scope, question_scope):
+        raise StoreError(_UNAVAILABLE)
+    return answer
+
+
+def confirm_answer(
+    store: Store,
+    question_id: str,
+    answer_id: str,
+    *,
+    person_id: str,
+    context: IngestContext,
+    actor: str,
+) -> Item:
+    """`person_id` confirms `answer_id` for the question, which closes it and every open
+    duplicate of it (`close_question`); the question as closed (spec Open questions >
+    Confirmation and Closing).
+
+    Its checks, in order, so that a stranger learns nothing:
+
+    1. No row, a row that is not an `open_question`, or a status other than active or
+       answered (a flagged candidate, an expired one): `NotFound(question_id)`, with no
+       audit row, exactly as an absent id.
+    2. `person_id` cannot read the question's scope: audited `refused_confirm_answer`,
+       outside any batch, then `NotAuthorised`.
+    3. The question is not active: `StoreError("question is not open")`.
+    4. `answer_id` is not among its proposals: `NotFound(answer_id)`.
+    5. `may_confirm` is false: audited `refused_confirm_answer`, then `NotAuthorised`.
+    6. The answer has no row, is not live, is in a scope that is neither the question's
+       nor a wider one, or is in one `person_id` cannot read:
+       `StoreError("the proposed answer is no longer available")`, alike for each.
+
+    Then one batch reads the question and the answer again, under the write lock, and
+    closes the question with it.
+    """
+    question = _checked(
+        store,
+        question_id,
+        answer_id,
+        person_id=person_id,
+        context=context,
+        actor=actor,
+        refusal="refused_confirm_answer",
+    )
+    _available(store, question, answer_id, person_id=person_id, context=context)
+    with store.batch():
+        current = _still_open(store, question_id, answer_id)
+        answer = _available(store, current, answer_id, person_id=person_id, context=context)
+        close_question(store, current, answer, confirmer=person_id, context=context, actor=actor)
+    closed = store.get(question_id, INGEST_READER)
+    if closed is None:  # the batch has just written it
+        raise NotFound(question_id)
+    return closed
+
+
+def reject_answer(
+    store: Store,
+    question_id: str,
+    answer_id: str,
+    *,
+    person_id: str,
+    context: IngestContext,
+    actor: str,
+) -> Item:
+    """`person_id` rejects `answer_id` as an answer to the question; the question as stored.
+
+    Checks 1 to 5 of `confirm_answer`, each refusal audited `refused_reject_answer`. Then
+    one batch drops the answer from `proposed_answers`, audits `proposal_rejected` (the
+    question as `item_id`, the answer as `related_id`; never `reject_`, which `kb status`
+    counts as an ingest rejection) and, once no proposal is left, dismisses the question's
+    open `answer_proposed` notices. The question stays active.
+    """
+    _checked(
+        store,
+        question_id,
+        answer_id,
+        person_id=person_id,
+        context=context,
+        actor=actor,
+        refusal="refused_reject_answer",
+    )
+    now = context.now()
+    with store.batch():
+        state = _state(_still_open(store, question_id, answer_id))
+        left = [each for each in state.proposed_answers if each != answer_id]
+        stored = store.update_question(
+            question_id, state.model_copy(update={"proposed_answers": left}), actor=actor
+        )
+        audit(
+            store,
+            action="proposal_rejected",
+            item_id=question_id,
+            related_id=answer_id,
+            actor=actor,
+            now=now,
+        )
+        if not left:
+            dismiss_item_notices(
+                store, question_id, NoticeKind.ANSWER_PROPOSED, now=now, actor=actor
+            )
+    return stored
+
+
+def _involves(question: Item, person_id: str) -> bool:
+    """Whether `person_id` asked the question or is its assigned expert."""
+    core = question.core.question
+    asked = core is not None and core.asked_by == person_id
+    return asked or _state(question).assigned_expert == person_id
+
+
+def questions_for(
+    store: Store, *, person_id: str, reader: Reader, context: IngestContext
+) -> list[QuestionView]:
+    """The active questions in `reader`'s scopes that `person_id` asked or is assigned, by
+    id, each as `reader` sees it.
+
+    `list_questions` takes no reader, so each listed question is read again through
+    `reader`, and dropped when that read returns nothing; its citation is built from that
+    read. A proposal is listed only when `reader` reads it and it is live, and is
+    confirmable when `may_confirm` holds for it.
+    """
+    scopes = None if reader.scopes is None else sorted(reader.scopes)
+    views: list[QuestionView] = []
+    for listed in store.list_questions(scopes=scopes):
+        if not _involves(listed, person_id):
+            continue
+        question = store.get(listed.core.id, reader)
+        if (
+            question is None
+            or question.core.question is None
+            or question.status is not Status.ACTIVE
+            or not _involves(question, person_id)
+        ):
+            continue
+        proposals = [
+            answer
+            for answer_id in _state(question).proposed_answers
+            if (answer := store.get(answer_id, reader)) is not None
+            and answer.status in LIVE_STATUSES
+        ]
+        views.append(
+            QuestionView(
+                question=_citation(question),
+                asked_by=question.core.question.asked_by,
+                assigned_expert=_state(question).assigned_expert,
+                duplicate_of=duplicate_target(question),
+                proposals=[_citation(answer) for answer in proposals],
+                confirmable=[
+                    answer.core.id
+                    for answer in proposals
+                    if may_confirm(
+                        store, question, answer.core.id, person_id=person_id, context=context
+                    )
+                ],
+            )
+        )
+    return views

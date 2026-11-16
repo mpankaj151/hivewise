@@ -58,6 +58,7 @@ from hivewise_core.testing.factories import (
     make_item,
     make_key,
 )
+from hivewise_core.testing.questions import make_question
 from hivewise_core.withdrawal import ReapproveResult, reapprove, retract
 from hivewise_sqlite.store import SqliteStore
 
@@ -496,6 +497,30 @@ def test_feedback_on_an_item_that_is_not_live_is_refused_before_any_write(
     assert after[: len(audit_before)] == audit_before
     assert [(e.action, e.actor, e.item_id) for e in after[len(audit_before) :]] == [
         ("refused_feedback", ALICE_HUMAN.id, candidate.core.id)
+    ]
+
+
+def test_a_vote_on_an_open_question_answers_not_found(store: Store, clock: FakeClock) -> None:
+    # Votes never move a question to contested: it leaves the open set only by closing or
+    # by withdrawal, so a vote on one is refused as a vote on a candidate is.
+    context = _context(clock, owners=_owners("p1"))
+    question = make_question("When is the deploy window?", status=Status.ACTIVE)
+    store.insert([question], actor="ingest")
+    qid = question.core.id
+    before = _got(store, qid)
+    audit_before = store.query_audit()
+    screen = _Screen(store)
+
+    for voter in VOTERS:
+        with pytest.raises(NotFound) as hidden:
+            _feedback(store, context, qid, voter, note="Wrong.", screen=screen)
+        assert str(hidden.value) == qid
+
+    assert store.list_votes(qid) == [] and screen.texts == []
+    after = _got(store, qid)
+    assert after.status is Status.ACTIVE and after.trust == before.trust
+    assert [(e.action, e.actor, e.item_id) for e in store.query_audit()[len(audit_before) :]] == [
+        ("refused_feedback", voter.id, qid) for voter in VOTERS
     ]
 
 

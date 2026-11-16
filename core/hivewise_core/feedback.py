@@ -43,7 +43,7 @@ from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.privacy.screen import screen_chunk
 from hivewise_core.records import NoticeKind, Principal, Vote
-from hivewise_core.schema import LIVE_STATUSES, Item, Status
+from hivewise_core.schema import LIVE_STATUSES, Item, Kind, Status
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import SEARCH_MAX, Reader, SearchQuery, Store
 from hivewise_core.trust import compute_trust
@@ -221,7 +221,9 @@ def kb_feedback(
     An item `reader` cannot read raises `NotFound`, as an absent one does, so the refusal
     reveals nothing; one that exists is audited `refused_feedback` first. So does a
     candidate in a scope the reader reads: a review queue is its reviewer's alone, and no
-    vote may tell a co-member that an id waits in one. A readable item that is not live
+    vote may tell a co-member that an id waits in one. So does an open question, whatever
+    its status: votes never make a question contested, and it leaves the open set only by
+    closing or by withdrawal. A readable item that is not live
     (superseded, held, retracted) raises `StoreError` before any write. A note is redacted,
     cut to NOTE_MAX and screened before any write and outside any batch, since the screen
     may be a model call; a flagged note is stored with its vote as injection_suspect, and
@@ -230,7 +232,7 @@ def kb_feedback(
     notice are then written in one batch.
     """
     item = store.get(item_id, reader)
-    if item is None or item.status is Status.CANDIDATE:
+    if item is None or item.status is Status.CANDIDATE or item.core.kind is Kind.OPEN_QUESTION:
         unrestricted = Reader(person_id=actor, scopes=None)
         if item is not None or store.get(item_id, unrestricted) is not None:
             # Before the raise and outside any batch, so the refusal's audit stands.

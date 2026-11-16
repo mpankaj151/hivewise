@@ -4,7 +4,10 @@ is never its asker; a duplicate links to the earliest it repeats and is not rout
 
 Step 7 for items: a written knowledge item is proposed to each open question in its own or a
 narrower scope that it answers, and the asker is told once; a narrower item that answers a
-question is flagged `wider_conflict` instead. A failed match leaves the item written."""
+question is flagged `wider_conflict` instead. A failed match leaves the item written.
+
+Closing: a question closes with every open duplicate of it, each linked to the answer and
+its asker told; auto-close, off by default, closes a question at or above its threshold."""
 
 from __future__ import annotations
 
@@ -20,6 +23,7 @@ from hivewise_core.ingest import WriteOutcome, WriteResult, ingest
 from hivewise_core.ingest_context import INGEST_READER, WIDER_CONFLICT, IngestContext
 from hivewise_core.matching import (
     QUESTION_SOURCE,
+    close_question,
     duplicate_target,
     flagged_reviewer,
     match_questions,
@@ -704,3 +708,100 @@ def test_a_failure_inside_the_batch_proposes_nothing(
     assert _rows(store, "propose_answer") == []
     assert [row.item_id for row in _rows(store, "match_deferred")] == [fact.core.id]
     assert _got(store, fact.core.id).status is Status.ACTIVE
+
+
+# --- closing ---------------------------------------------------------------------------------
+
+
+def _answered_notices(store: Store, recipient: str) -> list[str | None]:
+    """The item ids of the recipient's undismissed question_answered notices."""
+    return [
+        notice.item_id
+        for notice in store.list_notices(recipient)
+        if notice.kind is NoticeKind.QUESTION_ANSWERED
+    ]
+
+
+def _links(item: Item) -> list[tuple[LinkType, str]]:
+    return [(link.type, link.to_id) for link in item.links]
+
+
+def test_duplicates_close_with_the_question_they_duplicate(
+    store: Store, clock: FakeClock
+) -> None:  # Review Focus 5
+    question = _asked(store, clock)
+    qid = question.core.id
+    duplicate = _asked(store, clock, asker=ALICE)  # the same text: it links duplicate_of
+    did = duplicate.core.id
+    assert duplicate_target(duplicate) == qid
+    # A question answered already, linked to the same one, is left as it is.
+    answered = make_question("When does the deploy window open?", asker=CAROL)
+    store.insert([answered.model_copy(update={"status": Status.ANSWERED})], actor="t")
+    store.link(answered.core.id, LinkType.DUPLICATE_OF, qid, actor="t")
+    untouched = _got(store, answered.core.id)
+    fact = _fact("The deploy window is Tuesday.")
+    _ingest(store, clock, fact, Scripted(answers={(WINDOW, fact.core.claim): 0.9}))
+    clock.tick(hours=1)
+
+    with store.batch():
+        closed = close_question(
+            store,
+            _got(store, qid),
+            _got(store, fact.core.id),
+            confirmer="p3",
+            context=_context(clock, "p1"),
+            actor="p3",
+        )
+
+    assert closed == [qid, did]
+    got = _got(store, did)
+    assert got.status is Status.ANSWERED
+    assert got.question_state is not None
+    assert (got.question_state.answered_by, got.question_state.closed_at) == ("p3", clock.now)
+    assert sorted(_links(_got(store, fact.core.id))) == sorted(
+        [(LinkType.ANSWERS, qid), (LinkType.ANSWERS, did)]
+    )
+    assert _got(store, qid).status is Status.ANSWERED
+    # Alice asked the duplicate: she is told it is answered. Carol confirmed hers.
+    assert _answered_notices(store, "p1") == [did]
+    assert _answered_notices(store, "p3") == []
+    assert [row.item_id for row in _rows(store, "answer")] == [qid, did]
+    assert _got(store, answered.core.id) == untouched
+
+
+def test_auto_close_closes_at_or_above_the_threshold_and_is_off_by_default(
+    store: Store, clock: FakeClock
+) -> None:
+    question = _asked(store, clock)
+    qid = question.core.id
+
+    # Off by default: even a certain match is only proposed.
+    certain = _fact("The deploy window is Tuesday.")
+    _ingest(store, clock, certain, Scripted(answers={(WINDOW, certain.core.claim): 1.0}))
+    assert _got(store, qid).status is Status.ACTIVE
+    assert _proposed(store, qid) == [certain.core.id]
+
+    # Set at 0.9: a 0.89 match is proposed.
+    near = _fact("The deploy window opens at nine.")
+    scripted = Scripted(answers={(WINDOW, near.core.claim): 0.89})
+    _ingest(store, clock, near, scripted, auto_close_confidence=0.9)
+    assert _got(store, qid).status is Status.ACTIVE
+    assert _proposed(store, qid) == [certain.core.id, near.core.id]
+
+    # A 0.9 match closes it with no confirmation, its id still returned, and the asker told.
+    exact = make_item(Status.ACTIVE, claim="The deploy window is Tuesday from nine to noon.")
+    store.insert([exact], actor="t")
+    scripted = Scripted(answers={(WINDOW, exact.core.claim): 0.9})
+    context = question_context(
+        clock, scripted=scripted, owners=_owners("p1"), auto_close_confidence=0.9
+    )
+    assert match_questions(store, exact, context=context, actor="t") == [qid]
+
+    closed = _got(store, qid)
+    assert closed.status is Status.ANSWERED
+    assert closed.question_state is not None
+    assert closed.question_state.answered_by == "ingest"
+    assert closed.question_state.proposed_answers == []
+    assert (LinkType.ANSWERS, qid) in _links(_got(store, exact.core.id))
+    assert _answered_notices(store, "p3") == [qid]
+    assert _answer_proposed(store, "p3") == []

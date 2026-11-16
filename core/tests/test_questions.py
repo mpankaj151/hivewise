@@ -1,16 +1,25 @@
 """kb_ask: a question is refused outside its asker's scopes, checked, redacted, checked
 against tombstones and screened with its topics and link; it is tagged with the topics of
 its nearest readable neighbours when none are given; a flagged one waits as a candidate for
-its reviewer, and any other is opened through ingest."""
+its reviewer, and any other is opened through ingest.
+
+Confirmation: the asker confirms a proposal at once, the assigned expert once the
+escalation window has passed since it was proposed; the question is answered and linked,
+and refusals tell a stranger nothing. A rejected proposal leaves the list. `questions_for`
+shows a person the open questions they asked or are assigned, through their reader."""
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Iterator, Sequence
+from typing import Any
 
 import pytest
 
-from hivewise_core.errors import BudgetExhausted, NotAuthorised
-from hivewise_core.ingest_context import INGEST_READER
+from hivewise_core.classify import ClassifyRole
+from hivewise_core.errors import BudgetExhausted, NotAuthorised, NotFound, StoreError
+from hivewise_core.ingest import WriteOutcome, ingest
+from hivewise_core.ingest_context import INGEST_READER, IngestContext, audit, has_open_notice
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import (
     Completer,
@@ -28,10 +37,27 @@ from hivewise_core.questions import (
     TOPICS_INFERRED,
     WHERE_MAX,
     AskResult,
+    confirm_answer,
     kb_ask,
+    may_confirm,
+    proposed_at,
+    questions_for,
+    reject_answer,
 )
+from hivewise_core.records import NoticeKind, Person
 from hivewise_core.review import queue
-from hivewise_core.schema import Author, Item, Kind, Scope, Status
+from hivewise_core.schema import (
+    Approval,
+    Author,
+    Item,
+    Kind,
+    LinkType,
+    QuestionState,
+    Scope,
+    Status,
+    new_item_id,
+)
+from hivewise_core.scopes import ScopeGraph
 from hivewise_core.serving import kb_brief
 from hivewise_core.store import Reader, Store
 from hivewise_core.testing.factories import (
@@ -42,7 +68,14 @@ from hivewise_core.testing.factories import (
     make_item,
     team_graph,
 )
-from hivewise_core.testing.questions import TEAM_PLATFORM, question_context
+from hivewise_core.testing.questions import (
+    TEAM_PLATFORM,
+    Scripted,
+    make_question,
+    propose,
+    question_context,
+)
+from hivewise_core.wire import QuestionView
 from hivewise_sqlite.store import SqliteStore
 
 CAROL = Author(person_id="p3", display_name="Carol", harvester_id="h3")
@@ -424,3 +457,413 @@ def test_a_spent_screen_budget_asks_nothing(store: Store, clock: FakeClock) -> N
         _ask(store, clock, topics=["deploys"], screen=screen, budget=spent)
     assert raised.value.role == "screen"
     assert store.counts_by_status() == counts and screen.prompts == []
+
+
+# --- confirmation and closing ----------------------------------------------------------------
+
+ERIN_PERSON = Person(person_id="p5", display_name="Erin", teams=["platform"], org="acme")
+
+
+def _closing(clock: FakeClock, **overrides: Any) -> IngestContext:
+    """The context confirmation runs in: the team graph, p1 the listed expert on deploys."""
+    return question_context(clock, owners=_owners("p1"), **overrides)
+
+
+def _opened(
+    store: Store,
+    clock: FakeClock,
+    text: str,
+    *,
+    asker: Author = CAROL,
+    context: IngestContext | None = None,
+) -> Item:
+    """`asker`'s question in team:platform, opened through ingest and routed; as stored."""
+    question = make_question(text, asker=asker)
+    [result] = ingest(store, [question], actor="test", context=context or _closing(clock))
+    assert result.outcome is WriteOutcome.WRITTEN and result.target_id is None
+    return _got(store, question.core.id)
+
+
+def _answered(
+    store: Store,
+    clock: FakeClock,
+    question: Item,
+    claim: str,
+    *,
+    scope: Scope = TEAM_PLATFORM,
+    context: IngestContext | None = None,
+) -> Item:
+    """Alice's fact in `scope`, ingested so that step 7 proposes it for `question` and tells
+    its asker; the fact as stored."""
+    base = context or _closing(clock)
+    scripted = Scripted(answers={(question.core.claim, claim): 0.9})
+    matching = dataclasses.replace(
+        base, classifier=ClassifyRole(scripted, TokenBudget("classify", None))
+    )
+    fact = make_item(
+        Status.CANDIDATE,
+        claim=claim,
+        scope=scope,
+        approval=Approval(approver="p1", approved_at=clock.now),
+    )
+    [result] = ingest(store, [fact], actor="test", context=matching)
+    assert result.outcome is WriteOutcome.WRITTEN
+    assert fact.core.id in _question_state(store, question.core.id).proposed_answers
+    return _got(store, fact.core.id)
+
+
+def _question_state(store: Store, question_id: str) -> QuestionState:
+    state = _got(store, question_id).question_state
+    assert state is not None
+    return state
+
+
+def _links(item: Item) -> list[tuple[LinkType, str]]:
+    return [(link.type, link.to_id) for link in item.links]
+
+
+def _audited(store: Store, action: str) -> list[str | None]:
+    """The item ids of the `action` audit rows, in order."""
+    return [event.item_id for event in store.query_audit() if event.action == action]
+
+
+def _notice_ids(store: Store, recipient: str, kind: NoticeKind) -> list[str | None]:
+    """The item ids of the recipient's undismissed `kind` notices, in notice order."""
+    return [n.item_id for n in store.list_notices(recipient) if n.kind is kind]
+
+
+def _confirm(
+    store: Store, clock: FakeClock, question_id: str, answer_id: str, person_id: str
+) -> Item:
+    return confirm_answer(
+        store,
+        question_id,
+        answer_id,
+        person_id=person_id,
+        context=_closing(clock),
+        actor=person_id,
+    )
+
+
+def _reject(
+    store: Store, clock: FakeClock, question_id: str, answer_id: str, person_id: str
+) -> Item:
+    return reject_answer(
+        store,
+        question_id,
+        answer_id,
+        person_id=person_id,
+        context=_closing(clock),
+        actor=person_id,
+    )
+
+
+def test_the_asker_confirms_a_proposal_and_the_question_is_answered(
+    store: Store, clock: FakeClock
+) -> None:
+    question = _opened(store, clock, "When is the deploy window?")
+    qid = question.core.id
+    fact = _answered(store, clock, question, "The deploy window is Tuesday.")
+    assert has_open_notice(store, qid, NoticeKind.ANSWER_PROPOSED, recipient="p3")
+    assert has_open_notice(store, qid, NoticeKind.QUESTION_ASSIGNED, recipient="p1")
+    clock.tick(hours=2)
+
+    closed = _confirm(store, clock, qid, fact.core.id, "p3")
+
+    assert closed == _got(store, qid)
+    assert closed.status is Status.ANSWERED
+    assert closed.question_state == QuestionState(
+        assigned_expert="p1", answered_by="p3", closed_at=clock.now, proposed_answers=[]
+    )
+    assert (LinkType.ANSWERS, qid) in _links(_got(store, fact.core.id))
+    assert all(link_type is not LinkType.ANSWERED_BY for link_type, _ in _links(closed))
+    assert not has_open_notice(store, qid, NoticeKind.ANSWER_PROPOSED)
+    assert not has_open_notice(store, qid, NoticeKind.QUESTION_ASSIGNED)
+    assert _notice_ids(store, "p3", NoticeKind.QUESTION_ANSWERED) == []  # the asker confirmed
+    assert qid in _audited(store, "answer")
+
+
+def test_a_wider_answer_is_linked_from_the_question(store: Store, clock: FakeClock) -> None:
+    question = _opened(store, clock, "When is the deploy window?")
+    qid = question.core.id
+    wider = _answered(
+        store, clock, question, "Across acme the deploy window is Tuesday.", scope=ORG
+    )
+
+    closed = _confirm(store, clock, qid, wider.core.id, "p3")
+
+    assert closed.status is Status.ANSWERED
+    assert _links(closed) == [(LinkType.ANSWERED_BY, wider.core.id)]
+    assert _got(store, wider.core.id).links == []  # nothing is written to the wider item
+
+
+def test_the_expert_confirms_only_after_the_escalation_window(
+    store: Store, clock: FakeClock
+) -> None:
+    question = _opened(store, clock, "When is the deploy window?")
+    qid = question.core.id
+    fact = _answered(store, clock, question, "The deploy window is Tuesday.")
+    assert proposed_at(store, qid, fact.core.id) == clock.now
+
+    with pytest.raises(NotAuthorised):
+        _confirm(store, clock, qid, fact.core.id, "p1")
+    assert _audited(store, "refused_confirm_answer") == [qid]
+    assert _got(store, qid).status is Status.ACTIVE
+
+    clock.tick(days=2, hours=23)
+    with pytest.raises(NotAuthorised):
+        _confirm(store, clock, qid, fact.core.id, "p1")
+    assert _got(store, qid).status is Status.ACTIVE
+
+    clock.tick(hours=1)  # three days after the proposal
+    closed = _confirm(store, clock, qid, fact.core.id, "p1")
+
+    assert closed.status is Status.ANSWERED
+    assert closed.question_state is not None and closed.question_state.answered_by == "p1"
+    # The asker is notified either way.
+    assert _notice_ids(store, "p3", NoticeKind.QUESTION_ANSWERED) == [qid]
+
+
+def test_the_expert_window_counts_from_the_latest_proposal_row(
+    store: Store, clock: FakeClock
+) -> None:
+    question = _opened(store, clock, "When is the deploy window?")
+    qid = question.core.id
+    fact = make_item(Status.ACTIVE, claim="The deploy window is Tuesday.")
+    store.insert([fact], actor="test")
+    context = _closing(clock)
+
+    # No propose_answer row: the expert may not confirm, the asker may.
+    assert proposed_at(store, qid, fact.core.id) is None
+    assert not may_confirm(store, question, fact.core.id, person_id="p1", context=context)
+    assert may_confirm(store, question, fact.core.id, person_id="p3", context=context)
+
+    propose(store, qid, fact.core.id, now=clock.now)
+    later = clock.tick(days=2)
+    # The same pair proposed again later (as after a reopening): the window counts from it.
+    audit(
+        store, action="propose_answer", item_id=qid, related_id=fact.core.id, actor="t", now=later
+    )
+    stored = _got(store, qid)
+    clock.tick(days=2)
+    assert proposed_at(store, qid, fact.core.id) == later
+    assert not may_confirm(store, stored, fact.core.id, person_id="p1", context=context)
+    clock.tick(days=1)
+    assert may_confirm(store, stored, fact.core.id, person_id="p1", context=context)
+    # A reader who is neither the asker nor the expert never may.
+    assert not may_confirm(store, stored, fact.core.id, person_id="p5", context=context)
+
+
+def test_confirm_refuses_in_the_order_that_tells_a_stranger_nothing(
+    store: Store, clock: FakeClock
+) -> None:
+    def rows() -> int:
+        return len(store.query_audit())
+
+    # An absent id, and a fact's id given as the question: NotFound, nothing audited.
+    absent = new_item_id()
+    fact = make_item(Status.ACTIVE, claim="Deploys run on Tuesdays.")
+    store.insert([fact], actor="test")
+    before = rows()
+    for missing in (absent, fact.core.id):
+        with pytest.raises(NotFound) as raised:
+            _confirm(store, clock, missing, fact.core.id, "p3")
+        assert str(raised.value) == missing
+    assert rows() == before
+
+    # A flagged candidate and an expired question in team:platform answer as absent ones,
+    # to a reader of the scope, for confirm and reject alike.
+    flagged = make_question(
+        "Who owns the deploy window?",
+        asker=CAROL,
+        approved=False,
+        flags=[INJECTION_SUSPECT],
+        question_state=QuestionState(assigned_expert="p1", proposed_answers=[fact.core.id]),
+    )
+    store.put_candidate(flagged)
+    expired = make_question("Who rotates the keys?", asker=CAROL, status=Status.EXPIRED)
+    store.insert([expired], actor="test")
+    before = rows()
+    for hidden in (flagged.core.id, expired.core.id):
+        with pytest.raises(NotFound) as raised:
+            _confirm(store, clock, hidden, fact.core.id, "p3")
+        assert str(raised.value) == hidden
+        with pytest.raises(NotFound):
+            _reject(store, clock, hidden, fact.core.id, "p3")
+    assert rows() == before
+
+    # Bob (finance) cannot read a platform question: NotAuthorised, before its status is
+    # looked at, for an open one and an answered one alike.
+    question = _opened(store, clock, "When is the deploy window?")
+    qid = question.core.id
+    proposal = _answered(store, clock, question, "The deploy window is Tuesday.")
+    done = _opened(store, clock, "Where are the deploy logs?")
+    log_answer = _answered(store, clock, done, "Deploy logs are in the ops bucket.")
+    _confirm(store, clock, done.core.id, log_answer.core.id, "p3")
+    for target, answer in ((qid, proposal.core.id), (done.core.id, log_answer.core.id)):
+        with pytest.raises(NotAuthorised):
+            _confirm(store, clock, target, answer, "p2")
+    assert _audited(store, "refused_confirm_answer") == [qid, done.core.id]
+
+    # An id that was never proposed for it.
+    with pytest.raises(NotFound) as raised:
+        _confirm(store, clock, qid, fact.core.id, "p3")
+    assert str(raised.value) == fact.core.id
+
+    # Neither the asker nor the expert: Erin is carol's expert, so alice may not confirm.
+    store.put_person(ERIN_PERSON, actor="test")
+    erins = question_context(
+        clock, graph=ScopeGraph.from_persons((*TEAM_PERSONS, ERIN_PERSON)), owners=_owners("p5")
+    )
+    rotation = _opened(store, clock, "When do the deploy keys rotate?", context=erins)
+    assert _question_state(store, rotation.core.id).assigned_expert == "p5"
+    rotated = _answered(store, clock, rotation, "The deploy keys rotate monthly.", context=erins)
+    with pytest.raises(NotAuthorised):
+        confirm_answer(
+            store, rotation.core.id, rotated.core.id, person_id="p1", context=erins, actor="p1"
+        )
+    assert _audited(store, "refused_confirm_answer") == [qid, done.core.id, rotation.core.id]
+
+    # An answered question is not open.
+    with pytest.raises(StoreError, match="^question is not open$"):
+        _confirm(store, clock, done.core.id, log_answer.core.id, "p3")
+
+    # A proposal superseded since it was made is no longer available.
+    store.update_state(proposal.core.id, status=Status.SUPERSEDED, actor="test")
+    with pytest.raises(StoreError, match="^the proposed answer is no longer available$"):
+        _confirm(store, clock, qid, proposal.core.id, "p3")
+    assert _got(store, qid).status is Status.ACTIVE
+
+
+def test_a_confirm_naming_an_answer_its_confirmer_cannot_read_is_refused_as_unavailable(
+    store: Store, clock: FakeClock
+) -> None:  # Review Focus 1
+    # Today a reader of a team reads its org, but no check may rely on that. This graph is
+    # built past from_persons' check: carol reads team:platform and, in no org, not
+    # org:acme, which is still wider than team:platform through alice.
+    persons = {
+        person.person_id: (
+            Person(person_id="p3", display_name="Carol", teams=["platform"])
+            if person.person_id == "p3"
+            else person
+        )
+        for person in TEAM_PERSONS
+    }
+    graph = ScopeGraph(persons, {})
+    assert graph.is_wider("org:acme", "team:platform") and not graph.can_read("p3", "org:acme")
+    context = _closing(clock, graph=graph)
+    question = _opened(store, clock, "When is the deploy window?", context=context)
+    qid = question.core.id
+    wider = _answered(
+        store,
+        clock,
+        question,
+        "Across acme the deploy window is Tuesday.",
+        scope=ORG,
+        context=context,
+    )
+    local = _answered(store, clock, question, "The deploy window is Tuesday.", context=context)
+    store.update_state(local.core.id, status=Status.RETRACTED, actor="test")
+
+    with pytest.raises(StoreError) as unreadable:
+        confirm_answer(store, qid, wider.core.id, person_id="p3", context=context, actor="p3")
+    with pytest.raises(StoreError) as withdrawn:
+        confirm_answer(store, qid, local.core.id, person_id="p3", context=context, actor="p3")
+
+    assert str(unreadable.value) == str(withdrawn.value)
+    assert _got(store, qid).status is Status.ACTIVE
+    [view] = questions_for(store, person_id="p3", reader=graph.reader("p3"), context=context)
+    assert view.question.id == qid
+    assert view.proposals == [] and view.confirmable == []
+
+
+def test_reject_answer_drops_one_proposal_and_cancels_the_notice_with_the_last(
+    store: Store, clock: FakeClock
+) -> None:
+    question = _opened(store, clock, "When is the deploy window?")
+    qid = question.core.id
+    first = _answered(store, clock, question, "The deploy window is Tuesday.")
+    second = _answered(store, clock, question, "The deploy window opens at nine.")
+    assert _notice_ids(store, "p3", NoticeKind.ANSWER_PROPOSED) == [qid]
+
+    # The expert, inside the window, and a stranger who cannot read the scope are refused.
+    with pytest.raises(NotAuthorised):
+        _reject(store, clock, qid, first.core.id, "p1")
+    with pytest.raises(NotAuthorised):
+        _reject(store, clock, qid, first.core.id, "p2")
+    assert _audited(store, "refused_reject_answer") == [qid, qid]
+    assert _question_state(store, qid).proposed_answers == [first.core.id, second.core.id]
+
+    rejected = _reject(store, clock, qid, first.core.id, "p3")
+
+    assert rejected == _got(store, qid)
+    assert _question_state(store, qid).proposed_answers == [second.core.id]
+    assert _notice_ids(store, "p3", NoticeKind.ANSWER_PROPOSED) == [qid]
+    [row] = [e for e in store.query_audit() if e.action == "proposal_rejected"]
+    assert (row.item_id, row.related_id) == (qid, first.core.id)
+    assert not any(e.action == "reject_answer" for e in store.query_audit())
+
+    _reject(store, clock, qid, second.core.id, "p3")
+
+    assert _question_state(store, qid).proposed_answers == []
+    assert _notice_ids(store, "p3", NoticeKind.ANSWER_PROPOSED) == []
+    assert _got(store, qid).status is Status.ACTIVE
+    with pytest.raises(NotFound):
+        _reject(store, clock, qid, second.core.id, "p3")
+
+
+def test_questions_for_lists_what_a_person_asked_or_is_assigned(
+    store: Store, clock: FakeClock
+) -> None:
+    signoff = _opened(store, clock, "Who signs off a release?", asker=ALICE)  # no expert
+    assert _question_state(store, signoff.core.id).assigned_expert is None
+    window = _opened(store, clock, "When is the deploy window?")
+    fact = _answered(store, clock, window, "The deploy window is Tuesday.")
+    flagged = make_question(
+        "Who owns the deploy window?",
+        asker=CAROL,
+        approved=False,
+        flags=[INJECTION_SUSPECT],
+        question_state=QuestionState(assigned_expert="p1"),
+    )
+    store.put_candidate(flagged)
+    done = _opened(store, clock, "Where are the deploy logs?")
+    log_answer = _answered(store, clock, done, "Deploy logs are in the ops bucket.")
+    _confirm(store, clock, done.core.id, log_answer.core.id, "p3")
+    graph = team_graph()
+
+    def views(person_id: str, reader: Reader | None = None) -> list[QuestionView]:
+        return questions_for(
+            store,
+            person_id=person_id,
+            reader=reader or graph.reader(person_id),
+            context=_closing(clock),
+        )
+
+    [carols] = views("p3")
+    assert carols.question.id == window.core.id and carols.question.claim == window.core.claim
+    assert carols.question.status is Status.ACTIVE
+    assert (carols.asked_by, carols.assigned_expert, carols.duplicate_of) == ("p3", "p1", None)
+    assert [(c.id, c.claim) for c in carols.proposals] == [(fact.core.id, fact.core.claim)]
+    assert carols.confirmable == [fact.core.id]
+
+    alices = views("p1")
+    assert [view.question.id for view in alices] == sorted([window.core.id, signoff.core.id])
+    assigned = next(view for view in alices if view.question.id == window.core.id)
+    assert [c.id for c in assigned.proposals] == [fact.core.id] and assigned.confirmable == []
+    own = next(view for view in alices if view.question.id == signoff.core.id)
+    assert (own.asked_by, own.assigned_expert, own.proposals) == ("p1", None, [])
+    clock.tick(days=3)
+    assigned = next(view for view in views("p1") if view.question.id == window.core.id)
+    assert assigned.confirmable == [fact.core.id]
+
+    assert views("p2") == []
+
+    # Carol leaves team platform: she no longer reads the question she asked.
+    persons = [
+        Person(person_id="p3", display_name="Carol", org="acme")
+        if person.person_id == "p3"
+        else person
+        for person in TEAM_PERSONS
+    ]
+    assert views("p3", ScopeGraph.from_persons(persons).reader("p3")) == []

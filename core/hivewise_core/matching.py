@@ -19,9 +19,14 @@ author asked for a wider-scoped copy (spec Open questions > Matching). `match_de
 what the write paths call once their own batch has committed: a failure there never undoes
 the write, and is audited `match_deferred`.
 
+A confirmed answer closes its question (`close_question`, spec Open questions > Closing):
+the question is answered and linked to the answer, and so is every open duplicate of it,
+each asker told. Auto-close, off unless `[questions] auto_close_confidence` is set, closes a
+question at step 7 with no confirmation.
+
 Only `match_questions` opens a batch, one, for its writes, so neither it nor
 `match_deferring` is ever called inside one; every other read here runs outside one, and
-`assign_expert` writes inside its caller's.
+`assign_expert` and `close_question` write inside their caller's.
 """
 
 from __future__ import annotations
@@ -56,6 +61,8 @@ from hivewise_core.store import SearchQuery, Store
 
 # The type of an open question's one source: the question itself, where it was asked.
 QUESTION_SOURCE = "question"
+# The `answered_by` of a question closed by auto-close, which no person confirmed.
+AUTO_CLOSER = "ingest"
 
 
 def duplicate_target(item: Item) -> str | None:
@@ -275,9 +282,90 @@ def _propose(
     post_notice(store, notice, graph=context.graph, scope=str(question.core.scope), actor=actor)
 
 
+def _open_duplicates(store: Store, question_id: str) -> list[Item]:
+    """The active open questions that link `duplicate_of` the question, by id."""
+    duplicates = [
+        duplicate
+        for from_id, link_type in store.links_to(question_id)
+        if link_type is LinkType.DUPLICATE_OF
+        and (duplicate := store.get(from_id, INGEST_READER)) is not None
+        and duplicate.core.kind is Kind.OPEN_QUESTION
+        and duplicate.status is Status.ACTIVE
+    ]
+    return sorted(duplicates, key=lambda duplicate: duplicate.core.id)
+
+
+def _close_one(
+    store: Store,
+    question: Item,
+    answer: Item,
+    *,
+    confirmer: str,
+    context: IngestContext,
+    actor: str,
+) -> None:
+    question_id = question.core.id
+    answer_id = answer.core.id
+    scope = str(question.core.scope)
+    if str(answer.core.scope) == scope:
+        store.link(answer_id, LinkType.ANSWERS, question_id, actor=actor)
+    else:  # wider: the link is stored with the question, the narrower end
+        store.link(question_id, LinkType.ANSWERED_BY, answer_id, actor=actor)
+    answered = store.update_state(
+        question_id, status=Status.ANSWERED, audit_action="answer", actor=actor
+    )
+    now = context.now()
+    state = answered.question_state or QuestionState()
+    closed = state.model_copy(
+        update={"answered_by": confirmer, "closed_at": now, "proposed_answers": []}
+    )
+    store.update_question(question_id, closed, actor=actor)
+    for kind in (NoticeKind.ANSWER_PROPOSED, NoticeKind.QUESTION_ASSIGNED):
+        dismiss_item_notices(store, question_id, kind, now=now, actor=actor)
+    asker = _asker(question)
+    if asker != confirmer:
+        notice = notice_for_item(
+            question, kind=NoticeKind.QUESTION_ANSWERED, recipient=asker, now=now
+        )
+        post_notice(store, notice, graph=context.graph, scope=scope, actor=actor)
+
+
+def close_question(
+    store: Store,
+    question: Item,
+    answer: Item,
+    *,
+    confirmer: str,
+    context: IngestContext,
+    actor: str,
+) -> list[str]:
+    """Close the question with `answer`, confirmed by `confirmer` (a person, or
+    `AUTO_CLOSER`), and every active question that links `duplicate_of` it, inside the
+    caller's batch; the ids closed, the question's first and then its duplicates' by id.
+
+    For each: the answers link, from the answer when it is in the question's scope, else
+    `answered_by` from the question to the wider answer, so nothing is written to the
+    wider item; the question `answered`, audited `answer`, its state's `answered_by` the
+    confirmer, `closed_at` now and `proposed_answers` emptied, the rest kept; its open
+    `answer_proposed` and `question_assigned` notices dismissed; and one
+    `question_answered` notice to its asker, unless the asker is the confirmer.
+
+    The caller has checked the question is active and the answer live; an answer in a
+    narrower or unrelated scope is a `ValueError`, before anything is written.
+    """
+    question_scope = str(question.core.scope)
+    answer_scope = str(answer.core.scope)
+    if answer_scope != question_scope and not context.graph.is_wider(answer_scope, question_scope):
+        raise ValueError("an answer must be in the question's scope or a wider one")
+    closing = [question, *_open_duplicates(store, question.core.id)]
+    for each in closing:
+        _close_one(store, each, answer, confirmer=confirmer, context=context, actor=actor)
+    return [each.core.id for each in closing]
+
+
 def match_questions(store: Store, item: Item, *, context: IngestContext, actor: str) -> list[str]:
     """Ingest step 7 for one stored knowledge item: the ids of the open questions it was
-    proposed for, in id order.
+    proposed for or closed, in id order.
 
     Nothing runs, and `[]` is returned, unless the item's kind is a knowledge kind and its
     status live: an item written superseded answers nothing. The shortlist is the active
@@ -291,7 +379,10 @@ def match_questions(store: Store, item: Item, *, context: IngestContext, actor: 
     - In the item's scope, or one the item's is wider than: the item is proposed
       (`proposed_answers`, audited `propose_answer`), and the asker gets one
       `answer_proposed` notice unless one about the question already waits for them or they
-      wrote the item. The question stays active and unanswered.
+      wrote the item. The question stays active and unanswered. Auto-close: when
+      `context.auto_close_confidence` is set and the match's confidence is at least it,
+      the question is closed instead (`close_question`, confirmed by `AUTO_CLOSER`), with
+      its duplicates, and its asker told.
     - In a scope wider than the item's: nothing is written to the question. The item is
       flagged `wider_conflict` and its author asked for a wider-scoped copy.
 
@@ -312,29 +403,35 @@ def match_questions(store: Store, item: Item, *, context: IngestContext, actor: 
         ),
         INGEST_READER,
     )
-    matches = [
-        hit.item
-        for hit in shortlist
-        if duplicate_target(hit.item) is None
-        and item_id not in _proposed_answers(hit.item)
-        and answers_question(hit.item, item, role=context.classifier).answers
-    ]
+    matches: list[tuple[Item, float]] = []
+    for hit in shortlist:
+        if duplicate_target(hit.item) is not None or item_id in _proposed_answers(hit.item):
+            continue
+        match = answers_question(hit.item, item, role=context.classifier)
+        if match.answers:
+            matches.append((hit.item, match.confidence))
     if not matches:
         return []
-    proposed: list[str] = []
+    threshold = context.auto_close_confidence
+    acted: list[str] = []
     with store.batch():
-        for match in matches:
-            question = store.get(match.core.id, INGEST_READER)
+        for shortlisted, confidence in matches:
+            question = store.get(shortlisted.core.id, INGEST_READER)
             if question is None or not _matchable(question, item_id):
                 continue
             question_scope = str(question.core.scope)
             if question_scope == item_scope or context.graph.is_wider(item_scope, question_scope):
-                _propose(store, question, item, context=context, actor=actor)
-                proposed.append(question.core.id)
+                if threshold is not None and confidence >= threshold:
+                    close_question(
+                        store, question, item, confirmer=AUTO_CLOSER, context=context, actor=actor
+                    )
+                else:
+                    _propose(store, question, item, context=context, actor=actor)
+                acted.append(question.core.id)
             else:
                 add_flag(store, item_id, WIDER_CONFLICT, actor=actor)
                 notify_wider_conflict(store, item, context=context, actor=actor)
-    return sorted(proposed)
+    return sorted(acted)
 
 
 def match_deferring(store: Store, item_id: str, *, context: IngestContext, actor: str) -> list[str]:

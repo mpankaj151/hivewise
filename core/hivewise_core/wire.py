@@ -34,6 +34,22 @@ class DisputeView(BaseModel):
     members: list[DisputeMember]
 
 
+class QuestionView(BaseModel):
+    """An open question a person asked or is assigned, as their reader sees it.
+
+    `question` is its citation; `proposals` cite each proposed answer the reader reads that
+    is still live, in proposal order; `confirmable` holds the ids among those the person may
+    confirm now (the asker at once, the assigned expert once the escalation window has
+    passed since the proposal)."""
+
+    question: Citation
+    asked_by: str
+    assigned_expert: str | None
+    duplicate_of: str | None
+    proposals: list[Citation]
+    confirmable: list[str]
+
+
 class WithdrawalSummary(BaseModel):
     """What one forget or retract did, as POST /v1/items/{item_id}/forget and /retract answer
     it: ids and counts only.
