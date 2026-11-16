@@ -769,6 +769,37 @@ def test_duplicates_close_with_the_question_they_duplicate(
     assert _got(store, answered.core.id) == untouched
 
 
+def test_a_duplicate_closed_by_a_wider_answer_links_from_itself(
+    store: Store, clock: FakeClock
+) -> None:  # Review Focus 5
+    question = _asked(store, clock)
+    qid = question.core.id
+    duplicate = _asked(store, clock, asker=ALICE)
+    did = duplicate.core.id
+    assert duplicate_target(duplicate) == qid
+    wider = _fact("Across acme the deploy window is Tuesday.", scope=ACME)
+    _ingest(store, clock, wider, Scripted(answers={(WINDOW, wider.core.claim): 0.9}))
+    assert _proposed(store, qid) == [wider.core.id]
+
+    with store.batch():
+        closed = close_question(
+            store,
+            _got(store, qid),
+            _got(store, wider.core.id),
+            confirmer="p3",
+            context=_context(clock, "p1"),
+            actor="p3",
+        )
+
+    assert closed == [qid, did]
+    assert _links(_got(store, qid)) == [(LinkType.ANSWERED_BY, wider.core.id)]
+    assert sorted(_links(_got(store, did))) == sorted(
+        [(LinkType.DUPLICATE_OF, qid), (LinkType.ANSWERED_BY, wider.core.id)]
+    )
+    assert _got(store, wider.core.id).links == []  # nothing is written to the wider item
+    assert _got(store, did).status is Status.ANSWERED
+
+
 def test_auto_close_closes_at_or_above_the_threshold_and_is_off_by_default(
     store: Store, clock: FakeClock
 ) -> None:

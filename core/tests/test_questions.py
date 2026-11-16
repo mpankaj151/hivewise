@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from hivewise_core import questions as questions_module
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.errors import BudgetExhausted, NotAuthorised, NotFound, StoreError
 from hivewise_core.ingest import WriteOutcome, ingest
@@ -735,21 +736,18 @@ def test_confirm_refuses_in_the_order_that_tells_a_stranger_nothing(
     assert _got(store, qid).status is Status.ACTIVE
 
 
-def test_a_confirm_naming_an_answer_its_confirmer_cannot_read_is_refused_as_unavailable(
+def test_a_proposal_its_confirmer_cannot_read_answers_as_one_never_made(
     store: Store, clock: FakeClock
-) -> None:  # Review Focus 1
-    # Today a reader of a team reads its org, but no check may rely on that. This graph is
-    # built past from_persons' check: carol reads team:platform and, in no org, not
-    # org:acme, which is still wider than team:platform through alice.
-    persons = {
-        person.person_id: (
-            Person(person_id="p3", display_name="Carol", teams=["platform"])
-            if person.person_id == "p3"
-            else person
-        )
+) -> None:  # Review Focus 1, ruling T7-1
+    # Carol is in no team and no org, and reads team:platform by a grant, as a solo person
+    # is granted their `[solo] scope`. She does not read org:acme, which is still wider
+    # than team:platform through alice.
+    persons = [
+        Person(person_id="p3", display_name="Carol") if person.person_id == "p3" else person
         for person in TEAM_PERSONS
-    }
-    graph = ScopeGraph(persons, {})
+    ]
+    graph = ScopeGraph.from_persons(persons, extra={"p3": ["team:platform"]})
+    assert graph.can_read("p3", "team:platform")
     assert graph.is_wider("org:acme", "team:platform") and not graph.can_read("p3", "org:acme")
     context = _closing(clock, graph=graph)
     question = _opened(store, clock, "When is the deploy window?", context=context)
@@ -763,18 +761,86 @@ def test_a_confirm_naming_an_answer_its_confirmer_cannot_read_is_refused_as_unav
         context=context,
     )
     local = _answered(store, clock, question, "The deploy window is Tuesday.", context=context)
+    proposals = [wider.core.id, local.core.id]
+    assert _question_state(store, qid).proposed_answers == proposals
+    never = make_item(Status.ACTIVE, claim="Deploys need a ticket.")
+    store.insert([never], actor="test")
+
+    def refusal(act: Callable[..., Item], answer_id: str) -> tuple[type[Exception], str]:
+        with pytest.raises(NotFound) as raised:
+            act(store, qid, answer_id, person_id="p3", context=context, actor="p3")
+        return type(raised.value), str(raised.value)
+
+    for act in (confirm_answer, reject_answer):
+        assert refusal(act, wider.core.id) == (NotFound, wider.core.id)
+        assert refusal(act, never.core.id) == (NotFound, never.core.id)
+    assert _question_state(store, qid).proposed_answers == proposals
+    assert _audited(store, "proposal_rejected") == []
+    assert _audited(store, "refused_confirm_answer") == []
+    assert _audited(store, "refused_reject_answer") == []
+
+    # A proposal she reads that is no longer live is unavailable, and the question stays open.
     store.update_state(local.core.id, status=Status.RETRACTED, actor="test")
-
-    with pytest.raises(StoreError) as unreadable:
-        confirm_answer(store, qid, wider.core.id, person_id="p3", context=context, actor="p3")
-    with pytest.raises(StoreError) as withdrawn:
+    with pytest.raises(StoreError, match="^the proposed answer is no longer available$"):
         confirm_answer(store, qid, local.core.id, person_id="p3", context=context, actor="p3")
-
-    assert str(unreadable.value) == str(withdrawn.value)
     assert _got(store, qid).status is Status.ACTIVE
     [view] = questions_for(store, person_id="p3", reader=graph.reader("p3"), context=context)
     assert view.question.id == qid
     assert view.proposals == [] and view.confirmable == []
+
+
+def test_a_reroute_or_a_new_proposal_before_the_batch_refuses_the_old_expert(
+    store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:  # the in-batch re-check of may_confirm
+    question = _opened(store, clock, "When is the deploy window?")
+    qid = question.core.id
+    fact = _answered(store, clock, question, "The deploy window is Tuesday.")
+    real = questions_module._still_open
+
+    def raced(change: Callable[[], object]) -> Callable[[Store, str, str], Item]:
+        def still_open(store_: Store, question_id: str, answer_id: str) -> Item:
+            change()
+            return real(store_, question_id, answer_id)
+
+        return still_open
+
+    # The answer is proposed again just before the batch: the window starts afresh.
+    def again() -> None:
+        audit(
+            store,
+            action="propose_answer",
+            item_id=qid,
+            related_id=fact.core.id,
+            actor="t",
+            now=clock.now,
+        )
+
+    monkeypatch.setattr(questions_module, "_still_open", raced(again))
+    for act, refusal in ((_confirm, "refused_confirm_answer"), (_reject, "refused_reject_answer")):
+        clock.tick(days=3)  # alice, the expert, passes check 5
+        assert may_confirm(
+            store, _got(store, qid), fact.core.id, person_id="p1", context=_closing(clock)
+        )
+        with pytest.raises(NotAuthorised):
+            act(store, clock, qid, fact.core.id, "p1")
+        assert _audited(store, refusal) == [qid]
+    assert _got(store, qid).status is Status.ACTIVE
+    assert _question_state(store, qid).proposed_answers == [fact.core.id]
+    assert _audited(store, "proposal_rejected") == []
+
+    # The question is rerouted away from alice just before the batch.
+    clock.tick(days=3)
+    state = _question_state(store, qid)
+
+    def rerouted() -> None:
+        store.update_question(qid, state.model_copy(update={"assigned_expert": None}), actor="t")
+
+    monkeypatch.setattr(questions_module, "_still_open", raced(rerouted))
+    with pytest.raises(NotAuthorised):
+        _confirm(store, clock, qid, fact.core.id, "p1")
+    assert _audited(store, "refused_confirm_answer") == [qid, qid]
+    assert _got(store, qid).status is Status.ACTIVE
+    assert _question_state(store, qid).answered_by is None
 
 
 def test_reject_answer_drops_one_proposal_and_cancels_the_notice_with_the_last(

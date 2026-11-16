@@ -23,7 +23,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Literal
+from typing import Literal, NoReturn
 
 from pydantic import BaseModel
 
@@ -311,6 +311,14 @@ def may_confirm(
     return proposed is not None and context.now() - proposed >= context.escalate_after
 
 
+def _refuse(
+    store: Store, question_id: str, *, refusal: str, context: IngestContext, actor: str
+) -> NoReturn:
+    """Audit `refusal` about the question, outside any batch, then raise `NotAuthorised`."""
+    audit(store, action=refusal, item_id=question_id, actor=actor, now=context.now())
+    raise NotAuthorised(_NOT_ASKER_OR_EXPERT)
+
+
 def _checked(
     store: Store,
     question_id: str,
@@ -332,15 +340,16 @@ def _checked(
     ):
         raise NotFound(question_id)
     if not context.graph.can_read(person_id, str(question.core.scope)):
-        audit(store, action=refusal, item_id=question_id, actor=actor, now=context.now())
-        raise NotAuthorised(_NOT_ASKER_OR_EXPERT)
+        _refuse(store, question_id, refusal=refusal, context=context, actor=actor)
     if question.status is not Status.ACTIVE:
         raise StoreError("question is not open")
-    if answer_id not in _state(question).proposed_answers:
+    proposed = answer_id in _state(question).proposed_answers
+    # A proposal the person cannot read answers as one never made (ruling T7-1), so no
+    # refusal tells a reader of the question that an item they cannot read was proposed.
+    if not proposed or store.get(answer_id, context.graph.reader(person_id)) is None:
         raise NotFound(answer_id)
     if not may_confirm(store, question, answer_id, person_id=person_id, context=context):
-        audit(store, action=refusal, item_id=question_id, actor=actor, now=context.now())
-        raise NotAuthorised(_NOT_ASKER_OR_EXPERT)
+        _refuse(store, question_id, refusal=refusal, context=context, actor=actor)
     return question
 
 
@@ -385,6 +394,9 @@ def confirm_answer(
     duplicate of it (`close_question`); the question as closed (spec Open questions >
     Confirmation and Closing).
 
+    For human callers only: the person's reach comes from `context.graph`, not from a
+    token-bound `Reader`, so the server routes for it refuse agent and bot tokens.
+
     Its checks, in order, so that a stranger learns nothing:
 
     1. No row, a row that is not an `open_question`, or a status other than active or
@@ -393,14 +405,18 @@ def confirm_answer(
     2. `person_id` cannot read the question's scope: audited `refused_confirm_answer`,
        outside any batch, then `NotAuthorised`.
     3. The question is not active: `StoreError("question is not open")`.
-    4. `answer_id` is not among its proposals: `NotFound(answer_id)`.
+    4. `answer_id` is not among its proposals, or is one `person_id` cannot read through
+       `context.graph.reader(person_id)` (one with no row included):
+       `NotFound(answer_id)`, alike for each (ruling T7-1).
     5. `may_confirm` is false: audited `refused_confirm_answer`, then `NotAuthorised`.
-    6. The answer has no row, is not live, is in a scope that is neither the question's
-       nor a wider one, or is in one `person_id` cannot read:
-       `StoreError("the proposed answer is no longer available")`, alike for each.
+    6. The answer is not live, or is in a scope that is neither the question's nor a wider
+       one: `StoreError("the proposed answer is no longer available")`, alike for each, and
+       for an answer forgotten between check 4 and the batch.
 
     Then one batch reads the question and the answer again, under the write lock, and
-    closes the question with it.
+    checks `may_confirm` again: an expert rerouted, or an answer proposed again, since
+    check 5 ends the batch with nothing written, and the refusal is audited, outside it,
+    as check 5's is. Else the batch closes the question with the answer.
     """
     question = _checked(
         store,
@@ -414,8 +430,14 @@ def confirm_answer(
     _available(store, question, answer_id, person_id=person_id, context=context)
     with store.batch():
         current = _still_open(store, question_id, answer_id)
-        answer = _available(store, current, answer_id, person_id=person_id, context=context)
-        close_question(store, current, answer, confirmer=person_id, context=context, actor=actor)
+        allowed = may_confirm(store, current, answer_id, person_id=person_id, context=context)
+        if allowed:
+            answer = _available(store, current, answer_id, person_id=person_id, context=context)
+            close_question(
+                store, current, answer, confirmer=person_id, context=context, actor=actor
+            )
+    if not allowed:
+        _refuse(store, question_id, refusal="refused_confirm_answer", context=context, actor=actor)
     closed = store.get(question_id, INGEST_READER)
     if closed is None:  # the batch has just written it
         raise NotFound(question_id)
@@ -433,8 +455,13 @@ def reject_answer(
 ) -> Item:
     """`person_id` rejects `answer_id` as an answer to the question; the question as stored.
 
-    Checks 1 to 5 of `confirm_answer`, each refusal audited `refused_reject_answer`. Then
-    one batch drops the answer from `proposed_answers`, audits `proposal_rejected` (the
+    For human callers only, as `confirm_answer` is: the person's reach comes from
+    `context.graph`, so the server routes for it refuse agent and bot tokens.
+
+    Checks 1 to 5 of `confirm_answer`, each refusal audited `refused_reject_answer`; a
+    proposal the person cannot read answers as one never made. Then one batch reads the
+    question again and checks `may_confirm` again, refused as `confirm_answer`'s re-check
+    is. Else it drops the answer from `proposed_answers`, audits `proposal_rejected` (the
     question as `item_id`, the answer as `related_id`; never `reject_`, which `kb status`
     counts as an ingest rejection) and, once no proposal is left, dismisses the question's
     open `answer_proposed` notices. The question stays active.
@@ -449,24 +476,29 @@ def reject_answer(
         refusal="refused_reject_answer",
     )
     now = context.now()
+    stored: Item | None = None
     with store.batch():
-        state = _state(_still_open(store, question_id, answer_id))
-        left = [each for each in state.proposed_answers if each != answer_id]
-        stored = store.update_question(
-            question_id, state.model_copy(update={"proposed_answers": left}), actor=actor
-        )
-        audit(
-            store,
-            action="proposal_rejected",
-            item_id=question_id,
-            related_id=answer_id,
-            actor=actor,
-            now=now,
-        )
-        if not left:
-            dismiss_item_notices(
-                store, question_id, NoticeKind.ANSWER_PROPOSED, now=now, actor=actor
+        current = _still_open(store, question_id, answer_id)
+        if may_confirm(store, current, answer_id, person_id=person_id, context=context):
+            state = _state(current)
+            left = [each for each in state.proposed_answers if each != answer_id]
+            stored = store.update_question(
+                question_id, state.model_copy(update={"proposed_answers": left}), actor=actor
             )
+            audit(
+                store,
+                action="proposal_rejected",
+                item_id=question_id,
+                related_id=answer_id,
+                actor=actor,
+                now=now,
+            )
+            if not left:
+                dismiss_item_notices(
+                    store, question_id, NoticeKind.ANSWER_PROPOSED, now=now, actor=actor
+                )
+    if stored is None:
+        _refuse(store, question_id, refusal="refused_reject_answer", context=context, actor=actor)
     return stored
 
 
