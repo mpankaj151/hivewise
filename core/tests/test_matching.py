@@ -1,28 +1,35 @@
 """The question write path: an approved question is verified, checked against tombstones,
 compared with the open questions in its scope, written active and routed to an expert who
-is never its asker; a duplicate links to the earliest it repeats and is not routed."""
+is never its asker; a duplicate links to the earliest it repeats and is not routed.
+
+Step 7 for items: a written knowledge item is proposed to each open question in its own or a
+narrower scope that it answers, and the asker is told once; a narrower item that answers a
+question is flagged `wider_conflict` instead. A failed match leaves the item written."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 
 from hivewise_core.classify import ClassifyRole
-from hivewise_core.errors import BudgetExhausted
+from hivewise_core.errors import BudgetExhausted, StoreError
 from hivewise_core.ingest import WriteOutcome, WriteResult, ingest
-from hivewise_core.ingest_context import INGEST_READER, IngestContext
+from hivewise_core.ingest_context import INGEST_READER, WIDER_CONFLICT, IngestContext
 from hivewise_core.matching import (
     QUESTION_SOURCE,
     duplicate_target,
     flagged_reviewer,
+    match_questions,
     route_question,
 )
 from hivewise_core.memory_store import MemoryStore
-from hivewise_core.models import FakeEmbedder, TokenBudget
+from hivewise_core.models import FakeEmbedder, TokenBudget, Usage
 from hivewise_core.owners import OwnersEntry, OwnersFile, Routing
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
-from hivewise_core.records import AuditEvent, NoticeKind, Person
+from hivewise_core.records import AuditEvent, Notice, NoticeKind, Person
+from hivewise_core.review import accept
 from hivewise_core.schema import (
     Approval,
     Author,
@@ -43,7 +50,12 @@ from hivewise_core.testing.factories import (
     FakeClock,
     make_item,
 )
-from hivewise_core.testing.questions import Scripted, make_question, question_context
+from hivewise_core.testing.questions import (
+    TEAM_PLATFORM,
+    Scripted,
+    make_question,
+    question_context,
+)
 from hivewise_sqlite.store import SqliteStore
 
 CAROL = Author(person_id="p3", display_name="Carol", harvester_id="h3")
@@ -367,3 +379,227 @@ def test_a_spent_classify_budget_writes_nothing(store: Store, clock: FakeClock) 
 
     assert store.get(freeze.core.id, INGEST_READER) is None
     assert [q.core.id for q in store.list_questions(scopes=None)] == [window.core.id]
+
+
+# --- step 7 for items: proposals ------------------------------------------------------------
+
+WINDOW = "When is the deploy window?"
+ACME = Scope(kind="org", id="acme")
+FINANCE = Scope(kind="team", id="finance")
+
+
+def _asked(store: Store, clock: FakeClock, text: str = WINDOW, *, asker: Author = CAROL) -> Item:
+    """`asker`'s question, ingested in team:platform with p1 its listed expert; the question
+    as stored."""
+    question = make_question(text, asker=asker)
+    [result] = ingest(store, [question], actor="t", context=_context(clock, "p1"))
+    assert result.outcome is WriteOutcome.WRITTEN
+    return _got(store, question.core.id)
+
+
+def _fact(claim: str, *, author: Author = ALICE, scope: Scope = TEAM_PLATFORM) -> Item:
+    """A candidate fact by `author` in `scope`, approved by its author."""
+    assert author.person_id is not None
+    approval = Approval(approver=author.person_id, approved_at=T0)
+    return make_item(Status.CANDIDATE, claim=claim, author=author, scope=scope, approval=approval)
+
+
+def _ingest(
+    store: Store, clock: FakeClock, item: Item, scripted: Scripted, **overrides: Any
+) -> WriteResult:
+    context = question_context(clock, scripted=scripted, owners=_owners("p1"), **overrides)
+    [result] = ingest(store, [item], actor="t", context=context)
+    return result
+
+
+def _proposed(store: Store, question_id: str) -> list[str]:
+    return _state(store, question_id).proposed_answers
+
+
+def _answer_proposed(store: Store, recipient: str) -> list[Notice]:
+    """The recipient's undismissed answer_proposed notices, in notice order."""
+    return [
+        notice
+        for notice in store.list_notices(recipient)
+        if notice.kind is NoticeKind.ANSWER_PROPOSED
+    ]
+
+
+def test_a_matching_item_is_proposed_to_the_asker(store: Store, clock: FakeClock) -> None:
+    question = _asked(store, clock)
+    qid = question.core.id
+    fact = _fact("The deploy window is Tuesday.")
+
+    result = _ingest(store, clock, fact, Scripted(answers={(WINDOW, fact.core.claim): 0.9}))
+
+    assert result == WriteResult(id=fact.core.id, outcome=WriteOutcome.WRITTEN)
+    assert _proposed(store, qid) == [fact.core.id]
+    got = _got(store, qid)
+    assert got.status is Status.ACTIVE
+    assert got.links == []  # proposed, never linked answered_by
+    [notice] = _answer_proposed(store, "p3")
+    assert notice.item_id == qid
+    [row] = _rows(store, "propose_answer")
+    assert (row.item_id, row.related_id) == (qid, fact.core.id)
+
+    # A second matching fact is proposed too; the asker still has one notice waiting.
+    second = _fact("The deploy window opens at nine.")
+    _ingest(store, clock, second, Scripted(answers={(WINDOW, second.core.claim): 0.8}))
+    assert _proposed(store, qid) == [fact.core.id, second.core.id]
+    assert [n.item_id for n in _answer_proposed(store, "p3")] == [qid]
+    assert [row.related_id for row in _rows(store, "propose_answer")] == [
+        fact.core.id,
+        second.core.id,
+    ]
+
+    # A fact the script does not match is asked about and leaves the question as it was.
+    before = _got(store, qid)
+    scripted = Scripted()
+    _ingest(store, clock, _fact("The deploy window closes at noon."), scripted)
+    assert "QuestionMatch" in scripted.calls
+    assert _got(store, qid) == before
+
+    # No open question in a related scope: no question-match call at all.
+    scripted = Scripted()
+    elsewhere = _fact("The deploy window for finance is Monday.", author=BOB, scope=FINANCE)
+    assert _ingest(store, clock, elsewhere, scripted).outcome is WriteOutcome.WRITTEN
+    assert "QuestionMatch" not in scripted.calls
+
+    # The asker wrote the answer: it is proposed, and no notice about it goes to the asker.
+    signoff = _asked(store, clock, "Who signs off a release?")
+    own = _fact("The release manager signs off a release.", author=CAROL)
+    _ingest(store, clock, own, Scripted(answers={(signoff.core.claim, own.core.claim): 0.9}))
+    assert _proposed(store, signoff.core.id) == [own.core.id]
+    assert [n.item_id for n in _answer_proposed(store, "p3")] == [qid]
+
+
+def test_only_the_same_or_a_wider_scope_can_answer(store: Store, clock: FakeClock) -> None:
+    question = _asked(store, clock)
+    qid = question.core.id
+
+    # Wider: an org:acme fact answers a team:platform question.
+    wider = _fact("Across acme the deploy window is Tuesday.", scope=ACME)
+    _ingest(store, clock, wider, Scripted(answers={(WINDOW, wider.core.claim): 0.9}))
+    assert _proposed(store, qid) == [wider.core.id]
+
+    # Narrower: alice's own person scope never answers it. Her fact is flagged and she is
+    # asked for a wider-scoped copy.
+    before = _got(store, qid)
+    narrower = _fact("My deploy window is Wednesday.", scope=PERSON_P1)
+    _ingest(store, clock, narrower, Scripted(answers={(WINDOW, narrower.core.claim): 0.9}))
+    assert _got(store, qid) == before
+    assert _got(store, narrower.core.id).flags == [WIDER_CONFLICT]
+    [notice] = [n for n in store.list_notices("p1") if n.kind is NoticeKind.WIDER_CONFLICT]
+    assert notice.item_id == narrower.core.id
+    assert [row.related_id for row in _rows(store, "propose_answer")] == [wider.core.id]
+
+    # Unrelated: a team:finance fact is never asked about a team:platform question.
+    finance = _fact("The finance deploy window is Monday.", author=BOB, scope=FINANCE)
+    scripted = Scripted(answers={(WINDOW, finance.core.claim): 0.9})
+    _ingest(store, clock, finance, scripted)
+    assert "QuestionMatch" not in scripted.calls
+    assert _got(store, qid) == before
+    assert _got(store, finance.core.id).flags == []
+
+
+def test_duplicates_and_flagged_questions_are_never_matched(store: Store, clock: FakeClock) -> None:
+    question = _asked(store, clock)
+    duplicate = _asked(store, clock, asker=ALICE)  # the same text: it links duplicate_of
+    assert duplicate_target(duplicate) == question.core.id
+    flagged_text = "Who owns the deploy window?"
+    flagged = make_question(
+        flagged_text,
+        asker=CAROL,
+        approved=False,
+        flags=[INJECTION_SUSPECT],
+        question_state=QuestionState(assigned_expert="p1"),
+    )
+    store.put_candidate(flagged)
+    candidate = _got(store, flagged.core.id)
+    fact = _fact("The deploy window is Tuesday.")
+    answers = {(WINDOW, fact.core.claim): 0.9, (flagged_text, fact.core.claim): 0.9}
+    scripted = Scripted(answers=answers)
+
+    _ingest(store, clock, fact, scripted)
+
+    assert scripted.calls.count("QuestionMatch") == 1
+    assert _proposed(store, question.core.id) == [fact.core.id]
+    assert _proposed(store, duplicate.core.id) == []
+    assert _got(store, flagged.core.id) == candidate
+
+
+def test_a_failed_match_leaves_the_item_written_and_reported(
+    store: Store, clock: FakeClock
+) -> None:
+    qid = _asked(store, clock).core.id
+
+    # A classify outage during step 7.
+    fact = _fact("The deploy window is Tuesday.")
+    result = _ingest(store, clock, fact, Scripted(fail=StoreError))
+    assert result == WriteResult(id=fact.core.id, outcome=WriteOutcome.WRITTEN)
+    assert _got(store, fact.core.id).status is Status.ACTIVE
+    assert [row.item_id for row in _rows(store, "match_deferred")] == [fact.core.id]
+    assert _proposed(store, qid) == []
+    assert _answer_proposed(store, "p3") == []
+
+    # Step 5 spends the budget on the one knowledge neighbour, so step 7 makes no call.
+    scripted = Scripted(usage=Usage(prompt_tokens=5))
+    spent = ClassifyRole(scripted, TokenBudget("classify", 1))
+    later = _fact("The deploy window moved to Thursday.")
+    result = _ingest(store, clock, later, scripted, classifier=spent)
+    assert result == WriteResult(id=later.core.id, outcome=WriteOutcome.WRITTEN)
+    assert scripted.calls == ["Classification"]
+    assert [row.item_id for row in _rows(store, "match_deferred")] == [
+        fact.core.id,
+        later.core.id,
+    ]
+    assert _proposed(store, qid) == []
+
+    # Through review.accept: written, and the run does not stop on step 7's budget. Step 5
+    # now classifies two neighbours, which spend the budget between them.
+    queued = make_item(Status.CANDIDATE, claim="The deploy window is all of Friday.")
+    store.put_candidate(queued)
+    scripted = Scripted(usage=Usage(prompt_tokens=5))
+    context = question_context(
+        clock,
+        scripted=scripted,
+        owners=_owners("p1"),
+        classifier=ClassifyRole(scripted, TokenBudget("classify", 10)),
+    )
+    report = accept(
+        store,
+        [queued.core.id],
+        reviewer="p1",
+        approver="p1",
+        actor="p1",
+        include_flagged=False,
+        context=context,
+    )
+    assert report.written == [WriteResult(id=queued.core.id, outcome=WriteOutcome.WRITTEN)]
+    assert report.stopped is None
+    assert scripted.calls == ["Classification", "Classification"]
+    assert _rows(store, "match_deferred")[-1].item_id == queued.core.id
+    assert _proposed(store, qid) == []
+
+
+def test_superseded_and_merged_writes_are_not_matched(store: Store, clock: FakeClock) -> None:
+    qid = _asked(store, clock).core.id
+    claim = "The deploy window is Tuesday."
+    old = make_item(Status.SUPERSEDED, claim=claim)
+    store.insert([old], actor="t")
+    scripted = Scripted(answers={(WINDOW, claim): 0.9})
+    context = question_context(clock, scripted=scripted, owners=_owners("p1"))
+
+    assert match_questions(store, _got(store, old.core.id), context=context, actor="t") == []
+    assert "QuestionMatch" not in scripted.calls
+    assert _proposed(store, qid) == []
+
+    # The first live copy is proposed; an exact duplicate merges into it and is not matched.
+    first = _fact(claim)
+    _ingest(store, clock, first, Scripted(answers={(WINDOW, claim): 0.9}))
+    assert _proposed(store, qid) == [first.core.id]
+    scripted = Scripted(answers={(WINDOW, claim): 0.9})
+    result = _ingest(store, clock, _fact(claim, author=CAROL), scripted)
+    assert result.outcome is WriteOutcome.MERGED
+    assert "QuestionMatch" not in scripted.calls
+    assert _proposed(store, qid) == [first.core.id]

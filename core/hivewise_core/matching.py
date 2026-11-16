@@ -11,26 +11,47 @@ A question is never routed to its asker (D7: a named expert is asked). In a team
 scope it goes to the first entry of `expert_order` who is not the asker, else to no one; in
 the asker's own person scope it has no expert, since no one else reads it.
 
-Nothing here opens a batch: the reads run outside one, and `assign_expert` writes inside
-its caller's.
+Step 7 for a written knowledge item (`match_questions`) asks the classify role whether it
+answers each open question in its own scope and every wider and narrower one. Only an item
+in the question's scope or a wider one can answer it: it is proposed, and the asker told. A
+match from a narrower item is never proposed; the item is flagged `wider_conflict` and its
+author asked for a wider-scoped copy (spec Open questions > Matching). `match_deferring` is
+what the write paths call once their own batch has committed: a failure there never undoes
+the write, and is audited `match_deferred`.
+
+Only `match_questions` opens a batch, one, for its writes, so neither it nor
+`match_deferring` is ever called inside one; every other read here runs outside one, and
+`assign_expert` writes inside its caller's.
 """
 
 from __future__ import annotations
 
-from hivewise_core.classify import ClassifyLabel, classify_pair
-from hivewise_core.errors import NotFound
+from hivewise_core.classify import ClassifyLabel, answers_question, classify_pair
+from hivewise_core.errors import HivewiseError, NotFound
 from hivewise_core.ingest_context import (
     INGEST_READER,
+    WIDER_CONFLICT,
     IngestContext,
+    add_flag,
     audit,
     dismiss_item_notices,
+    has_open_notice,
     ingestion_order,
     notice_for_item,
+    notify_wider_conflict,
     post_notice,
 )
 from hivewise_core.owners import Routing, expert_order, route
 from hivewise_core.records import NoticeKind
-from hivewise_core.schema import Item, Kind, LinkType, QuestionState, Status
+from hivewise_core.schema import (
+    KNOWLEDGE_KINDS,
+    LIVE_STATUSES,
+    Item,
+    Kind,
+    LinkType,
+    QuestionState,
+    Status,
+)
 from hivewise_core.store import SearchQuery, Store
 
 # The type of an open question's one source: the question itself, where it was asked.
@@ -207,3 +228,128 @@ def assign_expert(
             now=now,
         )
     return assigned
+
+
+def _proposed_answers(question: Item) -> list[str]:
+    state = question.question_state
+    return [] if state is None else state.proposed_answers
+
+
+def _matchable(question: Item, item_id: str) -> bool:
+    """Whether the question, read again, can still take the item as a proposal: active, not
+    a duplicate, and not already proposed the item."""
+    return (
+        question.status is Status.ACTIVE
+        and duplicate_target(question) is None
+        and item_id not in _proposed_answers(question)
+    )
+
+
+def _propose(
+    store: Store, question: Item, item: Item, *, context: IngestContext, actor: str
+) -> None:
+    """Append the item to the question's `proposed_answers`, audited `propose_answer`, and
+    tell its asker by one `answer_proposed` notice, unless one about the question already
+    waits for them or they wrote the item. Inside the caller's batch."""
+    question_id = question.core.id
+    state = question.question_state or QuestionState()
+    proposed = [*state.proposed_answers, item.core.id]
+    store.update_question(
+        question_id, state.model_copy(update={"proposed_answers": proposed}), actor=actor
+    )
+    now = context.now()
+    audit(
+        store,
+        action="propose_answer",
+        item_id=question_id,
+        related_id=item.core.id,
+        actor=actor,
+        now=now,
+    )
+    asker = _asker(question)
+    if asker == item.core.author.person_id or has_open_notice(
+        store, question_id, NoticeKind.ANSWER_PROPOSED, recipient=asker
+    ):
+        return
+    notice = notice_for_item(question, kind=NoticeKind.ANSWER_PROPOSED, recipient=asker, now=now)
+    post_notice(store, notice, graph=context.graph, scope=str(question.core.scope), actor=actor)
+
+
+def match_questions(store: Store, item: Item, *, context: IngestContext, actor: str) -> list[str]:
+    """Ingest step 7 for one stored knowledge item: the ids of the open questions it was
+    proposed for, in id order.
+
+    Nothing runs, and `[]` is returned, unless the item's kind is a knowledge kind and its
+    status live: an item written superseded answers nothing. The shortlist is the active
+    open questions `store.search` finds for its claim in its own scope and every wider and
+    narrower one, at most `context.shortlist_k`, less each that links `duplicate_of` or
+    already lists the item; flagged questions are candidates, so never among them. The
+    classify role is asked about each, outside any batch, and those it says the item
+    answers are acted on in one batch this opens, each read again and skipped unless it is
+    still active, unlinked and without the item:
+
+    - In the item's scope, or one the item's is wider than: the item is proposed
+      (`proposed_answers`, audited `propose_answer`), and the asker gets one
+      `answer_proposed` notice unless one about the question already waits for them or they
+      wrote the item. The question stays active and unanswered.
+    - In a scope wider than the item's: nothing is written to the question. The item is
+      flagged `wider_conflict` and its author asked for a wider-scoped copy.
+
+    `BudgetExhausted` and any other failure propagate, before the batch writes anything or
+    rolling it back, so nothing is half-proposed.
+    """
+    if item.core.kind not in KNOWLEDGE_KINDS or item.status not in LIVE_STATUSES:
+        return []
+    item_id = item.core.id
+    item_scope = str(item.core.scope)
+    shortlist = store.search(
+        SearchQuery(
+            text=item.core.claim,
+            kinds={Kind.OPEN_QUESTION},
+            statuses={Status.ACTIVE},
+            scopes=set(context.graph.related(item_scope)),
+            k=context.shortlist_k,
+        ),
+        INGEST_READER,
+    )
+    matches = [
+        hit.item
+        for hit in shortlist
+        if duplicate_target(hit.item) is None
+        and item_id not in _proposed_answers(hit.item)
+        and answers_question(hit.item, item, role=context.classifier).answers
+    ]
+    if not matches:
+        return []
+    proposed: list[str] = []
+    with store.batch():
+        for match in matches:
+            question = store.get(match.core.id, INGEST_READER)
+            if question is None or not _matchable(question, item_id):
+                continue
+            question_scope = str(question.core.scope)
+            if question_scope == item_scope or context.graph.is_wider(item_scope, question_scope):
+                _propose(store, question, item, context=context, actor=actor)
+                proposed.append(question.core.id)
+            else:
+                add_flag(store, item_id, WIDER_CONFLICT, actor=actor)
+                notify_wider_conflict(store, item, context=context, actor=actor)
+    return sorted(proposed)
+
+
+def match_deferring(store: Store, item_id: str, *, context: IngestContext, actor: str) -> list[str]:
+    """Step 7 for a stored item, as the write paths run it once their own batch has
+    committed: `match_questions` for the item read now, `[]` when it has no row.
+
+    A `HivewiseError`, `BudgetExhausted` or a classify outage included, is audited
+    `match_deferred` with the item's id, outside any batch, and gives `[]`: the item stays
+    written and its write is reported as it was. Nothing queues the match again.
+    """
+    try:
+        item = store.get(item_id, INGEST_READER)
+        if item is None:
+            return []
+        return match_questions(store, item, context=context, actor=actor)
+    except HivewiseError:
+        audit(store, action="match_deferred", item_id=item_id, actor=actor, now=context.now())
+        return []

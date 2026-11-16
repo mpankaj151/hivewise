@@ -72,6 +72,7 @@ from hivewise_core.testing.factories import (
     make_dispute,
     make_item,
 )
+from hivewise_core.testing.questions import Scripted, make_question, question_context
 from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY
 from hivewise_sqlite.store import SqliteStore
 
@@ -959,3 +960,22 @@ def test_ruling_trust_follows_the_configured_ruling_authority(
         d = _open(store, context, a, b)
         result = _rule(store, d, RulingOutcome.CONTEXTS, context=context, claim=f"Region {n}.")
         assert _got(store, result.ruling_id).trust == trust
+
+
+def test_a_ruling_is_matched_against_open_questions(store: Store, clock: FakeClock) -> None:
+    window = "When is the deploy window?"
+    claim = "The deploy window is Tuesday."
+    context = question_context(clock, scripted=Scripted(answers={(window, claim): 0.9}))
+    a = _kept(store, "Deploys freeze on Fridays.")
+    b = _kept(store, "Deploys never freeze.")
+    dispute = _open(store, context, a, b)
+    assert dispute.owner == "p1"
+    question = make_question(window, asker=CAROL)
+    [asked] = ingest(store, [question], actor="t", context=context)
+    assert asked.outcome is WriteOutcome.WRITTEN
+    clock.tick(hours=1)
+
+    result = _rule(store, dispute, RulingOutcome.REPLACE, context=context, claim=claim)
+
+    state = _got(store, question.core.id).question_state
+    assert state is not None and state.proposed_answers == [result.ruling_id]

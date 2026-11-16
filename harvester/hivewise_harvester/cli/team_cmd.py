@@ -28,6 +28,7 @@ from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
     DirOption,
     JsonOption,
+    _classifier,
     _erase_remote_or_local,
     _merged_target,
     _with_remote,
@@ -359,27 +360,30 @@ def kb_rule(
         return
 
     def body(solo: Solo) -> int:
-        # A ruling classifies nothing, so the context has no spend to keep.
-        context = team.ingest_context(solo, build_classifier(solo.config))
-        # A dispute whose stored owner is no longer eligible is ruled by the owner routed now.
-        reroute_open_disputes(solo.store, context=context, actor=solo.person_id)
-        try:
-            result = rule(
-                solo.store,
-                dispute_id,
-                outcome=outcome,
-                owner=solo.person_id,
-                claim=None if keeps else value,
-                keep_id=value if keeps else None,
-                context=context,
-                blocklist=solo.config.privacy.blocklist,
-                actor=solo.person_id,
-            )
-        except (RulingBlocked, ValueError) as exc:
-            # Exit 2, as kb add's block does. A ValueError (a keep outside the dispute, an
-            # empty claim) is no HivewiseError, so _with_solo would let it escape.
-            typer.echo(str(exc), err=True)
-            return 2
+        # Step 7 may classify the ruling against open questions, so the classify spend is
+        # added to harvest-status.json.
+        with _classifier(solo) as classifier:
+            context = team.ingest_context(solo, classifier)
+            # A dispute whose stored owner is no longer eligible is ruled by the owner routed
+            # now.
+            reroute_open_disputes(solo.store, context=context, actor=solo.person_id)
+            try:
+                result = rule(
+                    solo.store,
+                    dispute_id,
+                    outcome=outcome,
+                    owner=solo.person_id,
+                    claim=None if keeps else value,
+                    keep_id=value if keeps else None,
+                    context=context,
+                    blocklist=solo.config.privacy.blocklist,
+                    actor=solo.person_id,
+                )
+            except (RulingBlocked, ValueError) as exc:
+                # Exit 2, as kb add's block does. A ValueError (a keep outside the dispute,
+                # an empty claim) is no HivewiseError, so _with_solo would let it escape.
+                typer.echo(str(exc), err=True)
+                return 2
         typer.echo(_ruled_line(result))
         return 0
 

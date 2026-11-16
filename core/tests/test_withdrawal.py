@@ -19,6 +19,7 @@ import pytest
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.disputes import RulingOutcome, open_or_join, rule
 from hivewise_core.errors import BudgetExhausted, NotAuthorised, NotFound, StoreError
+from hivewise_core.ingest import WriteOutcome, ingest
 from hivewise_core.ingest_context import IngestContext, notice_for_item
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Completion, FakeEmbedder, TokenBudget, Usage, data_payload
@@ -58,6 +59,7 @@ from hivewise_core.testing.factories import (
     make_item,
     make_key,
 )
+from hivewise_core.testing.questions import Scripted, make_question, question_context
 from hivewise_core.trust import compute_trust
 from hivewise_core.withdrawal import (
     CompromiseReport,
@@ -1198,6 +1200,28 @@ def test_a_tombstoned_held_item_is_declined_on_reapprove_and_leaves_no_tombstone
     assert sum(stone is not None for stone in before) == 1
     assert _rejections(store, held.core.id) == ["reject_tombstone"]
     assert "reapprove" not in _actions(store, held.core.id)
+
+
+def test_a_reapproved_item_is_matched_against_open_questions(
+    store: Store, clock: FakeClock
+) -> None:
+    window = "When is the deploy window?"
+    claim = "The deploy window is Tuesday."
+    context = question_context(clock, scripted=Scripted(answers={(window, claim): 0.9}))
+    key = _enrolled(store)
+    held = _held(store, clock, context, claim, key)
+    clock.tick(hours=1)
+    # Carol asks while the answer is held: nothing can be proposed yet.
+    question = make_question(window, asker=CAROL)
+    [asked] = ingest(store, [question], actor="t", context=context)
+    assert asked.outcome is WriteOutcome.WRITTEN
+    clock.tick(hours=1)
+
+    result = reapprove(store, held.core.id, person_id="p1", context=context, actor="p1")
+
+    assert isinstance(result, ReapproveResult) and result.item.status is Status.ACTIVE
+    state = _got(store, question.core.id).question_state
+    assert state is not None and state.proposed_answers == [held.core.id]
 
 
 def test_decline_removes_the_row_without_a_tombstone_and_notifies_co_contributors(

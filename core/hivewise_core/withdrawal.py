@@ -56,6 +56,7 @@ from hivewise_core.ingest_context import (
     post_notice,
     tombstoned,
 )
+from hivewise_core.matching import match_deferring
 from hivewise_core.owners import OwnersFile
 from hivewise_core.privacy.pipeline import KEY_COMPROMISED
 from hivewise_core.records import (
@@ -870,7 +871,8 @@ def reapprove(
     reason. Otherwise one batch makes the item active, or contested when its votes meet the
     threshold (`settle_live`), with valid_to cleared and key_compromised removed, audited
     `reapprove` (its new provenance), and dismisses its held notices. After it commits the
-    item is re-checked, and the result carries it as it then stands.
+    item is re-checked, then step 7 runs for it (`match_deferring`: a failure there is
+    audited `match_deferred`, never raised), and the result carries it as it then stands.
     """
     item = _row(store, item_id)
     _check_signer(
@@ -899,6 +901,7 @@ def reapprove(
         )
         dismiss_item_notices(store, item_id, NoticeKind.HELD, now=context.now(), actor=actor)
     rechecked, deferred = recheck_all(store, [item_id], context=context, actor=actor)
+    match_deferring(store, item_id, context=context, actor=actor)
     return ReapproveResult(item=_row(store, item_id), rechecked=rechecked, deferred=deferred)
 
 

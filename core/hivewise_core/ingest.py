@@ -63,6 +63,12 @@ it, pointing at the wider one, which every reader of the narrower one can read:
   opens.
 - different_context: the narrower links `related` to the wider.
 
+Step 7 runs for a fresh write (WRITTEN) once its batch has committed
+(`matching.match_deferring`): the item is proposed to each open question it answers in its
+own or a narrower scope. A failure there, a spent classify budget included, is audited
+`match_deferred` and the item stays written and reported `written`. A merge, block,
+rejection or no-op runs no step 7, and an item written superseded answers nothing.
+
 `recheck` re-runs steps 4 to 6 for an item that already has a row, when withdrawal restores
 or unlinks it: the same shortlist and acts, except that a same-scope duplicate never merges
 but links the later-ingested item `duplicate_of` the earlier one.
@@ -103,7 +109,12 @@ from hivewise_core.ingest_context import WIDER_CONFLICT as WIDER_CONFLICT
 from hivewise_core.ingest_context import WriteOutcome as WriteOutcome
 from hivewise_core.ingest_context import WriteResult as WriteResult
 from hivewise_core.keys import verify_core
-from hivewise_core.matching import assign_expert, find_duplicate_question, route_question
+from hivewise_core.matching import (
+    assign_expert,
+    find_duplicate_question,
+    match_deferring,
+    route_question,
+)
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.records import NoticeKind
 from hivewise_core.schema import (
@@ -182,8 +193,10 @@ def ingest(
     meanwhile, the rejection). A failure inside one rolls the whole group back, so a
     rejection's audit and its discard land together or not at all. `BudgetExhausted` from
     the classify role propagates, as does any other failure, and leaves the candidate in
-    flight, and every one after it, approved but unwritten, to be retried. Every audit event
-    core appends is stamped `context.now()`.
+    flight, and every one after it, approved but unwritten, to be retried; step 7 after a
+    write is the exception, since the write has committed: its failure is audited
+    `match_deferred` and never raised. Every audit event core appends is stamped
+    `context.now()`.
     """
     _require_approved(items, "ingest")
     return [_ingest_one(store, item, actor=actor, context=context) for item in items]
@@ -517,6 +530,9 @@ def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext)
                     )
                 else:
                     _act_across_scopes(store, item, neighbour, label, actor=actor, context=context)
+    if result.outcome == WriteOutcome.WRITTEN:
+        # Step 7, after the write has committed: a failure there is audited, never raised.
+        match_deferring(store, item.core.id, context=context, actor=actor)
     return result
 
 
