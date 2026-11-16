@@ -184,7 +184,7 @@ core/hivewise_core/questions.py                   NEW: AskResult, kb_ask, confir
 core/hivewise_core/disputes.py                    rule runs step 7 for the ruling
 core/hivewise_core/withdrawal.py                  _withdraw_writes reopens questions; reapprove runs step 7
 core/hivewise_core/review.py                      queue / accept / reject / expire_candidates / find_document / edit take harvester_ids and reader;
-                                                  _signed leaves a question unsigned
+                                                  _signed leaves a question unsigned; accept never sends a question to a sink
 core/hivewise_core/feedback.py                    kb_feedback refuses an open question as NotFound
 core/hivewise_core/serving.py                     AnsweredQuestion, Citation.answers, answered_questions; brief's open questions;
                                                   search and answer keep to knowledge kinds; ASK names kb_ask
@@ -207,6 +207,7 @@ harvester/hivewise_harvester/mcp_server.py        the solo kb_ask tool
 harvester/hivewise_harvester/cli/questions_cmd.py NEW: kb ask, kb questions list / confirm / reject
 harvester/hivewise_harvester/cli/__init__.py      registers them; kb status question lines; local kb search keeps to knowledge kinds
 harvester/hivewise_harvester/cli/review_cmd.py    the queue reads kb-ask candidates; on the team store only the ones the operator reviews
+harvester/hivewise_harvester/push.py              queue_sink never queues a question (kb_ask_not_pushed)
 harvester/hivewise_harvester/cli/team_cmd.py      local kb rule keeps the classify spend of step 7
 harvester/hivewise_harvester/cli/_common.py       the text-leaves line names questions
 harvester/hivewise_harvester/harvest.py           knowledge_holders
@@ -586,7 +587,7 @@ Spec Open questions > Asking: the topics, the default and refused scopes, the 50
        - `WRITTEN` returns `outcome="duplicate"` with `duplicate_of=result.target_id` when that is set, else `outcome="opened"` with `assigned_expert` read back from the stored item.
        - `BLOCKED` returns `outcome="blocked"` with `id=None`.
        - Any other outcome raises `StoreError(f"question not opened: {result.reason}")`.
-- Produces, in `review.py`: `queue`, `accept`, `reject` and `expire_candidates` each gain the keywords `harvester_ids: Sequence[str] = ()` and `reader: Reader | None = None`, passed to `store.list_candidates(reviewer, harvester_ids=harvester_ids, reader=reader)` through `_queued`. `find_document` gains `harvester_ids` and passes its existing required `reader` on to its queue lookup. Every caller that passes `harvester_ids` passes its reviewer's `reader` too, except the server's expiry sweep (Task 11). `queue`'s and `expire_candidates`' `reviewer` become `str | None`. `only` still decides what of that pool is in the queue at all. `find_document` also gains `queue_only: Callable[[Item], bool] | None = None`: its queue lookup becomes `queue(store, reviewer=reviewer, only=queue_only, harvester_ids=harvester_ids, reader=reader)`, and its `only` still filters the expired lookup alone, since the two lookups keep different rows (Task 12). `edit` gains `only: Callable[[Item], bool] | None = None`, `harvester_ids: Sequence[str] = ()` and `reader: Reader | None = None`: its lookup reads `store.list_candidates(reviewer, harvester_ids=harvester_ids, reader=reader)` kept by `only`, and an id outside that is `NotFound`. When the candidate it found `is_kb_ask` passes and `kind` is not None, `edit` raises `CandidateError("a question's kind cannot be changed")` before `SignedCore.model_validate`, whose question rule would otherwise raise a pydantic `ValidationError` the CLI does not catch. `_signed` also leaves every candidate `is_kb_ask` passes unsigned, as it leaves a `kb_add` one: no signature is checked for a question (Task 4). Every existing caller is unchanged.
+- Produces, in `review.py`: `queue`, `accept`, `reject` and `expire_candidates` each gain the keywords `harvester_ids: Sequence[str] = ()` and `reader: Reader | None = None`, passed to `store.list_candidates(reviewer, harvester_ids=harvester_ids, reader=reader)` through `_queued`. `find_document` gains `harvester_ids` and passes its existing required `reader` on to its queue lookup. Every caller that passes `harvester_ids` passes its reviewer's `reader` too, except the server's expiry sweep (Task 11). `queue`'s and `expire_candidates`' `reviewer` become `str | None`. `only` still decides what of that pool is in the queue at all. `find_document` also gains `queue_only: Callable[[Item], bool] | None = None`: its queue lookup becomes `queue(store, reviewer=reviewer, only=queue_only, harvester_ids=harvester_ids, reader=reader)`, and its `only` still filters the expired lookup alone, since the two lookups keep different rows (Task 12). `edit` gains `only: Callable[[Item], bool] | None = None`, `harvester_ids: Sequence[str] = ()` and `reader: Reader | None = None`: its lookup reads `store.list_candidates(reviewer, harvester_ids=harvester_ids, reader=reader)` kept by `only`, and an id outside that is `NotFound`. When the candidate it found `is_kb_ask` passes and `kind` is not None, `edit` raises `CandidateError("a question's kind cannot be changed")` before `SignedCore.model_validate`, whose question rule would otherwise raise a pydantic `ValidationError` the CLI does not catch. `_signed` also leaves every candidate `is_kb_ask` passes unsigned, as it leaves a `kb_add` one: no signature is checked for a question (Task 4). `accept` never hands a candidate `is_kb_ask` passes to `sink`: with a sink, each document's approved, signed items are split, the questions written through `_write` (`ingest` with `context`, as when no sink is given, and only while `report.stopped` is None, a spent classify budget setting it) and only the rest sent to the sink, in one call, when any is left; a question is approved where it is stored and is never pushed (Global Constraints > Questions: "A push refuses the kind"). The docstring's "a sink never sets `stopped`" becomes "the sink never sets `stopped`; a question written beside it may". Every existing caller is unchanged.
 
 - [ ] **Step 1: Failing tests**
 
@@ -652,11 +653,15 @@ def test_queue_accept_reject_and_expiry_reach_candidates_by_harvester(store, clo
     #   context=_context(clock, graph=team_graph()), actor="t") writes it,
     #   and the stored question's signature is None and signer_key_id is None;
     # before that accept: edit(store, <question id>, reviewer="p3", claim=None, kind=Kind.FACT, topics=None, harvester_ids=["kb-ask"])
-    #   raises CandidateError("a question's kind cannot be changed"), and the stored candidate's kind is still OPEN_QUESTION
+    #   raises CandidateError("a question's kind cannot be changed"), and the stored candidate's kind is still OPEN_QUESTION;
+    # with a sink: a flagged kb-ask candidate assigned to p3 and a harvested fact candidate of p3's, put as one document (the same source link);
+    #   accept(store, [<that document>], reviewer="p3", approver="p3", include_flagged=True, signer=SIGNER, harvester_ids=["kb-ask"],
+    #   context=_context(clock, graph=team_graph()), actor="t", sink=<a recording sink answering QUEUED per item>):
+    #   the sink was called once, with the fact alone; the question's result is WRITTEN and its row is ACTIVE with approval.approver "p3"
 ```
 
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3:** Implement `kb_ask`, `AskResult`, the `harvester_ids` keywords, `edit`'s `only` and question-kind refusal, and `_signed`'s question rule.
+- [ ] **Step 3:** Implement `kb_ask`, `AskResult`, the `harvester_ids` keywords, `edit`'s `only` and question-kind refusal, `_signed`'s question rule, and `accept`'s split of questions from the sink.
 - [ ] **Step 4:** Run the PASS gate → PASS and clean.
 - [ ] **Step 5: Commit**
   - `git add core/hivewise_core/questions.py core/hivewise_core/review.py core/tests/test_questions.py harvester/tests/test_review.py`
@@ -1162,8 +1167,8 @@ Spec Open questions > Confirmation names `kb questions`. Spec Architecture: solo
 
 **Files:**
 - Create: `harvester/hivewise_harvester/cli/questions_cmd.py`, `harvester/tests/test_questions_cli.py`
-- Modify: `harvester/hivewise_harvester/cli/__init__.py`, `harvester/hivewise_harvester/cli/_common.py`, `harvester/hivewise_harvester/cli/review_cmd.py`, `harvester/hivewise_harvester/team.py`, `harvester/hivewise_harvester/mcp_server.py`
-- Test: `harvester/tests/test_questions_cli.py`, `harvester/tests/test_mcp_server.py`, `harvester/tests/test_cli.py`, `server/tests/test_server_questions.py`, `server/tests/test_e2e_team_server.py`
+- Modify: `harvester/hivewise_harvester/cli/__init__.py`, `harvester/hivewise_harvester/cli/_common.py`, `harvester/hivewise_harvester/cli/review_cmd.py`, `harvester/hivewise_harvester/team.py`, `harvester/hivewise_harvester/mcp_server.py`, `harvester/hivewise_harvester/push.py`
+- Test: `harvester/tests/test_questions_cli.py`, `harvester/tests/test_mcp_server.py`, `harvester/tests/test_cli.py`, `harvester/tests/test_push_queue.py`, `server/tests/test_server_questions.py`, `server/tests/test_e2e_team_server.py`
 
 **Interfaces:**
 - Consumes: `_with_remote(directory, body, *, not_found=None) -> bool`, `_with_solo(directory, body)`, `_classifier(solo)` (the context manager that keeps the classify spend), `team.ingest_context(solo, classifier)`, `Remote.get`, `Remote.post`, `segment`, `model`, `models`, `redact_text`, `one_line_safe`, `build_completer`, `TokenBudget`, `kb_ask`, `AskResult`, `confirm_answer`, `reject_answer`, `questions_for`, `QuestionView`, `question_counts`, `QuestionCounts`, `questions_without_expert`, `reroute_open_questions`, `escalate_due`, `propose` (Task 3), `_team_lines`, `_server_lines`, `MemberKb`, `member_directory`, `cli_login`, and the solo MCP server's `refusals`, `screener` and `screen_budget`; `build_classifier`, `find_document(..., queue_only=, harvester_ids=)` and `review.edit(..., only=, harvester_ids=)` (Task 5), `KB_ASK_HARVESTER_ID`, `is_kb_ask`, `KNOWLEDGE_KINDS`, `team.own_rows`, `team.graph_for`, `Solo.on_team_store`, the harvester conftest's `adapter_dir`, and the server conftest's `recorded` (Task 1).
@@ -1198,6 +1203,7 @@ Spec Open questions > Confirmation names `kb questions`. Spec Architecture: solo
   - `_team_lines` gains the keywords `questions: QuestionCounts` and `questions_without_expert: list[str]` and two lines: `questions: <a> asked, <b> assigned to you, <c> to confirm`, omitted when all three are zero; and `questions without an eligible expert: <ids>`, omitted when empty. `_server_lines` passes the `TeamStatus` fields to it.
 - Produces, in `_common.py`: `_text_leaves_machine`'s remote line becomes `f"kb's remote commands send their arguments (search queries, questions, projects, feedback notes, ruling claims, revocation reasons) to {_host(server_url)}"`. The two tests that pin the old text (`harvester/tests/test_cli.py:1266`, `server/tests/test_e2e_team_server.py:337`) are updated to it.
 - Produces, in `review_cmd.py`, in both modes: `kb review list`, `accept` and `reject` pass `only=team.reviewable_here(solo)`, `harvester_ids=[KB_ASK_HARVESTER_ID]` and `reader=solo.reader` to the local queue. `kb review show` passes `queue_only=team.reviewable_here(solo)` and `harvester_ids=[KB_ASK_HARVESTER_ID]` to `find_document`'s queue lookup (with its `reader=solo.reader`) and keeps `only=team.own_rows(solo)` for its expired lookup. `kb review edit` passes `only=team.reviewable_here(solo)`, `harvester_ids=[KB_ASK_HARVESTER_ID]` and `reader=solo.reader` to `review.edit`, so an asker cannot rewrite their own flagged question after screening while it waits for another reviewer. On the team store an operator so sees and settles only the flagged questions they review, never shows another reviewer's, and never approves their own into a step-1 rejection. Off the team store `reviewable_here` is None, since every candidate in a solo store is the solo person's, and the harvester branch is what reaches a flagged question under `[solo] person_id = ""`: the queue is listed under `""` (`solo.reader.person_id`) while the question is authored under `solo.person_id`, the harvester id. A candidate reached both ways is listed once (Task 2). `_expire` passes `harvester_ids=[KB_ASK_HARVESTER_ID]` and `reader=solo.reader` off the team store only; on the team store it is unchanged, since the server's sweep expires flagged questions (Task 11).
+- Produces, in `push.py`: `KB_ASK_NOT_PUSHED = "kb_ask_not_pushed"`, and `queue_sink`'s sink treats a candidate `is_kb_ask` passes as it treats a `kb_add` one: never enqueued, its row kept, its result `REJECTED` with reason `KB_ASK_NOT_PUSHED`. A second guard behind `review.accept`'s split (Task 5): `team_mode` is not `remote_mode`, so an operator on the team store with `[team] server_url` set accepts locally with this sink.
 - Produces, the local `kb search` (`cli/__init__.py:360`): its `SearchQuery` gains `kinds=set(KNOWLEDGE_KINDS)`, so it keeps to knowledge kinds as `kb_search` does (the remote one already does, through the server's `kb_search`).
 - Produces, `kb status`'s local queue count (`cli/__init__.py:439`): in both modes it is `review.queue(..., only=team.reviewable_here(solo), harvester_ids=[KB_ASK_HARVESTER_ID], reader=solo.reader)`, so on the team store it counts the flagged questions the operator reviews and not their own assigned to another, and off it it counts the solo person's flagged questions under an empty `[solo] person_id` too.
 
@@ -1252,10 +1258,17 @@ def test_the_team_store_review_queue_shows_only_flagged_questions_the_operator_r
     # with the operator an admin (no change of role): another person's flagged question with assigned_expert None in a scope the operator reads is listed and accepted,
     #   and the operator's own unassigned flagged question is absent from kb review list;
     # another person's fact candidate with harvester id "kb-ask" in a scope the operator reads: absent from kb review list, kb review show prints
-    #   "not found: <id>", and kb review accept <id> and kb review reject <id> print "not found: <id>" with the row still CANDIDATE
+    #   "not found: <id>", and kb review accept <id> and kb review reject <id> print "not found: <id>" with the row still CANDIDATE;
+    # then with [team] server_url set in kb.toml and the device key's enrolment recorded as test_team_mode_accept_and_add_queue_push_and_report records it (_team):
+    #   kb review accept <id> --include-flagged on a flagged question assigned to the operator prints "written <id>", the row is ACTIVE with
+    #   approval.approver the operator, and push-queue/ holds no batch
 def test_local_kb_search_does_not_list_an_open_question(tmp_path) -> None:
     # kb add "The deploy window is Tuesday." accepted, and kb ask "When is the deploy window?": kb search "deploy window" --json lists the fact's id
     #   (the positive control) and not the question's
+# harvester/tests/test_push_queue.py
+def test_queue_sink_leaves_a_question_in_place(solo: Solo) -> None:
+    # beside test_queue_sink_leaves_a_kb_add_candidate_in_place: a flagged kb-ask candidate approved and passed to queue_sink(solo, key_id) ->
+    #   [WriteResult(id=<its id>, outcome=REJECTED, reason="kb_ask_not_pushed")]; its candidate row is still there and push-queue/ holds no batch
 # server/tests/test_server_questions.py
 def test_remote_kb_ask_and_kb_questions_from_the_member_cli(client, store, seeded, signed_in, recorded, tmp_path, monkeypatch) -> None:
     # carol's member directory (member_directory, cli_login), [team] default_scope = "team:platform" written to its kb.toml;
@@ -1267,7 +1280,7 @@ def test_remote_kb_ask_and_kb_questions_from_the_member_cli(client, store, seede
 ```
 
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3:** Implement the commands, the solo tool, the status lines, the text-leaves line, the review queue's kb-ask branch and team-store filter, and the local search's kinds.
+- [ ] **Step 3:** Implement the commands, the solo tool, the status lines, the text-leaves line, the review queue's kb-ask branch and team-store filter, `queue_sink`'s question guard, and the local search's kinds.
 - [ ] **Step 4:** Run the PASS gate → PASS and clean.
 - [ ] **Step 5: Commit**
   - `git add harvester/hivewise_harvester harvester/tests server/tests/test_server_questions.py server/tests/test_e2e_team_server.py`
@@ -1551,3 +1564,4 @@ No function body is transcribed.
 - Round 13: 3 findings; applied 3, declined 0, rejected 0. `assign_expert` audits `assign_expert` whenever the stored expert changes, and `escalate_due` counts its window from that row too, so a rerouted or resettled question is not escalated in the sweep that assigned it (Tasks 4 and 9).
 - Round F1: 2 findings; applied 2, declined 0, rejected 0. The local review queue, `kb review show` and `edit`, `kb status`'s queue count and (off the team store) `_expire` read the `kb-ask` harvester branch in both modes, so a solo install's flagged question is reviewable under an empty `[solo] person_id` (Task 12); `review.edit` refuses to change a question's kind (Task 5).
 - Round F2: 1 finding; applied 1, declined 0, rejected 0. `answered_questions` takes the call's `scope` and keeps a question only under `in_scope`, the scope rule `servable` now shares from `ingest_context.py`, so a scoped `kb_search` or `kb_answer` (M4c's mapped-channel thread reply) names no question from outside its scope (Task 10).
+- Round F3: 1 finding; applied 1, declined 0, rejected 0. `review.accept` writes a question through `ingest` and never hands it to a sink, and `queue_sink` refuses one (`kb_ask_not_pushed`), so a team-store operator with `[team] server_url` set approves a flagged question instead of queueing it into a push the server refuses (Tasks 5 and 12).
