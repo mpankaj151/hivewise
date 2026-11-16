@@ -76,6 +76,7 @@ The constraints restated below are the ones this plan's tasks touch, or new ones
 - **Only `kb_ask` opens a question** (D25). A push refuses the kind (`reject_open_question`, M3b-1), extraction never offers it, and `kb add` refuses it. `kb_answer` never opens one.
 - **Never a merge target or a neighbour** (spec Ingest). `Store.neighbours` returns no `open_question` item. Every "does a live item already hold this claim" check goes through `knowledge_holders`, which leaves questions out. `kb_answer` retrieves only the four knowledge kinds, and `kb_search` does too unless the caller names `open_question` in `kinds`.
 - **A flagged question is a candidate, never active** (spec Open questions > Asking; Security > Prompt injection). It carries `injection_suspect`, is not routed, not matched, not briefed and not listed by `kb questions`, and becomes active only when its reviewer approves it with `include_flagged`. Its reviewer is a bot token's owner when a bot asked. In a solo install (any store that is not the team store) it is the solo person, whatever `[solo] scope` is: a solo knowledge base has one author (spec Identity and scopes). Otherwise it is `matching.flagged_reviewer`: in a person scope, the person; in any other scope, the first expert in `expert_order` who is not the asker, else no one. The ban on self-approval protects other readers from flagged text, so when the asker is the scope's only reader they review their own flagged question. That covers two cases: the asker's own `person:<id>` scope, on the team store or the server; and a solo install. In every team or org scope a person never approves their own flagged question, whatever role they hold (topic owner, top author, admin fallback); with no other eligible reviewer, the question waits. While it is a candidate, `question_state.assigned_expert` holds that reviewer; routing runs afresh when it becomes active.
+- **A question is never routed to its own asker** (D7: "a named expert is asked"; routing to the asker asks no one). In a team or org scope, `route_question`, `escalate_due` and `reroute_open_questions` pass over the asker and take the next eligible expert, else no one, so the question appears in `kb status` for admins (`questions_without_expert`). A listed expert passed over because they are the asker is logged in the `expert_skipped` audit row, as an ineligible one is. In the asker's own person scope the question has no expert: no one else reads it, so there is no admin fallback and no notice.
 - **Who approves a question** (spec Ingest step 1). An unflagged one: its asker, `question.asked_by`. A flagged one: its reviewer, or, when it has none, an admin who is not its asker. Either must read the question's scope when ingest verifies. Ingest rejects anything else (`approver_not_asker`, `approver_not_reviewer`, `approver_cannot_read_scope`).
 - **A bot's question is its owner's** (spec Open questions > Bots; D27). `asked_by` and the author's person are the token's owner, and the author's display name is the token's label. So the owner approves it, confirms it and receives its notices through the same rules as any asker. The scope must lie within the bot's bound scopes, which the caller's `Reader` holds.
 - **Matching proposes; a person confirms** (spec Open questions > Confirmation). Step 7 appends an item to `proposed_answers` and writes one `answer_proposed` notice. Only an item in the question's scope or a wider one is proposed. A narrower item gets the `wider_conflict` flag and its author the `wider_conflict` notice, as a cross-scope contradiction does, and nothing is written to the question.
@@ -99,7 +100,7 @@ Each line is a decision, why, and its cost if wrong.
 - **A failed match is audited and not retried.** Cost: the question waits for its expert or the next matching item.
 - **`answered_by` is the person who confirmed**, or `"ingest"` for an auto-close. The answer item is reached by the link. Cost: a reader of the raw state finds a person id where they may expect an item id.
 - **The expert's confirmation window** opens `[questions] escalate_days` (3) after the proposal was made, read from its `propose_answer` audit row. The spec says "the escalation deadline"; counting from the proposal keeps an expert from confirming over an asker who has had minutes. Cost: on an old question the expert waits three more days.
-- **Escalation with no later expert writes nothing.** The question stays with its current expert, and no escalation is recorded. Cost: a question at the end of its list is not surfaced to admins by escalation alone.
+- **Escalation with no later expert who is not the asker writes nothing.** The question stays with its current expert, and no escalation is recorded. Cost: a question at the end of its list is not surfaced to admins by escalation alone.
 - **Auto-close is built and off.** `[questions] auto_close_confidence` is unset by default; when set, a match at or above it closes the question with no confirmation, and the asker is notified. Cost: a team that sets it too low gets wrong closures.
 - **`kb_brief` lists the 10 newest open questions** in its scope, whatever their age and project: an open question is current until closed, and `kb_ask` takes no project. Flagged and duplicate ones are left out. Cost: a long-open question keeps a place in every brief.
 - **A reopened question writes no notice.** Its asker sees it open again in `kb questions`. Cost: an asker is not told an answer was withdrawn until M4b's notifier, if that plan adds the notice.
@@ -468,8 +469,8 @@ After this task `ingest` writes an approved `open_question` candidate. Nothing y
     2. Else it shortlists `store.search(SearchQuery(text=question.core.claim, kinds={Kind.OPEN_QUESTION}, statuses={Status.ACTIVE}, scopes={scope}, k=context.shortlist_k), INGEST_READER)` and labels each pair with `classify_pair(question, other, role=context.classifier)`. Of those labelled `DUPLICATE` it returns the earliest by `(ingested_at, id)`.
 
     It writes nothing and opens no batch, so it runs outside one. `BudgetExhausted` propagates.
-  - `route_question(store: Store, question: Item, *, context: IngestContext) -> Routing`: `route` over the question's topics in its scope, with `item_scopes=[scope]`. It writes nothing.
-  - `flagged_reviewer(store: Store, question: Item, *, context: IngestContext) -> Routing`: `owner` the reviewer of a person's flagged question, and `skipped` the listed experts passed over because they cannot read the scope, which its caller logs through `audit_skipped` (spec Topic owners). In a person scope, `route_question(...)`: in the asker's own `person:<id>` scope the asker is its only reader, so they review their own flagged question. In every team or org scope, `owner` is the first entry of `expert_order(...)` over the question's topics and scope (`item_scopes=[scope]`) that is not `question.core.question.asked_by`, else None: the asker never reviews it, whatever role they hold (topic owner, top author), and with no other eligible reviewer it waits. `skipped` is each expert of `context.owners.experts_for(<its topics>)`, in file order, that `expert_order` left out because they cannot read the scope and that comes before `owner` in that list (every such expert when `owner` is not listed). The asker is never in `skipped`. It writes nothing.
+  - `route_question(store: Store, question: Item, *, context: IngestContext) -> Routing`: never the asker (Global Constraints). In a person scope, `Routing(owner=None, skipped=[])`: it is the asker's own scope, read by no one else, so the question has no expert, no notice and no admin fallback. In every team or org scope, `owner` is the first entry of `expert_order(...)` over the question's topics and scope (`item_scopes=[scope]`) that is not `question.core.question.asked_by`, else None. `skipped` is each expert of `context.owners.experts_for(<its topics>)`, in file order, that comes before `owner` in that list (every one when `owner` is not listed) and that `expert_order` left out because they cannot read the scope or that is the asker. It writes nothing.
+  - `flagged_reviewer(store: Store, question: Item, *, context: IngestContext) -> Routing`: `owner` the reviewer of a person's flagged question, and `skipped` the listed experts passed over because they cannot read the scope, which its caller logs through `audit_skipped` (spec Topic owners). In a person scope, `Routing(owner=route(...).owner, skipped=[])` over its topics in its scope (`item_scopes=[scope]`): in the asker's own `person:<id>` scope the asker is its only reader, so they review their own flagged question. In every team or org scope, `owner` is the first entry of `expert_order(...)` over the question's topics and scope (`item_scopes=[scope]`) that is not `question.core.question.asked_by`, else None: the asker never reviews it, whatever role they hold (topic owner, top author), and with no other eligible reviewer it waits. `skipped` is each expert of `context.owners.experts_for(<its topics>)`, in file order, that `expert_order` left out because they cannot read the scope and that comes before `owner` in that list (every such expert when `owner` is not listed). The asker is never in `skipped`. It writes nothing.
   - `assign_expert(store: Store, question: Item, expert: str | None, *, context: IngestContext, actor: str) -> Item`: inside the caller's batch. It dismisses the question's open `question_assigned` notices, writes `update_question` with `assigned_expert=expert` and every other state field kept, and posts one `question_assigned` notice to `expert` through `post_notice` (scope the question's) unless `expert` is None or is `question.core.question.asked_by`. The item as stored.
 - Produces, in `ingest.py`:
   - `_ingest_one` hands an item whose kind is `open_question` to `_ingest_question(store, item, *, actor, context) -> WriteResult` and returns its result. Steps 3 to 6 never run for it.
@@ -506,8 +507,11 @@ def test_an_approved_question_is_written_active_and_routed(store, clock) -> None
     # result.outcome is WriteOutcome.WRITTEN and result.target_id is None; the stored item is ACTIVE, kind OPEN_QUESTION, trust 0.5, ingested_at set;
     # its question_state.assigned_expert == "p3"; store.list_notices("p3") holds one QUESTION_ASSIGNED notice with item_id the question and excerpt the question text;
     # store.list_notices("p1") == [] (the asker is told nothing); the Scripted completer saw no "Classification" call (no other question exists)
-def test_the_asker_who_is_the_expert_gets_no_notice(store, clock) -> None:
-    # owners: "deploys" -> ["p1"]; alice's question -> assigned_expert == "p1" and store.list_notices("p1") == []
+def test_a_question_is_never_routed_to_its_asker(store, clock) -> None:
+    # team scope: owners "deploys" -> ["p1"]; alice's question in team:platform -> WRITTEN with assigned_expert None, store.list_notices("p1") == [],
+    #   and one expert_skipped audit row with related_id "p1"; owners "deploys" -> ["p1", "p3"] -> assigned_expert "p3", p3 holds one
+    #   QUESTION_ASSIGNED notice, p1 none, and one expert_skipped row for "p1";
+    # the asker's own person scope: owners "deploys" -> ["p1"], alice's question in person:p1 -> assigned_expert None, no notice and no expert_skipped row
 def test_a_question_with_no_eligible_expert_is_written_unassigned(store, clock) -> None:
     # scope org:acme, topics ["nothing"], no listed expert, three readers and no author on the topic -> assigned_expert is None, no notice, outcome WRITTEN
 def test_a_duplicate_question_links_to_the_earliest_and_is_not_routed(store, clock) -> None:  # Review Focus 5
@@ -516,7 +520,7 @@ def test_a_duplicate_question_links_to_the_earliest_and_is_not_routed(store, clo
     #   a DUPLICATE_OF link from it to first, assigned_expert None, no new notice, and no "Classification" call;
     # carol's paraphrase "Which day do we deploy?" with Scripted(duplicates=[(paraphrase, first's claim)]) -> target_id == first's id;
     # a third question scripted as a duplicate of the paraphrase only -> not a duplicate (a linked question is never compared), so it is routed;
-    # a question with the same text in team:finance by bob -> no link (another scope) and routed there
+    # a question with the same text in team:finance by bob -> no link (another scope), and assigned_expert None (bob, finance's only reader, is its asker)
 def test_step_one_refuses_a_question_its_approver_may_not_approve(store, clock) -> None:
     # each -> outcome REJECTED with the reason, a reject_<reason> audit row and no row stored:
     #   approved by p2 (finance) in team:platform -> "approver_cannot_read_scope";
@@ -525,7 +529,7 @@ def test_step_one_refuses_a_question_its_approver_may_not_approve(store, clock) 
     #   flagged with no reviewer, asked and approved by an admin who reads the scope -> "approver_not_reviewer";
     # positive controls: the flagged one approved by p3 -> WRITTEN, ACTIVE and routed afresh; a flagged one with no reviewer approved by an admin who reads the scope -> WRITTEN
 def test_a_flagged_questions_reviewer_is_never_its_asker(store, clock) -> None:
-    # owners "deploys" -> ["p1", "p3"]: flagged_reviewer for alice's question in team:platform == Routing(owner="p3", skipped=[]) (route_question(...).owner is "p1");
+    # owners "deploys" -> ["p1", "p3"]: flagged_reviewer for alice's question in team:platform == Routing(owner="p3", skipped=[]) (route_question(...) is Routing(owner="p3", skipped=["p1"]): only routing logs the passed-over asker);
     # owners "deploys" -> ["p2", "p1", "p3"] (p2 reads only finance): flagged_reviewer == Routing(owner="p3", skipped=["p2"]);
     # owners "deploys" -> ["p1"]: flagged_reviewer == Routing(owner=None, skipped=[]); alice's question in person:p1 -> Routing(owner="p1", skipped=[])
 def test_a_tombstoned_question_is_blocked(store, clock) -> None:
@@ -534,7 +538,8 @@ def test_a_tombstoned_question_is_blocked(store, clock) -> None:
 def test_a_resent_question_id_is_a_no_op(store, clock) -> None:
     # ingest of the same approved question item twice -> the second result is NOOP and there is still one row and one notice
 def test_a_spent_classify_budget_writes_nothing(store, clock) -> None:
-    # one open question stored; a context whose classify budget is exhausted; a second, different question -> BudgetExhausted raised and no second row
+    # "When is the deploy window?" stored open; a context whose classify budget is exhausted; "When is the deploy freeze?" (shared words, so store.search
+    #   shortlists it, and a different content hash, so no exact match) -> BudgetExhausted raised and no second row
 ```
 
 - [ ] **Step 2:** Run → FAIL.
@@ -885,9 +890,9 @@ Spec Open questions > Routing: "the question escalates to the next expert after 
 **Interfaces:**
 - Consumes: `expert_order` (Task 4), `OwnersFile.experts_for(topics) -> list[str]`, `Routing(owner, skipped)`, `route_question`, `flagged_reviewer`, `assign_expert`, `duplicate_target`, `audit_skipped(store, routing, *, context, actor)`, `audit`, `Store.list_questions`, `Store.update_question`, `Store.query_audit(item_id=...)`, the `reopen` audit action (Task 8), `IngestContext.escalate_after`, `questions_for` (Task 7), and `reroute_open_disputes` as the model.
 - Produces, in `questions.py`:
-  - `reroute_open_questions(store: Store, *, context: IngestContext, actor: str) -> list[Item]`: over `store.list_questions(scopes=None, statuses={Status.ACTIVE, Status.CANDIDATE})`, each question with no `duplicate_of` link whose `assigned_expert` is None or no longer in `context.graph.readers_of(<its scope>)` is routed again: an `ACTIVE` one through `route_question`, a `CANDIDATE` through `flagged_reviewer` (Task 4), so in a team or org scope a flagged question is never moved to its own asker; either gives a `Routing`. It is rewritten only when `routing.owner` differs from the stored one, in one batch per question holding `audit_skipped(store, routing, ...)` and `assign_expert(..., routing.owner, ...)`. For a `CANDIDATE`, `assign_expert` posts no notice, since a flagged question waits in a review queue; pass that through a keyword, `assign_expert(..., notify: bool = True)`, which this task adds. The questions rewritten, as stored. It opens batches, so it is never called inside one. A run on an unchanged store appends nothing.
-  - `escalate_due(store: Store, *, context: IngestContext, actor: str) -> list[Item]`: over the `ACTIVE` questions with no `duplicate_of` link and an assigned expert. One is due when `context.now() - last >= context.escalate_after`, where `last` is the latest of its `escalations` entries, its `ingested_at`, and the time of its latest `reopen` audit row among `store.query_audit(item_id=<its id>)` (Task 8), so a reopened question waits the full window again. For a due one, `order = expert_order(...)` over its topics and scope. The next expert is the entry after the current one in `order`; when the current one is not in `order`, it is `order[0]`. With no such entry nothing is written. Otherwise, in one batch per question: `update_question` with `escalations` extended by `context.now()`; `audit_skipped(store, Routing(owner=<the next expert>, skipped=<each expert of context.owners.experts_for(<its topics>), in that order, after the current one and before the next one, that expert_order left out because they cannot read the scope>), context=context, actor=actor)`, so the skip is logged when it is applied (spec Topic owners); `assign_expert(..., <the next expert>, ...)`; audit `escalate` (`item_id` the question, `related_id` the next expert). The questions escalated, as stored.
-  - `questions_without_expert(store: Store, *, graph: ScopeGraph, reader: Reader) -> list[Item]`: the `ACTIVE` questions in `reader`'s scopes with no `duplicate_of` link whose `assigned_expert` is None or does not read their scope, by id: over `store.list_questions(scopes=None if reader.scopes is None else sorted(reader.scopes))`, each re-read with `store.get(question.core.id, reader)`, one that returns None dropped, and the re-read items returned. It writes nothing.
+  - `reroute_open_questions(store: Store, *, context: IngestContext, actor: str) -> list[Item]`: over `store.list_questions(scopes=None, statuses={Status.ACTIVE, Status.CANDIDATE})`, each question with no `duplicate_of` link whose `assigned_expert` is None or no longer in `context.graph.readers_of(<its scope>)` is routed again: an `ACTIVE` one through `route_question`, a `CANDIDATE` through `flagged_reviewer` (Task 4), so in a team or org scope no question is moved to its own asker; either gives a `Routing`. It is rewritten only when `routing.owner` differs from the stored one, in one batch per question holding `audit_skipped(store, routing, ...)` and `assign_expert(..., routing.owner, ...)`. For a `CANDIDATE`, `assign_expert` posts no notice, since a flagged question waits in a review queue; pass that through a keyword, `assign_expert(..., notify: bool = True)`, which this task adds. The questions rewritten, as stored. It opens batches, so it is never called inside one. A run on an unchanged store appends nothing.
+  - `escalate_due(store: Store, *, context: IngestContext, actor: str) -> list[Item]`: over the `ACTIVE` questions with no `duplicate_of` link and an assigned expert. One is due when `context.now() - last >= context.escalate_after`, where `last` is the latest of its `escalations` entries, its `ingested_at`, and the time of its latest `reopen` audit row among `store.query_audit(item_id=<its id>)` (Task 8), so a reopened question waits the full window again. For a due one, `order = expert_order(...)` over its topics and scope. The next expert is the first entry after the current one in `order` that is not `question.core.question.asked_by`; when the current one is not in `order`, it is the first entry of `order` that is not the asker. With no such entry nothing is written. Otherwise, in one batch per question: `update_question` with `escalations` extended by `context.now()`; `audit_skipped(store, Routing(owner=<the next expert>, skipped=<each expert of context.owners.experts_for(<its topics>), in that order, after the current one and before the next one, that expert_order left out because they cannot read the scope or that is the asker>), context=context, actor=actor)`, so the skip is logged when it is applied (spec Topic owners); `assign_expert(..., <the next expert>, ...)`; audit `escalate` (`item_id` the question, `related_id` the next expert). The questions escalated, as stored.
+  - `questions_without_expert(store: Store, *, graph: ScopeGraph, reader: Reader) -> list[Item]`: the `ACTIVE` questions in `reader`'s scopes outside person scopes (a question in its asker's own person scope has no admin fallback) with no `duplicate_of` link whose `assigned_expert` is None or does not read their scope, by id: over `store.list_questions(scopes=None if reader.scopes is None else sorted(reader.scopes))`, each re-read with `store.get(question.core.id, reader)`, one that returns None dropped, and the re-read items returned. It writes nothing.
   - `question_counts(store: Store, *, person_id: str, reader: Reader, context: IngestContext) -> QuestionCounts`, counted over `questions_for`: `asked` (the person is the asker), `assigned` (the person is the expert and not the asker), `proposals` (views with a non-empty `confirmable`).
 - Produces, in `wire.py`: `class QuestionCounts(BaseModel): asked: int = 0; assigned: int = 0; proposals: int = 0`.
 
@@ -909,15 +914,23 @@ def test_duplicates_candidates_and_closed_questions_never_escalate(store, clock)
 def test_escalation_skips_an_expert_who_cannot_read_the_scope(store, clock) -> None:
     # owners ["p3", "p2", "p1"] with p2 in finance: at open the question goes to p3 and no expert_skipped row is written;
     # at 3 days it goes from p3 to p1, and that escalation's batch writes the expert_skipped audit for p2 (related_id "p2") exactly once
+def test_escalation_never_moves_a_question_to_its_asker(store, clock) -> None:
+    # p6 "Frank" put in platform as above; owners ["p3", "p1", "p6"]; a question asked by p1, assigned p3: at 3 days it goes to p6, never p1,
+    #   and that batch writes one expert_skipped row for "p1"; owners ["p3", "p1"] and a question asked by p1, assigned p3 -> escalate_due == [] at 3 days
+    #   and nothing written; alice's person:p1 question (no expert) -> escalate_due == [] at 10 days
 def test_reroute_moves_a_question_whose_expert_lost_the_scope(store, clock) -> None:
     # assigned p3; a context whose graph has p3 out of platform: reroute_open_questions -> [the question] with the next eligible expert, who holds one QUESTION_ASSIGNED notice;
     # a second run -> [] and no audit row added; a question with an eligible expert is untouched; a duplicate is untouched;
     # an unassigned question gets an expert once owners lists one (the owners.toml reload case);
     # a flagged candidate whose reviewer p3 left is given the new reviewer, and no notice is written for it;
-    # a flagged candidate asked by p1 with owners ["p3", "p1"], whose reviewer p3 left -> assigned_expert None, never "p1"
+    # a flagged candidate asked by p1 with owners ["p3", "p1"], whose reviewer p3 left -> assigned_expert None, never "p1";
+    # an ACTIVE question asked by p1 with owners ["p3", "p1"], whose expert p3 left -> assigned_expert None, never "p1", one expert_skipped row for "p1" and no notice;
+    # alice's person:p1 question (no expert) is untouched by every run
 def test_questions_without_expert_and_counts(store, clock) -> None:
     # an unassigned ACTIVE platform question, one assigned to a person outside the scope, one properly assigned, an unassigned finance one:
     # ids(questions_without_expert(store, graph=team_graph(), reader=<a platform reader>)) == sorted(the first two);
+    # then added: alice's platform question whose only listed expert is alice (assigned None) -> the list for a platform reader gains its id;
+    #   alice's person:p1 question with no expert -> not listed for alice's own reader, though she reads its scope;
     # question_counts for carol with one asked question holding a confirmable proposal and one question assigned to her: QuestionCounts(asked=1, assigned=1, proposals=1)
 ```
 
@@ -942,8 +955,8 @@ Spec Serving: `kb_ask(question, scope?, topics?, where)`; `kb_brief` returns "Re
 **Interfaces:**
 - Consumes: `kb_ask(...) -> AskResult` and `TOPIC_MAX` (Task 5), `_add_scope`, `_author`, `refuse_nul`, `forbid`, `run_handler`, `_refusals`, `caller_of`, `ScopeArg`, `ServerContext.ingest_context()`, `ctx.screener`, `ctx.screen_budget`, `Store.list_questions`, `Store.links_to`, `_citation`, `_dispute_scopes`, `_UNBRIEFED`, `duplicate_target`, `questions_for` (Task 7), `questions_without_expert` (Task 9), `question_context` and `make_question` (Task 3), `test_pg_rls.py`'s `_SeesAll`, `mcp_call`, `person_bearer`, `agent_token`, `bot_token`, and `add_queued`.
 - Produces, in `serving.py`:
-  - `class AnsweredQuestion(BaseModel): id: str; question: str; scope: str` (each text one safe line), and `Citation.answers: list[AnsweredQuestion] = Field(default_factory=list)`.
-  - `answered_questions(store: Store, item: Item, *, reader: Reader) -> list[AnsweredQuestion]`: the `ANSWERED` questions this item answers that `reader` can read, by id. The ids are the targets of the item's `ANSWERS` links, plus each `from_id` in `store.links_to(item.core.id)` whose type is `ANSWERED_BY`. Each is read with `store.get(question_id, reader)`, and one that returns None is left out.
+  - `class AnsweredQuestion(BaseModel): id: str; question: str; scope: str; flags: list[str]` (each text, and each flag, one safe line), and `Citation.answers: list[AnsweredQuestion] = Field(default_factory=list)`.
+  - `answered_questions(store: Store, item: Item, *, reader: Reader) -> list[AnsweredQuestion]`: the `ANSWERED` questions this item answers that `reader` can read, by id. The ids are the targets of the item's `ANSWERS` links, plus each `from_id` in `store.links_to(item.core.id)` whose type is `ANSWERED_BY`. Each is read with `store.get(question_id, reader)`, and one that returns None is left out. `flags` is the re-read question's `flags`, so a flagged question approved by its reviewer keeps its `injection_suspect` mark wherever its text is served. A question served as a `Citation` of its own (`kb_search` with `open_question` in `kinds`, `kb_brief`'s `open_questions`) carries its flags through `_citation`, as every item does.
   - `kb_search` and `kb_answer` fill `answers` on each citation they return. Every other producer of a `Citation` leaves it empty.
   - `ASK` (the `kb_answer` "unknown" suggestion, D25) becomes `"Nothing in the knowledge base answers this; open a question with kb_ask, or add what a person who knows says with kb_add."`. A test that pins the old text is updated to it.
   - `kb_search` searches `set(KNOWLEDGE_KINDS)` when `kinds` is None; a caller who names `open_question` in `kinds` gets questions. `kb_answer`'s search always carries `kinds=set(KNOWLEDGE_KINDS)`.
@@ -965,7 +978,9 @@ Spec Serving: `kb_ask(question, scope?, topics?, where)`; `kb_brief` returns "Re
 def test_search_and_answer_keep_to_knowledge_and_name_the_questions_an_item_answered(store) -> None:
     # an ACTIVE fact F, an ACTIVE open question Q2 with near-identical words, and an ANSWERED question Q1 answered by F (ANSWERS link), all team:platform;
     # ids(kb_search(store, reader=PLATFORM, query="deploy window")) holds F and neither question; with kinds=[Kind.OPEN_QUESTION] it holds Q2 and not F;
-    # F's citation.answers == [AnsweredQuestion(id=Q1.id, question=Q1's claim, scope="team:platform")];
+    # F's citation.answers == [AnsweredQuestion(id=Q1.id, question=Q1's claim, scope="team:platform", flags=[])];
+    # a fact G answering Q3, an ANSWERED question flagged ["injection_suspect"] (approved by its reviewer): G's citation.answers == [AnsweredQuestion(id=Q3.id,
+    #   question=Q3's claim, scope="team:platform", flags=["injection_suspect"])] from kb_search and from kb_answer alike;
     # for a reader who reads org:acme but not team:platform, an org item answering a platform question (ANSWERED_BY) has answers == [];
     # kb_answer(...) cites F and never a question, and its citation carries the same answers
 def test_brief_lists_the_ten_newest_open_questions_without_flagged_or_duplicate_ones(store, clock) -> None:
@@ -1076,11 +1091,13 @@ def test_questions_are_listed_confirmed_and_rejected_over_http(client, issuer, s
     # as p3 -> 200 {"data": Citation} with status "answered"; a second confirm -> 409 {"error": "StoreError"};
     # {"answer": "x"} -> 400 {"error": "ValidationError"}; an agent token of p3 -> 403 {"error": "humans_only"} on all three routes, audited refused_<action>
 def test_the_question_sweep_escalates_and_fails_no_request(client, issuer, store, seeded, ctx, clock, owners, monkeypatch) -> None:
-    # owners({"deploys": ["p3", "p1"]}); p1's agent token asks a question with topics ["deploys"], assigned p3; clock.tick(days=3, minutes=1); GET /me -> assigned_expert "p1" with an audit actor "server";
+    # root PATCHed into team platform, org acme; owners({"deploys": ["p3", "p0"]}); p1's agent token asks a question with topics ["deploys"], assigned p3;
+    #   clock.tick(days=3, minutes=1); GET /me -> assigned_expert "p0" (p1, listed nowhere, is the asker) with an audit actor "server";
     # the rate limit, by call count: wrap hivewise_server.context.escalate_due; a GET /me with no tick makes 0 more calls; after clock.tick(minutes=11) one more;
     # escalate_due patched to raise StoreError once -> GET /me still 200 and ctx._questions_swept_at is unchanged, so the next request sweeps again
 def test_a_membership_change_reroutes_questions(client, issuer, store, seeded, owners) -> None:
-    # owners({"deploys": ["p3", "p1"]}); a question asked by p1's agent token, assigned p3; root PATCHes p3 out of team platform -> its assigned_expert is the next eligible expert, with no request in between
+    # owners({"deploys": ["p3", "p1"]}); a question asked by p1's agent token, assigned p3; root PATCHes p3 out of team platform -> its assigned_expert is None, never "p1" (its asker), with an expert_skipped audit row for "p1" and no request in between;
+    # with owners({"deploys": ["p3", "p0", "p1"]}) and root PATCHed into team platform first, the same change moves it to "p0"
 # server/tests/test_server_status.py
 def test_status_counts_the_callers_questions_and_names_unrouted_ones_to_admins(client, issuer, store, seeded, clock, ctx, kb_dir) -> None:
     # p3 asked one question, with seeded.items["team:platform"] proposed for it (propose); an unrouted question exists in org:acme on a topic no one authored:
@@ -1149,7 +1166,7 @@ Spec Open questions > Confirmation names `kb questions`. Spec Architecture: solo
 ```python
 # harvester/tests/test_questions_cli.py (kb init into tmp_path; the CLI through typer.testing.CliRunner, as test_cli.py runs it)
 def test_kb_ask_opens_a_question_in_the_solo_store(tmp_path) -> None:
-    # kb ask "When is the deploy window?" --topic deploys -> exit 0, stdout "asked <id>: expert solo" (in a person scope the person is the owner);
+    # kb ask "When is the deploy window?" --topic deploys -> exit 0, stdout "asked <id>: no eligible expert" (a question in its asker's own person scope has no expert);
     # the stored item is ACTIVE, kind OPEN_QUESTION, scope person:solo, sources[0].link "kb ask";
     # the same question again -> "asked <id2>: duplicate of <id>"; --json prints an object with outcome "duplicate";
     # kb ask "   " -> exit 2, stderr "question must not be empty"; a 501-character question -> exit 2 with the 500-character message
@@ -1166,13 +1183,14 @@ def test_the_solo_asker_approves_their_own_flagged_question_only_off_the_team_st
     #   prints "not found: <id>" and the row is still CANDIDATE with approval None
 def test_kb_questions_lists_confirms_and_rejects_locally(tmp_path) -> None:
     # a question asked through the CLI; an ACTIVE fact inserted and proposed for it through open_solo(tmp_path).store, with propose(...) (hivewise_core.testing.questions);
-    # kb questions list prints "<id>  asked  expert solo  When is the deploy window?" then "  proposed <answer id>  <claim>  (yours to confirm)";
+    # kb questions list prints "<id>  asked  expert (none eligible)  When is the deploy window?" then "  proposed <answer id>  <claim>  (yours to confirm)";
     # kb questions reject <id> <answer> prints "rejected <answer> for <id>", and kb status --json["rejections"] == {}; proposed again;
     # while the question is still ACTIVE, kb questions confirm <id> <absent id> exits 1 with stderr "not found: <absent id>";
     # kb questions confirm <id> <answer> prints "answered <id> with <answer>"; kb questions list then prints "no open questions";
     # kb questions confirm <id> <answer> again exits 1 with stderr "question is not open"
 def test_kb_status_counts_questions(tmp_path) -> None:
     # after one asked question with a confirmable proposal: kb status prints "questions: 1 asked, 0 assigned to you, 1 to confirm";
+    #   kb status --json["questions_without_expert"] == [] (the person-scope question has no admin fallback);
     # --json["questions"] == {"asked": 1, "assigned": 0, "proposals": 1}; with no question the line is absent and the counts are zeros
 # harvester/tests/test_mcp_server.py
 def test_the_solo_kb_ask_tool_opens_a_question_and_refuses_in_team_mode(tmp_path) -> None:
@@ -1479,3 +1497,4 @@ No function body is transcribed.
 - Round 6: 3 findings; applied 3, declined 0, rejected 0. A rejected proposal is audited `proposal_rejected`, so `kb status` no longer counts it as an ingest rejection (Task 7).
 - Round 7: 3 findings; applied 3, declined 0, rejected 0. `flagged_reviewer` returns a `Routing` whose `skipped` lists the listed experts who cannot read the scope, so a flagged question's skips are audited at open (Task 5) and at reroute (Task 9) as an active question's are.
 - Round 8: 3 findings; applied 3, declined 0, rejected 0. Task 5's harvester review test gives its reject and expiry cases their own kb-ask questions and accepts the remaining one under `team_graph()`.
+- Round 9: 3 findings; applied 3, declined 0, rejected 0. A question is never routed to its own asker: in a team or org scope `route_question`, `escalate_due` and reroute pass over the asker (logged `expert_skipped`) and fall to the admin list, and in the asker's own person scope it has no expert (Global Constraints, Tasks 4, 9, 11 and 12).
