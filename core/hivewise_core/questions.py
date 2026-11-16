@@ -15,7 +15,15 @@ approved by its asker and opened through `ingest`, which deduplicates and routes
 A proposed answer is confirmed (`confirm_answer`) by the asker at once, or by the assigned
 expert once the escalation window has passed since it was proposed, and the question
 closes; either may reject it instead (`reject_answer`). `questions_for` is what a person
-sees of the questions they asked or are assigned, each read through their reader.
+sees of the questions they asked or are assigned, each read through their reader, and
+`question_counts` counts it.
+
+Two reader-free sweeps keep each open question with an eligible expert (spec Open questions
+> Routing; Topic owners). `reroute_open_questions` routes again one whose expert is none or
+can no longer read its scope, and `escalate_due` moves one left with its expert for the
+escalation window (3 days by default) to the next in `expert_order`. Neither ever moves a
+question to its asker, and a run on an unchanged store writes nothing. What no eligible
+expert holds is listed for admins by `questions_without_expert`.
 """
 
 from __future__ import annotations
@@ -41,11 +49,14 @@ from hivewise_core.ingest_context import (
 )
 from hivewise_core.matching import (
     QUESTION_SOURCE,
+    assign_expert,
     close_question,
     duplicate_target,
     flagged_reviewer,
+    route_question,
 )
 from hivewise_core.models import Completer, TokenBudget
+from hivewise_core.owners import Routing, expert_order
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.privacy.redact import only_masks, redact_line, redact_text
 from hivewise_core.privacy.screen import screen_chunk
@@ -66,9 +77,10 @@ from hivewise_core.schema import (
     Status,
     new_item_id,
 )
+from hivewise_core.scopes import ScopeGraph
 from hivewise_core.serving import _citation
 from hivewise_core.store import Reader, SearchQuery, Store
-from hivewise_core.wire import QuestionView
+from hivewise_core.wire import QuestionCounts, QuestionView
 
 QUESTION_MAX = 500  # characters of question text, after strip(); a longer one is refused
 TOPIC_MAX = 64  # characters of one given topic
@@ -556,3 +568,249 @@ def questions_for(
             )
         )
     return views
+
+
+def question_counts(
+    store: Store, *, person_id: str, reader: Reader, context: IngestContext
+) -> QuestionCounts:
+    """What `questions_for` shows `person_id`, counted: the questions they asked, those they
+    are the expert on and did not ask, and those with a proposal they may confirm now."""
+    views = questions_for(store, person_id=person_id, reader=reader, context=context)
+    return QuestionCounts(
+        asked=sum(view.asked_by == person_id for view in views),
+        assigned=sum(
+            view.assigned_expert == person_id and view.asked_by != person_id for view in views
+        ),
+        proposals=sum(bool(view.confirmable) for view in views),
+    )
+
+
+# --- rerouting and escalation ----------------------------------------------------------------
+
+# The statuses the reroute sweep reads: open questions, and flagged ones waiting for review.
+_REROUTED = frozenset({Status.ACTIVE, Status.CANDIDATE})
+# The audit actions about a question that start its escalation window again.
+_WINDOW_RESTARTS = frozenset({"reopen", "assign_expert"})
+
+
+def _asked_by(question: Item) -> str | None:
+    core = question.core.question
+    return None if core is None else core.asked_by
+
+
+def _expert_of(question: Item) -> str | None:
+    return _state(question).assigned_expert
+
+
+def _eligible(expert: str | None, question: Item, graph: ScopeGraph) -> bool:
+    """Whether `expert` is someone who reads the question's scope now."""
+    return expert is not None and expert in graph.readers_of(str(question.core.scope))
+
+
+def _unchanged(store: Store, question: Item) -> Item | None:
+    """The question read again, inside the caller's batch: None unless its status, its
+    `duplicate_of` link and its expert are as `question` holds them, so a sweep acts only on
+    what it decided over."""
+    current = store.get(question.core.id, INGEST_READER)
+    if (
+        current is None
+        or current.status is not question.status
+        or duplicate_target(current) != duplicate_target(question)
+        or _expert_of(current) != _expert_of(question)
+    ):
+        return None
+    return current
+
+
+def _reroutable(question: Item, graph: ScopeGraph) -> bool:
+    """Whether the reroute sweep has work for the question: it has no `duplicate_of` link,
+    is not a flagged candidate waiting with its own asker (a bot's, whose reviewer is the
+    token's owner; one in the asker's own person scope; a solo install's), and has no
+    expert who still reads its scope."""
+    if duplicate_target(question) is not None:
+        return False
+    expert = _expert_of(question)
+    if question.status is Status.CANDIDATE and expert is not None and expert == _asked_by(question):
+        return False
+    return not _eligible(expert, question, graph)
+
+
+def reroute_open_questions(store: Store, *, context: IngestContext, actor: str) -> list[Item]:
+    """Route again every open or flagged question whose expert is none or can no longer read
+    its scope (spec Topic owners: an expert who becomes ineligible, `owners.toml` reloading,
+    scope membership changing); the questions rewritten, as stored.
+
+    The sweep is reader-free: every `ACTIVE` and `CANDIDATE` question with no `duplicate_of`
+    link. An active one is routed through `route_question`, a flagged candidate through
+    `flagged_reviewer`, so in a team or org scope neither goes to its own asker. A flagged
+    candidate whose reviewer is its asker is left alone: a bot's waits for the bot token's
+    owner, who alone approves it, and when that owner can no longer read the scope ingest
+    refuses their approval (`approver_cannot_read_scope`) and the candidate expires unapproved.
+
+    A question is rewritten only when the routed expert differs from the stored one, in one
+    batch per question that reads it again and acts only if its status, link and expert are
+    unchanged: each skipped expert audited `expert_skipped`, then `assign_expert`, which
+    notifies the new expert of an active question and never a flagged candidate's reviewer,
+    whose candidate waits in their review queue. A run on an unchanged store appends nothing.
+    It opens batches, so it is never called inside one.
+    """
+    rerouted: list[Item] = []
+    for question in store.list_questions(scopes=None, statuses=_REROUTED):
+        if not _reroutable(question, context.graph):
+            continue
+        active = question.status is Status.ACTIVE
+        routes = route_question if active else flagged_reviewer
+        routing = routes(store, question, context=context)
+        if routing.owner == _expert_of(question):
+            continue
+        with store.batch():
+            current = _unchanged(store, question)
+            if current is None:
+                continue
+            audit_skipped(store, routing, context=context, actor=actor)
+            stored = assign_expert(
+                store, current, routing.owner, context=context, actor=actor, notify=active
+            )
+        rerouted.append(stored)
+    return rerouted
+
+
+def _window_start(store: Store, question: Item) -> datetime | None:
+    """When the question's current wait with its expert began: the latest of its
+    escalations, its `ingested_at`, and its latest `reopen` or `assign_expert` audit row."""
+    times = [*_state(question).escalations]
+    if question.ingested_at is not None:
+        times.append(question.ingested_at)
+    times.extend(
+        event.time
+        for event in store.query_audit(item_id=question.core.id)
+        if event.action in _WINDOW_RESTARTS
+    )
+    return max(times, default=None)
+
+
+def _next_expert(order: Sequence[str], current: str, asker: str | None) -> str | None:
+    """The first entry of `order` after `current` that is not the asker; from the start of
+    `order` when `current` is not in it; None when there is no such entry."""
+    later = order[order.index(current) + 1 :] if current in order else order
+    return next((expert for expert in later if expert != asker), None)
+
+
+def _escalation_skipped(
+    listed: Sequence[str], order: Sequence[str], current: str, following: str, asker: str | None
+) -> list[str]:
+    """The listed experts after `current` (from the first when `current` is not in `order`)
+    and before `following` that `order` left out as unable to read the scope, or that are
+    the asker: those the escalation passes over, in file order."""
+    start = listed.index(current) + 1 if current in order and current in listed else 0
+    skipped: list[str] = []
+    for expert in listed[start:]:
+        if expert == following:
+            break
+        if expert != current and (expert == asker or expert not in order):
+            skipped.append(expert)
+    return skipped
+
+
+def escalate_due(store: Store, *, context: IngestContext, actor: str) -> list[Item]:
+    """Move every open question left with its expert for `context.escalate_after` (3 days by
+    default) to the next expert (spec Open questions > Routing); the questions escalated,
+    as stored.
+
+    The sweep is reader-free, over the `ACTIVE` questions with no `duplicate_of` link and an
+    assigned expert. One is due once `context.escalate_after` has passed since its window
+    began (`_window_start`), so a reopened, rerouted or resettled question waits the full
+    window again under its current expert. The next expert is the entry of `expert_order`,
+    over its topics and scope, after the current one that is not its asker; the first such
+    entry when the current one is not in the order. With none, nothing is written: the
+    question stays with its expert, every run alike, and no one is notified again.
+
+    Otherwise one batch per question reads it again and acts only if its status, link and
+    expert are unchanged: its `escalations` gain now; each listed expert passed over
+    (`_escalation_skipped`) is audited `expert_skipped`; it is assigned the next expert
+    (`assign_expert`, which moves the `question_assigned` notice); and it is audited
+    `escalate`, the next expert as `related_id`. It opens batches, so it is never called
+    inside one.
+    """
+    escalated: list[Item] = []
+    for question in store.list_questions(scopes=None):
+        current_expert = _expert_of(question)
+        if current_expert is None or duplicate_target(question) is not None:
+            continue
+        now = context.now()
+        started = _window_start(store, question)
+        if started is None or now - started < context.escalate_after:
+            continue
+        scope = str(question.core.scope)
+        order = expert_order(
+            topics=question.core.topics,
+            scope=scope,
+            item_scopes=[scope],
+            owners=context.owners,
+            graph=context.graph,
+            store=store,
+        )
+        asker = _asked_by(question)
+        following = _next_expert(order, current_expert, asker)
+        if following is None:
+            continue
+        listed = context.owners.experts_for(question.core.topics)
+        skipped = _escalation_skipped(listed, order, current_expert, following, asker)
+        question_id = question.core.id
+        with store.batch():
+            current = _unchanged(store, question)
+            if current is None:
+                continue
+            state = _state(current)
+            store.update_question(
+                question_id,
+                state.model_copy(update={"escalations": [*state.escalations, now]}),
+                actor=actor,
+            )
+            audit_skipped(
+                store, Routing(owner=following, skipped=skipped), context=context, actor=actor
+            )
+            stored = assign_expert(store, current, following, context=context, actor=actor)
+            audit(
+                store,
+                action="escalate",
+                item_id=question_id,
+                related_id=following,
+                actor=actor,
+                now=now,
+            )
+        escalated.append(stored)
+    return escalated
+
+
+def _without_expert(question: Item, graph: ScopeGraph) -> bool:
+    """Whether the question belongs on the admins' list: active, outside a person scope,
+    with no `duplicate_of` link, and with no expert who reads its scope."""
+    return (
+        question.status is Status.ACTIVE
+        and question.core.scope.kind != "person"
+        and duplicate_target(question) is None
+        and not _eligible(_expert_of(question), question, graph)
+    )
+
+
+def questions_without_expert(store: Store, *, graph: ScopeGraph, reader: Reader) -> list[Item]:
+    """The open questions in `reader`'s scopes that no eligible expert holds, by id, as
+    `reader` reads them: what `kb status` shows admins (spec Topic owners: "If no one is
+    eligible, the dispute or question appears in `kb status` for admins who can read the
+    scope").
+
+    Active, with no `duplicate_of` link, and an expert who is none or does not read the
+    scope. A question in a person scope is never listed: it is its asker's own, with no
+    admin fallback. `list_questions` takes no reader, so each is read again through
+    `reader` and dropped when that read returns nothing. It writes nothing.
+    """
+    scopes = None if reader.scopes is None else sorted(reader.scopes)
+    found: list[Item] = []
+    for listed in store.list_questions(scopes=scopes):
+        if not _without_expert(listed, graph):
+            continue
+        question = store.get(listed.core.id, reader)
+        if question is not None and _without_expert(question, graph):
+            found.append(question)
+    return found

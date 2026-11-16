@@ -50,6 +50,16 @@ class QuestionView(BaseModel):
     confirmable: list[str]
 
 
+class QuestionCounts(BaseModel):
+    """A person's open questions, counted over what `questions_for` shows them: those they
+    asked, those they are the expert on and did not ask, and those with a proposal they may
+    confirm now."""
+
+    asked: int = 0
+    assigned: int = 0
+    proposals: int = 0
+
+
 class WithdrawalSummary(BaseModel):
     """What one forget or retract did, as POST /v1/items/{item_id}/forget and /retract answer
     it: ids and counts only.

@@ -207,16 +207,23 @@ def flagged_reviewer(store: Store, question: Item, *, context: IngestContext) ->
 
 
 def assign_expert(
-    store: Store, question: Item, expert: str | None, *, context: IngestContext, actor: str
+    store: Store,
+    question: Item,
+    expert: str | None,
+    *,
+    context: IngestContext,
+    actor: str,
+    notify: bool = True,
 ) -> Item:
     """Give the question to `expert` (None: to no one), inside the caller's batch; the
     question as stored.
 
     Its open `question_assigned` notices are dismissed, its stored state is written with
-    `assigned_expert=expert` and every other field kept, and `expert` gets one
-    `question_assigned` notice unless they are None or its asker. When `expert` differs
-    from the stored one it is audited `assign_expert`, the expert as `related_id`: the
-    escalation window counts from that row.
+    `assigned_expert=expert` and every other field kept, and, when `notify`, `expert` gets
+    one `question_assigned` notice unless they are None or its asker. A flagged candidate's
+    new reviewer is given it with `notify=False`: it waits in their review queue. When
+    `expert` differs from the stored one it is audited `assign_expert`, the expert as
+    `related_id`: the escalation window counts from that row.
     """
     question_id = question.core.id
     stored = store.get(question_id, INGEST_READER)
@@ -228,7 +235,7 @@ def assign_expert(
     assigned = store.update_question(
         question_id, state.model_copy(update={"assigned_expert": expert}), actor=actor
     )
-    if expert is not None and expert != _asker(stored):
+    if notify and expert is not None and expert != _asker(stored):
         notice = notice_for_item(
             assigned, kind=NoticeKind.QUESTION_ASSIGNED, recipient=expert, now=now
         )

@@ -6,7 +6,12 @@ its reviewer, and any other is opened through ingest.
 Confirmation: the asker confirms a proposal at once, the assigned expert once the
 escalation window has passed since it was proposed; the question is answered and linked,
 and refusals tell a stranger nothing. A rejected proposal leaves the list. `questions_for`
-shows a person the open questions they asked or are assigned, through their reader."""
+shows a person the open questions they asked or are assigned, through their reader.
+
+Rerouting and escalation: a question whose expert can no longer read its scope is routed
+again, and one left with its expert for three days goes to the next one, never to its
+asker; a repeat run writes nothing. `questions_without_expert` is the admins' list, and
+`question_counts` counts what `questions_for` shows."""
 
 from __future__ import annotations
 
@@ -39,11 +44,15 @@ from hivewise_core.questions import (
     WHERE_MAX,
     AskResult,
     confirm_answer,
+    escalate_due,
     kb_ask,
     may_confirm,
     proposed_at,
+    question_counts,
     questions_for,
+    questions_without_expert,
     reject_answer,
+    reroute_open_questions,
 )
 from hivewise_core.records import NoticeKind, Person
 from hivewise_core.review import queue
@@ -76,7 +85,8 @@ from hivewise_core.testing.questions import (
     propose,
     question_context,
 )
-from hivewise_core.wire import QuestionView
+from hivewise_core.wire import QuestionCounts, QuestionView
+from hivewise_core.withdrawal import forget_item
 from hivewise_sqlite.store import SqliteStore
 
 CAROL = Author(person_id="p3", display_name="Carol", harvester_id="h3")
@@ -933,3 +943,455 @@ def test_questions_for_lists_what_a_person_asked_or_is_assigned(
         for person in TEAM_PERSONS
     ]
     assert views("p3", ScopeGraph.from_persons(persons).reader("p3")) == []
+
+
+# --- rerouting and escalation ----------------------------------------------------------------
+
+FRANK_PERSON = Person(person_id="p6", display_name="Frank", teams=["platform"], org="acme")
+ERIN = Author(person_id="p5", display_name="Erin", harvester_id="h5")
+
+
+def _platform(store: Store) -> None:
+    """Erin and Frank, two more platform members, put in the store."""
+    for person in (ERIN_PERSON, FRANK_PERSON):
+        store.put_person(person, actor="test")
+
+
+def _routing(clock: FakeClock, *experts: str, without: str | None = None) -> IngestContext:
+    """A context over the team graph with Erin and Frank in platform, `experts` listed on
+    deploys, and `without`, when given, moved out of every team."""
+    persons = [
+        person.model_copy(update={"teams": []}) if person.person_id == without else person
+        for person in (*TEAM_PERSONS, ERIN_PERSON, FRANK_PERSON)
+    ]
+    return question_context(clock, graph=ScopeGraph.from_persons(persons), owners=_owners(*experts))
+
+
+def _escalate(store: Store, context: IngestContext) -> list[Item]:
+    return escalate_due(store, context=context, actor="t")
+
+
+def _reroute(store: Store, context: IngestContext) -> list[Item]:
+    return reroute_open_questions(store, context=context, actor="t")
+
+
+def _ids(items: Sequence[Item]) -> list[str]:
+    return [item.core.id for item in items]
+
+
+def _expert(store: Store, question_id: str) -> str | None:
+    return _question_state(store, question_id).assigned_expert
+
+
+def _related(store: Store, action: str) -> list[tuple[str | None, str | None]]:
+    """The (item id, related id) of the `action` audit rows, in order."""
+    return [(e.item_id, e.related_id) for e in store.query_audit() if e.action == action]
+
+
+def _skipped(store: Store) -> list[str | None]:
+    return [related for _, related in _related(store, "expert_skipped")]
+
+
+def _rows(store: Store) -> int:
+    return len(store.query_audit())
+
+
+def _stored(store: Store, question: Item, *, candidate: bool = False) -> Item:
+    """The question written as it is, with its state: put as a candidate, or inserted."""
+    if candidate:
+        store.put_candidate(question)
+    else:
+        store.insert([question], actor="test")
+    return _got(store, question.core.id)
+
+
+def test_a_question_escalates_to_the_next_expert_after_three_days(
+    open_store: Callable[[], Store], clock: FakeClock
+) -> None:
+    store = open_store()
+    _platform(store)
+    context = _routing(clock, "p3", "p1")
+    question = _opened(store, clock, "When is the deploy window?", asker=ERIN, context=context)
+    qid = question.core.id
+    assert _expert(store, qid) == "p3"
+    assert _escalate(store, context) == []
+    clock.tick(days=2, hours=23)
+    assert _escalate(store, context) == []
+    clock.tick(hours=1)
+
+    [escalated] = _escalate(store, context)
+
+    assert escalated == _got(store, qid)
+    state = _question_state(store, qid)
+    assert (state.assigned_expert, state.escalations) == ("p1", [clock.now])
+    assert _related(store, "escalate") == [(qid, "p1")]
+    assert _notice_ids(store, "p3", NoticeKind.QUESTION_ASSIGNED) == []
+    assert _notice_ids(store, "p1", NoticeKind.QUESTION_ASSIGNED) == [qid]
+
+    # p1 is last in the order: nothing is written, however often it runs, and p1 is not
+    # asked again.
+    rows, notices = _rows(store), store.list_notices("p1", include_dismissed=True)
+    for _ in range(2):
+        clock.tick(days=3)
+        assert _escalate(store, context) == []
+    assert _rows(store) == rows
+    assert store.list_notices("p1", include_dismissed=True) == notices
+    assert _question_state(store, qid) == state
+
+    # The days are counted from the last escalation.
+    store = open_store()
+    _platform(store)
+    context = _routing(clock, "p3", "p1", "p6")
+    second = _opened(store, clock, "Who approves a deploy?", asker=ERIN, context=context)
+    sid = second.core.id
+    clock.tick(days=3)
+    assert _ids(_escalate(store, context)) == [sid]
+    first_escalation = clock.now
+    assert _expert(store, sid) == "p1"
+    clock.tick(days=2, hours=23)
+    assert _escalate(store, context) == []
+    clock.tick(hours=1)
+    assert _ids(_escalate(store, context)) == [sid]
+    state = _question_state(store, sid)
+    assert (state.assigned_expert, state.escalations) == ("p6", [first_escalation, clock.now])
+
+    # And from a reopen: the question waits the full window again under its kept expert.
+    store = open_store()
+    _platform(store)
+    context = _routing(clock, "p3", "p1")
+    reopened = _opened(store, clock, "Where do deploy logs go?", asker=ERIN, context=context)
+    rid = reopened.core.id
+    clock.tick(days=10)
+    fact = _answered(store, clock, reopened, "Deploy logs go to the ops bucket.", context=context)
+    confirm_answer(store, rid, fact.core.id, person_id="p5", context=context, actor="p5")
+    forget_item(store, fact.core.id, person_id="p1", everyone=False, context=context, actor="p1")
+    assert _got(store, rid).status is Status.ACTIVE and _expert(store, rid) == "p3"
+    assert _escalate(store, context) == []
+    clock.tick(days=2, hours=23)
+    assert _escalate(store, context) == []
+    clock.tick(hours=1)
+    assert _ids(_escalate(store, context)) == [rid]
+    assert _expert(store, rid) == "p1"
+
+
+def test_duplicates_candidates_and_closed_questions_never_escalate(
+    store: Store, clock: FakeClock
+) -> None:
+    _platform(store)
+    context = _routing(clock, "p3", "p1")
+    with_p3 = QuestionState(assigned_expert="p3")
+    target = _stored(store, make_question("Who owns CI?", asker=ERIN, status=Status.ACTIVE))
+    duplicate = _stored(
+        store,
+        make_question("Who owns the CI?", asker=ERIN, status=Status.ACTIVE, question_state=with_p3),
+    )
+    store.link(duplicate.core.id, LinkType.DUPLICATE_OF, target.core.id, actor="test")
+    _stored(
+        store,
+        make_question(
+            "Who owns the deploy window?",
+            asker=ERIN,
+            approved=False,
+            flags=[INJECTION_SUSPECT],
+            question_state=with_p3,
+        ),
+        candidate=True,
+    )
+    _stored(
+        store,
+        make_question(
+            "Where are the deploy logs?",
+            asker=ERIN,
+            status=Status.ANSWERED,
+            question_state=with_p3.model_copy(update={"answered_by": "p5"}),
+        ),
+    )
+    # The control: an open question with an expert, which is due.
+    control = _stored(
+        store,
+        make_question(
+            "When is the deploy window?", asker=ERIN, status=Status.ACTIVE, question_state=with_p3
+        ),
+    )
+    clock.tick(days=10)
+
+    assert _ids(_escalate(store, context)) == [control.core.id]
+    assert _related(store, "escalate") == [(control.core.id, "p1")]
+
+
+def test_escalation_skips_an_expert_who_cannot_read_the_scope(
+    store: Store, clock: FakeClock
+) -> None:
+    _platform(store)
+    context = _routing(clock, "p3", "p2", "p1")
+    question = _opened(store, clock, "When is the deploy window?", asker=ERIN, context=context)
+    qid = question.core.id
+    assert _expert(store, qid) == "p3"
+    assert _skipped(store) == []
+    clock.tick(days=3)
+
+    assert _ids(_escalate(store, context)) == [qid]
+
+    assert _expert(store, qid) == "p1"
+    assert _skipped(store) == ["p2"]
+    clock.tick(days=3)
+    assert _escalate(store, context) == []
+    assert _skipped(store) == ["p2"]
+
+
+def test_escalation_never_moves_a_question_to_its_asker(
+    open_store: Callable[[], Store], clock: FakeClock
+) -> None:
+    store = open_store()
+    _platform(store)
+    context = _routing(clock, "p3", "p1", "p6")
+    question = _opened(store, clock, "When is the deploy window?", asker=ALICE, context=context)
+    qid = question.core.id
+    assert _expert(store, qid) == "p3" and _skipped(store) == []
+    clock.tick(days=3)
+    assert _ids(_escalate(store, context)) == [qid]
+    assert _expert(store, qid) == "p6"
+    assert _skipped(store) == ["p1"]
+    assert _related(store, "escalate") == [(qid, "p6")]
+
+    # With no later expert who is not the asker, nothing is written.
+    store = open_store()
+    _platform(store)
+    context = _routing(clock, "p3", "p1")
+    question = _opened(store, clock, "Who approves a deploy?", asker=ALICE, context=context)
+    qid = question.core.id
+    assert _expert(store, qid) == "p3"
+    rows = _rows(store)
+    clock.tick(days=3)
+    assert _escalate(store, context) == []
+    assert _rows(store) == rows and _expert(store, qid) == "p3"
+
+    # A question in its asker's own person scope has no expert, so never escalates.
+    own = make_question("Where are my deploy notes?", asker=ALICE, scope=PERSON_P1)
+    [result] = ingest(store, [own], actor="test", context=context)
+    assert result.outcome is WriteOutcome.WRITTEN and _expert(store, own.core.id) is None
+    clock.tick(days=10)
+    assert _escalate(store, context) == []
+    assert _expert(store, own.core.id) is None
+
+
+def test_reroute_moves_a_question_whose_expert_lost_the_scope(
+    open_store: Callable[[], Store], clock: FakeClock
+) -> None:
+    store = open_store()
+    _platform(store)
+    context = _routing(clock, "p3", "p1")
+    left = _routing(clock, "p3", "p1", without="p3")
+    question = _opened(store, clock, "When is the deploy window?", asker=ERIN, context=context)
+    qid = question.core.id
+    assert _expert(store, qid) == "p3"
+    # Untouched: one with an eligible expert, and a duplicate whose expert left.
+    eligible = _stored(
+        store,
+        make_question(
+            "Who owns CI?",
+            asker=ERIN,
+            status=Status.ACTIVE,
+            question_state=QuestionState(assigned_expert="p1"),
+        ),
+    )
+    duplicate = _stored(
+        store,
+        make_question(
+            "When is the deploy window open?",
+            asker=ERIN,
+            status=Status.ACTIVE,
+            question_state=QuestionState(assigned_expert="p3"),
+        ),
+    )
+    store.link(duplicate.core.id, LinkType.DUPLICATE_OF, qid, actor="test")
+    # A flagged candidate whose reviewer left is given the new one, and no notice.
+    flagged = _stored(
+        store,
+        make_question(
+            "Who owns the deploy window?",
+            asker=ERIN,
+            approved=False,
+            flags=[INJECTION_SUSPECT],
+            question_state=QuestionState(assigned_expert="p3"),
+        ),
+        candidate=True,
+    )
+    fid = flagged.core.id
+    untouched = {each: _got(store, each) for each in (eligible.core.id, duplicate.core.id)}
+
+    rerouted = _reroute(store, left)
+
+    assert sorted(_ids(rerouted)) == sorted([qid, fid])
+    assert all(item == _got(store, item.core.id) for item in rerouted)
+    assert (_expert(store, qid), _expert(store, fid)) == ("p1", "p1")
+    assert _got(store, fid).status is Status.CANDIDATE
+    assert _notice_ids(store, "p1", NoticeKind.QUESTION_ASSIGNED) == [qid]
+    assert _notice_ids(store, "p3", NoticeKind.QUESTION_ASSIGNED) == []
+    assert all(_got(store, each) == item for each, item in untouched.items())
+    assert sorted(_related(store, "assign_expert")[-2:]) == sorted([(qid, "p1"), (fid, "p1")])
+    assert _skipped(store) == ["p3", "p3"]
+    # A second run writes nothing.
+    rows = _rows(store)
+    assert _reroute(store, left) == []
+    assert _rows(store) == rows
+
+    # The window restarts at a reroute.
+    store = open_store()
+    _platform(store)
+    context = _routing(clock, "p3", "p1", "p6")
+    left = _routing(clock, "p3", "p1", "p6", without="p3")
+    question = _opened(store, clock, "Who approves a deploy?", asker=ERIN, context=context)
+    qid = question.core.id
+    clock.tick(days=10)
+    assert _ids(_reroute(store, left)) == [qid] and _expert(store, qid) == "p1"
+    assert _escalate(store, left) == []
+    clock.tick(days=2, hours=23)
+    assert _escalate(store, left) == []
+    clock.tick(hours=1)
+    assert _ids(_escalate(store, left)) == [qid] and _expert(store, qid) == "p6"
+
+    # An unassigned question gets an expert once owners lists one (owners.toml reloads).
+    store = open_store()
+    _platform(store)
+    unlisted = _routing(clock)
+    question = _opened(store, clock, "Where are the deploy logs?", asker=ERIN, context=unlisted)
+    qid = question.core.id
+    assert _expert(store, qid) is None
+    rows = _rows(store)
+    assert _reroute(store, unlisted) == []
+    assert _rows(store) == rows
+    assert _ids(_reroute(store, _routing(clock, "p3"))) == [qid]
+    assert _expert(store, qid) == "p3"
+    assert _notice_ids(store, "p3", NoticeKind.QUESTION_ASSIGNED) == [qid]
+
+    # A bot's flagged candidate waits with the bot token's owner, who cannot read the scope
+    # now: it is never rerouted, and ingest refuses that owner's approval.
+    store = open_store()
+    _platform(store)
+    no_alice = _routing(clock, "p3", "p1", without="p1")
+    bots = _stored(
+        store,
+        make_question(
+            "Who rotates the deploy keys?",
+            asker=ALICE,
+            approved=False,
+            flags=[INJECTION_SUSPECT],
+            question_state=QuestionState(assigned_expert="p1"),
+        ),
+        candidate=True,
+    )
+    rows = _rows(store)
+    for _ in range(2):
+        assert _reroute(store, no_alice) == []
+    assert _rows(store) == rows
+    assert _got(store, bots.core.id) == bots
+    approval = Approval(approver="p1", approved_at=clock.now)
+    approved = bots.model_copy(update={"core": bots.core.model_copy(update={"approval": approval})})
+    [result] = ingest(store, [approved], actor="test", context=no_alice)
+    assert (result.outcome, result.reason) == (WriteOutcome.REJECTED, "approver_cannot_read_scope")
+
+    # Alice's questions, when their expert p3 leaves: never moved to her.
+    store = open_store()
+    _platform(store)
+    context = _routing(clock, "p3", "p1")
+    left = _routing(clock, "p3", "p1", without="p3")
+    candidate = _stored(
+        store,
+        make_question(
+            "Who owns the release train?",
+            asker=ALICE,
+            approved=False,
+            flags=[INJECTION_SUSPECT],
+            question_state=QuestionState(assigned_expert="p3"),
+        ),
+        candidate=True,
+    )
+    cid = candidate.core.id
+    assert _ids(_reroute(store, left)) == [cid] and _expert(store, cid) is None
+    assert _skipped(store) == ["p3"]  # the asker is never among a reviewer's skipped
+    active = _opened(store, clock, "Who signs off a release?", asker=ALICE, context=context)
+    aid = active.core.id
+    assert _expert(store, aid) == "p3"
+    own = make_question("Where are my release notes?", asker=ALICE, scope=PERSON_P1)
+    [result] = ingest(store, [own], actor="test", context=context)
+    assert result.outcome is WriteOutcome.WRITTEN
+    skipped_before = len(_skipped(store))
+    assert _ids(_reroute(store, left)) == [aid]
+    assert _expert(store, aid) is None
+    assert _skipped(store)[skipped_before:] == ["p3", "p1"]
+    assert _notice_ids(store, "p1", NoticeKind.QUESTION_ASSIGNED) == []
+    assert _notice_ids(store, "p3", NoticeKind.QUESTION_ASSIGNED) == []
+    rows = _rows(store)
+    for _ in range(2):
+        assert _reroute(store, left) == []
+    assert _rows(store) == rows
+    assert _expert(store, own.core.id) is None
+
+
+def test_questions_without_expert_and_counts(
+    open_store: Callable[[], Store], clock: FakeClock
+) -> None:
+    store = open_store()
+    graph = team_graph()
+    platform = graph.reader("p1")
+
+    def without_expert(reader: Reader = platform) -> list[str]:
+        return _ids(questions_without_expert(store, graph=graph, reader=reader))
+
+    def active(text: str, asker: Author, expert: str | None, scope: Scope = TEAM_PLATFORM) -> str:
+        state = QuestionState(assigned_expert=expert)
+        made = make_question(
+            text, asker=asker, scope=scope, status=Status.ACTIVE, question_state=state
+        )
+        return _stored(store, made).core.id
+
+    unassigned = active("Who owns CI?", CAROL, None)
+    outsider = active("Who owns infra?", CAROL, "p2")
+    active("When is the deploy window?", CAROL, "p1")
+    payroll = active("Who approves payroll?", BOB, None, FINANCE_SCOPE)
+    linked = active("Who owns the CI?", CAROL, None)
+    store.link(linked, LinkType.DUPLICATE_OF, unassigned, actor="test")
+    rows = _rows(store)
+
+    assert without_expert() == sorted([unassigned, outsider])
+    assert _rows(store) == rows
+
+    # Alice's question whose only listed expert is alice has no expert, and is listed.
+    alone = _opened(
+        store,
+        clock,
+        "Who signs off a release?",
+        asker=ALICE,
+        context=question_context(clock, owners=_owners("p1")),
+    )
+    assert _expert(store, alone.core.id) is None
+    assert without_expert() == sorted([unassigned, outsider, alone.core.id])
+    # Her own person-scope question has no admin fallback: never listed, though she reads it.
+    own = active("Where are my deploy notes?", ALICE, None, PERSON_P1)
+    assert own not in without_expert()
+    assert without_expert(graph.reader("p2")) == [payroll]  # bob reads finance only
+
+    # Counts over questions_for, for carol.
+    store = open_store()
+    asked = _stored(
+        store, make_question("When is the deploy window?", asker=CAROL, status=Status.ACTIVE)
+    )
+    fact = make_item(Status.ACTIVE, claim="The deploy window is Tuesday.")
+    store.insert([fact], actor="test")
+    propose(store, asked.core.id, fact.core.id, now=clock.now)
+    _stored(
+        store,
+        make_question(
+            "Who owns CI?",
+            asker=ALICE,
+            status=Status.ACTIVE,
+            question_state=QuestionState(assigned_expert="p3"),
+        ),
+    )
+    _stored(store, make_question("Who owns infra?", asker=ALICE, status=Status.ACTIVE))
+    counts = question_counts(
+        store, person_id="p3", reader=graph.reader("p3"), context=question_context(clock)
+    )
+    assert counts == QuestionCounts(asked=1, assigned=1, proposals=1)
+    assert QuestionCounts() == QuestionCounts(asked=0, assigned=0, proposals=0)
