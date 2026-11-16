@@ -243,7 +243,12 @@ def test_kb_ask_infers_topics_from_the_nearest_readable_items(
     open_store: Callable[[], Store], clock: FakeClock
 ) -> None:
     store = open_store()
-    # With no near item, nothing is inferred.
+    # With no near item the question may search, nothing is inferred: the finance fact holds
+    # the question's words, but team:finance is neither the question's scope nor wider.
+    store.insert(
+        [_fact("The deploy window for payroll is monthly.", ["payroll"], FINANCE_SCOPE)],
+        actor="ingest",
+    )
     lone = _ask(store, clock, "When does the deploy window open?", topics=None)
     assert _got(store, lone.id).core.topics == []
 
@@ -254,7 +259,6 @@ def test_kb_ask_infers_topics_from_the_nearest_readable_items(
             _fact("The deploy window skips Fridays.", ["deploys", "release", "ci"]),
             _fact("The deploy window moves for holidays.", ["deploys", "infra"]),
             _fact("The deploy window is on a wiki page.", ["zeta"]),
-            _fact("The deploy window for payroll is monthly.", ["payroll"], FINANCE_SCOPE),
         ],
         actor="ingest",
     )
@@ -264,6 +268,23 @@ def test_kb_ask_infers_topics_from_the_nearest_readable_items(
     assert _got(store, given.id).core.topics == ["x"]
     empty = _ask(store, clock, "Who sets the deploy window?", topics=[])
     assert _got(store, empty.id).core.topics == ["deploys", "release", "ci"]
+
+    # Given topics that all clean to nothing fall back to inference, as none given does
+    # (ruling T5-1), and what was dropped reaches neither the stored topics nor the screen.
+    screen = FakeCompleter([{"flagged": False, "reason": None}] * 2)
+    zero_width = "\u200b"
+    blank = _ask(
+        store, clock, "Who widens the deploy window?", topics=["  ", zero_width], screen=screen
+    )
+    blank_topics = _got(store, blank.id).core.topics
+    assert blank_topics == ["deploys", "release", "ci"]
+    assert not any(zero_width in each for each in [*blank_topics, screen.prompts[0]])
+    # A secret topic is masked, not dropped: the secret itself is stored and screened nowhere.
+    key = "AKIA" + "FAKEQUESTION0003"
+    masked = _ask(store, clock, "Who narrows the deploy window?", topics=[key], screen=screen)
+    masked_topics = _got(store, masked.id).core.topics
+    leaked = any(key in each for each in [*masked_topics, screen.prompts[1]])
+    assert not leaked
 
     # Only the question's scope and wider ones are searched, so no tag comes from an item a
     # reader of the question cannot read: alice reads person:p1, carol does not.
@@ -324,6 +345,17 @@ def test_a_flagged_question_waits_as_a_candidate_for_its_reviewer(
     assert reviewer_of(owners=_owners("p1")) is None
     # In the asker's own person scope, no one else reads it.
     assert reviewer_of(owners=_owners("p1"), scope=PERSON_P1) == "p1"
+
+    # A listed expert who cannot read the scope (bob, in finance) is passed over and logged
+    # once, in the candidate's batch; a given reviewer computes no routing and logs nothing.
+    def skipped() -> list[str | None]:
+        return [e.related_id for e in store.query_audit() if e.action == "expert_skipped"]
+
+    assert skipped() == []
+    assert reviewer_of(owners=_owners("p2", "p3")) == "p3"
+    assert skipped() == ["p2"]
+    assert reviewer_of(owners=_owners("p2", "p3"), reviewer="p1") == "p1"
+    assert skipped() == ["p2"]
     assert _no_notices(store) and store.list_questions(scopes=None) == []
 
 

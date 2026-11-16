@@ -4,8 +4,9 @@ Asking; Privacy pipeline steps 3 and 4 for text that enters through a tool).
 The asker must read the scope and be known there. The text, the `where` link and any given
 topics are checked against their limits, deterministically redacted, checked against the
 tombstones, and screened together, since each is tool input that is stored and shown. A
-question with no given topics takes the commonest topics of its nearest live knowledge items
-in its scope and the wider ones, which every reader of the question reads.
+question none of whose given topics survives redaction takes the commonest topics of its
+nearest live knowledge items in its scope and the wider ones, which every reader of the
+question reads.
 
 A flagged question is written as a candidate, never as an active item: it waits as
 `injection_suspect` for its reviewer, unrouted, unmatched and unbriefed. Any other is
@@ -157,7 +158,9 @@ def kb_ask(
     4. A tombstoned question is `blocked`, before the screen sees it.
     5. `BudgetExhausted`, with no call, once `screen_budget` is spent; else the question,
        the given topics and the link are screened together. A screen outage propagates.
-    6. With no topics given (None or empty), they are inferred (`_inferred_topics`).
+    6. When no given topic survives redaction (none given, an empty list, or each one
+       cleaned to nothing), they are inferred (`_inferred_topics`), from the redacted
+       question alone.
     7. A flagged question is put as an `injection_suspect` candidate in one batch, its
        `assigned_expert` the reviewer: `reviewer` when given (a bot token's owner, or the
        solo person), else `flagged_reviewer`, whose skipped experts are audited. No notice
@@ -213,9 +216,11 @@ def kb_ask(
     screened = "\n".join([claim, *cleaned, link])
     flagged = screen_chunk(screened, completer=screen_completer, budget=screen_budget).flagged
 
+    # A question none of whose given topics survives redaction routes like one asked with
+    # none (ruling T5-1): with no topics, a team or org question would get no expert.
     chosen = (
         cleaned
-        if given
+        if cleaned
         else _inferred_topics(store, claim, scope=scope, reader=reader, context=context)
     )
     item = built(chosen)
