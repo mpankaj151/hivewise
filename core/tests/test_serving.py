@@ -1067,6 +1067,14 @@ def test_a_pending_flagged_question_never_holds_a_kb_add_claim(store: Store) -> 
     assert added.outcome == "queued" and added.id != question.core.id
     assert {c.core.id for c in store.list_candidates("p1")} == {question.core.id, added.id}
 
+    # A live question holds no claim either: the same text is queued, not present.
+    live = make_question(
+        "Billing exports run nightly?", scope=Scope(kind="person", id="p1"), status=Status.ACTIVE
+    )
+    store.insert([live], actor="ingest")
+    again = _add_as_alice(store, "Billing exports run nightly?")
+    assert again.outcome == "queued" and again.id != live.core.id
+
 
 def test_kb_add_marks_its_candidate(store: Store) -> None:
     added = _add_as_alice(store, "Billing exports run nightly.")

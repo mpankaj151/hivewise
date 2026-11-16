@@ -73,24 +73,23 @@ class Scripted:
     def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
         title = schema.get("title")
         self.calls.append(str(title))
+        # The title is checked before the data block is read, so an unknown schema fails as
+        # itself, whatever its prompt holds.
+        if title not in ("Classification", "QuestionMatch"):
+            raise AssertionError(f"Scripted answers no {title} schema")
         payload = json.loads(data_payload(prompt))
-        data: dict[str, Any]
-        match title:
-            case "Classification":
-                pair = frozenset((payload["new"]["claim"], payload["existing"]["claim"]))
-                data = {"label": "duplicate" if pair in self._duplicates else "unrelated"}
-            case "QuestionMatch":
-                if self._fail is not None:
-                    raise self._fail("scripted")
-                key = (payload["question"], payload["item"]["claim"])
-                confidence = self._answers.get(key)
-                data = (
-                    {"answers": False, "confidence": 0.0}
-                    if confidence is None
-                    else {"answers": True, "confidence": confidence}
-                )
-            case _:
-                raise AssertionError(f"Scripted answers no {title} schema")
+        if title == "Classification":
+            pair = frozenset((payload["new"]["claim"], payload["existing"]["claim"]))
+            label = "duplicate" if pair in self._duplicates else "unrelated"
+            return Completion(data={"label": label}, usage=self._usage)
+        if self._fail is not None:
+            raise self._fail("scripted")
+        confidence = self._answers.get((payload["question"], payload["item"]["claim"]))
+        data: dict[str, Any] = (
+            {"answers": False, "confidence": 0.0}
+            if confidence is None
+            else {"answers": True, "confidence": confidence}
+        )
         return Completion(data=data, usage=self._usage)
 
 

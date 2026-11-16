@@ -330,3 +330,6 @@ def test_the_scripted_completer_answers_both_classify_questions() -> None:
     )
     assert scripted.calls == ["Classification"] * 3 and role.budget.spent == 15
     assert scripted.model_id == "scripted-questions"
+    # Any other schema fails as itself, before the prompt (here with no data block) is read.
+    with pytest.raises(AssertionError, match="^Scripted answers no ScreenVerdict schema$"):
+        scripted.complete_json("no data block here", {"title": "ScreenVerdict"})

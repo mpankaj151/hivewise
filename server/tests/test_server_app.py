@@ -415,6 +415,27 @@ def test_an_api_audience_still_signs_people_in_through_the_callback(
             assert me.json()["person"]["identities"]["oidc_subject"] == "sub-1"
 
 
+def test_the_server_ingest_context_reads_the_questions_settings(
+    kb_dir: Path,
+    issuer: FakeIssuer,
+    clock: FakeClock,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = kb_dir / CONFIG_FILENAME
+    text = path.read_text()
+    assert "escalate_days = 3" in text and "# auto_close_confidence = 0.9" in text
+    path.write_text(
+        text.replace("escalate_days = 3", "escalate_days = 5").replace(
+            "# auto_close_confidence = 0.9", "auto_close_confidence = 0.9"
+        )
+    )
+    monkeypatch.setenv("HIVEWISE_SESSION_SECRET", SESSION_SECRET)
+    with httpx.Client(transport=issuer.transport()) as http:
+        context = _context(kb_dir, issuer, clock, store, http).ingest_context()
+    assert (context.escalate_after, context.auto_close_confidence) == (timedelta(days=5), 0.9)
+
+
 def test_next_must_be_a_local_path(client: TestClient, issuer: FakeIssuer) -> None:
     def landing(login: str) -> str:
         callback = _callback(client, issuer, "sub-1", login=login)

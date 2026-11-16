@@ -67,6 +67,7 @@ from hivewise_core.schema import (
 )
 from hivewise_core.store import Reader, SearchHit, SearchQuery, Store
 from hivewise_core.testing.factories import ALICE, BOB, T0, TEAM_PERSONS, make_item, make_key
+from hivewise_core.testing.questions import make_question
 from hivewise_harvester import cli, review, team
 from hivewise_harvester.cli import _common, app
 from hivewise_harvester.cli.review_cmd import _header
@@ -240,6 +241,38 @@ def _rewrite_config(directory: Path, old: str, new: str) -> None:
     text = path.read_text()
     assert old in text
     path.write_text(text.replace(old, new))
+
+
+def test_kb_add_of_a_live_questions_text_adds_the_claim(tmp_path: Path) -> None:
+    # A question holds no claim: `kb add` of its very text writes a fact, never answers
+    # "already present" with the question's id.
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    solo = open_solo(tmp_path)
+    question = make_question(
+        "When is the deploy window?", asker=solo.author, scope=solo.scope, status=Status.ACTIVE
+    )
+    solo.store.insert([question], actor="solo")
+    solo.store.close()
+
+    code, out = run("add", "When is the deploy window?", "--dir", d)
+
+    assert code == 0 and out.startswith("added "), out
+    assert question.core.id not in out
+    added = _stored(tmp_path, out.split()[1])
+    assert (added.core.kind, added.status) == (Kind.FACT, Status.ACTIVE)
+
+
+def test_the_team_ingest_context_reads_the_questions_settings(tmp_path: Path) -> None:
+    run("init", "--dir", str(tmp_path))
+    _rewrite_config(tmp_path, "escalate_days = 3", "escalate_days = 5")
+    _rewrite_config(tmp_path, "# auto_close_confidence = 0.9", "auto_close_confidence = 0.9")
+    solo = open_solo(tmp_path)
+    try:
+        context = team.ingest_context(solo, build_classifier(solo.config))
+    finally:
+        solo.store.close()
+    assert (context.escalate_after, context.auto_close_confidence) == (timedelta(days=5), 0.9)
 
 
 def test_malformed_solo_scope_is_a_clean_config_error(tmp_path: Path) -> None:
