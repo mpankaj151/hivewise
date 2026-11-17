@@ -1,4 +1,4 @@
-"""The five tools and the review of the kb_add queue, as the resolved caller: the one set of
+"""The six tools and the review of the kb_add queue, as the resolved caller: the one set of
 handlers the MCP tools at /mcp and the JSON routes both call.
 
 Every function takes the context and the caller first and returns the serving model. It runs
@@ -17,13 +17,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from hivewise_core import serving
 from hivewise_core.feedback import FeedbackResult, kb_feedback
 from hivewise_core.ingest_context import is_kb_add
+from hivewise_core.questions import TOPIC_MAX, AskResult, kb_ask
 from hivewise_core.records import Principal
 from hivewise_core.review import (
     AcceptReport,
@@ -80,6 +81,15 @@ class AddArgs(_Args):
     kind: Kind = Kind.FACT
     project: str | None = None
     scope: str | None = None
+
+
+class AskArgs(_Args):
+    question: str
+    where: str
+    scope: str | None = None
+    topics: list[Annotated[str, Field(max_length=TOPIC_MAX)]] | None = Field(
+        default=None, max_length=8
+    )
 
 
 class FeedbackArgs(_Args):
@@ -229,8 +239,65 @@ def _add_scope(ctx: ServerContext, caller: Caller, scope: str | None) -> str:
     return scope
 
 
+def ask(ctx: ServerContext, caller: Caller, args: AskArgs) -> AskResult:
+    """Open the caller's question; any caller may ask: a person, an agent or a bot (D25).
+
+    Text holding U+0000 is refused first (`ValueError`). The scope is `_ask_scope`'s. The
+    asker is the person behind the caller, as `_author` names a kb_add candidate's: a bot's
+    owner under the bot's label. A bot's flagged question waits for the bot token's owner;
+    any other's reviewer is `kb_ask`'s to choose. `kb_ask` caps, redacts and screens the
+    question, `where` and the topics, and refuses a scope the asker does not read.
+    """
+    refuse_nul("kb_ask text", (args.question, args.where, args.scope, *(args.topics or ())))
+    scope = _ask_scope(ctx, caller, args.scope)
+    token = caller.token
+    reviewer = token.owner if caller.is_bot and token is not None else None
+    return kb_ask(
+        ctx.store,
+        question=args.question,
+        where=args.where,
+        scope=Scope.parse(scope),
+        topics=args.topics,
+        asker=_author(ctx, caller),
+        reader=caller.reader,
+        reviewer=reviewer,
+        screen_completer=ctx.screener,
+        screen_budget=ctx.screen_budget,
+        blocklist=ctx.config.privacy.blocklist,
+        context=ctx.ingest_context(),
+        actor=caller.actor,
+    )
+
+
+def _ask_scope(ctx: ServerContext, caller: Caller, scope: str | None) -> str:
+    """The scope a kb_ask opens its question in.
+
+    A given scope is used as it is. Without one: a bot's one bound scope, as `_add_scope`
+    takes it (several are a `ValueError`); a person's one team, `team:<t>`; a person in no
+    team or in several is a `ValueError`. A scope the caller cannot read, or a bot with no
+    bound scope, is `Forbidden("forbidden_scope")`, audited `refused_ask`.
+    """
+    if scope is None:
+        if caller.is_bot:
+            bound = sorted(caller.reader.scopes or ())
+            if len(bound) > 1:
+                raise ValueError("scope is required for a bot bound to several scopes")
+            scope = bound[0] if bound else None
+        else:
+            if caller.person_id is None:  # only a bot has no person
+                raise Unauthenticated()
+            teams = ctx.person(caller.person_id).teams
+            if len(teams) != 1:
+                raise ValueError("scope is required: you belong to no team or to several")
+            scope = f"team:{teams[0]}"
+    if scope is None or not caller.reader.can_read(scope):
+        forbid(ctx, caller, "forbidden_scope", action="ask")
+    return scope
+
+
 def _author(ctx: ServerContext, caller: Caller) -> Author:
-    """The candidate's author, whose queue it waits in; kb_add marks it as its own."""
+    """The candidate's author, whose queue it waits in; kb_add marks it as its own. It is
+    also a kb_ask question's asker, which kb_ask marks as its own."""
     token = caller.token
     if caller.is_bot and token is not None:
         return Author(

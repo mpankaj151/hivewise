@@ -194,13 +194,19 @@ def tombstoned(store: Store, item: Item) -> bool:
     return False
 
 
+def in_scope(item: Item, scope: str | None) -> bool:
+    """Whether a call held to `scope` may name `item`: any item when `scope` is None, else
+    only one whose own scope is exactly `scope`. Every scoped serving result shares this rule."""
+    return scope is None or str(item.core.scope) == scope
+
+
 def servable(item: Item, *, scope: str | None, as_of: datetime | None) -> bool:
     """Whether a search in `scope` as of `as_of` could return `item`; see `kb_search`.
 
     Statuses follow the store's rule: servable items, and superseded ones too when `as_of` is
     set, each only while valid at `as_of`.
     """
-    if scope is not None and str(item.core.scope) != scope:
+    if not in_scope(item, scope):
         return False
     if as_of is None:
         return item.status in SERVABLE_STATUSES

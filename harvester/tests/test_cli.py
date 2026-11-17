@@ -1649,7 +1649,7 @@ def test_upgraded_solo_scope_with_a_different_person_id_still_ingests(tmp_path: 
     assert (hit["id"], hit["scope"], hit["status"]) == (item_id, "person:alice", "active")
 
 
-@pytest.mark.parametrize("reserved", ["kb-add", "kb-rule"])
+@pytest.mark.parametrize("reserved", ["kb-add", "kb-rule", "kb-ask"])
 def test_a_reserved_harvester_id_is_refused(tmp_path: Path, reserved: str) -> None:
     d = str(tmp_path)
     run("init", "--dir", d)

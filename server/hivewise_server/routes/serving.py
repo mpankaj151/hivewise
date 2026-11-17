@@ -1,4 +1,4 @@
-"""The five tools over HTTP: POST /v1/search, /v1/answer, /v1/brief, /v1/add and
+"""The six tools over HTTP: POST /v1/search, /v1/answer, /v1/brief, /v1/add, /v1/ask and
 /v1/feedback, each answering its serving model inside the `data` envelope.
 
 Each runs its handler as the caller, through `run_handler`. A vote here is the caller's own,
@@ -12,7 +12,14 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from hivewise_server import handlers
-from hivewise_server.handlers import AddArgs, AnswerArgs, BriefArgs, FeedbackArgs, SearchArgs
+from hivewise_server.handlers import (
+    AddArgs,
+    AnswerArgs,
+    AskArgs,
+    BriefArgs,
+    FeedbackArgs,
+    SearchArgs,
+)
 from hivewise_server.routes import RouteSpec, run_handler
 
 
@@ -36,6 +43,11 @@ async def add(request: Request) -> Response:
     return await run_handler(request, AddArgs, handlers.add, status_code=201)
 
 
+async def ask(request: Request) -> Response:
+    """POST /v1/ask: 201 `{"data": AskResult}`; any caller may ask (D25)."""
+    return await run_handler(request, AskArgs, handlers.ask, status_code=201)
+
+
 async def feedback(request: Request) -> Response:
     """POST /v1/feedback: `{"data": FeedbackResult}`."""
     return await run_handler(request, FeedbackArgs, handlers.feedback)
@@ -46,5 +58,6 @@ ROUTES: list[RouteSpec] = [
     ("/v1/answer", ["POST"], answer),
     ("/v1/brief", ["POST"], brief),
     ("/v1/add", ["POST"], add),
+    ("/v1/ask", ["POST"], ask),
     ("/v1/feedback", ["POST"], feedback),
 ]

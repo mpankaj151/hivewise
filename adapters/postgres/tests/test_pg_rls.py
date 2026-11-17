@@ -18,7 +18,19 @@ import pytest
 
 from hivewise_core.errors import NotFound
 from hivewise_core.models import FakeEmbedder
-from hivewise_core.schema import Author, Item, Kind, LinkType, QuestionCore, Scope, Source, Status
+from hivewise_core.questions import questions_for, questions_without_expert
+from hivewise_core.schema import (
+    Author,
+    Item,
+    Kind,
+    LinkType,
+    QuestionCore,
+    QuestionState,
+    Scope,
+    Source,
+    Status,
+)
+from hivewise_core.serving import kb_brief
 from hivewise_core.store import Reader, SearchQuery
 from hivewise_core.testing.factories import (
     ALICE,
@@ -28,8 +40,11 @@ from hivewise_core.testing.factories import (
     SOLO,
     T0,
     TEAM_PERSONS,
+    FakeClock,
     make_item,
+    team_graph,
 )
+from hivewise_core.testing.questions import make_question, question_context
 from hivewise_postgres.store import PgStore
 
 CAROL = Author(person_id="p3", display_name="Carol", harvester_id="h3")
@@ -309,3 +324,45 @@ def test_a_candidate_queue_by_harvester_holds_only_what_row_security_lets_the_re
     queued = store.list_candidates(None, harvester_ids=["kb-ask"], reader=SOLO)
     assert [c.core.id for c in queued] == [flagged.core.id]
     assert store.list_candidates(None, harvester_ids=["kb-ask"], reader=finance) == []
+
+
+def test_served_question_lists_hold_only_what_row_security_lets_the_reader_read(
+    store: PgStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    finance_q = make_question(
+        "When does the ledger close?",
+        asker=BOB,
+        scope=Scope(kind="team", id="finance"),
+        status=Status.ACTIVE,
+    )
+    platform_q = make_question(
+        "When is the deploy window?",
+        status=Status.ACTIVE,
+        question_state=QuestionState(assigned_expert="p2"),
+    )
+    store.insert([finance_q, platform_q], actor="ingest")
+    both = sorted([finance_q.core.id, platform_q.core.id])
+    # Every listing ignores its scopes, so no SQL scope filter and no Python check stands,
+    # only the setting each `store.get` puts in place.
+    original = store.list_questions
+    monkeypatch.setattr(
+        store,
+        "list_questions",
+        lambda *, scopes, **rest: original(scopes=None, **rest),
+    )
+    assert FINANCE.scopes is not None
+    finance = _SeesAll(person_id=FINANCE.person_id, scopes=FINANCE.scopes)
+    context = question_context(FakeClock(T0))
+
+    # The positive control first: an unrestricted reader is shown both.
+    assert sorted(c.id for c in kb_brief(store, reader=SOLO).open_questions) == both
+    unassigned = questions_without_expert(store, graph=team_graph(), reader=SOLO)
+    assert sorted(q.core.id for q in unassigned) == both
+    involved = questions_for(store, person_id="p2", reader=SOLO, context=context)
+    assert sorted(v.question.id for v in involved) == both
+
+    assert [c.id for c in kb_brief(store, reader=finance).open_questions] == [finance_q.core.id]
+    without = questions_without_expert(store, graph=team_graph(), reader=finance)
+    assert [q.core.id for q in without] == [finance_q.core.id]
+    views = questions_for(store, person_id="p2", reader=finance, context=context)
+    assert [v.question.id for v in views] == [finance_q.core.id]

@@ -12,16 +12,22 @@ from pydantic import ValidationError
 
 from hivewise_core.config import CONFIG_FILENAME, Config, build_embedder, load_config
 from hivewise_core.errors import ConfigError
-from hivewise_core.ingest_context import KB_ADD_HARVESTER_ID, KB_RULE_HARVESTER_ID
+from hivewise_core.ingest_context import (
+    KB_ADD_HARVESTER_ID,
+    KB_ASK_HARVESTER_ID,
+    KB_RULE_HARVESTER_ID,
+)
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import ITEM_ID_PATTERN, Author, Scope
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Reader, Store
 from hivewise_sqlite.store import SqliteStore
 
-# Marker harvester ids: a device using one would pass its items off as kb_add candidates or
-# rulings.
-_RESERVED_HARVESTER_IDS = frozenset({KB_ADD_HARVESTER_ID, KB_RULE_HARVESTER_ID})
+# Marker harvester ids: a device using one would pass its items off as kb_add candidates,
+# questions or rulings.
+_RESERVED_HARVESTER_IDS = frozenset(
+    {KB_ADD_HARVESTER_ID, KB_ASK_HARVESTER_ID, KB_RULE_HARVESTER_ID}
+)
 
 _NO_POSTGRES_EXTRA = (
     '[store] adapter = "postgres" needs the postgres extra: '

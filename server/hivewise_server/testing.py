@@ -126,6 +126,19 @@ def add_queued(client: TestClient, headers: dict[str, str], claim: str, **body: 
     return data["id"]
 
 
+def ask(client: TestClient, headers: dict[str, str], question: str, **body: Any) -> dict[str, Any]:
+    """POST /v1/ask, which must answer 201: the `data` object, an AskResult. `where`
+    defaults to a synthetic chat thread."""
+    response = client.post(
+        "/v1/ask",
+        json={"question": question, "where": "https://chat.example.test/t/1", **body},
+        headers=headers,
+    )
+    assert response.status_code == 201, response.text
+    data: dict[str, Any] = response.json()["data"]
+    return data
+
+
 def person_token(issuer: FakeIssuer, sub: str, **claims: Any) -> str:
     """An OIDC bearer for `sub`: the fake issuer's token, for the client id."""
     return issuer.token(sub, **claims)

@@ -51,6 +51,7 @@ from hivewise_core.scopes import ScopeGraph
 from hivewise_core.serving import (
     ANSWER_K_MAX,
     AddResult,
+    AnsweredQuestion,
     Brief,
     Citation,
     CitationSource,
@@ -1202,3 +1203,169 @@ def test_kb_brief_for_a_project_keeps_a_decision_whose_duplicate_of_target_has_a
     everywhere = kb_brief(store, reader=ALICE_READS, now=clock.now)
     ids = [c.id for c in everywhere.decisions]
     assert wider.core.id in ids and narrower.core.id not in ids
+
+
+# --- open questions: kept out of knowledge, named by what answered them, briefed --------------
+
+WINDOW = "When does the deploy window open?"
+
+
+def _asked(store: Store, text: str, *, status: Status = Status.ACTIVE, **question: Any) -> Item:
+    """An open question already in the store with `status`, as the store holds it."""
+    item = make_question(text, status=status, **question)
+    store.insert([item], actor="ingest")
+    stored = store.get(item.core.id, SOLO)
+    assert stored is not None
+    return stored
+
+
+def _naming(cite_id: str, answer: str) -> FakeCompleter:
+    """An answer completer whose one reply answers `answer`, citing `cite_id` alone."""
+    return FakeCompleter([{"status": "answered", "answer": answer, "citation_ids": [cite_id]}])
+
+
+def _answers_of(citations: Sequence[Citation], item: Item) -> list[AnsweredQuestion]:
+    """The `answers` of the one citation of `item` among `citations`."""
+    [citation] = [c for c in citations if c.id == item.core.id]
+    return citation.answers
+
+
+def test_search_and_answer_keep_to_knowledge_and_name_the_questions_an_item_answered(
+    store: Store,
+) -> None:
+    fact = _kept(store, "The deploy window opens on Tuesday at noon.")
+    open_q = _asked(store, WINDOW)
+    q1_text = "What day does the deploy window open?"
+    q1 = _asked(store, q1_text, status=Status.ANSWERED)
+    store.link(fact.core.id, LinkType.ANSWERS, q1.core.id, actor="test")
+    named_q1 = AnsweredQuestion(id=q1.core.id, question=q1_text, scope="team:platform", flags=[])
+
+    searched = kb_search(store, reader=PLATFORM, query="deploy window")
+    ids = {c.id for c in searched}
+    assert fact.core.id in ids and open_q.core.id not in ids and q1.core.id not in ids
+    questions = kb_search(store, reader=PLATFORM, query="deploy window", kinds=[Kind.OPEN_QUESTION])
+    assert open_q.core.id in {c.id for c in questions}
+    assert fact.core.id not in {c.id for c in questions}
+    assert _answers_of(searched, fact) == [named_q1]
+
+    # An approved flagged question keeps its mark wherever its text is served.
+    exports = _kept(store, "Billing exports run nightly at midnight.")
+    q3_text = "When do billing exports run?"
+    q3 = _asked(store, q3_text, status=Status.ANSWERED, flags=[INJECTION_SUSPECT])
+    store.link(exports.core.id, LinkType.ANSWERS, q3.core.id, actor="test")
+    named_q3 = AnsweredQuestion(
+        id=q3.core.id, question=q3_text, scope="team:platform", flags=[INJECTION_SUSPECT]
+    )
+    assert _answers_of(kb_search(store, reader=PLATFORM, query="billing exports"), exports) == [
+        named_q3
+    ]
+    exported = kb_answer(
+        store,
+        reader=PLATFORM,
+        question="When do billing exports run nightly?",
+        answer_completer=_naming(exports.core.id, "Nightly at midnight."),
+    )
+    assert exported.status == "answered"
+    assert _answers_of(exported.citations, exports) == [named_q3]
+
+    # An org:acme item answering a team:platform question: ANSWERED_BY, on the question.
+    org_item = _kept(store, "Release notes ship with every deploy window.", scope=ORG)
+    qp_text = "Do release notes ship each deploy window?"
+    qp = _asked(store, qp_text, status=Status.ANSWERED)
+    store.link(qp.core.id, LinkType.ANSWERED_BY, org_item.core.id, actor="test")
+    named_qp = AnsweredQuestion(id=qp.core.id, question=qp_text, scope="team:platform", flags=[])
+    notes = "Do release notes ship?"
+    notes_answer = "With every deploy window."
+    # The positive control first: a platform reader, with no scope, is told of it.
+    assert _answers_of(kb_search(store, reader=PLATFORM, query=notes), org_item) == [named_qp]
+    # A reader of org:acme who does not read team:platform is told of no question.
+    assert _answers_of(kb_search(store, reader=FINANCE, query=notes), org_item) == []
+    for_finance = kb_answer(
+        store,
+        reader=FINANCE,
+        question=notes,
+        answer_completer=_naming(org_item.core.id, notes_answer),
+    )
+    assert for_finance.status == "answered"
+    assert _answers_of(for_finance.citations, org_item) == []
+
+    # A call held to org:acme names no question from outside it, from either function.
+    org_search = kb_search(store, reader=PLATFORM, query=notes, scope="org:acme")
+    assert _answers_of(org_search, org_item) == []
+    org_answer = kb_answer(
+        store,
+        reader=PLATFORM,
+        question=notes,
+        scope="org:acme",
+        answer_completer=_naming(org_item.core.id, notes_answer),
+    )
+    assert org_answer.status == "answered"
+    assert _answers_of(org_answer.citations, org_item) == []
+    # Held to team:platform, an answer in that scope keeps its question, from both.
+    team_search = kb_search(store, reader=PLATFORM, query="deploy window", scope="team:platform")
+    assert _answers_of(team_search, fact) == [named_q1]
+    team_answer = kb_answer(
+        store,
+        reader=PLATFORM,
+        question=WINDOW,
+        scope="team:platform",
+        answer_completer=_naming(fact.core.id, "Tuesday at noon."),
+    )
+    assert team_answer.status == "answered"
+    assert _answers_of(team_answer.citations, fact) == [named_q1]
+
+    # kb_answer cites the fact and never a question, and its citation names what it answered.
+    completer = FakeCompleter(
+        [
+            {
+                "status": "answered",
+                "answer": "Tuesday at noon.",
+                "citation_ids": [fact.core.id, open_q.core.id, q1.core.id],
+            }
+        ]
+    )
+    answer = kb_answer(store, reader=PLATFORM, question=WINDOW, answer_completer=completer)
+    assert answer.status == "answered"
+    assert [c.id for c in answer.citations] == [fact.core.id]
+    assert answer.citations[0].answers == [named_q1]
+    [prompt] = completer.prompts
+    cited = {each["id"] for each in json.loads(data_payload(prompt))}
+    assert open_q.core.id not in cited and q1.core.id not in cited
+
+
+def test_kb_answer_unknown_suggests_opening_a_question_with_kb_ask(store: Store) -> None:
+    unknown = kb_answer(store, reader=SOLO, question=DEPLOYS, answer_completer=FakeCompleter([]))
+    assert unknown.status == "unknown"
+    assert unknown.suggestion == (
+        "Nothing in the knowledge base answers this; open a question with kb_ask, or add what "
+        "a person who knows says with kb_add."
+    )
+
+
+def test_brief_lists_the_ten_newest_open_questions_without_flagged_or_duplicate_ones(
+    store: Store, clock: FakeClock
+) -> None:
+    asked: list[Item] = []
+    for n in range(12):
+        clock.tick(minutes=1)
+        flags = [INJECTION_SUSPECT] if n == 9 else []
+        asked.append(_asked(store, f"Question number {n} about deploys?", flags=flags))
+    # The second-newest duplicates the oldest, and the third-newest is flagged: both are
+    # among the twelve newest, so a cap before the filters would list eight.
+    store.link(asked[10].core.id, LinkType.DUPLICATE_OF, asked[0].core.id, actor="test")
+    clock.tick(minutes=1)
+    _asked(store, "An answered question about deploys?", status=Status.ANSWERED)
+    clock.tick(minutes=1)
+    finance = _asked(
+        store, "When does the ledger close?", asker=BOB, scope=Scope(kind="team", id="finance")
+    )
+
+    eligible = [question for n, question in enumerate(asked) if n not in (9, 10)]
+    brief = kb_brief(store, reader=PLATFORM, project="any/project", now=clock.now)
+    assert [c.id for c in brief.open_questions] == [q.core.id for q in reversed(eligible)]
+    assert len(brief.open_questions) == 10
+
+    elsewhere = kb_brief(store, reader=PLATFORM, scope="team:finance", now=clock.now)
+    assert elsewhere.open_questions == []
+    for_finance = kb_brief(store, reader=FINANCE, scope="team:finance", now=clock.now)
+    assert [c.id for c in for_finance.open_questions] == [finance.core.id]

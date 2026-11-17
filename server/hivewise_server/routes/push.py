@@ -7,7 +7,8 @@ pydantic would write a UTC time as `...Z` where the member wrote `+00:00`, and a
 adds `content_hash`. Then every item is an Item, or the request is a bad body, before any is
 handled. Each item is then bound to the key's person and refused, audited
 `reject_<reason>` and never ingested, when it carries U+0000, an id not of the item-id shape
-(`ITEM_ID_PATTERN`), the kb-add or kb-rule marker, a ruling source or a source type no
+(`ITEM_ID_PATTERN`), the kb-add marker, the kb-ask harvester id (of any kind), the kb-rule
+marker, a ruling source or a source type no
 member path writes (`MEMBER_SOURCE_TYPES`), the open_question kind or a server-managed
 field other than as the member's accept path leaves it, or no approval, or names another
 approver, author or author name than the key's person, or an id the server holds as a
@@ -38,6 +39,7 @@ from hivewise_core.errors import StoreError
 from hivewise_core.ingest import WriteOutcome, WriteResult, ingest
 from hivewise_core.ingest_context import (
     INGEST_READER,
+    KB_ASK_HARVESTER_ID,
     IngestContext,
     audit,
     is_kb_add,
@@ -173,6 +175,9 @@ class _Binding:
             return "id_shape"
         if is_kb_add(item):
             return "kb_add_marker"  # a kb_add candidate is server-side in team mode
+        if core.author.harvester_id == KB_ASK_HARVESTER_ID:
+            # Of any kind: only the server's kb_ask writes this id, and the queues trust it.
+            return "kb_ask_marker"
         if is_kb_rule(item):
             return "kb_rule_marker"
         if any(source.type == "ruling" for source in core.sources):

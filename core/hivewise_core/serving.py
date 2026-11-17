@@ -25,10 +25,16 @@ are the other members of its open `Dispute` record; an item an M2b store flagged
 `disagreement`, in a pair not yet adopted as a dispute, keeps its `related` partners that
 carry the flag too. It never opens a question (D25).
 
+`kb_search` and `kb_answer` retrieve only the knowledge kinds unless a search names
+`open_question`, and each of their citations names the answered questions its item answers,
+by the reverse lookup `answered_questions` filtered by the reader and the call's scope.
+
 `kb_brief` lists the members of every open dispute in the scopes the reader can read, newest
-dispute first, then the legacy pairs, and never an item flagged `injection_suspect` or
-`key_compromised`. `kb_add` queues a candidate for review and never approves or ingests it;
-a claim already kept or queued is reported `present` and never queued twice. Its candidate
+dispute first, then the legacy pairs, and the newest open questions there, and never an item
+flagged `injection_suspect` or `key_compromised`.
+
+`kb_add` queues a candidate for review and never approves or ingests it; a claim already
+kept or queued is reported `present` and never queued twice. Its candidate
 carries the `KB_ADD_HARVESTER_ID` marker as its author's harvester id, so ingest verifies it
 by its approval rather than a signature.
 """
@@ -52,11 +58,13 @@ from hivewise_core.ingest import check_person_input
 from hivewise_core.ingest_context import (
     DISAGREEMENT,
     KB_ADD_HARVESTER_ID,
+    in_scope,
     is_kb_ask,
     knowledge_holders,
     servable,
     tombstoned,
 )
+from hivewise_core.matching import duplicate_target
 from hivewise_core.models import DATA_CLOSE, DATA_OPEN, Completer, TokenBudget, data_block
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, KEY_COMPROMISED, MANUAL_SOURCE
 from hivewise_core.privacy.redact import MASK_PATTERN, redact_text
@@ -66,6 +74,7 @@ from hivewise_core.ranking import boost, reciprocal_rank_fusion
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import (
     EXCERPT_MAX,
+    KNOWLEDGE_KINDS,
     Author,
     Item,
     Kind,
@@ -84,11 +93,12 @@ ANSWER_K_MAX = 50  # the most items kb_answer retrieves, and so puts in the answ
 BRIEF_SINCE = timedelta(days=14)
 _BRIEF_DECISIONS = 10  # the newest decisions a brief searches for, before flagged ones drop
 _BRIEF_DISPUTES = 10  # the newest open disputes a brief lists, before flagged members drop
+_BRIEF_QUESTIONS = 10  # the newest open questions a brief lists, after flagged ones drop
 _UNBRIEFED = frozenset({INJECTION_SUSPECT, KEY_COMPROMISED})
 
 ASK = (
-    "Nothing in the knowledge base answers this; ask a person who knows, and add what they "
-    "say with kb_add."
+    "Nothing in the knowledge base answers this; open a question with kb_ask, or add what a "
+    "person who knows says with kb_add."
 )
 _MODEL_DOWN = (
     "Synthesised answers are unavailable: the answer model could not be reached. The "
@@ -119,8 +129,23 @@ class CitationSource(BaseModel):
     captured_at: datetime
 
 
+class AnsweredQuestion(BaseModel):
+    """A question an item answered, as structured data; each text, and each flag, is one
+    safe line. `flags` are the question's own, so an approved flagged question keeps its
+    `injection_suspect` mark wherever its text is served."""
+
+    id: str
+    question: str
+    scope: str
+    flags: list[str]
+
+
 class Citation(BaseModel):
-    """One knowledge-base item as structured data; each text field is one safe line."""
+    """One knowledge-base item as structured data; each text field is one safe line.
+
+    `answers` names the answered questions the item answers that the reader can read; only
+    `kb_search` and `kb_answer` fill it, and every other citation leaves it empty.
+    """
 
     id: str
     claim: str
@@ -132,6 +157,7 @@ class Citation(BaseModel):
     flags: list[str]
     valid_from: datetime
     sources: list[CitationSource]
+    answers: list[AnsweredQuestion] = Field(default_factory=list)
 
 
 # What the `answer` model returns. Comments, not docstrings, on the schema's classes:
@@ -163,7 +189,7 @@ class Answer(BaseModel):
 
 
 class Brief(BaseModel):
-    """Recent decisions, open questions and active disputes. No open questions until M4."""
+    """Recent decisions, open questions and active disputes."""
 
     decisions: list[Citation]
     open_questions: list[Citation]
@@ -207,6 +233,52 @@ def _citation(item: Item) -> Citation:
     )
 
 
+def answered_questions(
+    store: Store, item: Item, *, reader: Reader, scope: str | None
+) -> list[AnsweredQuestion]:
+    """The `ANSWERED` questions `item` answers that `reader` can read and that a call held
+    to `scope` may name (`in_scope`), by id; `scope=None` keeps the reader filter alone.
+
+    The ids are the targets of the item's `ANSWERS` links and the sources of the
+    `ANSWERED_BY` links that point at it. Each is re-read through `reader`, and one the
+    reader cannot read is left out exactly as an absent one.
+    """
+    ids = {
+        *(link.to_id for link in item.links if link.type is LinkType.ANSWERS),
+        *(
+            from_id
+            for from_id, link_type in store.links_to(item.core.id)
+            if link_type is LinkType.ANSWERED_BY
+        ),
+    }
+    answered: list[AnsweredQuestion] = []
+    for question_id in sorted(ids):
+        question = store.get(question_id, reader)
+        if (
+            question is None
+            or question.core.kind is not Kind.OPEN_QUESTION
+            or question.status is not Status.ANSWERED
+            or not in_scope(question, scope)
+        ):
+            continue
+        answered.append(
+            AnsweredQuestion(
+                id=one_line_safe(question.core.id),
+                question=one_line_safe(question.core.claim),
+                scope=one_line_safe(str(question.core.scope)),
+                flags=[one_line_safe(flag) for flag in question.flags],
+            )
+        )
+    return answered
+
+
+def _answering(store: Store, item: Item, *, reader: Reader, scope: str | None) -> Citation:
+    """The item's citation with `answers` filled, for `kb_search` and `kb_answer`."""
+    return _citation(item).model_copy(
+        update={"answers": answered_questions(store, item, reader=reader, scope=scope)}
+    )
+
+
 def _scopes(scope: str | None) -> set[str] | None:
     return None if scope is None else {scope}
 
@@ -247,7 +319,9 @@ def kb_search(
     The store embeds the query itself, so it sees only the query as deterministic redaction
     with `blocklist` leaves it; when redaction fails nothing is searched and there are no
     results. Statuses are left to the store's rule, servable items and superseded ones too
-    when `as_of` is set, so `as_of` reaches the past.
+    when `as_of` is set, so `as_of` reaches the past. Only the knowledge kinds are searched
+    unless `kinds` names others: a caller gets open questions by naming `open_question`.
+    Each citation names the answered questions its item answers (`answered_questions`).
     """
     try:
         text = redact_text(query, blocklist=blocklist).text
@@ -256,13 +330,16 @@ def kb_search(
     search = SearchQuery(
         text=text,
         scopes=_scopes(scope),
-        kinds=None if kinds is None else set(kinds),
+        kinds=set(KNOWLEDGE_KINDS) if kinds is None else set(kinds),
         project=project,
         topics=None if topics is None else set(topics),
         as_of=as_of,
         k=k,
     )
-    return [_citation(hit.item) for hit in _shadowed(store.search(search, reader))]
+    return [
+        _answering(store, hit.item, reader=reader, scope=scope)
+        for hit in _shadowed(store.search(search, reader))
+    ]
 
 
 def answer_prompt(question: str, citations: Sequence[Citation]) -> str:
@@ -403,10 +480,11 @@ def _disputed(
     *,
     authority: Mapping[str, float],
     owners: Mapping[str, str | None],
+    citations: Mapping[str, Citation],
 ) -> Answer | None:
     """`disputed`, citing `items` and every other side, the better-supported first, when any
     of them has one; each is ranked with the owner of the dispute of the item it is cited
-    for (`owners`, by that item's id)."""
+    for (`owners`, by that item's id), and cited as `citations` holds it by id."""
     if not any(sides.get(item.core.id) for item in items):
         return None
     cited: dict[str, tuple[Item, str | None]] = {}
@@ -417,9 +495,12 @@ def _disputed(
     ranked = sorted(
         cited.values(), key=lambda pair: _support(pair[0], owner=pair[1], authority=authority)
     )
-    citations = [_citation(each) for each, _ in ranked]
     return Answer(
-        status="disputed", answer=None, confidence=0.0, suggestion=_DISPUTED, citations=citations
+        status="disputed",
+        answer=None,
+        confidence=0.0,
+        suggestion=_DISPUTED,
+        citations=[citations[each.core.id] for each, _ in ranked],
     )
 
 
@@ -465,7 +546,11 @@ def kb_answer(
         hits = _shadowed(
             store.search(
                 SearchQuery(
-                    text=question, scopes=_scopes(scope), as_of=as_of, k=min(k, ANSWER_K_MAX)
+                    text=question,
+                    scopes=_scopes(scope),
+                    kinds=set(KNOWLEDGE_KINDS),
+                    as_of=as_of,
+                    k=min(k, ANSWER_K_MAX),
                 ),
                 reader,
             )
@@ -486,14 +571,22 @@ def kb_answer(
             for item in sided
         }
         owners = {item.core.id: _owner_of(store, item) for item in sided}
+        # Every item the answer could cite, each naming the questions it answered: read
+        # here, so a store outage while reading them is `unavailable` too.
+        citable = [hit.item for hit, _ in relevant] + [s for each in sides.values() for s in each]
+        cited = {
+            item.core.id: _answering(store, item, reader=reader, scope=scope) for item in citable
+        }
     except HivewiseError:
         return _no_answer("unavailable", _STORE_DOWN)
     if not relevant:
         return _no_answer("unknown", ASK)
-    disputed = _disputed([relevant[0][0].item], sides, authority=source_authority, owners=owners)
+    disputed = _disputed(
+        [relevant[0][0].item], sides, authority=source_authority, owners=owners, citations=cited
+    )
     if disputed is not None:
         return disputed
-    retrieved = [(hit, overlap, _citation(hit.item)) for hit, overlap in relevant]
+    retrieved = [(hit, overlap, cited[hit.item.core.id]) for hit, overlap in relevant]
     citations = [citation for _, _, citation in retrieved]
     try:
         completion = answer_completer.complete_json(
@@ -510,7 +603,11 @@ def kb_answer(
     if reply.status == "unknown" or not text or not grounding:
         return _no_answer("unknown", ASK)
     disputed = _disputed(
-        [hit.item for hit, _, _ in grounding], sides, authority=source_authority, owners=owners
+        [hit.item for hit, _, _ in grounding],
+        sides,
+        authority=source_authority,
+        owners=owners,
+        citations=cited,
     )
     if disputed is not None:
         return disputed
@@ -526,6 +623,29 @@ def kb_answer(
 
 def _briefed(items: Iterable[Item]) -> list[Citation]:
     return [_citation(item) for item in items if not _UNBRIEFED.intersection(item.flags)]
+
+
+def _open_questions(store: Store, *, reader: Reader, scope: str | None) -> list[Citation]:
+    """The newest open questions in the brief's scopes, at most _BRIEF_QUESTIONS.
+
+    Each listed question is re-read through `reader` and dropped when that finds none; then
+    a duplicate (one linked `duplicate_of`) and a flagged one (`_briefed`) drop, and only
+    then are the newest, by (ingested_at, id), kept, so the brief lists the cap whenever
+    that many are eligible.
+    """
+    listed = store.list_questions(scopes=_dispute_scopes(reader, scope))
+    read = (store.get(question.core.id, reader) for question in listed)
+    kept = [
+        question
+        for question in read
+        if question is not None
+        and question.core.kind is Kind.OPEN_QUESTION
+        and question.status is Status.ACTIVE
+        and in_scope(question, scope)
+        and duplicate_target(question) is None
+    ]
+    kept.sort(key=lambda question: (question.ingested_at or _EPOCH, question.core.id), reverse=True)
+    return _briefed(kept)[:_BRIEF_QUESTIONS]
 
 
 def _dispute_scopes(reader: Reader, scope: str | None) -> list[str] | None:
@@ -589,7 +709,8 @@ def kb_brief(
     now: datetime | None = None,
     source_authority: Mapping[str, float] = DEFAULT_SOURCE_AUTHORITY,
 ) -> Brief:
-    """Recent decisions and active disputes in `project` and `scope`, newest first.
+    """Recent decisions and active disputes in `project` and `scope`, and open questions in
+    `scope`, newest first.
 
     Decisions are the newest decision items ingested since `since`, by default 14 days
     before `now`, itself the current time by default. Disputes are, first, the members of
@@ -601,6 +722,11 @@ def kb_brief(
     search filters on flags, so those are sought among up to SEARCH_MAX items. Items
     flagged injection_suspect or key_compromised are dropped after the search's k or the
     dispute cap, so a brief can list fewer than either.
+
+    Open questions are the newest active ones, at most _BRIEF_QUESTIONS, in the scopes
+    `reader` can read (`scope` only, when given), each re-read through `reader`, never a
+    duplicate or a flagged one; these drop before the cap. They are not held to `project`
+    or `since`.
     """
     now = datetime.now(UTC) if now is None else now
     since = now - BRIEF_SINCE if since is None else since
@@ -626,7 +752,7 @@ def kb_brief(
     )
     return Brief(
         decisions=_briefed(hit.item for hit in _shadowed(store.search(decisions, reader))),
-        open_questions=[],
+        open_questions=_open_questions(store, reader=reader, scope=scope),
         disputes=_briefed([*recorded, *legacy]),
     )
 
