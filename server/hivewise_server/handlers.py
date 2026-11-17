@@ -1,4 +1,4 @@
-"""The six tools and the review of the kb_add queue, as the resolved caller: the one set of
+"""The six tools and the review of the server's queue, as the resolved caller: the one set of
 handlers the MCP tools at /mcp and the JSON routes both call.
 
 Every function takes the context and the caller first and returns the serving model. It runs
@@ -8,9 +8,11 @@ both transports validate alike.
 
 Review is a human step: the queue holds claims and excerpts no person has reviewed yet,
 injection-suspect ones among them, so listing, accepting and rejecting need the person in
-person. The server reviews only `kb_add` candidates in scopes the reviewer reads now; any
-other candidate on the team store is reviewed through the CLI that holds its author's key.
-The expired ones a person lists and requeues are only their own `kb_add` candidates (`mine`).
+person. The server reviews only `kb_add` candidates and flagged `kb_ask` questions in scopes
+the reviewer reads now; any other candidate on the team store is reviewed through the CLI that
+holds its author's key. A flagged question is reviewed only by its reviewer (`reviewable`).
+The expired ones a person lists and requeues are only their own `kb_add` candidates and the
+expired flagged questions they review (`mine`).
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from hivewise_core import serving
 from hivewise_core.feedback import FeedbackResult, kb_feedback
-from hivewise_core.ingest_context import is_kb_add
+from hivewise_core.ingest_context import KB_ASK_HARVESTER_ID, is_kb_add, is_kb_ask
 from hivewise_core.questions import TOPIC_MAX, AskResult, kb_ask
 from hivewise_core.records import Principal
 from hivewise_core.review import (
@@ -35,7 +37,7 @@ from hivewise_core.review import (
     reject,
     requeue,
 )
-from hivewise_core.schema import Author, Item, Kind, Scope
+from hivewise_core.schema import ITEM_ID_PATTERN, Author, Item, Kind, Scope
 from hivewise_core.serving import ANSWER_K_MAX, AddResult, Answer, Brief, Citation
 from hivewise_core.store import SEARCH_MAX
 from hivewise_core.tool_args import utc
@@ -111,6 +113,12 @@ class RequeueArgs(_Args):
     """What to requeue: an expired item id, a document key or a document link."""
 
     target: str
+
+
+class AnswerRefArgs(_Args):
+    """The proposed answer a confirm or reject names, by id."""
+
+    answer: str = Field(pattern=ITEM_ID_PATTERN)
 
 
 class EmptyArgs(_Args):
@@ -344,13 +352,36 @@ def feedback(
     )
 
 
+def _reviews_question(caller: Caller, item: Item) -> bool:
+    """Whether the caller is the reviewer of a flagged kb_ask question: its
+    `question_state.assigned_expert`, or, when it has none, an admin who did not ask it.
+
+    In a team or org scope the reviewer kb_ask chose is never the asker, so there a person
+    never reviews their own flagged question, whatever role they hold; with no reviewer and
+    no other admin it waits. The asker is its reviewer only where kb_ask chose them: in their
+    own `person:<id>` scope, where they are its only reader, and for a bot's question, whose
+    reviewer is the bot token's owner.
+    """
+    if not is_kb_ask(item) or item.core.question is None:
+        return False
+    state = item.question_state
+    expert = None if state is None else state.assigned_expert
+    if expert is not None:
+        return expert == caller.person_id
+    return caller.admin and caller.person_id != item.core.question.asked_by
+
+
 def reviewable(caller: Caller) -> Callable[[Item], bool]:
-    """Whether a candidate is one the caller reviews on the server: a kb_add candidate in a
-    scope the caller reads now. Read access is checked when the queue is read, since it can
-    be lost after the candidate was queued; such a candidate is answered as an absent one."""
+    """Whether a candidate is one the caller reviews on the server, in a scope the caller
+    reads now: a kb_add candidate (the queue reaches only the caller's own), or a flagged
+    kb_ask question the caller reviews (`_reviews_question`). A kb_ask candidate passes only
+    that second branch. Read access is checked when the queue is read, since it can be lost
+    after the candidate was queued; such a candidate is answered as an absent one."""
 
     def passes(item: Item) -> bool:
-        return is_kb_add(item) and caller.reader.can_read(item.core.scope)
+        if not caller.reader.can_read(item.core.scope):
+            return False
+        return is_kb_add(item) or _reviews_question(caller, item)
 
     return passes
 
@@ -376,16 +407,30 @@ def _reviewer(
     return human_person(ctx, caller, action)
 
 
+def reviewable_queue(ctx: ServerContext, caller: Caller, person: str) -> list[QueueDocument]:
+    """The caller's reviewable queue as `person`, one entry per document, oldest first: their
+    own candidates and the flagged questions in the scopes their reader reads (the store's
+    reader-scoped query keeps only those), each kept by `reviewable`."""
+    return queue(
+        ctx.store,
+        reviewer=person,
+        only=reviewable(caller),
+        harvester_ids=[KB_ASK_HARVESTER_ID],
+        reader=caller.reader,
+    )
+
+
 def review_list(ctx: ServerContext, caller: Caller) -> list[QueueDocument]:
     """The caller's reviewable candidates, one entry per document, oldest first."""
     reviewer = _reviewer(ctx, caller, "review_list")
-    return queue(ctx.store, reviewer=reviewer, only=reviewable(caller))
+    return reviewable_queue(ctx, caller, reviewer)
 
 
 def review_accept(ctx: ServerContext, caller: Caller, args: AcceptArgs) -> AcceptReport:
-    """Approve and write what each target names in the caller's reviewable queue. A kb_add
-    candidate is verified by its approval, so nothing is signed; a target outside that queue
-    is listed in `not_found`, as an absent one is."""
+    """Approve, as the reviewer, and write what each target names in the caller's reviewable
+    queue. A kb_add candidate and a flagged question are verified by their approval (ingest
+    step 1 checks a question's approver is its reviewer), so nothing is signed; a target
+    outside that queue is listed in `not_found`, as an absent one is."""
     reviewer = _reviewer(ctx, caller, "review_accept")
     return accept(
         ctx.store,
@@ -397,6 +442,8 @@ def review_accept(ctx: ServerContext, caller: Caller, args: AcceptArgs) -> Accep
         context=ctx.ingest_context(),
         signer=None,
         only=reviewable(caller),
+        harvester_ids=[KB_ASK_HARVESTER_ID],
+        reader=caller.reader,
     )
 
 
@@ -405,36 +452,46 @@ def review_reject(ctx: ServerContext, caller: Caller, args: RejectArgs) -> list[
     other id is skipped, as an absent one is."""
     reviewer = _reviewer(ctx, caller, "review_reject")
     return reject(
-        ctx.store, args.item_ids, reviewer=reviewer, actor=caller.actor, only=reviewable(caller)
+        ctx.store,
+        args.item_ids,
+        reviewer=reviewer,
+        actor=caller.actor,
+        only=reviewable(caller),
+        harvester_ids=[KB_ASK_HARVESTER_ID],
+        reader=caller.reader,
     )
 
 
 def mine(caller: Caller) -> Callable[[Item], bool]:
-    """Whether an item is one of the caller's own kb_add candidates, in a scope the caller
-    reads now: the expired items the caller lists and requeues on the server. Another
-    person's, in a scope both read, is answered as an absent one."""
+    """Whether an item, in a scope the caller reads now, is one of the caller's own kb_add
+    candidates or a flagged question the caller reviews (`_reviews_question`): the expired
+    items the caller lists and requeues on the server. Another person's kb_add candidate in
+    a scope both read, and a flagged question someone else reviews (its asker's included),
+    are answered as absent ones."""
 
     def passes(item: Item) -> bool:
-        return (
-            is_kb_add(item)
-            and item.core.author.person_id == caller.person_id
-            and caller.reader.can_read(item.core.scope)
-        )
+        if not caller.reader.can_read(item.core.scope):
+            return False
+        if is_kb_add(item):
+            return item.core.author.person_id == caller.person_id
+        return _reviews_question(caller, item)
 
     return passes
 
 
 def review_expired(ctx: ServerContext, caller: Caller) -> list[QueueDocument]:
-    """The caller's own expired kb_add candidates (`mine`), grouped as the queue is. Its
-    route refuses anyone but a person in person first (action `review_expired`)."""
+    """The caller's own expired kb_add candidates and the expired flagged questions they
+    review (`mine`), grouped as the queue is. Its route refuses anyone but a person in person
+    first (action `review_expired`)."""
     return expired_documents(ctx.store, reader=caller.reader, only=mine(caller))
 
 
 def review_requeue(ctx: ServerContext, caller: Caller, args: RequeueArgs) -> list[str]:
-    """Move the caller's own expired kb_add candidates the target names back into their
-    queue; the ids moved. A target naming none of them is `NotFound`, another person's
-    included; text holding U+0000 is refused first (`ValueError`). Its route refuses anyone
-    but a person in person before the body is read (action `review_requeue`)."""
+    """Move the caller's own expired kb_add candidates, and the expired flagged questions
+    they review, that the target names back into the queue; the ids moved. A target naming
+    none of them is `NotFound`, another person's included; text holding U+0000 is refused
+    first (`ValueError`). Its route refuses anyone but a person in person before the body is
+    read (action `review_requeue`)."""
     refuse_nul("requeue target", (args.target,))
     return requeue(
         ctx.store, args.target, reader=caller.reader, actor=caller.actor, only=mine(caller)

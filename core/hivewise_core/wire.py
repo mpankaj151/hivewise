@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import AwareDatetime, BaseModel
+from pydantic import AwareDatetime, BaseModel, Field
 
 from hivewise_core.records import TombstoneKind
 from hivewise_core.schema import Status
@@ -119,8 +119,9 @@ class FlaggedNote(BaseModel):
 
 class QueueCounts(BaseModel):
     """The caller's own review queue on the server, as GET /v1/status counts it: the
-    documents and candidates in their reviewable kb_add queue, the flagged ones among those,
-    and their own expired documents, counted as the local `kb status` counts them."""
+    documents and candidates in their reviewable queue (their kb_add candidates and the
+    flagged questions they review), the flagged ones among those, and their expired
+    documents, counted as the local `kb status` counts them."""
 
     documents: int
     candidates: int
@@ -134,8 +135,10 @@ class TeamStatus(BaseModel):
     `counts` counts only the rows in scopes the caller reads, and no candidate or expired
     row, which is someone's private review queue; the caller's own is `queue`. The disputes
     without an owner are the readable open ones; `flagged_notes`, `notices` and `held` count
-    what the caller's own review, notices and held lists hold. `contested_unlisted` and
-    `held_orphaned` are an admin's lists, empty for anyone else."""
+    what the caller's own review, notices and held lists hold. `questions` counts what
+    `kb questions` shows the caller. `contested_unlisted`, `held_orphaned` and
+    `questions_without_expert` (the readable open questions no eligible expert holds) are an
+    admin's lists, empty for anyone else."""
 
     person_id: str
     counts: dict[str, int]
@@ -146,6 +149,8 @@ class TeamStatus(BaseModel):
     notices: int
     held: int
     held_orphaned: list[str]
+    questions: QuestionCounts = Field(default_factory=QuestionCounts)
+    questions_without_expert: list[str] = Field(default_factory=list)
 
 
 class TombstoneEntry(BaseModel):

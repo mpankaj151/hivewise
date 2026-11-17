@@ -15,7 +15,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
+import json
+import os
 import re
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -48,6 +51,7 @@ from hivewise_core.testing.factories import ALICE, BOB, T0, TEAM_PERSONS, FakeCl
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import ACME, FINANCE, Seeded, _Labels, _push, _vote
 from hivewise_core.withdrawal import compromise_key
+from hivewise_server.context import OWNERS_FILENAME
 
 if TYPE_CHECKING:
     # typer 0.27 vendors click, so its CliRunner's Result is typer's own, not click's.
@@ -137,6 +141,22 @@ def ask(client: TestClient, headers: dict[str, str], question: str, **body: Any)
     assert response.status_code == 201, response.text
     data: dict[str, Any] = response.json()["data"]
     return data
+
+
+def write_owners(directory: Path, experts: dict[str, list[str]]) -> None:
+    """Write the server's owners.toml in `directory` from {topic: experts}, with an mtime
+    later than any it had before, so the next request reloads it (`refresh_owners`, which
+    keys on st_mtime_ns)."""
+    path = directory / OWNERS_FILENAME
+    previous = path.stat().st_mtime_ns if path.exists() else 0
+    path.write_text(
+        "".join(
+            f'[[owners]]\ntopic = "{topic}"\nexperts = {json.dumps(listed)}\n'
+            for topic, listed in experts.items()
+        )
+    )
+    stamp = max(time.time_ns(), previous + 10**9)
+    os.utime(path, ns=(stamp, stamp))
 
 
 def person_token(issuer: FakeIssuer, sub: str, **claims: Any) -> str:

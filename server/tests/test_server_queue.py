@@ -123,10 +123,11 @@ def test_the_sweep_expires_only_stale_unapproved_kb_add_candidates(
     assert (requeued.status_code, requeued.json()) == (200, {"data": [stale]})
     assert _status(store, stale) is Status.CANDIDATE
 
-    # The rate limit, by call count: one call per stored person when the sweep is due, and
-    # none within EXPIRY_SWEEP_EVERY of the last.
+    # The rate limit, by call count: one call per stored person and one for the flagged
+    # questions (reviewer None) when the sweep is due, and none within EXPIRY_SWEEP_EVERY of
+    # the last.
     real = server_context.expire_candidates
-    calls: list[str] = []
+    calls: list[str | None] = []
 
     def counting(*args: Any, **kwargs: Any) -> list[str]:
         calls.append(kwargs["reviewer"])
@@ -135,10 +136,12 @@ def test_the_sweep_expires_only_stale_unapproved_kb_add_candidates(
     monkeypatch.setattr(server_context, "expire_candidates", counting)
     clock.tick(minutes=11)
     _me(client, p1)
-    assert sorted(calls) == sorted(person.person_id for person in store.list_persons())
+    per_person = [reviewer for reviewer in calls if reviewer is not None]
+    assert sorted(per_person) == sorted(person.person_id for person in store.list_persons())
+    assert calls.count(None) == 1
     assert _status(store, stale) is Status.CANDIDATE
     _me(client, p1)
-    assert len(calls) == len(store.list_persons())
+    assert len(calls) == len(store.list_persons()) + 1
 
     # A failing sweep fails no request and leaves _swept_at, so the next request retries.
     # p1 signs in first: the sign-in's own requests read the persons too.
@@ -164,7 +167,8 @@ def test_the_sweep_expires_only_stale_unapproved_kb_add_candidates(
     warned = [r.getMessage() for r in caplog.records if r.name == "hivewise_server"]
     assert warned == ["review queue not swept: StoreError"]
     _me(client)
-    assert len(calls) == swept + len(store.list_persons())
+    assert len(calls) == swept + len(store.list_persons()) + 1
+    assert calls[swept:].count(None) == 1
     assert ctx._swept_at == clock.now
 
 

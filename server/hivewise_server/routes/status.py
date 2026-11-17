@@ -4,8 +4,10 @@ Feedback and Topic owners: an admin's contested and unowned lists).
 
 It is a private read, so only a person in person runs it. Every aggregate counts only what
 the caller reads: the item counts are the reader's scopes' with no one's review queue, the
-queue is the caller's own reviewable kb_add queue and expired documents, and the lists name
-only readable ids. It reads each dispute's stored owner and writes nothing.
+queue is the caller's own reviewable queue (their kb_add candidates and the flagged questions
+they review) and expired documents, the question counts are what `kb questions` shows them,
+and the lists name only readable ids; the questions without an expert are an admin's list. It
+reads each dispute's stored owner and each question's stored expert, and writes nothing.
 """
 
 from __future__ import annotations
@@ -15,19 +17,21 @@ from starlette.responses import Response
 
 from hivewise_core import review
 from hivewise_core.feedback import flagged_notes, unlisted_contested
+from hivewise_core.questions import question_counts, questions_without_expert
 from hivewise_core.wire import QueueCounts, TeamStatus
 from hivewise_core.withdrawal import orphaned_held
 from hivewise_server import handlers
 from hivewise_server.context import ServerContext
-from hivewise_server.handlers import reviewable
+from hivewise_server.handlers import reviewable_queue
 from hivewise_server.principals import Caller
 from hivewise_server.routes import RouteSpec, run_read_handler
 
 
 def _queue(ctx: ServerContext, caller: Caller, person: str) -> QueueCounts:
-    """The caller's reviewable kb_add queue, and how many of their own expired documents
-    there are (`handlers.review_expired`)."""
-    documents = review.queue(ctx.store, reviewer=person, only=reviewable(caller))
+    """The caller's reviewable queue (`handlers.reviewable_queue`: their own kb_add
+    candidates and the flagged questions they must settle), and how many of their expired
+    documents there are (`handlers.review_expired`)."""
+    documents = reviewable_queue(ctx, caller, person)
     return QueueCounts(
         documents=len(documents),
         candidates=sum(len(document.items) for document in documents),
@@ -39,16 +43,23 @@ def _queue(ctx: ServerContext, caller: Caller, person: str) -> QueueCounts:
 def _status(ctx: ServerContext, caller: Caller, person: str) -> TeamStatus:
     """The caller's TeamStatus; the admin-only lists are empty for anyone else."""
     reader = caller.reader
+    graph = ctx.graph()
     scopes = None if reader.scopes is None else sorted(reader.scopes)
     unowned = [
         dispute.id for dispute in ctx.store.list_disputes(scopes=scopes) if dispute.owner is None
     ]
     contested = (
-        unlisted_contested(ctx.store, owners=ctx.owners(), graph=ctx.graph(), reader=reader)
+        unlisted_contested(ctx.store, owners=ctx.owners(), graph=graph, reader=reader)
         if caller.admin
         else []
     )
-    orphans = orphaned_held(ctx.store, graph=ctx.graph(), reader=reader) if caller.admin else []
+    orphans = orphaned_held(ctx.store, graph=graph, reader=reader) if caller.admin else []
+    unrouted = (
+        questions_without_expert(ctx.store, graph=graph, reader=reader) if caller.admin else []
+    )
+    questions = question_counts(
+        ctx.store, person_id=person, reader=reader, context=ctx.ingest_context()
+    )
     return TeamStatus(
         person_id=person,
         counts=ctx.store.counts_by_status(reader),
@@ -59,6 +70,8 @@ def _status(ctx: ServerContext, caller: Caller, person: str) -> TeamStatus:
         notices=len(ctx.store.list_notices(person)),
         held=len(review.held(ctx.store, person_id=person, reader=reader)),
         held_orphaned=[item.core.id for item in orphans],
+        questions=questions,
+        questions_without_expert=[question.core.id for question in unrouted],
     )
 
 
