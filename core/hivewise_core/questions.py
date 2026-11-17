@@ -49,14 +49,16 @@ from hivewise_core.ingest_context import (
 )
 from hivewise_core.matching import (
     QUESTION_SOURCE,
+    asker_of,
     assign_expert,
     close_question,
     duplicate_target,
+    expert_order_for,
     flagged_reviewer,
     route_question,
 )
 from hivewise_core.models import Completer, TokenBudget
-from hivewise_core.owners import Routing, expert_order
+from hivewise_core.owners import Routing
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.privacy.redact import only_masks, redact_line, redact_text
 from hivewise_core.privacy.screen import screen_chunk
@@ -593,11 +595,6 @@ _REROUTED = frozenset({Status.ACTIVE, Status.CANDIDATE})
 _WINDOW_RESTARTS = frozenset({"reopen", "assign_expert"})
 
 
-def _asked_by(question: Item) -> str | None:
-    core = question.core.question
-    return None if core is None else core.asked_by
-
-
 def _expert_of(question: Item) -> str | None:
     return _state(question).assigned_expert
 
@@ -630,7 +627,7 @@ def _reroutable(question: Item, graph: ScopeGraph) -> bool:
     if duplicate_target(question) is not None:
         return False
     expert = _expert_of(question)
-    if question.status is Status.CANDIDATE and expert is not None and expert == _asked_by(question):
+    if question.status is Status.CANDIDATE and expert is not None and expert == asker_of(question):
         return False
     return not _eligible(expert, question, graph)
 
@@ -689,25 +686,32 @@ def _window_start(store: Store, question: Item) -> datetime | None:
     return max(times, default=None)
 
 
-def _next_expert(order: Sequence[str], current: str, asker: str | None) -> str | None:
-    """The first entry of `order` after `current` that is not the asker; from the start of
-    `order` when `current` is not in it; None when there is no such entry."""
+def _next_expert(order: Sequence[str], current: str, asker: str) -> str | None:
+    """The first entry of `order` after `current` that is not the asker; None when there is
+    no such entry.
+
+    `current` always reads the scope here (`escalate_due` leaves an ineligible expert to
+    `reroute_open_questions`, ruling T9-1). When it is still not in `order`, because
+    `owners.toml` no longer lists it or it is no longer the scope's fallback, the next is
+    the first entry of `order` that is not the asker: no sweep moves an eligible expert
+    otherwise."""
     later = order[order.index(current) + 1 :] if current in order else order
     return next((expert for expert in later if expert != asker), None)
 
 
 def _escalation_skipped(
-    listed: Sequence[str], order: Sequence[str], current: str, following: str, asker: str | None
+    listed: Sequence[str], order: Sequence[str], current: str, following: str, asker: str
 ) -> list[str]:
-    """The listed experts after `current` (from the first when `current` is not in `order`)
-    and before `following` that `order` left out as unable to read the scope, or that are
-    the asker: those the escalation passes over, in file order."""
-    start = listed.index(current) + 1 if current in order and current in listed else 0
+    """The listed experts after `current` (from the first when `current` is not listed) and
+    before `following` that `order` left out as unable to read the scope, or that are the
+    asker: those the escalation passes over, in file order. `current` reads the scope, so it
+    is listed only when it is in `order`, and never among those passed over."""
+    start = listed.index(current) + 1 if current in listed else 0
     skipped: list[str] = []
     for expert in listed[start:]:
         if expert == following:
             break
-        if expert != current and (expert == asker or expert not in order):
+        if expert == asker or expert not in order:
             skipped.append(expert)
     return skipped
 
@@ -718,12 +722,14 @@ def escalate_due(store: Store, *, context: IngestContext, actor: str) -> list[It
     as stored.
 
     The sweep is reader-free, over the `ACTIVE` questions with no `duplicate_of` link and an
-    assigned expert. One is due once `context.escalate_after` has passed since its window
-    began (`_window_start`), so a reopened, rerouted or resettled question waits the full
-    window again under its current expert. The next expert is the entry of `expert_order`,
-    over its topics and scope, after the current one that is not its asker; the first such
-    entry when the current one is not in the order. With none, nothing is written: the
-    question stays with its expert, every run alike, and no one is notified again.
+    assigned expert who still reads their scope: an expert who cannot is
+    `reroute_open_questions`' to replace, and is never escalated from (ruling T9-1), so the
+    case has one audit trail whichever sweep runs first. One is due once
+    `context.escalate_after` has passed since its window began (`_window_start`), so a
+    reopened, rerouted or resettled question waits the full window again under its current
+    expert. The next expert is the entry of `expert_order_for` after the current one that
+    is not its asker (`_next_expert`). With none, nothing is written: the question stays
+    with its expert, every run alike, and no one is notified again.
 
     Otherwise one batch per question reads it again and acts only if its status, link and
     expert are unchanged: its `escalations` gain now; each listed expert passed over
@@ -735,22 +741,18 @@ def escalate_due(store: Store, *, context: IngestContext, actor: str) -> list[It
     escalated: list[Item] = []
     for question in store.list_questions(scopes=None):
         current_expert = _expert_of(question)
-        if current_expert is None or duplicate_target(question) is not None:
+        if (
+            current_expert is None
+            or duplicate_target(question) is not None
+            or not _eligible(current_expert, question, context.graph)
+        ):
             continue
         now = context.now()
         started = _window_start(store, question)
         if started is None or now - started < context.escalate_after:
             continue
-        scope = str(question.core.scope)
-        order = expert_order(
-            topics=question.core.topics,
-            scope=scope,
-            item_scopes=[scope],
-            owners=context.owners,
-            graph=context.graph,
-            store=store,
-        )
-        asker = _asked_by(question)
+        order = expert_order_for(store, question, context)
+        asker = asker_of(question)
         following = _next_expert(order, current_expert, asker)
         if following is None:
             continue

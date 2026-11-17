@@ -1395,3 +1395,82 @@ def test_questions_without_expert_and_counts(
     )
     assert counts == QuestionCounts(asked=1, assigned=1, proposals=1)
     assert QuestionCounts() == QuestionCounts(asked=0, assigned=0, proposals=0)
+
+
+def test_a_sweep_acts_only_on_what_it_still_holds(
+    store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:  # the in-batch re-read of both sweeps
+    _platform(store)
+    context = _routing(clock, "p3", "p1")
+    left = _routing(clock, "p3", "p1", without="p3")
+    question = _opened(store, clock, "When is the deploy window?", asker=ERIN, context=context)
+    qid = question.core.id
+    snapshot = store.list_questions(scopes=None, statuses={Status.ACTIVE, Status.CANDIDATE})
+    clock.tick(days=3)
+    assert _ids(_escalate(store, context)) == [qid] and _expert(store, qid) == "p1"
+    clock.tick(days=3)
+
+    # Each sweep lists the question as it was before the escalation, with p3 its expert:
+    # due for p1 again, and, once p3 has left, to be rerouted to p1. Read again in the
+    # batch, it holds p1, so neither writes.
+    monkeypatch.setattr(store, "list_questions", lambda **_: snapshot)
+    rows = _rows(store)
+    stored = _got(store, qid)
+    assert _escalate(store, context) == []
+    assert _reroute(store, left) == []
+    assert _rows(store) == rows
+    assert _got(store, qid) == stored
+
+
+def test_escalation_leaves_an_expert_who_lost_the_scope_to_reroute(
+    store: Store, clock: FakeClock
+) -> None:  # ruling T9-1
+    _platform(store)
+    left = _routing(clock, "p2", "p3", "p1", without="p1")
+    question = _stored(
+        store,
+        make_question(
+            "When is the deploy window?",
+            asker=ERIN,
+            status=Status.ACTIVE,
+            question_state=QuestionState(assigned_expert="p1"),
+        ),
+    )
+    qid = question.core.id
+    clock.tick(days=3)
+    rows = _rows(store)
+
+    assert _escalate(store, left) == []
+
+    assert _rows(store) == rows and _got(store, qid) == question
+    assert _ids(_reroute(store, left)) == [qid]
+    assert _expert(store, qid) == "p3"
+    assert _skipped(store) == ["p2"]
+    assert _related(store, "escalate") == []
+
+
+def test_an_eligible_expert_outside_the_order_still_escalates(
+    store: Store, clock: FakeClock
+) -> None:
+    # Frank reads platform, but owners.toml no longer lists him and he is no fallback: no
+    # reroute moves him, so escalation takes the question to the first of the order.
+    _platform(store)
+    context = _routing(clock, "p2", "p3", "p1")
+    question = _stored(
+        store,
+        make_question(
+            "When is the deploy window?",
+            asker=ERIN,
+            status=Status.ACTIVE,
+            question_state=QuestionState(assigned_expert="p6"),
+        ),
+    )
+    qid = question.core.id
+    assert _reroute(store, context) == []
+    clock.tick(days=3)
+
+    assert _ids(_escalate(store, context)) == [qid]
+
+    assert _expert(store, qid) == "p3"
+    assert _skipped(store) == ["p2"]
+    assert _related(store, "escalate") == [(qid, "p3")]

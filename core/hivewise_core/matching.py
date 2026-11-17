@@ -124,7 +124,8 @@ def find_duplicate_question(store: Store, question: Item, *, context: IngestCont
     return min(duplicates, key=ingestion_order, default=None)
 
 
-def _asker(question: Item) -> str:
+def asker_of(question: Item) -> str:
+    """Who asked the open question (`question.asked_by`); `ValueError` for any other item."""
     if question.core.question is None:  # an open_question item always carries one
         raise ValueError(f"{question.core.id} is not an open question")
     return question.core.question.asked_by
@@ -134,7 +135,9 @@ def _in_person_scope(question: Item) -> bool:
     return question.core.scope.kind == "person"
 
 
-def _order(store: Store, question: Item, context: IngestContext) -> list[str]:
+def expert_order_for(store: Store, question: Item, context: IngestContext) -> list[str]:
+    """`expert_order` for the question: over its topics, in its scope, with the context's
+    owners and graph. Routing, review and escalation all walk this one order."""
     scope = str(question.core.scope)
     return expert_order(
         topics=question.core.topics,
@@ -151,7 +154,7 @@ def _passed_over(
 ) -> list[str]:
     """The listed experts before `owner` (all of them when `owner` is not listed) that
     `order` left out as unable to read the scope, and, when `asker`, the asker too."""
-    who_asked = _asker(question)
+    who_asked = asker_of(question)
     passed: list[str] = []
     for expert in context.owners.experts_for(question.core.topics):
         if expert == owner:
@@ -175,8 +178,8 @@ def route_question(store: Store, question: Item, *, context: IngestContext) -> R
     """
     if _in_person_scope(question):
         return Routing(owner=None, skipped=[])
-    order = _order(store, question, context)
-    owner = next((expert for expert in order if expert != _asker(question)), None)
+    order = expert_order_for(store, question, context)
+    owner = next((expert for expert in order if expert != asker_of(question)), None)
     return Routing(owner=owner, skipped=_passed_over(question, order, owner, context, asker=True))
 
 
@@ -201,8 +204,8 @@ def flagged_reviewer(store: Store, question: Item, *, context: IngestContext) ->
             store=store,
         ).owner
         return Routing(owner=owner, skipped=[])
-    order = _order(store, question, context)
-    owner = next((expert for expert in order if expert != _asker(question)), None)
+    order = expert_order_for(store, question, context)
+    owner = next((expert for expert in order if expert != asker_of(question)), None)
     return Routing(owner=owner, skipped=_passed_over(question, order, owner, context, asker=False))
 
 
@@ -235,7 +238,7 @@ def assign_expert(
     assigned = store.update_question(
         question_id, state.model_copy(update={"assigned_expert": expert}), actor=actor
     )
-    if notify and expert is not None and expert != _asker(stored):
+    if notify and expert is not None and expert != asker_of(stored):
         notice = notice_for_item(
             assigned, kind=NoticeKind.QUESTION_ASSIGNED, recipient=expert, now=now
         )
@@ -288,7 +291,7 @@ def _propose(
         actor=actor,
         now=now,
     )
-    asker = _asker(question)
+    asker = asker_of(question)
     if asker == item.core.author.person_id or has_open_notice(
         store, question_id, NoticeKind.ANSWER_PROPOSED, recipient=asker
     ):
@@ -337,7 +340,7 @@ def _close_one(
     store.update_question(question_id, closed, actor=actor)
     for kind in (NoticeKind.ANSWER_PROPOSED, NoticeKind.QUESTION_ASSIGNED):
         dismiss_item_notices(store, question_id, kind, now=now, actor=actor)
-    asker = _asker(question)
+    asker = asker_of(question)
     if asker != confirmer:
         notice = notice_for_item(
             question, kind=NoticeKind.QUESTION_ANSWERED, recipient=asker, now=now
@@ -490,7 +493,7 @@ def _keep_or_route(
     question_id = question.core.id
     scope = str(question.core.scope)
     if expert is not None and context.graph.can_read(expert, scope):
-        if expert != _asker(question) and not has_open_notice(
+        if expert != asker_of(question) and not has_open_notice(
             store, question_id, NoticeKind.QUESTION_ASSIGNED, recipient=expert
         ):
             notice = notice_for_item(
