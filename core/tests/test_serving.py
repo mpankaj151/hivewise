@@ -1333,6 +1333,70 @@ def test_search_and_answer_keep_to_knowledge_and_name_the_questions_an_item_answ
     assert open_q.core.id not in cited and q1.core.id not in cited
 
 
+def test_a_disputed_answer_names_only_the_readable_in_scope_questions_each_side_answered(
+    store: Store,
+) -> None:
+    disputed = Status.DISPUTED
+    first = _kept(store, "The cache TTL is 60 seconds.", status=disputed, trust=0.9)
+    second = _kept(store, "The cache TTL is 300 seconds.", status=disputed)
+    _in_dispute(store, first, second)
+    # The first side answered a team:platform question; the second a question in p1's own
+    # scope (readable, but outside team:platform) and one in team:finance (unreadable to p1).
+    in_scope_text = "How long is the platform cache TTL?"
+    in_scope = _asked(store, in_scope_text, status=Status.ANSWERED)
+    own = _asked(
+        store,
+        "How long is my cache TTL?",
+        status=Status.ANSWERED,
+        scope=Scope(kind="person", id="p1"),
+    )
+    finance = _asked(
+        store,
+        "How long is the ledger cache TTL?",
+        status=Status.ANSWERED,
+        asker=BOB,
+        scope=Scope(kind="team", id="finance"),
+    )
+    store.link(first.core.id, LinkType.ANSWERS, in_scope.core.id, actor="test")
+    store.link(second.core.id, LinkType.ANSWERS, own.core.id, actor="test")
+    store.link(finance.core.id, LinkType.ANSWERED_BY, second.core.id, actor="test")
+
+    def sides(reader: Reader, scope: str | None) -> dict[str, list[str]]:
+        ans = kb_answer(
+            store, reader=reader, question=TTL, scope=scope, answer_completer=FakeCompleter([])
+        )
+        assert ans.status == "disputed"
+        assert sorted(c.id for c in ans.citations) == sorted([first.core.id, second.core.id])
+        return {c.id: sorted(q.id for q in c.answers) for c in ans.citations}
+
+    # The positive control first: an unrestricted reader with no scope is told of all three.
+    everything = sides(SOLO, None)
+    assert everything[first.core.id] == [in_scope.core.id]
+    assert everything[second.core.id] == sorted([own.core.id, finance.core.id])
+    # p1 cannot read team:finance, so that question is named to no one but its readers.
+    assert sides(PLATFORM, None)[second.core.id] == [own.core.id]
+    # Held to team:platform, p1's own question is outside the call's scope too.
+    held = sides(PLATFORM, "team:platform")
+    assert held[first.core.id] == [in_scope.core.id]
+    assert held[second.core.id] == []
+    [cited] = [
+        c
+        for c in kb_answer(
+            store,
+            reader=PLATFORM,
+            question=TTL,
+            scope="team:platform",
+            answer_completer=FakeCompleter([]),
+        ).citations
+        if c.id == first.core.id
+    ]
+    assert cited.answers == [
+        AnsweredQuestion(
+            id=in_scope.core.id, question=in_scope_text, scope="team:platform", flags=[]
+        )
+    ]
+
+
 def test_kb_answer_unknown_suggests_opening_a_question_with_kb_ask(store: Store) -> None:
     unknown = kb_answer(store, reader=SOLO, question=DEPLOYS, answer_completer=FakeCompleter([]))
     assert unknown.status == "unknown"

@@ -226,14 +226,7 @@ def add(ctx: ServerContext, caller: Caller, args: AddArgs) -> AddResult:
 def _add_scope(ctx: ServerContext, caller: Caller, scope: str | None) -> str:
     """The scope a kb_add queues into; see `add`."""
     if scope is None:
-        if caller.is_bot:
-            # A bot's reader holds its bound scopes (those its on-behalf-of person reads).
-            bound = sorted(caller.reader.scopes or ())
-            if len(bound) > 1:
-                raise ValueError("scope is required for a bot bound to several scopes")
-            scope = bound[0] if bound else None
-        else:
-            scope = f"person:{caller.person_id}"
+        scope = _bot_scope(caller) if caller.is_bot else f"person:{caller.person_id}"
     if scope is None or not caller.reader.can_read(scope):
         forbid(ctx, caller, "forbidden_scope", action="add")
     return scope
@@ -272,17 +265,14 @@ def ask(ctx: ServerContext, caller: Caller, args: AskArgs) -> AskResult:
 def _ask_scope(ctx: ServerContext, caller: Caller, scope: str | None) -> str:
     """The scope a kb_ask opens its question in.
 
-    A given scope is used as it is. Without one: a bot's one bound scope, as `_add_scope`
-    takes it (several are a `ValueError`); a person's one team, `team:<t>`; a person in no
-    team or in several is a `ValueError`. A scope the caller cannot read, or a bot with no
-    bound scope, is `Forbidden("forbidden_scope")`, audited `refused_ask`.
+    A given scope is used as it is. Without one: a bot's one bound scope (`_bot_scope`, as
+    `_add_scope` takes it; several are a `ValueError`); a person's one team, `team:<t>`; a
+    person in no team or in several is a `ValueError`. A scope the caller cannot read, or a
+    bot with no bound scope, is `Forbidden("forbidden_scope")`, audited `refused_ask`.
     """
     if scope is None:
         if caller.is_bot:
-            bound = sorted(caller.reader.scopes or ())
-            if len(bound) > 1:
-                raise ValueError("scope is required for a bot bound to several scopes")
-            scope = bound[0] if bound else None
+            scope = _bot_scope(caller)
         else:
             if caller.person_id is None:  # only a bot has no person
                 raise Unauthenticated()
@@ -293,6 +283,18 @@ def _ask_scope(ctx: ServerContext, caller: Caller, scope: str | None) -> str:
     if scope is None or not caller.reader.can_read(scope):
         forbid(ctx, caller, "forbidden_scope", action="ask")
     return scope
+
+
+def _bot_scope(caller: Caller) -> str | None:
+    """A bot's one bound scope, for a kb_add or kb_ask that names none; None when it has
+    none to read, and `ValueError` when it is bound to several.
+
+    A bot's reader holds its bound scopes (those its on-behalf-of person reads).
+    """
+    bound = sorted(caller.reader.scopes or ())
+    if len(bound) > 1:
+        raise ValueError("scope is required for a bot bound to several scopes")
+    return bound[0] if bound else None
 
 
 def _author(ctx: ServerContext, caller: Caller) -> Author:

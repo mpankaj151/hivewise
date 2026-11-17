@@ -315,7 +315,13 @@ def _serve_tools(mcp: MCPServer, server_ctx: ServerContext) -> None:
         where: Annotated[
             str, Field(description="Where it was asked: a URL, a session or a channel")
         ],
-        scope: ScopeArg = None,
+        scope: Annotated[
+            str | None,
+            Field(
+                description="The scope to open it in, of the form kind:id; by default your one "
+                "team, or a bot's one bound scope"
+            ),
+        ] = None,
         topics: Annotated[
             list[str] | None,
             Field(description="Up to 8 tags that route it to an expert; inferred when left out"),

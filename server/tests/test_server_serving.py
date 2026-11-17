@@ -1,4 +1,4 @@
-"""Serving over MCP and HTTP as the caller: the five tools at /mcp and as JSON routes, through
+"""Serving over MCP and HTTP as the caller: the six tools at /mcp and as JSON routes, through
 one set of handlers, and a person's review of the candidates kb_add queued for them."""
 
 import os
@@ -72,7 +72,7 @@ def _candidate(store: Store, item_id: str) -> Item:
     return item
 
 
-# --- the five tools, as the caller ---------------------------------------------------------
+# --- the six tools, as the caller ----------------------------------------------------------
 
 
 def test_http_and_mcp_search_run_as_the_caller(
@@ -490,7 +490,10 @@ def test_request_bodies_are_validated_without_echoing_them(
     assert (refused.status_code, refused.json()) == (400, {"error": "ValidationError"})
     assert "query" not in refused.text
     # Every serving and review POST reads its body through the one JSON body reader.
-    routes = ["search", "answer", "brief", "add", "feedback", "review/accept", "review/reject"]
+    routes = [
+        *("search", "answer", "brief", "add", "ask", "feedback"),
+        *("review/accept", "review/reject"),
+    ]
     for route in routes:
         unknown = client.post(f"/v1/{route}", json={"zebra-field": "zebra"}, headers=p1)
         assert (unknown.status_code, unknown.json()) == (400, {"error": "ValidationError"}), route

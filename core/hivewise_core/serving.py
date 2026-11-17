@@ -143,7 +143,8 @@ class AnsweredQuestion(BaseModel):
 class Citation(BaseModel):
     """One knowledge-base item as structured data; each text field is one safe line.
 
-    `answers` names the answered questions the item answers that the reader can read; only
+    `answers` names the answered questions the item answers, limited by the reader (only
+    those it can read) and by the call's scope (only those in it, when one is given); only
     `kb_search` and `kb_answer` fill it, and every other citation leaves it empty.
     """
 
