@@ -1,5 +1,8 @@
 """The kb review sub-app: list, show, accept, reject, edit, requeue and dismiss; and held,
-reapprove and decline for the items a compromised key signed. In remote mode held,
+reapprove and decline for the items a compromised key signed. The local queue is the
+`[solo]` person's candidates and the flagged kb_ask questions they review
+(`team.reviewable_here` on the team store); an accepted question is written where it is
+stored, never pushed. In remote mode held,
 reapprove, decline and dismiss, the server sections of list (the server's kb_add queue, its
 expired documents, the notes and the notices), and show, accept, reject and requeue with
 --server go to the team server."""
@@ -18,6 +21,7 @@ from hivewise_core import review
 from hivewise_core.config import build_classifier
 from hivewise_core.feedback import flagged_notes
 from hivewise_core.ingest import WriteOutcome, WriteResult
+from hivewise_core.ingest_context import KB_ASK_HARVESTER_ID
 from hivewise_core.records import Notice
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Kind, Status
@@ -60,14 +64,28 @@ review_app = typer.Typer(
 )
 
 
+# The harvester id whose candidates, flagged questions, the local queue reaches beyond the
+# reviewer's own: on the team store `team.reviewable_here` keeps those the `[solo]` person
+# reviews, and off it every one is the solo person's, authored under `solo.person_id` while
+# the queue is listed under `solo.reader.person_id` (they differ under an empty `[solo]
+# person_id`). A candidate reached both ways is listed once.
+_QUESTIONS = [KB_ASK_HARVESTER_ID]
+
+
 def _expire(solo: Solo) -> None:
+    """Expire the stale candidates in the local queue. Off the team store that includes the
+    solo person's flagged questions; on it the server's sweep expires flagged questions, so
+    only the operator's own candidates are expired here, as before."""
     window = timedelta(days=solo.config.harvest.review_expiry_days)
+    questions = not solo.on_team_store
     expired = review.expire_candidates(
         solo.store,
         reviewer=solo.reader.person_id,
         now=datetime.now(UTC),
         window=window,
         actor="review",
+        harvester_ids=_QUESTIONS if questions else (),
+        reader=solo.reader if questions else None,
     )
     if expired:
         typer.echo(f"expired {len(expired)} candidates", err=True)
@@ -210,14 +228,22 @@ ServerOption = Annotated[
 def review_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -> None:
     """Expire stale candidates, then list the queue, one line per document, then the expired
     documents, the feedback notes the screen flagged and the notices waiting for you, each
-    section only when it has a line. In remote mode the team server's kb_add queue and your
-    expired documents there follow this machine's sections, and the notes and notices are
-    the server's, all read through your kb login session; signed out only this machine's
-    sections are listed. --json lists this machine's documents alone."""
+    section only when it has a line. The queue holds your candidates and the flagged
+    questions you review: on the team store never your own one, which another person
+    reviews, nor one in a scope you no longer read. In remote mode the team server's kb_add
+    queue and your expired documents there follow this machine's sections, and the notes
+    and notices are the server's, all read through your kb login session; signed out only
+    this machine's sections are listed. --json lists this machine's documents alone."""
 
     def body(solo: Solo) -> int:
         _expire(solo)
-        documents = review.queue(solo.store, reviewer=solo.reader.person_id)
+        documents = review.queue(
+            solo.store,
+            reviewer=solo.reader.person_id,
+            only=team.reviewable_here(solo),
+            harvester_ids=_QUESTIONS,
+            reader=solo.reader,
+        )
         if as_json:
             typer.echo(json.dumps([doc.model_dump(mode="json") for doc in documents], indent=2))
             return 0
@@ -492,7 +518,9 @@ def review_show(
             target,
             reviewer=solo.reader.person_id,
             reader=solo.reader,
-            only=team.own_rows(solo),
+            only=team.own_rows(solo),  # the expired lookup: the operator's own items
+            harvester_ids=_QUESTIONS,
+            queue_only=team.reviewable_here(solo),
         )
         _show_document(doc, as_json=as_json)
         return 0
@@ -576,6 +604,9 @@ def review_accept(
                 context=team.ingest_context(solo, classifier),
                 signer=signer,
                 sink=queue_sink(solo, signer[1].key_id) if in_team else None,
+                only=team.reviewable_here(solo),
+                harvester_ids=_QUESTIONS,
+                reader=solo.reader,
             )
         out, err, code = _accept_lines(report)
         _echo_lines(out, err)
@@ -622,6 +653,9 @@ def review_reject(
             item_ids,
             reviewer=solo.reader.person_id,  # the id the queue is listed under
             actor=solo.config.solo.person_id,
+            only=team.reviewable_here(solo),
+            harvester_ids=_QUESTIONS,
+            reader=solo.reader,
         )
         out, err, code = _reject_lines(item_ids, rejected)
         _echo_lines(out, err)
@@ -650,6 +684,11 @@ def review_edit(
             kind=kind,
             topics=topic,
             blocklist=solo.config.privacy.blocklist,
+            # An asker never rewrites their own flagged question while it waits for another
+            # reviewer.
+            only=team.reviewable_here(solo),
+            harvester_ids=_QUESTIONS,
+            reader=solo.reader,
         )
         typer.echo(f"edited {edited.core.id}")
         return 0

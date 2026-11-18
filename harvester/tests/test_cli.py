@@ -33,7 +33,7 @@ from hivewise_core.config import (
 )
 from hivewise_core.errors import ConfigError, HivewiseError, RedactionError, StoreError
 from hivewise_core.ingest import WriteOutcome, WriteResult, ingest
-from hivewise_core.ingest_context import DISAGREEMENT
+from hivewise_core.ingest_context import DISAGREEMENT, INGEST_READER
 from hivewise_core.keys import (
     key_id_for,
     load_private_key_pem,
@@ -43,7 +43,7 @@ from hivewise_core.keys import (
 )
 from hivewise_core.models import Completion, OfflineCompleter, TokenBudget, Usage
 from hivewise_core.owners import OwnersFile
-from hivewise_core.privacy.pipeline import Roles
+from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, Roles
 from hivewise_core.records import (
     AuditEvent,
     Dispute,
@@ -60,6 +60,7 @@ from hivewise_core.schema import (
     Item,
     Kind,
     LinkType,
+    QuestionState,
     Scope,
     Source,
     Status,
@@ -1296,8 +1297,8 @@ def test_status_lists_every_path_text_leaves_the_machine(tmp_path: Path) -> None
 
 
 _REMOTE_LEAVES = (
-    "kb's remote commands send their arguments (search queries, projects, feedback notes, "
-    "ruling claims, revocation reasons) to kb.example.com"
+    "kb's remote commands send their arguments (search queries, questions, projects, feedback "
+    "notes, ruling claims, revocation reasons) to kb.example.com"
 )
 
 
@@ -3975,3 +3976,162 @@ def test_kb_server_runs_the_server_entry_point(
     result = runner.invoke(app, ["server", "--dir", str(tmp_path), "--host", "0.0.0.0"])
     assert result.exit_code == 0, result.output
     assert calls[-1] == (tmp_path, {"host": "0.0.0.0", "port": None})
+
+
+# --- open questions in the review queue and in search ----------------------------------------
+
+
+def _flagged_question(
+    store: Store, asker: Author, expert: str | None, *, scope: str = "team:platform"
+) -> str:
+    """A flagged question `asker` asked in `scope`, waiting as a candidate for `expert`, put
+    straight into the store as kb_ask puts one: its id."""
+    question = make_question(
+        "Who deploys on Fridays?",
+        asker=asker,
+        scope=Scope.parse(scope),
+        approved=False,
+        flags=[INJECTION_SUSPECT],
+        question_state=QuestionState(assigned_expert=expert),
+    )
+    store.put_candidate(question)
+    return question.core.id
+
+
+def _review_ids(d: str) -> list[str]:
+    """The item ids `kb review list --json` lists."""
+    result = _invoke("review", "list", "--json", "--dir", d)
+    assert result.exit_code == 0, result.output
+    return [item["core"]["id"] for doc in json.loads(result.stdout) for item in doc["items"]]
+
+
+def _not_found(result: Any, item_id: str) -> bool:
+    return (result.exit_code, result.stderr) == (1, f"not found: {item_id}\n")
+
+
+@pytest.mark.parametrize("adapter_dir", ["postgres"], indirect=True)
+def test_the_team_store_review_queue_shows_only_flagged_questions_the_operator_reviews(
+    adapter_dir: Path,
+) -> None:
+    d = str(adapter_dir)
+    operator = Author(person_id="solo", display_name="Me", harvester_id="kb-cli")
+    alice = Author(person_id="alice", display_name="Alice", harvester_id="h1")
+    with closing(_team_store(adapter_dir)) as store:
+        store.put_person(
+            Person.build(person_id="solo", display_name="Me", teams=["platform"], admin=True),
+            actor="t",
+        )
+        store.put_person(
+            Person.build(person_id="alice", display_name="Alice", teams=["platform"]), actor="t"
+        )
+        # The operator's own flagged question, assigned to alice: alice reviews it, never them.
+        own = _flagged_question(store, operator, "alice")
+
+    def stored(item_id: str) -> Item:
+        with closing(_team_store(adapter_dir)) as store:
+            item = store.get(item_id, INGEST_READER)
+        assert item is not None
+        return item
+
+    assert own not in _review_ids(d)
+    assert _not_found(_invoke("review", "accept", own, "--include-flagged", "--dir", d), own)
+    assert (stored(own).status, stored(own).core.approval) == (Status.CANDIDATE, None)
+    assert _not_found(_invoke("review", "show", own, "--dir", d), own)
+    edited = _invoke("review", "edit", own, "--claim", "Something else?", "--dir", d)
+    assert _not_found(edited, own)
+    assert stored(own).core.claim == "Who deploys on Fridays?"
+    assert _status_json(adapter_dir)["queue"]["flagged"] == 0
+
+    # One assigned to the operator is theirs: listed, shown, counted and accepted.
+    with closing(_team_store(adapter_dir)) as store:
+        mine = _flagged_question(store, alice, "solo")
+    assert _review_ids(d) == [mine]
+    shown = _invoke("review", "show", mine, "--dir", d)
+    assert shown.exit_code == 0 and f"  {mine}  [open_question]" in shown.stdout
+    assert _status_json(adapter_dir)["queue"]["flagged"] == 1
+    accepted = _invoke("review", "accept", mine, "--include-flagged", "--dir", d)
+    assert (accepted.exit_code, accepted.stdout) == (0, f"written {mine}\n")
+    assert stored(mine).status is Status.ACTIVE
+
+    # One assigned to the operator in a scope they have since left is answered as absent.
+    with closing(_team_store(adapter_dir)) as store:
+        store.put_person(
+            Person.build(
+                person_id="solo", display_name="Me", teams=["platform", "infra"], admin=True
+            ),
+            actor="t",
+        )
+        store.put_person(
+            Person.build(person_id="alice", display_name="Alice", teams=["platform", "infra"]),
+            actor="t",
+        )
+        left = _flagged_question(store, alice, "solo", scope="team:infra")
+    assert left in _review_ids(d)
+    with closing(_team_store(adapter_dir)) as store:
+        store.put_person(
+            Person.build(person_id="solo", display_name="Me", teams=["platform"], admin=True),
+            actor="t",
+        )
+    assert left not in _review_ids(d)
+    assert _not_found(_invoke("review", "show", left, "--dir", d), left)
+
+    # The operator is an admin: another's unassigned flagged question in a scope they read
+    # is theirs to review, and their own unassigned one is not.
+    with closing(_team_store(adapter_dir)) as store:
+        unassigned = _flagged_question(store, alice, None)
+        own_unassigned = _flagged_question(store, operator, None)
+    listed = _review_ids(d)
+    assert unassigned in listed and own_unassigned not in listed
+    accepted = _invoke("review", "accept", unassigned, "--include-flagged", "--dir", d)
+    assert (accepted.exit_code, accepted.stdout) == (0, f"written {unassigned}\n")
+
+    # Another member's fact candidate under the kb-ask harvester id is no question: never
+    # the operator's to review.
+    marked = Author(person_id="alice", display_name="Alice", harvester_id="kb-ask")
+    fact = make_item(
+        Status.CANDIDATE,
+        claim="Fridays are deploy-free.",
+        scope=Scope(kind="team", id="platform"),
+        author=marked,
+    )
+    with closing(_team_store(adapter_dir)) as store:
+        store.put_candidate(fact)
+    fact_id = fact.core.id
+    assert fact_id not in _review_ids(d)
+    assert _not_found(_invoke("review", "show", fact_id, "--dir", d), fact_id)
+    assert _not_found(_invoke("review", "accept", fact_id, "--dir", d), fact_id)
+    assert _not_found(_invoke("review", "reject", fact_id, "--dir", d), fact_id)
+    assert stored(fact_id).status is Status.CANDIDATE
+
+    # With [team] server_url set, the operator still accepts a question on the team store,
+    # where it is written, and nothing is queued for a push.
+    _rewrite_config(adapter_dir, _TEAM_LINE, 'server_url = "http://kb.test"')
+    _, key_id = _device_key_id(adapter_dir)
+    solo = open_solo(adapter_dir)
+    try:
+        record_enrolment(solo, server_url="http://kb.test", key_id=key_id)
+    finally:
+        solo.store.close()
+    with closing(_team_store(adapter_dir)) as store:
+        pushed = _flagged_question(store, alice, "solo")
+    accepted = _invoke("review", "accept", pushed, "--include-flagged", "--dir", d)
+    assert (accepted.exit_code, accepted.stdout) == (0, f"written {pushed}\n")
+    approved = stored(pushed)
+    assert approved.status is Status.ACTIVE
+    assert approved.core.approval is not None and approved.core.approval.approver == "solo"
+    assert not list((adapter_dir / PUSH_QUEUE_DIR).glob("*.json"))
+
+
+def test_local_kb_search_does_not_list_an_open_question(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    assert run("init", "--dir", d)[0] == 0
+    code, out = run("add", "The deploy window is Tuesday.", "--dir", d)
+    assert code == 0 and out.startswith("added "), out
+    fact_id = out.split()[1]
+    asked = _invoke("ask", "When is the deploy window?", "--json", "--dir", d)
+    assert asked.exit_code == 0, asked.output
+    question_id = json.loads(asked.stdout)["id"]
+    code, out = run("search", "deploy window", "--json", "--dir", d)
+    assert code == 0, out
+    ids = [hit["id"] for hit in json.loads(out)]
+    assert fact_id in ids and question_id not in ids

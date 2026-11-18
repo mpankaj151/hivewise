@@ -318,8 +318,8 @@ def test_a_member_enrols_pushes_and_an_agent_reads_it_over_mcp_as_its_person_onl
     [leaves] = [line for line in lines if line.startswith("text leaves this machine: ")]
     assert (
         "approved items (claims, excerpts, source links, projects) are pushed to testserver by "
-        "kb push; kb's remote commands send their arguments (search queries, projects, "
-        "feedback notes, ruling claims, revocation reasons) to testserver"
+        "kb push; kb's remote commands send their arguments (search queries, questions, "
+        "projects, feedback notes, ruling claims, revocation reasons) to testserver"
     ) in leaves
     # kb enrol retires the revoked key and names a fresh one in a new link.
     again = kb(*enrol)

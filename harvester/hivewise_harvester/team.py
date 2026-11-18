@@ -17,7 +17,7 @@ from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import build_classifier
 from hivewise_core.disputes import adopt_legacy_disagreements, legacy_disagreement_pairs
 from hivewise_core.errors import ConfigError
-from hivewise_core.ingest_context import IngestContext
+from hivewise_core.ingest_context import IngestContext, is_kb_ask
 from hivewise_core.owners import OwnersFile
 from hivewise_core.records import Dispute, Person
 from hivewise_core.schema import Item
@@ -140,6 +140,39 @@ def own_rows(solo: Solo) -> Callable[[Item], bool] | None:
         return item.core.author.person_id == person_id
 
     return authored
+
+
+def reviewable_here(solo: Solo) -> Callable[[Item], bool] | None:
+    """The test that keeps the candidates the `[solo]` person reviews in the local queue:
+    None off the team store, where every candidate is theirs.
+
+    On the team store it mirrors the server's `reviewable`. A candidate that is not a
+    question (`is_kb_ask`) passes only when the `[solo]` person authored it: the queue as it
+    was before M4a, so another member's fact candidate under the kb-ask harvester id never
+    reaches them. A flagged question passes only in a scope they read now, and only when
+    they are its reviewer: its `assigned_expert`, or, with none, an admin who did not ask
+    it. So the operator never sees, settles or rewrites their own flagged question in a
+    team or org scope, whatever role they hold; nor one whose scope they have since left.
+    """
+    if not solo.on_team_store:
+        return None
+    person_id = solo.person_id
+    graph = graph_for(solo)
+    admin = graph.is_admin(person_id)
+
+    def reviews(item: Item) -> bool:
+        if not is_kb_ask(item):
+            return item.core.author.person_id == person_id
+        question = item.core.question
+        if question is None or not graph.can_read(person_id, str(item.core.scope)):
+            return False
+        state = item.question_state
+        expert = None if state is None else state.assigned_expert
+        if expert is not None:
+            return expert == person_id
+        return admin and person_id != question.asked_by
+
+    return reviews
 
 
 def readable_disputes(solo: Solo) -> list[Dispute]:

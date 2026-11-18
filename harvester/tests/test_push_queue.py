@@ -19,9 +19,11 @@ from hivewise_core.errors import StoreError
 from hivewise_core.ingest import WriteOutcome, WriteResult
 from hivewise_core.ingest_context import INGEST_READER, KB_ADD_HARVESTER_ID
 from hivewise_core.keys import generate_private_key, public_key_text, verify_core, verify_payload
+from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.records import KeyRecord
 from hivewise_core.schema import ITEM_ID_PATTERN, Approval, Author, Item, Source, Status
 from hivewise_core.testing.factories import T0, make_item, make_key
+from hivewise_core.testing.questions import make_question
 from hivewise_harvester import push as push_module
 from hivewise_harvester import team
 from hivewise_harvester.harvest import load_status, save_status
@@ -223,6 +225,24 @@ def test_queue_sink_leaves_a_kb_add_candidate_in_place(solo: Solo) -> None:
     assert queued(solo) == [] and not (solo.directory / PUSH_QUEUE_DIR).exists()
     [kept] = solo.store.list_candidates(solo.reader.person_id)
     assert kept.core.id == added.core.id and kept.signature is None
+    assert "discard_candidate" not in [e.action for e in solo.store.query_audit()]
+
+
+def test_queue_sink_leaves_a_question_in_place(solo: Solo) -> None:
+    # A second guard behind accept's split: a question handed to the sink is never pushed.
+    _, record = ensure_device_key(solo)
+    flagged = make_question(
+        asker=solo.author, scope=solo.scope, approved=False, flags=[INJECTION_SUSPECT]
+    )
+    solo.store.put_candidate(flagged)
+    approved = solo.store.approve(flagged.core.id, solo.person_id)
+    results = queue_sink(solo, record.key_id)([approved])
+    assert results == [
+        WriteResult(id=flagged.core.id, outcome=WriteOutcome.REJECTED, reason="kb_ask_not_pushed")
+    ]
+    assert queued(solo) == [] and not (solo.directory / PUSH_QUEUE_DIR).exists()
+    [kept] = solo.store.list_candidates(solo.reader.person_id)
+    assert kept.core.id == flagged.core.id
     assert "discard_candidate" not in [e.action for e in solo.store.query_audit()]
 
 

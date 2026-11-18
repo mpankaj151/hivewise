@@ -10,18 +10,21 @@ context share it. Every token here is synthetic.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from starlette.testclient import TestClient
 
+from hivewise_core.config import CONFIG_FILENAME
 from hivewise_core.errors import StoreError
 from hivewise_core.ingest_context import INGEST_READER
 from hivewise_core.models import FakeCompleter
 from hivewise_core.records import Person
-from hivewise_core.schema import Item, Status
+from hivewise_core.schema import Item, Status, new_item_id
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import FakeClock
 from hivewise_core.testing.oidc import FakeIssuer
@@ -31,11 +34,16 @@ from hivewise_core.wire import QuestionView
 from hivewise_server import context as server_context
 from hivewise_server.context import ServerContext
 from hivewise_server.testing import (
+    MemberKb,
+    Recorded,
+    UnclosedClient,
     agent_token,
     ask,
     audit_rows,
     bearer,
     bot_token,
+    cli_login,
+    member_directory,
     person_bearer,
     queued_ids,
     wall_clock,
@@ -492,3 +500,71 @@ def test_a_membership_change_reroutes_questions(
     _patch(client, root, "p3", teams=[])
     assert _expert(store, first["id"]) == "p0"
     assert _expert(store, second["id"]) == "p0"
+
+
+# A synthetic AKIA-shaped key, which redaction masks as [REDACTED:aws-key].
+PLANTED = "AKIASYNTHETIC0000012"
+_DEFAULT_SCOPE_LINE = (
+    '# default_scope = "team:platform"  # the scope kb ask opens a question in when '
+    "--scope is not given"
+)
+
+
+def test_remote_kb_ask_and_kb_questions_from_the_member_cli(
+    client: TestClient,
+    store: Store,
+    seeded: Seeded,
+    clock: FakeClock,
+    signed_in: Callable[..., Person],
+    recorded: Recorded,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: UnclosedClient(client))
+    carol = store.get_person("p3")
+    assert carol is not None
+    directory = member_directory(tmp_path, carol)
+    path = directory / CONFIG_FILENAME
+    text = path.read_text()
+    assert _DEFAULT_SCOPE_LINE in text
+    path.write_text(text.replace(_DEFAULT_SCOPE_LINE, 'default_scope = "team:platform"'))
+    kb = MemberKb(directory, client, recorded)
+    cli_login(kb, client, signed_in, "sub-p3")
+
+    sent = len(recorded.request_bodies)
+    printed = kb("ask", f"When is the deploy window? key {PLANTED}", "--topic", "deploys")
+    # The planted key is redacted on this machine: no request body carries it. Checked as a
+    # bare boolean first, before any equality over the same text.
+    leaked = any(b"AKIA" in body for body in recorded.request_bodies)
+    assert not leaked
+    # The positive control: the question was sent, redacted.
+    assert any(b"[REDACTED:aws-key]" in body for body in recorded.request_bodies[sent:])
+    found = re.fullmatch(r"asked (\S+): (expert \S+|no eligible expert)\n", printed.stdout)
+    assert found is not None, printed.stdout
+    question = found.group(1)
+    stored = _stored(store, question)
+    assert str(stored.core.scope) == "team:platform"
+    assert stored.core.sources[0].link == "kb ask"
+
+    answer = seeded.items["team:platform"].core.id
+    propose(store, question, answer, now=clock.now)
+    claim = seeded.items["team:platform"].core.claim
+    lines = kb("questions", "list").stdout.splitlines()
+    assert lines[0].startswith(f"{question}  asked  expert ")
+    assert lines[0].endswith("  When is the deploy window? key [REDACTED:aws-key]")
+    assert lines[1:] == [f"  proposed {answer}  {claim}  (yours to confirm)"]
+    status = kb("status").stdout.splitlines()
+    server_block = status[status.index("server: testserver") :]
+    assert "questions: 1 asked, 0 assigned to you, 1 to confirm" in server_block
+
+    confirmed = kb("questions", "confirm", question, answer)
+    assert confirmed.stdout == f"answered {question} with {answer}\n"
+    assert _stored(store, question).status is Status.ANSWERED
+    absent = new_item_id()
+    missing = kb("questions", "confirm", absent, answer, code=1)
+    assert missing.stderr == f"not found: {absent}\n"
+    assert kb("questions", "list").stdout == "no open questions\n"
+
+    kb("logout")
+    signed_out = kb("ask", "x", code=1)
+    assert signed_out.stderr == "not signed in to testserver; run kb login\n"
