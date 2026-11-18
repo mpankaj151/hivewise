@@ -245,13 +245,17 @@ class ServerContext:
         scope (`reroute_open_questions`), then escalate every open question left with its
         expert past `[questions] escalate_days` (`escalate_due`), with one ingest context.
 
-        The reroute runs first, so a question whose expert lost the scope is rerouted and
-        never escalated in the same sweep (ruling T9-1). It sweeps at most once per
-        QUESTION_SWEEP_EVERY of the server's clock. A HivewiseError is logged by type once
-        and leaves the last sweep's time, so the next request sweeps again. `resolve_caller`
-        runs this right after `expire_review_queue`, before any acting block and never inside
-        a batch, so its audit rows carry the actor "server" and no on-behalf-of, and a
-        failure fails no request.
+        The order is reroute, then escalate, but it does not matter: the two act on disjoint
+        questions. The reroute takes those whose expert is none or can no longer read the
+        scope, and the escalation only those whose expert still reads it (ruling T9-1), so a
+        question whose expert lost the scope is rerouted and never escalated, whichever runs
+        first.
+
+        It sweeps at most once per QUESTION_SWEEP_EVERY of the server's clock. A
+        HivewiseError is logged by type once and leaves the last sweep's time, so the next
+        request sweeps again. `resolve_caller` runs this right after `expire_review_queue`,
+        before any acting block and never inside a batch, so its audit rows carry the actor
+        "server" and no on-behalf-of, and a failure fails no request.
         """
         now = self.clock()
         swept = self._questions_swept_at

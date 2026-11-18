@@ -35,6 +35,7 @@ from hivewise_server.testing import (
     ask,
     audit_rows,
     bearer,
+    bot_token,
     person_bearer,
     queued_ids,
     wall_clock,
@@ -313,6 +314,26 @@ def test_questions_are_listed_confirmed_and_rejected_over_http(
         ("refused_reject_answer", actor, None, question),
     ]
 
+    # Nor is a bot token, even one owned by the asker and bound to the question's scope.
+    bot_text, bot_record = bot_token(
+        client, issuer, "sub-p0", scopes=["team:platform"], owner="p3", label="ci-bot"
+    )
+    bot = bearer(bot_text)
+    since = len(store.query_audit())
+    refused = client.get(QUESTIONS, headers=bot)
+    assert (refused.status_code, refused.json()) == (403, HUMANS_ONLY)
+    for action in ("confirm", "reject"):
+        posted = client.post(
+            f"{QUESTIONS}/{question}/{action}", json={"answer": answer}, headers=bot
+        )
+        assert (posted.status_code, posted.json()) == (403, HUMANS_ONLY)
+    bot_actor = f"token:{bot_record.token_id}"
+    assert audit_rows(store, since) == [
+        ("refused_questions", bot_actor, None, None),
+        ("refused_confirm_answer", bot_actor, None, question),
+        ("refused_reject_answer", bot_actor, None, question),
+    ]
+
 
 def test_the_question_sweep_escalates_and_fails_no_request(
     client: TestClient,
@@ -379,7 +400,7 @@ def test_the_question_sweep_escalates_and_fails_no_request(
     assert ctx._questions_swept_at == clock.now
 
 
-def test_the_sweep_reroutes_a_lost_expert_before_it_escalates(  # Ruling T9-1
+def test_one_sweep_reroutes_a_lost_expert_and_escalates_nothing(  # Ruling T9-1
     client: TestClient,
     issuer: FakeIssuer,
     store: Store,
@@ -398,7 +419,9 @@ def test_the_sweep_reroutes_a_lost_expert_before_it_escalates(  # Ruling T9-1
     assert opened["assigned_expert"] == "p3"
 
     # p3 leaves the team behind the server's back, so no membership change reroutes it, and
-    # the question is due for escalation too: the sweep reroutes it once and escalates nothing.
+    # the question's escalation window has passed too. One sweep reroutes it, with one
+    # expert_skipped row, and writes no escalate row: escalation never acts on an expert who
+    # lost the scope, so the two sweeps never both act on it.
     carol = store.get_person("p3")
     assert carol is not None
     store.put_person(carol.replace(teams=[]), actor="test")
@@ -412,6 +435,29 @@ def test_the_sweep_reroutes_a_lost_expert_before_it_escalates(  # Ruling T9-1
     ]
     assert [row for row in rows if row[0] == "escalate"] == []
     assert ctx._questions_swept_at == clock.now
+
+
+def test_an_owners_reload_reroutes_questions(
+    client: TestClient,
+    issuer: FakeIssuer,
+    store: Store,
+    seeded: Seeded,
+    ctx: ServerContext,
+    owners: Callable[[dict[str, list[str]]], None],
+) -> None:
+    p1 = person_bearer(issuer, "p1")
+    # No one is listed for the topic and no item carries it: no expert.
+    opened = ask(client, p1, "Who approves a rollback?", topics=UNLISTED)
+    assert (opened["outcome"], opened["assigned_expert"]) == ("opened", None)
+    _me(client, p1)
+    swept = ctx._questions_swept_at
+    assert swept is not None
+
+    # With no clock tick the question sweep is not due: the reload alone routes it.
+    owners({UNLISTED[0]: ["p3"]})
+    _me(client, p1)
+    assert ctx._questions_swept_at == swept
+    assert _expert(store, opened["id"]) == "p3"
 
 
 def test_a_membership_change_reroutes_questions(
