@@ -7,12 +7,12 @@ owner's opt-in.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, Literal
 
 from hivewise_core.config import ModelsConfig, SourceConfig
-from hivewise_core.connectors import Document, Segment
+from hivewise_core.connectors import Document, FetchResult, Segment
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Completer, Completion, FakeEmbedder, OfflineCompleter, TokenBudget
 from hivewise_core.privacy.pipeline import Roles
@@ -137,3 +137,37 @@ def opted_in(
         now=now,
         actor=source.owner,
     )
+
+
+class FakeConnector:
+    """A connector serving `documents` in order; its cursor is the decimal index of the next.
+
+    `calls` holds each fetch's cursor. `fail`, when set, is raised by every fetch; a test may
+    set or clear it. A `stuck` connector never moves its cursor.
+    """
+
+    name = "fake"
+
+    def __init__(
+        self, documents: Sequence[Document], *, fail: Exception | None = None, stuck: bool = False
+    ) -> None:
+        self.documents = list(documents)
+        self.fail = fail
+        self.stuck = stuck
+        self.calls: list[str | None] = []
+
+    def fetch_since(self, cursor: str | None, *, now: datetime, limit: int) -> FetchResult:
+        self.calls.append(cursor)
+        if self.fail is not None:
+            raise self.fail
+        if cursor is None:
+            index = 0
+        elif cursor.isascii() and cursor.isdecimal():
+            index = int(cursor)
+        else:
+            raise ValueError("the cursor is not a decimal index")
+        served = self.documents[index : index + limit]
+        moved = served and not self.stuck
+        return FetchResult(
+            documents=served, next_cursor=str(index + len(served)) if moved else cursor
+        )
