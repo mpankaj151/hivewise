@@ -17,6 +17,8 @@ places goes through `one_line_safe`.
 against membership read for each message, its attempt recorded before the transport is
 called, retried with backoff, and never written back over a state the server set meanwhile.
 `apply_action` is what a message's button does for the person who pressed it.
+`recall_due` deletes, through the transport, what a withdrawal recalled
+(`ingest_context.recall_for_item`), and lists what it cannot delete as UNDELETABLE.
 """
 
 from __future__ import annotations
@@ -976,3 +978,65 @@ def apply_action(
         context=context,
         actor=actor,
     )
+
+
+def _settle_recall(
+    store: Store,
+    message_id: str,
+    state: MessageState | None,
+    *,
+    error: str | None = None,
+    now: datetime,
+    actor: str,
+) -> bool:
+    """In one batch that reads the message again: while it is still RECALL, write `state`
+    (DELETED or UNDELETABLE, audited `message_deleted` or `message_undeletable`), or, with
+    `state` None, only its `error`. Whether it was written."""
+    with store.batch():
+        current = store.get_message(message_id)
+        if current is None or current.state is not MessageState.RECALL:
+            return False
+        if state is None:
+            store.put_message(current.replace(error=error), actor=actor)
+            return True
+        store.put_message(current.replace(state=state), actor=actor)
+        action = "message_deleted" if state is MessageState.DELETED else "message_undeletable"
+        audit(
+            store,
+            action=action,
+            item_id=current.item_id,
+            related_id=current.id,
+            actor=actor,
+            now=now,
+        )
+    return True
+
+
+def recall_due(store: Store, transport: Transport, *, now: datetime, actor: str) -> list[str]:
+    """Delete each RECALL message through the transport, oldest first, outside any batch;
+    the ids settled as DELETED or UNDELETABLE. Rows are kept, ids only.
+
+    One with no `transport_ref` holds nothing to delete by and is written DELETED, audited
+    `message_deleted`, with no transport call. Else `transport.delete(ref)`: True writes
+    DELETED, audited `message_deleted`; False writes UNDELETABLE, audited
+    `message_undeletable`, for the erasure report; a `TransportError` leaves it RECALL with
+    `error` its type name, for the next run. Each write reads the message again and changes
+    nothing once it is no longer RECALL.
+    """
+    settled: list[str] = []
+    for message in store.list_messages(states={MessageState.RECALL}):
+        ref = message.transport_ref
+        if ref is None:
+            outcome = MessageState.DELETED
+        else:
+            try:
+                gone = transport.delete(ref)
+            except TransportError as exc:
+                _settle_recall(
+                    store, message.id, None, error=type(exc).__name__, now=now, actor=actor
+                )
+                continue
+            outcome = MessageState.DELETED if gone else MessageState.UNDELETABLE
+        if _settle_recall(store, message.id, outcome, now=now, actor=actor):
+            settled.append(message.id)
+    return settled

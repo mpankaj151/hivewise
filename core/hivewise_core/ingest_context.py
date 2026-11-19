@@ -413,6 +413,26 @@ def retire_message(
     return written
 
 
+# The states a recall reaches: what may still be sent, or was sent or tried.
+_RECALLABLE = frozenset({MessageState.PENDING, MessageState.SENT, MessageState.FAILED})
+
+
+def recall_for_item(store: Store, item_id: str, *, now: datetime, actor: str) -> int:
+    """Retire every message that names the item, by item_id or in what an attempt carried
+    (`included`), and is PENDING, SENT or FAILED: each through `retire_message`, inside the
+    caller's batch; how many were written.
+
+    A SENT one becomes RECALL, for `recall_due` to delete; a PENDING one never attempted,
+    CANCELLED; one that may have been delivered and holds no ref, UNDELETABLE, for the
+    erasure report; a FAILED one by RecipientUnreachable, never delivered, is left as stored.
+    """
+    written = 0
+    for message in store.list_messages(names_item=item_id, states=_RECALLABLE):
+        if retire_message(store, message, now=now, actor=actor) is not None:
+            written += 1
+    return written
+
+
 def add_flag(store: Store, item_id: str, flag: str, *, actor: str) -> None:
     """Add `flag` to the item's current flags, keeping the rest; once only.
 

@@ -33,8 +33,11 @@ from hivewise_core.privacy.pipeline import KEY_COMPROMISED
 from hivewise_core.questions import confirm_answer
 from hivewise_core.records import (
     KeyRecord,
+    MessageKind,
+    MessageState,
     Notice,
     NoticeKind,
+    OutboxMessage,
     Person,
     Principal,
     TombstoneKind,
@@ -1731,3 +1734,121 @@ def test_a_reopened_question_is_routed_again_when_its_expert_left(
         if notice.kind is NoticeKind.QUESTION_ASSIGNED
     ]
     assert assigned == [qid]
+
+
+# --- a withdrawn item's messages (M4b Task 13) ------------------------------------------------
+
+
+def _message(**fields: Any) -> OutboxMessage:
+    """A NOTICE message to p3 created at T0, with `fields` laid over it."""
+    base: dict[str, Any] = {
+        "id": new_item_id(),
+        "kind": MessageKind.NOTICE,
+        "recipients": ["p3"],
+        "notice_id": new_item_id(),
+        "created_at": T0,
+        "not_before": T0,
+    }
+    return OutboxMessage.build(**(base | fields))
+
+
+def _put(store: Store, **fields: Any) -> OutboxMessage:
+    message = _message(**fields)
+    store.put_message(message, actor="t")
+    return message
+
+
+def _message_state(store: Store, message: OutboxMessage) -> MessageState:
+    stored = store.get_message(message.id)
+    assert stored is not None
+    return stored.state
+
+
+def _naming(store: Store, item_id: str) -> dict[str, OutboxMessage]:
+    """Five messages about the item, one per state a recall treats differently."""
+    sent = MessageState.SENT
+    return {
+        "sent": _put(
+            store, item_id=item_id, state=sent, attempts=1, sent_at=T0, transport_ref="fake-1"
+        ),
+        "pending": _put(store, item_id=item_id),
+        "thread": _put(
+            store,
+            kind=MessageKind.DISPUTE_THREAD,
+            notice_id=None,
+            dispute_id=new_item_id(),
+            event="opened",
+            recipients=["p1", "p3"],
+            state=sent,
+            attempts=1,
+            sent_at=T0,
+            transport_ref="fake-2",
+            included=[item_id],
+        ),
+        "failed": _put(
+            store,
+            state=MessageState.FAILED,
+            attempts=8,
+            error="TransportError",
+            included=[item_id],
+        ),
+        "unreachable": _put(
+            store,
+            state=MessageState.FAILED,
+            attempts=1,
+            error="RecipientUnreachable",
+            included=[item_id],
+        ),
+    }
+
+
+def test_withdrawing_an_item_recalls_its_messages(store: Store, clock: FakeClock) -> None:
+    context = _context(clock)
+    x = _kept(store, "Deploys happen on Tuesday.")
+    messages = _naming(store, x.core.id)
+    other = _put(
+        store,
+        item_id=new_item_id(),
+        state=MessageState.SENT,
+        attempts=1,
+        sent_at=T0,
+        transport_ref="fake-3",
+    )
+
+    forget_item(store, x.core.id, person_id="p1", everyone=False, context=context, actor="p1")
+
+    assert _message_state(store, messages["sent"]) is MessageState.RECALL
+    assert _message_state(store, messages["pending"]) is MessageState.CANCELLED
+    assert _message_state(store, messages["thread"]) is MessageState.RECALL
+    assert _message_state(store, other) is MessageState.SENT
+    assert _message_state(store, messages["failed"]) is MessageState.UNDELETABLE
+    undeletable = messages["failed"].id
+    assert any(
+        e.action == "message_undeletable" and e.related_id == undeletable
+        for e in store.query_audit()
+    )
+    assert _message_state(store, messages["unreachable"]) is MessageState.FAILED
+    recalled = store.get_message(messages["sent"].id)
+    assert recalled is not None
+    assert recalled.transport_ref == "fake-1"
+
+    # a retraction recalls the same way
+    y = _kept(store, "Deploys never happen on Friday.")
+    sent_y = _put(
+        store, item_id=y.core.id, state=MessageState.SENT, attempts=1, sent_at=T0, transport_ref="r"
+    )
+    retract(store, y.core.id, person_id="p1", context=context, actor="p1")
+    assert _message_state(store, sent_y) is MessageState.RECALL
+
+    # and so does a hold
+    key = _enrolled(store)
+    z = _signed(store, "Deploys freeze on holidays.", key)
+    sent_z = _put(
+        store, item_id=z.core.id, state=MessageState.SENT, attempts=1, sent_at=T0, transport_ref="h"
+    )
+    clock.tick(seconds=1)
+    _compromise(store, key, clock.now - timedelta(seconds=2), context)
+    held = store.get(z.core.id, SOLO)
+    assert held is not None
+    assert held.status is Status.HELD
+    assert _message_state(store, sent_z) is MessageState.RECALL

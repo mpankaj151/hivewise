@@ -4,20 +4,38 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from hivewise_core.config import NotifierConfig
+from hivewise_core.disputes import open_or_join
 from hivewise_core.errors import (
     NotAuthorised,
     RecipientUnreachable,
     StoreError,
     TransportError,
 )
-from hivewise_core.ingest_context import INGEST_READER, notice_for_item, retire_message
+from hivewise_core.ingest_context import (
+    INGEST_READER,
+    notice_for_item,
+    recall_for_item,
+    retire_message,
+)
+from hivewise_core.matching import close_question
 from hivewise_core.memory_store import MemoryStore
-from hivewise_core.notifier import Rendered, apply_action, enqueue_notices, retry_delay
+from hivewise_core.notifier import (
+    PROPOSAL_RESEND_AFTER,
+    Rendered,
+    apply_action,
+    deliver_due,
+    enqueue_dispute_threads,
+    enqueue_notices,
+    recall_due,
+    render,
+    retry_delay,
+)
+from hivewise_core.owners import OwnersEntry, OwnersFile
 from hivewise_core.records import (
     MessageKind,
     MessageState,
@@ -30,6 +48,7 @@ from hivewise_core.testing.factories import T0, FakeClock, make_item
 from hivewise_core.testing.questions import make_question, propose, question_context
 from hivewise_core.testing.sources import graph_of, notify, team_store
 from hivewise_core.testing.transport import FakeTransport, deliver
+from hivewise_core.withdrawal import forget_item, retract
 
 CAROL = Author(person_id="p3", display_name="Carol", harvester_id="h3")
 
@@ -606,3 +625,371 @@ def test_the_fake_transport_threads_and_deletes() -> None:
     transport.undeletable = True
     assert transport.delete("fake-2") is False
     assert transport.deleted == ["fake-1"]
+
+
+# --- recall (Task 13) -------------------------------------------------------------------------
+
+URL = "https://kb.example.test"
+
+
+def recall(store: Store, item_id: str, now: Any = T0) -> int:
+    with store.batch():
+        return recall_for_item(store, item_id, now=now, actor="t")
+
+
+def raising(error: Exception) -> Callable[[str], None]:
+    def hook(key: str) -> None:
+        raise error
+
+    return hook
+
+
+class Racing:
+    """A store whose first `list_messages` call answers as the store does, then runs `race`:
+    a write the server commits after a delivery run has listed what is due."""
+
+    def __init__(self, store: Store, race: Callable[[], object]) -> None:
+        self._store = store
+        self._race: Callable[[], object] | None = race
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+    def list_messages(self, **filters: Any) -> list[OutboxMessage]:
+        answer = self._store.list_messages(**filters)
+        race, self._race = self._race, None
+        if race is not None:
+            race()
+        return answer
+
+
+def deliver_racing(store: Store, race: Callable[[], object], now: Any = T0) -> None:
+    racing = cast(Store, Racing(store, race))
+    deliver_due(
+        racing,
+        FakeTransport(),
+        settings=NotifierConfig(),
+        configs=(),
+        public_url=URL,
+        now=now,
+        actor="t",
+    )
+
+
+def carols_question(store: Store) -> Item:
+    q = make_question("Who signs off a release?", asker=CAROL, status=Status.ACTIVE)
+    store.insert([q], actor="seed")
+    return q
+
+
+def test_recalled_messages_are_deleted_through_the_transport(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    f = fact(store)
+    notify(store, f, NoticeKind.CONTESTED, "p3")
+    [message] = enqueue_notices(store, now=T0, actor="t")
+    transport = FakeTransport()
+    deliver(store, transport, T0)
+
+    assert recall(store, f.core.id) == 1
+    assert stored(store, message.id).state is MessageState.RECALL
+    assert recall_due(store, transport, now=T0, actor="t") == [message.id]
+    assert transport.deleted == ["fake-1"]
+    assert stored(store, message.id).state is MessageState.DELETED
+    assert (f.core.id, message.id) in audited(store, "message_deleted")
+
+    # the transport cannot delete it
+    g = fact(store, "Releases need two approvals.")
+    notify(store, g, NoticeKind.CONTESTED, "p3")
+    [second] = enqueue_notices(store, now=T0, actor="t")
+    deliver(store, transport, T0)
+    recall(store, g.core.id)
+    transport.undeletable = True
+    assert recall_due(store, transport, now=T0, actor="t") == [second.id]
+    assert stored(store, second.id).state is MessageState.UNDELETABLE
+    assert (g.core.id, second.id) in audited(store, "message_undeletable")
+    transport.undeletable = False
+
+    # a delete that fails is tried again on the next run
+    d = fact(store, "Release notes go to the channel.")
+    notify(store, d, NoticeKind.CONTESTED, "p3")
+    [third] = enqueue_notices(store, now=T0, actor="t")
+    deliver(store, transport, T0)
+    recall(store, d.core.id)
+    transport.delete_failures = [TransportError("503")]
+    assert recall_due(store, transport, now=T0, actor="t") == []
+    waiting = stored(store, third.id)
+    assert waiting.state is MessageState.RECALL
+    assert waiting.error == "TransportError"
+    assert recall_due(store, transport, now=T0 + minutes(5), actor="t") == [third.id]
+    assert stored(store, third.id).state is MessageState.DELETED
+
+    # a recalled message with no ref is settled with no transport call
+    no_ref = by_hand(item_id=new_item_id(), state=MessageState.RECALL, attempts=1, sent_at=T0)
+    store.put_message(no_ref, actor="t")
+    deleted = list(transport.deleted)
+    assert recall_due(store, transport, now=T0, actor="t") == [no_ref.id]
+    assert stored(store, no_ref.id).state is MessageState.DELETED
+    assert transport.deleted == deleted
+
+    # a recalled or cancelled message is never sent by a later delivery
+    e = fact(store, "Builds run nightly.")
+    notify(store, e, NoticeKind.CONTESTED, "p3")
+    [pending] = enqueue_notices(store, now=T0, actor="t")
+    assert recall(store, e.core.id) == 1
+    assert stored(store, pending.id).state is MessageState.CANCELLED
+    count = len(transport.sent)
+    report = deliver(store, transport, T0 + hours(1))
+    assert report.sent == []
+    assert len(transport.sent) == count
+
+
+def test_a_recall_during_a_send_is_not_overwritten(store: MemoryStore, clock: FakeClock) -> None:
+    f = fact(store)
+    notify(store, f, NoticeKind.CONTESTED, "p3")
+    [message] = enqueue_notices(store, now=T0, actor="t")
+    transport = FakeTransport()
+    transport.after_send = lambda key: recall(store, f.core.id)
+
+    deliver(store, transport, T0)
+
+    assert [s.key for s in transport.sent] == [message.id]
+    after = stored(store, message.id)
+    assert after.state is MessageState.RECALL
+    assert after.transport_ref == "fake-1"
+    assert recall_due(store, transport, now=T0, actor="t") == [message.id]
+    assert stored(store, message.id).state is MessageState.DELETED
+
+
+def test_a_recall_committed_before_the_attempt_cancels_it(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    g = fact(store)
+    notify(store, g, NoticeKind.CONTESTED, "p3")
+    [message] = enqueue_notices(store, now=T0, actor="t")
+
+    deliver_racing(store, lambda: recall(store, g.core.id))
+
+    after = stored(store, message.id)
+    assert after.state is MessageState.CANCELLED
+    assert after.attempts == 0
+
+
+def test_a_recall_of_a_rate_limited_message_leaves_its_not_before(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    for _ in range(5):
+        store.put_message(
+            by_hand(item_id=new_item_id(), state=MessageState.SENT, attempts=1, sent_at=T0),
+            actor="t",
+        )
+    third = fact(store)
+    notify(store, third, NoticeKind.CONTESTED, "p3")
+    [message] = enqueue_notices(store, now=T0, actor="t")
+
+    deliver_racing(store, lambda: recall(store, third.core.id))
+
+    after = stored(store, message.id)
+    assert after.state is MessageState.CANCELLED
+    assert after.not_before == message.not_before
+
+
+def test_a_recall_during_a_failed_send_is_undeletable(store: MemoryStore, clock: FakeClock) -> None:
+    fourth = fact(store)
+    notify(store, fourth, NoticeKind.CONTESTED, "p3")
+    [message] = enqueue_notices(store, now=T0 + hours(25), actor="t")
+    transport = FakeTransport()
+    transport.failures = [TransportError("503")]
+    transport.before_send = lambda key: recall(store, fourth.core.id, T0 + hours(25))
+
+    deliver(store, transport, T0 + hours(25))
+
+    after = stored(store, message.id)
+    assert after.state is MessageState.UNDELETABLE
+    assert after.attempts == 1
+
+
+def test_a_retract_after_a_timed_out_send_leaves_it_undeletable(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    h = fact(store)
+    notify(store, h, NoticeKind.CONTESTED, "p3")
+    [message] = enqueue_notices(store, now=T0 + hours(26), actor="t")
+    transport = FakeTransport()
+    transport.after_send = raising(TransportError("timeout"))  # the provider accepted it
+
+    deliver(store, transport, T0 + hours(26))
+
+    assert [s.key for s in transport.sent] == [message.id]
+    attempted = stored(store, message.id)
+    assert attempted.state is MessageState.PENDING
+    assert attempted.attempts == 1
+    assert attempted.error == "TransportError"
+    assert attempted.included == [h.core.id]
+    transport.after_send = None
+
+    context = question_context(clock, graph=graph_of(store))
+    retract(store, h.core.id, person_id="p1", context=context, actor="p1")
+
+    assert stored(store, message.id).state is MessageState.UNDELETABLE
+    deliver(store, transport, T0 + hours(30))
+    assert transport.duplicates == 0
+    assert len(transport.sent) == 1
+
+
+def test_a_proposal_forgotten_after_a_crashed_send_leaves_it_undeletable(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    q = carols_question(store)
+    f = fact(store)
+    e = fact(store, "Releases need two approvals.")
+    for proposal in (f, e):
+        propose(store, q.core.id, proposal.core.id, now=T0)
+    notify(store, q, NoticeKind.ANSWER_PROPOSED, "p3")
+    [message] = enqueue_notices(store, now=T0 + hours(27), actor="t")
+    transport = FakeTransport()
+    transport.after_send = raising(RuntimeError("crash"))
+    with pytest.raises(RuntimeError):
+        deliver(store, transport, T0 + hours(27))
+    transport.after_send = None
+
+    context = question_context(clock, graph=graph_of(store))
+    forget_item(store, e.core.id, person_id="p1", everyone=False, context=context, actor="p1")
+
+    after = stored(store, message.id)
+    assert after.item_id == q.core.id
+    assert e.core.id in after.included  # found through included, never item_id
+    assert after.state is MessageState.UNDELETABLE
+    assert recall_due(store, transport, now=T0 + hours(27), actor="t") == []
+    deliver(store, transport, T0 + hours(40))
+    assert transport.duplicates == 0
+    assert len(transport.sent) == 1
+
+
+def test_a_thread_whose_member_is_forgotten_in_flight_is_recalled(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    a = fact(store)
+    c = fact(store, "Deploys happen on Friday.", author=CAROL)
+    owners = OwnersFile(entries=[OwnersEntry(topic="deploys", experts=["p1"])])
+    context = question_context(clock, graph=graph_of(store), owners=owners)
+    open_or_join(store, a, c, context=context, actor="t")
+    [thread] = enqueue_dispute_threads(store, graph=graph_of(store), now=T0, actor="t")
+    transport = FakeTransport()
+
+    def forget_c(key: str) -> None:
+        forget_item(store, c.core.id, person_id="p3", everyone=False, context=context, actor="p3")
+
+    transport.after_send = forget_c
+    deliver(store, transport, T0)
+
+    after = stored(store, thread.id)
+    assert c.core.id in after.included
+    assert store.get(c.core.id, INGEST_READER) is None
+    assert after.state is MessageState.RECALL
+    assert recall_due(store, transport, now=T0, actor="t") == [thread.id]
+    assert stored(store, thread.id).state is MessageState.DELETED
+
+
+def test_an_attempted_message_withdrawn_at_render_stays_listed(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    f = fact(store)
+    notify(store, f, NoticeKind.CONTESTED, "p3")
+    [message] = enqueue_notices(store, now=T0, actor="t")
+    transport = FakeTransport()
+    transport.after_send = raising(TransportError("timeout"))
+    deliver(store, transport, T0)
+    assert [s.key for s in transport.sent] == [message.id]
+    attempted = stored(store, message.id)
+    assert attempted.state is MessageState.PENDING
+    assert attempted.attempts == 1
+    assert attempted.included == [f.core.id]
+    transport.after_send = None
+
+    set_teams(store, "p3", [])
+    report = deliver(store, transport, T0 + minutes(5))
+
+    assert message.id in report.cancelled
+    assert transport.duplicates == 0
+    assert stored(store, message.id).state is MessageState.UNDELETABLE
+    assert (f.core.id, message.id) in audited(store, "message_undeletable")
+
+    context = question_context(clock, graph=graph_of(store))
+    forget_item(store, f.core.id, person_id="p1", everyone=False, context=context, actor="p1")
+    after = stored(store, message.id)
+    assert after.state is MessageState.UNDELETABLE
+    assert store.list_messages(names_item=f.core.id, states={MessageState.UNDELETABLE}) == [after]
+    assert recall_due(store, transport, now=T0 + hours(1), actor="t") == []
+
+
+def test_the_proposals_left_after_a_recall_are_announced_again(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    assert timedelta(hours=24) == PROPOSAL_RESEND_AFTER
+    q = carols_question(store)
+    f = fact(store)
+    e = fact(store, "Releases need two approvals.")
+    for proposal in (f, e):
+        propose(store, q.core.id, proposal.core.id, now=T0)
+    notify(store, q, NoticeKind.ANSWER_PROPOSED, "p3")
+    [first] = enqueue_notices(store, now=T0, actor="t")
+    transport = FakeTransport()
+    deliver(store, transport, T0)
+    sent = stored(store, first.id)
+    assert sent.state is MessageState.SENT
+    assert sent.included == [q.core.id, f.core.id, e.core.id]
+
+    context = question_context(clock, graph=graph_of(store))
+    retract(store, e.core.id, person_id="p1", context=context, actor="p1")
+    assert stored(store, first.id).state is MessageState.RECALL
+    assert recall_due(store, transport, now=T0 + hours(1), actor="t") == [first.id]
+    assert stored(store, first.id).state is MessageState.DELETED
+
+    assert enqueue_notices(store, now=T0 + hours(2), actor="t") == []
+    [second] = enqueue_notices(store, now=T0 + hours(24), actor="t")
+    assert second.notice_id == first.notice_id
+    assert deliver(store, transport, T0 + hours(24)).sent == [second.id]
+    rendered = transport.sent[-1].rendered
+    assert f"Proposed {f.core.id}: Deploys happen on Tuesday." in rendered.lines
+    assert not any(e.core.id in line for line in rendered.lines)
+    assert {action.answer_id for action in rendered.actions} == {f.core.id}
+    assert enqueue_notices(store, now=T0 + hours(48), actor="t") == []
+
+
+def test_an_answered_message_whose_answer_is_withdrawn_is_cancelled_at_render(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    q = carols_question(store)
+    f = fact(store)
+    context = question_context(clock, graph=graph_of(store))
+    with store.batch():
+        close_question(store, q, f, confirmer="p1", context=context, actor="p1")
+    [message] = enqueue_notices(store, now=T0, actor="t")
+    assert message.item_id == q.core.id
+    assert message.state is MessageState.PENDING
+    assert render(store, message, configs=(), graph=graph_of(store), public_url=URL) is not None
+
+    forget_item(store, f.core.id, person_id="p1", everyone=False, context=context, actor="p1")
+    reopened = store.get(q.core.id, INGEST_READER)
+    assert reopened is not None
+    assert reopened.status is Status.ACTIVE
+    assert stored(store, message.id).state is MessageState.PENDING
+
+    transport = FakeTransport()
+    report = deliver(store, transport, T0)
+    assert message.id not in report.sent
+    assert not any(s.key == message.id for s in transport.sent)
+    assert stored(store, message.id).state is MessageState.CANCELLED
+    assert message.id in report.cancelled
+
+
+def test_a_recall_leaves_an_unreachable_failure_as_stored(store: MemoryStore) -> None:
+    # never delivered, so nothing to delete or report
+    item_id = new_item_id()
+    kept = by_hand(
+        item_id=item_id, state=MessageState.FAILED, attempts=1, error="RecipientUnreachable"
+    )
+    store.put_message(kept, actor="t")
+    assert recall(store, item_id) == 0
+    assert stored(store, kept.id) == kept
