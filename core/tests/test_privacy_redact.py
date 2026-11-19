@@ -13,6 +13,7 @@ from hivewise_core.privacy.redact import (
     redact_text,
     shannon_entropy,
 )
+from hivewise_core.privacy.speakers import name_terms
 from hivewise_core.schema import new_item_id
 
 SHA = "3031ee38" + "c0ffee12" + "34abcdef" + "5678dead" + "beef9012"  # 40 hex
@@ -448,3 +449,83 @@ def test_redact_line_is_the_one_reason_rule() -> None:
     leaked = blocked is not None and "priya" in blocked.lower()
     assert not leaked
     assert blocked == "left at [REDACTED:blocklist]'s desk"
+
+
+def test_names_are_masked_whole_word_in_any_case() -> None:
+    names = ["Priya Shah", "Priya", "Shah", "May"]
+    out = redact_text("Priya said we may ship in May; Shah agreed. priya", names=names)
+    assert out.text == (
+        "[REDACTED:name] said we [REDACTED:name] ship in [REDACTED:name]; "
+        "[REDACTED:name] agreed. [REDACTED:name]"
+    )
+    assert out.counts["name"] == 5
+    assert (
+        redact_text("PRIYA and @priya and SHAH", names=names).text
+        == "[REDACTED:name] and @[REDACTED:name] and [REDACTED:name]"
+    )
+    kept = "Shahid mayor dismay priyanka"
+    assert redact_text(kept, names=names).text == kept  # whole word, in any case
+    # The longest name first: one mask, not two.
+    assert redact_text("Priya Shah agreed", names=names).text == "[REDACTED:name] agreed"
+    assert redact_text("Shahid agreed", names=names).text == "Shahid agreed"
+    text = "Priya said hello"
+    assert redact_text(text).text == text
+    assert redact_text(text, names=[" ", ""]).text == text
+    # NFC both ways: a decomposed name masks composed text and the other way round.
+    decomposed, composed = "Jose\u0301 Diaz", "Jos\u00e9 Diaz"
+    assert (
+        redact_text("Thanks Jose\u0301.", names=name_terms([composed])).text
+        == "Thanks [REDACTED:name]."
+    )
+    assert (
+        redact_text("Thanks Jos\u00e9.", names=name_terms([decomposed])).text
+        == "Thanks [REDACTED:name]."
+    )
+    # A bare "Shah" from "Last, First", and every apostrophe.
+    mixed = "Shah agreed; thanks Jose\u0301 and O\u2019Brien, O\u02bcBrien"
+    terms = name_terms(["Shah, Priya", "Jos\u00e9 Diaz", "Sean O'Brien"])
+    assert redact_text(mixed, names=terms).text == (
+        "[REDACTED:name] agreed; thanks [REDACTED:name] and [REDACTED:name], [REDACTED:name]"
+    )
+
+
+def test_the_name_rule_runs_after_the_rules_and_before_the_blocklist() -> None:
+    out = redact_text("Priya sent priya@example.com to Carol", names=["Priya"], blocklist=["Carol"])
+    leaked = "priya" in out.text.lower() or "carol" in out.text.lower()
+    assert not leaked
+    assert out.text == "[REDACTED:name] sent [REDACTED:email] to [REDACTED:blocklist]"
+    assert out.counts == {"email": 1, "name": 1, "blocklist": 1}
+    # A name that is also on the blocklist is masked as a name.
+    assert redact_text("Priya", names=["Priya"], blocklist=["Priya"]).counts == {"name": 1}
+    # With no names, the text keeps its normal form; with one, it is put in NFC.
+    decomposed = "Jose\u0301"
+    assert redact_text(decomposed).text == decomposed
+    assert redact_text(decomposed, names=["Zed"]).text == "Jos\u00e9"
+    # Never NFKC: a full-width letter stays full width.
+    assert redact_text("\uff33\uff12", names=["Zed"]).text == "\uff33\uff12"
+    assert_stable_with_names("Priya and Shah", ["Priya", "Shah"])
+
+
+def assert_stable_with_names(text: str, names: list[str]) -> None:
+    once = redact_text(text, names=names)
+    twice = redact_text(once.text, names=names)
+    assert twice.text == once.text
+    assert twice.counts == {}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "db_password_s1: Hunter2Hunter2 then curl -u s1:pw and redis://s1:Hunter2x@host",
+        "that's 3 days",
+        "s3://bucket",
+        "-s 10",
+    ],
+)
+def test_the_round_five_cases_are_unchanged_by_nfc(body: str) -> None:
+    with_names = redact_text(body, names=["Zed Quill"])
+    without = redact_text(body)
+    leaked = "Hunter2" in with_names.text or "Hunter2" in without.text
+    assert not leaked
+    same = with_names == without
+    assert same

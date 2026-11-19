@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import ValidationError
 
-from hivewise_core.connectors import Document, FetchResult, document_key
+from hivewise_core.connectors import Document, FetchResult, Segment, document_key
 
 T0 = datetime(2026, 10, 1, 9, 0, tzinfo=UTC)
 LINK = "file:///home/alice/.claude/projects/p/memory/deploys.md"
@@ -43,3 +43,23 @@ def test_fetch_result_defaults_waiting_to_zero() -> None:
     assert result.waiting == 0
     with pytest.raises(ValidationError):
         FetchResult(documents=[], next_cursor=None, waiting=-1)
+
+
+def test_a_team_document_carries_segments_and_no_text() -> None:
+    segments = [Segment(speaker="Priya Shah", text="We deploy on Tuesday.")]
+    team = dict(connector="fake", link="meeting://1", kind="meeting", captured_at=T0)
+    d = Document.model_validate({**team, "text": "", "segments": segments})
+    assert d.segments == segments and d.text == ""
+    with pytest.raises(ValidationError, match="a document with segments carries no text"):
+        Document.model_validate({**team, "text": "x", "segments": segments})
+    with pytest.raises(ValidationError, match="a team document needs segments"):
+        Document.model_validate({**team, "text": "", "segments": []})
+    with pytest.raises(ValidationError, match="a team document needs segments"):
+        Document.model_validate({**team, "kind": "slack", "text": "x"})
+    member = Document(connector="memory", link="m://1", kind="memory", text="x", captured_at=T0)
+    assert member.segments == []
+    assert Segment(text="x").speaker is None
+    with pytest.raises(ValidationError):
+        Segment(text="x", extra="y")  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        segments[0].text = "changed"  # type: ignore[misc]
