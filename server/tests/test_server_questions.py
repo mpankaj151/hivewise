@@ -546,6 +546,22 @@ def test_remote_kb_ask_and_kb_questions_from_the_member_cli(
     assert str(stored.core.scope) == "team:platform"
     assert stored.core.sources[0].link == "kb ask"
 
+    # A malformed scope is sent as given, and the server answers 403 forbidden_scope, as for
+    # a scope the asker does not read: one line, and nothing of the store.
+    counts = store.counts_by_status()
+    for given in ("team:", "team:finance"):
+        before = len(store.query_audit())
+        refused = kb("ask", "Who closes the ledger?", "--scope", given, code=1)
+        assert (refused.stdout, refused.stderr) == ("", "not allowed: forbidden_scope\n")
+        assert [row[0] for row in audit_rows(store, before)] == ["refused_ask"]
+    assert store.counts_by_status() == counts
+    # Over the server a ninth topic, or an over-long one, is the schema's 400.
+    nine = [arg for n in range(9) for arg in ("--topic", f"topic{n}")]
+    for topics in (nine, ["--topic", "x" * 65]):
+        invalid = kb("ask", "Who owns the topics?", *topics, code=2)
+        assert (invalid.stdout, invalid.stderr) == ("", "ValidationError\n")
+    assert store.counts_by_status() == counts
+
     answer = seeded.items["team:platform"].core.id
     propose(store, question, answer, now=clock.now)
     claim = seeded.items["team:platform"].core.claim
