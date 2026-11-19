@@ -9,21 +9,36 @@ config both name them, and they read its scope) that its queue waits, at most on
 `render` builds a message's text from the store as it is when the message is sent, through
 its recipient's reader, or answers None when the message must not be sent. It never places
 the text of an item flagged `injection_suspect` or `key_compromised`, and every line it
-places goes through `one_line_safe`. Nothing here sends: Task 11's delivery does.
+places goes through `one_line_safe`.
+
+`deliver_due` sends what is due through a `Transport`: rate-limited per recipient, rendered
+against membership read for each message, its attempt recorded before the transport is
+called, retried with backoff, and never written back over a state the server set meanwhile.
+`apply_action` is what a message's button does for the person who pressed it.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
 
 from hivewise_core import review
-from hivewise_core.config import SourceConfig
-from hivewise_core.ingest_context import notice_visible, source_harvester_id, visible_notices
+from hivewise_core.config import NotifierConfig, SourceConfig
+from hivewise_core.errors import RecipientUnreachable, TransportError
+from hivewise_core.ingest_context import (
+    INGEST_READER,
+    IngestContext,
+    audit,
+    notice_visible,
+    retire_message,
+    source_harvester_id,
+    visible_notices,
+)
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, KEY_COMPROMISED
+from hivewise_core.questions import confirm_answer, reject_answer
 from hivewise_core.records import (
     MessageKind,
     MessageState,
@@ -449,3 +464,277 @@ def render(
     if message.kind is MessageKind.REVIEW_QUEUE:
         return _render_review_queue(store, message, configs, graph, public_url)
     return None
+
+
+# --- delivery ---------------------------------------------------------------------------------
+
+# An item a sent message carried that has since been retracted or held calls the message back.
+_RECALLED_STATUSES = frozenset({Status.RETRACTED, Status.HELD})
+
+
+class Delivery(BaseModel):
+    ref: str  # the transport's own id of the sent message
+    conversation: str | None = None
+
+
+class Transport(Protocol):
+    """Sends a rendered message to person ids, each mapped to the transport's own address.
+
+    `key` is the message's id: a transport that can deduplicate sends one message per key.
+    `send` raises `RecipientUnreachable` for a person it has no address for, and
+    `TransportError` for a failure worth another try. `delete` says whether the message is
+    gone.
+    """
+
+    name: str
+
+    def send(
+        self,
+        recipients: Sequence[str],
+        rendered: Rendered,
+        *,
+        key: str,
+        conversation: str | None = None,
+    ) -> Delivery: ...
+
+    def delete(self, ref: str) -> bool: ...
+
+
+def retry_delay(settings: NotifierConfig, attempts: int) -> timedelta:
+    """How long after its `attempts`-th attempt a failed send waits: `retry_minutes`,
+    doubling per attempt, at most 24 hours. The exponent is capped before the product, so no
+    attempt number overflows a timedelta."""
+    first = timedelta(minutes=settings.retry_minutes)
+    factor: float = 2.0 ** min(attempts - 1, 20)
+    return min(first * factor, timedelta(hours=24))
+
+
+class DeliveryReport(BaseModel):
+    sent: list[str] = Field(default_factory=list)
+    cancelled: list[str] = Field(default_factory=list)
+    rate_limited: list[str] = Field(default_factory=list)
+    retried: list[str] = Field(default_factory=list)
+    failed: list[str] = Field(default_factory=list)
+
+
+def _pending(store: Store, message_id: str) -> OutboxMessage | None:
+    """The stored message when it is still PENDING; None when the server has since set
+    another state (or the row is gone), so the caller writes nothing."""
+    current = store.get_message(message_id)
+    return current if current is not None and current.state is MessageState.PENDING else None
+
+
+def _rate_limited_until(
+    store: Store, message: OutboxMessage, *, settings: NotifierConfig, now: datetime
+) -> datetime | None:
+    """When the message's recipient may next be sent a direct message, if they are at their
+    limit now; None when they are not, or the message is a dispute thread."""
+    if message.kind is MessageKind.DISPUTE_THREAD:
+        return None
+    window = timedelta(hours=settings.window_hours)
+    start = now - window
+    [recipient] = message.recipients
+    recent = [
+        sent.sent_at
+        for sent in store.list_messages(recipient=recipient, sent_since=start)
+        if sent.kind is not MessageKind.DISPUTE_THREAD
+        and sent.sent_at is not None
+        and sent.sent_at > start
+    ]
+    if len(recent) < settings.max_per_recipient:
+        return None
+    return min(recent) + window
+
+
+def _fail(store: Store, message: OutboxMessage, error: str, *, now: datetime, actor: str) -> bool:
+    """Write the message FAILED with `error`, audited `message_failed`, when it is still
+    pending; whether it was."""
+    with store.batch():
+        current = _pending(store, message.id)
+        if current is not None:
+            store.put_message(current.replace(state=MessageState.FAILED, error=error), actor=actor)
+            audit(
+                store,
+                action="message_failed",
+                item_id=current.item_id,
+                related_id=current.id,
+                actor=actor,
+                now=now,
+            )
+    return current is not None
+
+
+def _deliver_one(
+    store: Store,
+    transport: Transport,
+    message: OutboxMessage,
+    report: DeliveryReport,
+    *,
+    settings: NotifierConfig,
+    configs: Sequence[SourceConfig],
+    public_url: str,
+    now: datetime,
+    actor: str,
+) -> None:
+    # 1. The rate limit, read again for each message.
+    until = _rate_limited_until(store, message, settings=settings, now=now)
+    if until is not None:
+        with store.batch():
+            current = _pending(store, message.id)
+            if current is not None:
+                store.put_message(current.replace(not_before=until), actor=actor)
+        if current is not None:
+            report.rate_limited.append(message.id)
+        return
+
+    # 2. Render against membership as it is now, read for this message.
+    graph = ScopeGraph.from_persons(store.list_persons())
+    rendered = render(store, message, configs=configs, graph=graph, public_url=public_url)
+    if rendered is None:
+        with store.batch():
+            current = _pending(store, message.id)
+            if current is not None:
+                retire_message(store, current, now=now, actor=actor)
+        if current is not None:
+            report.cancelled.append(message.id)
+        return
+
+    # 3. Record the attempt, with every item it may carry, before the transport is called.
+    with store.batch():
+        current = _pending(store, message.id)
+        if current is not None:
+            attempts = current.attempts + 1
+            included = [
+                *current.included,
+                *(i for i in dict.fromkeys(rendered.included) if i not in current.included),
+            ]
+            attempted = current.replace(
+                attempts=attempts,
+                not_before=now + retry_delay(settings, attempts),
+                included=included,
+            )
+            store.put_message(attempted, actor=actor)
+    if current is None:
+        return  # recalled meanwhile: nothing written, nothing sent
+
+    # 4. Send, outside any batch.
+    try:
+        delivery = transport.send(
+            attempted.recipients,
+            rendered,
+            key=attempted.id,
+            conversation=attempted.conversation,
+        )
+    except RecipientUnreachable as exc:
+        if _fail(store, attempted, type(exc).__name__, now=now, actor=actor):
+            report.failed.append(message.id)
+        return
+    except TransportError as exc:
+        if attempted.attempts >= settings.max_attempts:
+            if _fail(store, attempted, type(exc).__name__, now=now, actor=actor):
+                report.failed.append(message.id)
+            return
+        with store.batch():
+            current = _pending(store, message.id)
+            if current is not None:
+                store.put_message(current.replace(error=type(exc).__name__), actor=actor)
+        if current is not None:
+            report.retried.append(message.id)
+        return
+
+    # 5. Sent: SENT while nothing withdrew it meanwhile, else RECALL so it is deleted.
+    with store.batch():
+        current = store.get_message(message.id)
+        if current is None:
+            return
+        carried = [store.get(item_id, INGEST_READER) for item_id in rendered.included]
+        intact = all(item is not None and item.status not in _RECALLED_STATUSES for item in carried)
+        delivered = {
+            "sent_at": now,
+            "transport_ref": delivery.ref,
+            "conversation": delivery.conversation,
+            "included": attempted.included,
+        }
+        if current.state is MessageState.PENDING and intact:
+            store.put_message(
+                current.replace(state=MessageState.SENT, error=None, **delivered), actor=actor
+            )
+            audit(
+                store,
+                action="message_sent",
+                item_id=current.item_id,
+                related_id=current.id,
+                actor=actor,
+                now=now,
+            )
+            sent = True
+        else:
+            store.put_message(current.replace(state=MessageState.RECALL, **delivered), actor=actor)
+            sent = False
+    (report.sent if sent else report.cancelled).append(message.id)
+
+
+def deliver_due(
+    store: Store,
+    transport: Transport,
+    *,
+    settings: NotifierConfig,
+    configs: Sequence[SourceConfig],
+    public_url: str,
+    now: datetime,
+    actor: str,
+) -> DeliveryReport:
+    """Send each PENDING message whose `not_before` has come, oldest first; what became of
+    each. It opens batches and calls the transport, so it is never called inside a batch.
+
+    1. A NOTICE or REVIEW_QUEUE to a recipient already sent `max_per_recipient` direct
+       messages in the window waits until the earliest of them leaves it.
+    2. It is rendered against membership read for it now; a message that renders None is
+       retired (`retire_message`).
+    3. The attempt is recorded, with every item it may carry in `included` and the next try
+       in `not_before`, before the transport is called.
+    4. The transport is called outside any batch, with the message's id as its key.
+       `RecipientUnreachable` fails it at once; another `TransportError` leaves it pending
+       for a retry, until `max_attempts` fails it; any other exception propagates.
+    5. It is written SENT, unless a recall, forget, retraction or hold was committed while it
+       was rendered or sent: then RECALL, so `recall_due` deletes it.
+
+    Each write reads the message again in its own batch and changes nothing when its stored
+    state is no longer PENDING (step 5 aside), so no copy read earlier is written back over a
+    state the server set.
+    """
+    report = DeliveryReport()
+    due = [
+        message
+        for message in store.list_messages(states={MessageState.PENDING})
+        if message.not_before <= now
+    ]
+    for message in due:
+        _deliver_one(
+            store,
+            transport,
+            message,
+            report,
+            settings=settings,
+            configs=configs,
+            public_url=public_url,
+            now=now,
+            actor=actor,
+        )
+    return report
+
+
+def apply_action(
+    store: Store, action: Action, *, person_id: str, context: IngestContext, actor: str
+) -> Item:
+    """What a message's button does for `person_id`, whom the caller has authenticated: the
+    core function's own, with every check its own. The question as stored."""
+    act = confirm_answer if action.kind == "confirm_answer" else reject_answer
+    return act(
+        store,
+        action.question_id,
+        action.answer_id,
+        person_id=person_id,
+        context=context,
+        actor=actor,
+    )

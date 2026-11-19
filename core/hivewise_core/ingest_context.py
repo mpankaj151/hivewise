@@ -20,8 +20,10 @@ from hivewise_core.errors import NotFound
 from hivewise_core.owners import OwnersFile, Routing
 from hivewise_core.records import (
     AuditEvent,
+    MessageState,
     Notice,
     NoticeKind,
+    OutboxMessage,
     Tombstone,
     TombstoneKind,
     author_keys,
@@ -360,6 +362,55 @@ def dismiss_item_notices(
     for notice in waiting:
         store.dismiss_notice(notice.id, dismissed_at=now, actor=actor)
     return len(waiting)
+
+
+# The error a send that reached no address records: such a message was never delivered.
+_UNREACHABLE = "RecipientUnreachable"
+
+
+def retire_message(
+    store: Store, message: OutboxMessage, *, now: datetime, actor: str
+) -> MessageState | None:
+    """Withdraw the message: the one step every write that withdraws a message goes
+    through, and the only writer of CANCELLED. The state written, or None.
+
+    It runs inside the caller's batch, on the stored copy the caller has just read, and
+    takes no transport; `recall_due` deletes a confirmed send outside any batch.
+
+    - SENT: written RECALL, its transport_ref kept, so `recall_due` deletes it.
+    - PENDING and never attempted: written CANCELLED, audited `message_cancelled`.
+    - PENDING after an attempt, or FAILED after one whose error is not
+      RecipientUnreachable: it may have been delivered and holds no ref to delete by, so
+      it is written UNDELETABLE, audited `message_undeletable`.
+    - Any other row (FAILED by RecipientUnreachable; CANCELLED, RECALL, DELETED or
+      UNDELETABLE already) is left as stored.
+
+    Each audit row names the message's item_id and its id as related_id, at `now`.
+    """
+    state = message.state
+    action: str | None = None
+    if state is MessageState.SENT:
+        written = MessageState.RECALL
+    elif state is MessageState.PENDING and message.attempts == 0:
+        written, action = MessageState.CANCELLED, "message_cancelled"
+    elif message.attempts > 0 and (
+        state is MessageState.PENDING
+        or (state is MessageState.FAILED and message.error != _UNREACHABLE)
+    ):
+        written, action = MessageState.UNDELETABLE, "message_undeletable"
+    else:
+        return None
+    store.put_message(message.replace(state=written), actor=actor)
+    if action is not None:
+        audit(
+            store,
+            action=action,
+            item_id=message.item_id,
+            related_id=message.id,
+            actor=actor,
+            now=now,
+        )
+    return written
 
 
 def add_flag(store: Store, item_id: str, flag: str, *, actor: str) -> None:
