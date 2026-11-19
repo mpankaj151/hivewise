@@ -119,9 +119,10 @@ class FlaggedNote(BaseModel):
 
 class QueueCounts(BaseModel):
     """The caller's own review queue on the server, as GET /v1/status counts it: the
-    documents and candidates in their reviewable queue (their kb_add candidates and the
-    flagged questions they review), the flagged ones among those, and their expired
-    documents, counted as the local `kb status` counts them."""
+    documents and candidates in their reviewable queue (their kb_add candidates, the flagged
+    questions they review and the candidates of the team sources they review), the flagged
+    ones among those, and their expired documents, counted as the local `kb status` counts
+    them."""
 
     documents: int
     candidates: int
@@ -169,3 +170,36 @@ class TombstonePage(BaseModel):
 
     tombstones: list[TombstoneEntry]
     until: AwareDatetime
+
+
+class SourceStatus(BaseModel):
+    """A team source as GET /v1/sources shows it to its owner, its delegate or an admin.
+
+    `options` and `excerpts` are the config's, so the owner sees what the digest covers;
+    `digest` is that of the config now, the one an opt-in must name. `ready` is why the
+    source may not send its text to a model now (`source_ready`), None when it may.
+    `documents_waiting` and `candidates_waiting` count what the caller's review lists of it,
+    and `needs_review` the chunks of its current scope the caller reads. `spend`,
+    `dropped_chunks` and `flagged_chunks` are its runs' totals, for `kb status`'s spend and
+    health. A source no config names any more has `connector` "(removed)", no digest, and
+    nothing waiting: its owner's only act is the opt-out."""
+
+    name: str
+    scope: str
+    connector: str
+    owner: str
+    delegate: str | None
+    options: dict[str, str] = Field(default_factory=dict)
+    excerpts: bool = True
+    digest: str
+    opted_in: bool
+    ready: str | None
+    paused: str | None
+    last_ok: AwareDatetime | None
+    next_run: AwareDatetime | None
+    documents_waiting: int
+    candidates_waiting: int
+    spend: dict[str, int] = Field(default_factory=dict)
+    needs_review: int = 0
+    dropped_chunks: int = 0
+    flagged_chunks: int = 0

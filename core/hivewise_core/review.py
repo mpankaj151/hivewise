@@ -20,8 +20,12 @@ whose scope the reviewer reads. `expired_documents`, `find_document`'s expired l
 `team.mine_here`, as the server passes `mine`, so an operator sees and revives only their
 own expired items and the expired flagged questions they review, not the other members'
 in the scopes they read, nor their own question someone else reviews. Off the team store
-the CLI passes none.
-`expire_candidates` takes it as well: the server's sweep passes `is_kb_add`, the CLI none.
+the CLI passes none. The server also passes `expired_documents` and `requeue` the
+harvester ids of its queue (the flagged questions' and each team source's the reviewer
+reviews), so every expired item of those is found through `Store.list_expired`, not only
+those a capped search page holds.
+`expire_candidates` takes it as well: the server's sweep passes `is_kb_add` (and, over
+their harvester ids, `is_kb_ask` and `is_team_source`), the CLI none.
 
 `accept` approves every unapproved candidate a target names, except an injection-suspect
 one unless `include_flagged`, then writes the document's approved candidates through
@@ -204,11 +208,24 @@ def expire_candidates(
 
 
 def expired_documents(
-    store: Store, *, reader: Reader, only: Callable[[Item], bool] | None = None
+    store: Store,
+    *,
+    reader: Reader,
+    only: Callable[[Item], bool] | None = None,
+    harvester_ids: Sequence[str] = (),
 ) -> list[QueueDocument]:
-    """The expired items `reader` can read that pass `only`, grouped like the queue."""
+    """The expired items `reader` can read that pass `only`, grouped like the queue.
+
+    With `harvester_ids`, every expired item of those harvester ids in a scope `reader`
+    reads (`Store.list_expired`, the scope filter in its query) joins the search hits,
+    merged by id, so no capped search page leaves one out.
+    """
     hits = store.search(SearchQuery(statuses={Status.EXPIRED}, k=SEARCH_MAX), reader)
-    return _documents(hit.item for hit in hits if only is None or only(hit.item))
+    found = {hit.item.core.id: hit.item for hit in hits}
+    if harvester_ids:
+        for item in store.list_expired(harvester_ids, reader=reader):
+            found.setdefault(item.core.id, item)
+    return _documents(item for item in found.values() if only is None or only(item))
 
 
 def held(store: Store, *, person_id: str, reader: Reader) -> list[Item]:
@@ -254,14 +271,16 @@ def requeue(
     reader: Reader,
     actor: str,
     only: Callable[[Item], bool] | None = None,
+    harvester_ids: Sequence[str] = (),
 ) -> list[str]:
     """Move every expired item `target` names among those `only` passes back to CANDIDATE;
-    the ids moved.
+    the ids moved. The expired items are `expired_documents`' with `harvester_ids`.
 
     Raises `NotFound` when no such expired item matches: an item `only` refuses is answered
     as an absent one is.
     """
-    document = resolve(expired_documents(store, reader=reader, only=only), target)
+    expired = expired_documents(store, reader=reader, only=only, harvester_ids=harvester_ids)
+    document = resolve(expired, target)
     if document is None:
         raise NotFound(target)
     ids = [item.core.id for item in document.items]

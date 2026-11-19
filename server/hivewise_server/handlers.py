@@ -8,26 +8,40 @@ both transports validate alike.
 
 Review is a human step: the queue holds claims and excerpts no person has reviewed yet,
 injection-suspect ones among them, so listing, accepting and rejecting need the person in
-person. The server reviews only `kb_add` candidates and flagged `kb_ask` questions in scopes
-the reviewer reads now; any other candidate on the team store is reviewed through the CLI that
-holds its author's key. A flagged question is reviewed only by its reviewer (`reviewable`).
-The expired ones a person lists and requeues are only their own `kb_add` candidates and the
-expired flagged questions they review (`mine`).
+person. The server reviews only `kb_add` candidates, flagged `kb_ask` questions and team-source
+candidates, in scopes the reviewer reads now; any other candidate on the team store is
+reviewed through the CLI that holds its author's key. A flagged question is reviewed only by
+its reviewer, and a team source's candidate only by the source's owner and delegate, while
+both its stored opt-in and the current `[[sources]]` name them and they read its scope
+(`reviewed_sources`, `reviewable`); a linked speaker is a candidate's author, never its
+reviewer. The expired ones a person lists and requeues are only their own `kb_add`
+candidates, the expired flagged questions they review and the expired candidates of the
+sources they review (`mine`).
+
+The owner of a source in `[[sources]]` opts it in and out here (`source_opt_in`,
+`source_opt_out`); its owner and delegate, and an admin, see its status (`sources_list`).
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from hivewise_core import serving
+from hivewise_core.config import SourceConfig
+from hivewise_core.errors import NotFound
 from hivewise_core.feedback import FeedbackResult, kb_feedback
-from hivewise_core.ingest_context import KB_ASK_HARVESTER_ID, is_kb_add, is_kb_ask
+from hivewise_core.ingest_context import (
+    KB_ASK_HARVESTER_ID,
+    is_kb_add,
+    is_kb_ask,
+    source_harvester_id,
+)
 from hivewise_core.questions import TOPIC_MAX, TOPICS_MAX, AskResult, kb_ask
-from hivewise_core.records import Principal
+from hivewise_core.records import Principal, SourceState
 from hivewise_core.review import (
     AcceptReport,
     QueueDocument,
@@ -39,8 +53,17 @@ from hivewise_core.review import (
 )
 from hivewise_core.schema import ITEM_ID_PATTERN, Author, Item, Kind, Scope
 from hivewise_core.serving import ANSWER_K_MAX, AddResult, Answer, Brief, Citation
+from hivewise_core.sources import (
+    opt_in,
+    opt_out,
+    reviews_candidate,
+    source_digest,
+    source_ready,
+    sources_reviewed_by,
+)
 from hivewise_core.store import SEARCH_MAX
 from hivewise_core.tool_args import utc
+from hivewise_core.wire import SourceStatus
 from hivewise_server.context import ServerContext
 from hivewise_server.principals import Caller, Unauthenticated, forbid
 
@@ -119,6 +142,14 @@ class AnswerRefArgs(_Args):
     """The proposed answer a confirm or reject names, by id."""
 
     answer: str = Field(pattern=ITEM_ID_PATTERN)
+
+
+class SourceRefArgs(_Args):
+    """The source an opt-in or opt-out names, and, for an opt-in, the digest of the source
+    the owner read (`SourceStatus.digest`), which must still be the source's."""
+
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,39}$")
+    digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class EmptyArgs(_Args):
@@ -371,17 +402,45 @@ def _reviews_question(caller: Caller, item: Item) -> bool:
     return caller.admin and caller.person_id != item.core.question.asked_by
 
 
-def reviewable(caller: Caller) -> Callable[[Item], bool]:
+def reviewed_sources(ctx: ServerContext, caller: Caller) -> list[SourceState]:
+    """The opted-in sources whose candidates the caller reviews, by name: none unless the
+    caller is a person in person; else those both the stored state and the current
+    `[[sources]]` name them in as owner or delegate, while they read the source's scope
+    (`sources_reviewed_by`). So review rights follow the config the server runs with."""
+    if not caller.is_human or caller.person_id is None:
+        return []
+    return sources_reviewed_by(
+        ctx.store, caller.person_id, configs=ctx.config.sources, graph=ctx.graph()
+    )
+
+
+def _queue_ids(sources: Sequence[SourceState]) -> list[str]:
+    """The kb_ask harvester id, then each of `sources`' harvester ids."""
+    return [KB_ASK_HARVESTER_ID, *(source_harvester_id(state.name) for state in sources)]
+
+
+def queue_ids(ctx: ServerContext, caller: Caller) -> list[str]:
+    """The harvester ids the caller's server queue reaches beyond their own candidates: the
+    flagged questions', then each reviewed source's (`reviewed_sources`)."""
+    return _queue_ids(reviewed_sources(ctx, caller))
+
+
+def reviewable(caller: Caller, *, sources: Sequence[SourceState] = ()) -> Callable[[Item], bool]:
     """Whether a candidate is one the caller reviews on the server, in a scope the caller
-    reads now: a kb_add candidate (the queue reaches only the caller's own), or a flagged
-    kb_ask question the caller reviews (`_reviews_question`). A kb_ask candidate passes only
-    that second branch. Read access is checked when the queue is read, since it can be lost
-    after the candidate was queued; such a candidate is answered as an absent one."""
+    reads now: a kb_add candidate (the queue reaches only the caller's own), a flagged
+    kb_ask question the caller reviews (`_reviews_question`), or a candidate of one of
+    `sources`, the sources the caller reviews, in that source's opted-in scope
+    (`reviews_candidate`). A kb_ask candidate passes only the second branch, and a team
+    source's candidate only the third, so a linked speaker, its author, never reviews it.
+    Read access is checked when the queue is read, since it can be lost after the candidate
+    was queued; such a candidate is answered as an absent one."""
 
     def passes(item: Item) -> bool:
         if not caller.reader.can_read(item.core.scope):
             return False
-        return is_kb_add(item) or _reviews_question(caller, item)
+        if is_kb_add(item) or _reviews_question(caller, item):
+            return True
+        return reviews_candidate(item, sources)
 
     return passes
 
@@ -409,13 +468,15 @@ def _reviewer(
 
 def reviewable_queue(ctx: ServerContext, caller: Caller, person: str) -> list[QueueDocument]:
     """The caller's reviewable queue as `person`, one entry per document, oldest first: their
-    own candidates and the flagged questions in the scopes their reader reads (the store's
-    reader-scoped query keeps only those), each kept by `reviewable`."""
+    own candidates, and the flagged questions and the candidates of the sources they review
+    in the scopes their reader reads (the store's reader-scoped query keeps only those),
+    each kept by `reviewable`."""
+    sources = reviewed_sources(ctx, caller)
     return queue(
         ctx.store,
         reviewer=person,
-        only=reviewable(caller),
-        harvester_ids=[KB_ASK_HARVESTER_ID],
+        only=reviewable(caller, sources=sources),
+        harvester_ids=_queue_ids(sources),
         reader=caller.reader,
     )
 
@@ -428,10 +489,13 @@ def review_list(ctx: ServerContext, caller: Caller) -> list[QueueDocument]:
 
 def review_accept(ctx: ServerContext, caller: Caller, args: AcceptArgs) -> AcceptReport:
     """Approve, as the reviewer, and write what each target names in the caller's reviewable
-    queue. A kb_add candidate and a flagged question are verified by their approval (ingest
-    step 1 checks a question's approver is its reviewer), so nothing is signed; a target
-    outside that queue is listed in `not_found`, as an absent one is."""
+    queue. A kb_add candidate, a flagged question and a team-source candidate are verified by
+    their approval (ingest step 1 checks a question's approver is its reviewer, and a team
+    source's is its owner or delegate), so nothing is signed; a target outside that queue is
+    listed in `not_found`, as an absent one is, and a team-source candidate whose opt-in no
+    longer stands in `not_current`."""
     reviewer = _reviewer(ctx, caller, "review_accept")
+    sources = reviewed_sources(ctx, caller)
     return accept(
         ctx.store,
         args.targets,
@@ -441,8 +505,8 @@ def review_accept(ctx: ServerContext, caller: Caller, args: AcceptArgs) -> Accep
         include_flagged=args.include_flagged,
         context=ctx.ingest_context(),
         signer=None,
-        only=reviewable(caller),
-        harvester_ids=[KB_ASK_HARVESTER_ID],
+        only=reviewable(caller, sources=sources),
+        harvester_ids=_queue_ids(sources),
         reader=caller.reader,
     )
 
@@ -451,48 +515,235 @@ def review_reject(ctx: ServerContext, caller: Caller, args: RejectArgs) -> list[
     """Discard each named candidate in the caller's reviewable queue; the ids discarded. Any
     other id is skipped, as an absent one is."""
     reviewer = _reviewer(ctx, caller, "review_reject")
+    sources = reviewed_sources(ctx, caller)
     return reject(
         ctx.store,
         args.item_ids,
         reviewer=reviewer,
         actor=caller.actor,
-        only=reviewable(caller),
-        harvester_ids=[KB_ASK_HARVESTER_ID],
+        only=reviewable(caller, sources=sources),
+        harvester_ids=_queue_ids(sources),
         reader=caller.reader,
     )
 
 
-def mine(caller: Caller) -> Callable[[Item], bool]:
+def mine(caller: Caller, *, sources: Sequence[SourceState] = ()) -> Callable[[Item], bool]:
     """Whether an item, in a scope the caller reads now, is one of the caller's own kb_add
-    candidates or a flagged question the caller reviews (`_reviews_question`): the expired
-    items the caller lists and requeues on the server. Another person's kb_add candidate in
-    a scope both read, and a flagged question someone else reviews (its asker's included),
-    are answered as absent ones."""
+    candidates, a flagged question the caller reviews (`_reviews_question`), or an item of
+    one of `sources`, the sources the caller reviews, in its opted-in scope
+    (`reviews_candidate`): the expired items the caller lists and requeues on the server.
+    Another person's kb_add candidate in a scope both read, a flagged question someone else
+    reviews (its asker's included), and a team-source item of a source the caller does not
+    review, are answered as absent ones."""
 
     def passes(item: Item) -> bool:
         if not caller.reader.can_read(item.core.scope):
             return False
         if is_kb_add(item):
             return item.core.author.person_id == caller.person_id
-        return _reviews_question(caller, item)
+        return _reviews_question(caller, item) or reviews_candidate(item, sources)
 
     return passes
 
 
 def review_expired(ctx: ServerContext, caller: Caller) -> list[QueueDocument]:
-    """The caller's own expired kb_add candidates and the expired flagged questions they
-    review (`mine`), grouped as the queue is. Its route refuses anyone but a person in person
-    first (action `review_expired`)."""
-    return expired_documents(ctx.store, reader=caller.reader, only=mine(caller))
+    """The caller's own expired kb_add candidates, the expired flagged questions they review
+    and the expired candidates of the sources they review (`mine`), grouped as the queue is;
+    those of the queue's harvester ids are read past the search cap (`queue_ids`). Its route
+    refuses anyone but a person in person first (action `review_expired`)."""
+    sources = reviewed_sources(ctx, caller)
+    return expired_documents(
+        ctx.store,
+        reader=caller.reader,
+        only=mine(caller, sources=sources),
+        harvester_ids=_queue_ids(sources),
+    )
 
 
 def review_requeue(ctx: ServerContext, caller: Caller, args: RequeueArgs) -> list[str]:
-    """Move the caller's own expired kb_add candidates, and the expired flagged questions
-    they review, that the target names back into the queue; the ids moved. A target naming
-    none of them is `NotFound`, another person's included; text holding U+0000 is refused
-    first (`ValueError`). Its route refuses anyone but a person in person before the body is
-    read (action `review_requeue`)."""
+    """Move the caller's own expired kb_add candidates, the expired flagged questions they
+    review and the expired candidates of the sources they review, that the target names, back
+    into the queue; the ids moved. A target naming none of them is `NotFound`, another
+    person's included; text holding U+0000 is refused first (`ValueError`). Its route
+    refuses anyone but a person in person before the body is read (action `review_requeue`)."""
     refuse_nul("requeue target", (args.target,))
+    sources = reviewed_sources(ctx, caller)
     return requeue(
-        ctx.store, args.target, reader=caller.reader, actor=caller.actor, only=mine(caller)
+        ctx.store,
+        args.target,
+        reader=caller.reader,
+        actor=caller.actor,
+        only=mine(caller, sources=sources),
+        harvester_ids=_queue_ids(sources),
     )
+
+
+def visible_sources(ctx: ServerContext, caller: Caller) -> list[SourceConfig]:
+    """The configured sources whose owner or delegate is the caller's person, every one for
+    an admin; in config order."""
+    if caller.admin:
+        return list(ctx.config.sources)
+    person = caller.person_id
+    if person is None:
+        return []
+    return [config for config in ctx.config.sources if person in (config.owner, config.delegate)]
+
+
+def source_status(ctx: ServerContext, caller: Caller, config: SourceConfig) -> SourceStatus:
+    """The configured source as the caller sees it (see `SourceStatus`).
+
+    Its readiness is `source_ready` against the config and `[models]` the server runs with.
+    The waiting counts are what the caller's review lists of it: the queue of its harvester
+    id through the caller's reader, kept to its stored opt-in's scope (`reviews_candidate`),
+    so a caller who does not read the scope counts none and a candidate outside the opted-in
+    scope is not counted. `needs_review` counts the chunks the caller reads whose scope is
+    both the stored state's and the config's. With no stored state all are zero.
+    """
+    models = ctx.config.models
+    state = ctx.store.get_source_state(config.name)
+    documents = candidates = needs_review = 0
+    if state is not None:
+        stored = [state]
+        waiting = queue(
+            ctx.store,
+            reviewer=None,
+            harvester_ids=[source_harvester_id(config.name)],
+            reader=caller.reader,
+            only=lambda item: reviews_candidate(item, stored),
+        )
+        documents = len(waiting)
+        candidates = sum(len(document.items) for document in waiting)
+        chunks = ctx.store.list_needs_review(config.name, reader=caller.reader)
+        needs_review = sum(
+            1 for chunk in chunks if chunk.scope == state.scope and chunk.scope == config.scope
+        )
+    return SourceStatus(
+        name=config.name,
+        scope=config.scope,
+        connector=config.connector,
+        owner=config.owner,
+        delegate=config.delegate,
+        options=dict(config.options),
+        excerpts=config.excerpts,
+        digest=source_digest(config, models),
+        opted_in=state is not None and state.opted_in_at is not None,
+        ready=source_ready(config, state, models=models, graph=ctx.graph()),
+        paused=None if state is None else state.paused,
+        last_ok=None if state is None else state.last_ok,
+        next_run=None if state is None else state.next_run,
+        documents_waiting=documents,
+        candidates_waiting=candidates,
+        spend={} if state is None else dict(state.spend),
+        needs_review=needs_review,
+        dropped_chunks=0 if state is None else state.dropped_chunks,
+        flagged_chunks=0 if state is None else state.flagged_chunks,
+    )
+
+
+def removed_source_status(ctx: ServerContext, caller: Caller, state: SourceState) -> SourceStatus:
+    """A source whose state is stored but that no config names, as its stored owner or an
+    admin sees it: its name, scope, owner and delegate as stored, connector "(removed)", no
+    options or digest, `ready` "not_configured", and its runs' health. Nothing waiting is
+    computed: no one reviews a removed source, and its owner's only act is the opt-out, which
+    discards its queue and every chunk."""
+    return SourceStatus(
+        name=state.name,
+        scope=state.scope,
+        connector="(removed)",
+        owner=state.owner,
+        delegate=state.delegate,
+        options={},
+        digest="",
+        opted_in=state.opted_in_at is not None,
+        ready="not_configured",
+        paused=state.paused,
+        last_ok=state.last_ok,
+        next_run=state.next_run,
+        documents_waiting=0,
+        candidates_waiting=0,
+        spend=dict(state.spend),
+        needs_review=0,
+        dropped_chunks=state.dropped_chunks,
+        flagged_chunks=state.flagged_chunks,
+    )
+
+
+def _owns_stored(caller: Caller, state: SourceState) -> bool:
+    """Whether the caller is the state's stored owner, or an admin."""
+    return caller.admin or (caller.person_id is not None and state.owner == caller.person_id)
+
+
+def sources_list(ctx: ServerContext, caller: Caller) -> list[SourceStatus]:
+    """The status of each source the caller sees (`visible_sources`), in config order; then,
+    by name, each opted-in source no config names whose stored owner is the caller (every
+    one for an admin), so its owner can opt it out. Its delegate, whom no config names, does
+    not see it."""
+    listed = [source_status(ctx, caller, config) for config in visible_sources(ctx, caller)]
+    configured = {config.name for config in ctx.config.sources}
+    for state in ctx.store.list_source_states():
+        if state.name in configured or state.opted_in_at is None:
+            continue
+        if _owns_stored(caller, state):
+            listed.append(removed_source_status(ctx, caller, state))
+    return listed
+
+
+def _visible(ctx: ServerContext, caller: Caller, name: str) -> SourceConfig | None:
+    """The source named `name` among those the caller sees, else None."""
+    return next((config for config in visible_sources(ctx, caller) if config.name == name), None)
+
+
+def source_opt_in(ctx: ServerContext, caller: Caller, args: SourceRefArgs) -> SourceStatus:
+    """Opt the named source in as its owner, who names the digest they read; its status.
+
+    A name no source the caller sees has is `NotFound`; anyone but the owner reading the
+    scope is refused by `opt_in` (`NotAuthorised`, audited `refused_opt_in`), which the
+    route answers as `NotFound`. No digest is `ValueError`, and a digest that is no longer
+    the source's is `StoreError`, with nothing written."""
+    config = _visible(ctx, caller, args.name)
+    if config is None or caller.person_id is None:
+        raise NotFound("not found")
+    if args.digest is None:
+        raise ValueError("digest is required")
+    opt_in(
+        ctx.store,
+        config,
+        models=ctx.config.models,
+        person_id=caller.person_id,
+        graph=ctx.graph(),
+        now=ctx.clock(),
+        actor=caller.actor,
+        digest=args.digest,
+    )
+    return source_status(ctx, caller, config)
+
+
+def source_opt_out(ctx: ServerContext, caller: Caller, args: SourceRefArgs) -> SourceStatus:
+    """Withdraw the named source's opt-in as its stored owner or an admin; its status.
+
+    The source is one the caller sees, or one no config names whose stored state names the
+    caller as owner (any such one for an admin; the check reads the stored state, never a
+    config), answered as `removed_source_status`. Any other name is `NotFound`; anyone but
+    the stored owner or an admin is refused by `opt_out` (`NotAuthorised`, audited
+    `refused_opt_out`), which the route answers as `NotFound`. The opt-out discards the
+    source's queue, expired items and needs-review chunks; items already accepted stay
+    served."""
+    if caller.person_id is None:
+        raise NotFound("not found")
+    config = _visible(ctx, caller, args.name)
+    if config is None:
+        configured = any(each.name == args.name for each in ctx.config.sources)
+        stored = None if configured else ctx.store.get_source_state(args.name)
+        if stored is None or not _owns_stored(caller, stored):
+            raise NotFound("not found")
+    state = opt_out(
+        ctx.store,
+        args.name,
+        person_id=caller.person_id,
+        graph=ctx.graph(),
+        now=ctx.clock(),
+        actor=caller.actor,
+    )
+    if config is None:
+        return removed_source_status(ctx, caller, state)
+    return source_status(ctx, caller, config)

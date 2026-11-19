@@ -37,21 +37,25 @@ from starlette.types import ASGIApp, Message, Receive, Send
 from starlette.types import Scope as AsgiScope
 
 from hivewise_core.classify import ClassifyLabel, ClassifyRole
-from hivewise_core.config import CONFIG_FILENAME
+from hivewise_core.config import CONFIG_FILENAME, SourceConfig
+from hivewise_core.connectors import Document
 from hivewise_core.ingest import WriteOutcome
-from hivewise_core.ingest_context import INGEST_READER, IngestContext
+from hivewise_core.ingest_context import INGEST_READER, IngestContext, source_harvester_id
 from hivewise_core.models import OfflineCompleter, TokenBudget
 from hivewise_core.owners import OwnersFile
+from hivewise_core.privacy.pipeline import PipelineConfig
 from hivewise_core.records import Person, Principal, TokenRecord
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Approval, Author, Item, Scope, Status
 from hivewise_core.scopes import ScopeGraph
+from hivewise_core.sources import harvest_source
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import ALICE, BOB, T0, TEAM_PERSONS, FakeClock, make_item
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import ACME, FINANCE, Seeded, _Labels, _push, _vote
+from hivewise_core.testing.sources import FakeConnector, opted_in, source_config, team_roles
 from hivewise_core.withdrawal import compromise_key
-from hivewise_server.context import OWNERS_FILENAME
+from hivewise_server.context import OWNERS_FILENAME, ServerContext
 
 if TYPE_CHECKING:
     # typer 0.27 vendors click, so its CliRunner's Result is typer's own, not click's.
@@ -320,6 +324,39 @@ def cross_scope_supersede(
     if ("supersede", "p1") not in rows:
         raise AssertionError("no supersede row of p1's names the finance item")
     return result.id, finance.core.id
+
+
+def with_source(
+    ctx: ServerContext, config: SourceConfig | None = None, *, opt_in: bool = True
+) -> SourceConfig:
+    """Add `config` (the standing source when None) to the server's `[[sources]]`, opted in
+    by its owner with the server's `[models]` when `opt_in`; the config added. The owner must
+    be a stored person who reads its scope."""
+    source = config or source_config()
+    ctx.config.sources.append(source)
+    if opt_in:
+        opted_in(ctx.store, source, models=ctx.config.models, now=ctx.clock())
+    return source
+
+
+def seed_source_queue(ctx: ServerContext, config: SourceConfig, *documents: Document) -> list[str]:
+    """Harvest `documents` from a `FakeConnector` into the source's queue, as the worker
+    would, with the offline team roles; the ids of the source's candidates, by id. A run
+    that stops short is an AssertionError naming its reason (a type or a fixed word)."""
+    run = harvest_source(
+        ctx.store,
+        config,
+        FakeConnector(documents),
+        models=ctx.config.models,
+        roles=team_roles(),
+        pipeline=PipelineConfig(),
+        graph=ctx.graph(),
+        now=ctx.clock(),
+    )
+    if run.stopped is not None:
+        raise AssertionError(f"the harvest stopped: {run.stopped}")
+    harvester_ids = [source_harvester_id(config.name)]
+    return [item.core.id for item in ctx.store.list_candidates(None, harvester_ids=harvester_ids)]
 
 
 def _issue(

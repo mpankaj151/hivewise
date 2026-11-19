@@ -4,8 +4,9 @@ Feedback and Topic owners: an admin's contested and unowned lists).
 
 It is a private read, so only a person in person runs it. Every aggregate counts only what
 the caller reads: the item counts are the reader's scopes' with no one's review queue, the
-queue is the caller's own reviewable queue (their kb_add candidates and the flagged questions
-they review) and expired documents, the question counts are what `kb questions` shows them,
+queue is the caller's own reviewable queue (their kb_add candidates, the flagged questions
+they review and the candidates of the team sources they review) and expired documents, the
+question counts are what `kb questions` shows them,
 and the lists name only readable ids; the questions without an expert are an admin's list. It
 reads each dispute's stored owner and each question's stored expert, and writes nothing.
 """
@@ -30,7 +31,8 @@ from hivewise_server.routes import RouteSpec, run_read_handler
 
 def _queue(ctx: ServerContext, caller: Caller, person: str) -> QueueCounts:
     """The caller's reviewable queue (`handlers.reviewable_queue`: their own kb_add
-    candidates and the flagged questions they must settle), and how many of their expired
+    candidates, the flagged questions they must settle and the candidates of the team
+    sources they review), and how many of their expired
     documents there are (`handlers.review_expired`)."""
     documents = reviewable_queue(ctx, caller, person)
     return QueueCounts(

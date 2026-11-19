@@ -22,12 +22,13 @@ from typer.testing import CliRunner
 
 from hivewise_core import review
 from hivewise_core.errors import StoreError
-from hivewise_core.ingest_context import INGEST_READER, is_kb_add
+from hivewise_core.ingest_context import INGEST_READER, is_kb_add, is_team_source
 from hivewise_core.records import Person
 from hivewise_core.schema import Item, Scope, Status
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import ALICE, FakeClock, make_item
 from hivewise_core.testing.oidc import FakeIssuer
+from hivewise_core.testing.sources import meeting, source_config
 from hivewise_harvester.cli import app as cli_app
 from hivewise_harvester.cli.review_cmd import _header
 from hivewise_server import context as server_context
@@ -45,7 +46,9 @@ from hivewise_server.testing import (
     person_bearer,
     persons,
     queued_ids,
+    seed_source_queue,
     wall_clock,
+    with_source,
 )
 
 EXPIRED = "/v1/review/expired"
@@ -125,7 +128,8 @@ def test_the_sweep_expires_only_stale_unapproved_kb_add_candidates(
 
     # The rate limit, by call count: one call per stored person and one for the flagged
     # questions (reviewer None) when the sweep is due, and none within EXPIRY_SWEEP_EVERY of
-    # the last.
+    # the last. No source state is stored, so the team sources' call is never made.
+    assert store.list_source_states() == []
     real = server_context.expire_candidates
     calls: list[str | None] = []
 
@@ -247,6 +251,42 @@ def test_a_reviewer_who_lost_the_scope_sees_the_candidate_expire(
     _me(client, root)
     assert _status(store, lost) is Status.EXPIRED
     assert _expired_ids(client, p1) == []  # nor the expired list
+
+
+def test_the_sweep_expires_team_source_candidates_in_one_more_call(
+    client: TestClient,
+    store: Store,
+    ctx: ServerContext,
+    clock: FakeClock,
+    issuer: FakeIssuer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a source state stored, the sweep makes one more call, with no reviewer and no
+    reader, over every stored source's harvester id, kept to team-source candidates."""
+    persons(store)
+    p1 = person_bearer(issuer, "p1")
+    config = with_source(ctx)
+    with_source(ctx, source_config("retro"))
+    [item_id] = seed_source_queue(ctx, config, meeting(("Priya Shah", "Deploys need a ticket.")))
+    kb_add = add_queued(client, p1, "Deploys happen on Tuesday.")
+
+    real = server_context.expire_candidates
+    calls: list[dict[str, Any]] = []
+
+    def counting(*args: Any, **kwargs: Any) -> list[str]:
+        calls.append(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(server_context, "expire_candidates", counting)
+    clock.tick(days=15)
+    expired = ctx.expire_review_queue()
+    assert sorted(expired) == sorted([item_id, kb_add])
+    assert len(calls) == len(store.list_persons()) + 2
+    sources_call = calls[-1]
+    assert sources_call["reviewer"] is None and "reader" not in sources_call
+    assert sources_call["harvester_ids"] == ["source:retro", "source:standup"]
+    assert sources_call["only"] is is_team_source
+    assert _status(store, item_id) is Status.EXPIRED
 
 
 def test_remote_review_of_the_server_queue_from_the_member_cli(
