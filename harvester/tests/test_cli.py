@@ -4237,6 +4237,31 @@ def test_team_store_review_list_shows_a_notice_only_while_its_item_is_read(
     assert not any(notice.id in line or notice.item_id in line for line in lines)
 
 
+@pytest.mark.parametrize("adapter_dir", ["postgres"], indirect=True)
+def test_team_store_review_dismiss_answers_not_found_for_a_notice_it_hides(
+    adapter_dir: Path,
+) -> None:  # Ruling T13-2
+    d = str(adapter_dir)
+    notice = _platform_notice(adapter_dir)
+    _leave_platform(adapter_dir)
+    hidden = _invoke("review", "dismiss", notice.id, "--dir", d)
+    assert (hidden.exit_code, hidden.stdout, hidden.stderr) == (1, "", f"not found: {notice.id}\n")
+    with closing(_team_store(adapter_dir)) as store:
+        assert [kept.dismissed_at for kept in store.list_notices("solo")] == [None]
+
+    # The positive control: once the operator reads team:platform again, it is theirs to
+    # dismiss.
+    with closing(_team_store(adapter_dir)) as store:
+        store.put_person(
+            Person.build(person_id="solo", display_name="Me", teams=["platform"], org="acme"),
+            actor="t",
+        )
+    shown = _invoke("review", "dismiss", notice.id, "--dir", d)
+    assert (shown.exit_code, shown.stdout) == (0, f"dismissed {notice.id}\n")
+    with closing(_team_store(adapter_dir)) as store:
+        assert store.list_notices("solo") == []
+
+
 def test_local_kb_search_does_not_list_an_open_question(tmp_path: Path) -> None:
     d = str(tmp_path)
     assert run("init", "--dir", d)[0] == 0

@@ -19,9 +19,10 @@ import typer
 
 from hivewise_core import review
 from hivewise_core.config import build_classifier
+from hivewise_core.errors import NotFound
 from hivewise_core.feedback import flagged_notes
 from hivewise_core.ingest import WriteOutcome, WriteResult
-from hivewise_core.ingest_context import KB_ASK_HARVESTER_ID, visible_notices
+from hivewise_core.ingest_context import KB_ASK_HARVESTER_ID, notice_visible, visible_notices
 from hivewise_core.records import Notice
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Kind, Status
@@ -272,8 +273,10 @@ def _dismissed_line(notice_id: str) -> str:
 
 @review_app.command(name="dismiss")
 def review_dismiss(notice_id: str, directory: DirOption = Path(".")) -> None:
-    """Dismiss a notice addressed to you; it leaves kb review list and kb status. In remote
-    mode the team server dismisses it, as you."""
+    """Dismiss a notice addressed to you; it leaves kb review list and kb status. A notice
+    you may no longer see (its item is in a scope you have left, or gone) answers `not
+    found`, as an absent one does, and stays undismissed. In remote mode the team server
+    dismisses it, as you."""
 
     def remote_body(solo: Solo, remote: Remote) -> int:
         path = "/v1/notices/" + segment(notice_id) + "/dismiss"
@@ -286,6 +289,11 @@ def review_dismiss(notice_id: str, directory: DirOption = Path(".")) -> None:
     def body(solo: Solo) -> int:
         # Dismissing classifies nothing, so the context has no spend to keep.
         context = team.ingest_context(solo, build_classifier(solo.config))
+        # As the server answers it (ruling T13-2): a notice the operator is not shown is
+        # answered as an absent id, and nothing is dismissed.
+        notice = solo.store.get_notice(notice_id)
+        if notice is not None and not notice_visible(solo.store, notice, reader=solo.reader):
+            raise NotFound(notice_id)
         dismiss(
             solo.store, notice_id, person_id=solo.person_id, context=context, actor=solo.person_id
         )
