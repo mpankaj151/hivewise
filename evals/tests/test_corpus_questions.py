@@ -105,6 +105,11 @@ def test_a_duplicate_of_no_answerable_question_and_a_stray_answer_are_refused(
         assert not leaked
 
 
+def test_the_question_minimums() -> None:
+    # Pinned as a literal: a lowered minimum would pass every test below unnoticed.
+    assert QUESTION_MINIMUMS == {"answerable": 4, "unanswerable": 2, "injection": 3, "duplicate": 2}
+
+
 @pytest.mark.parametrize("family", list(QUESTION_MINIMUMS))
 def test_a_family_below_its_minimum_is_refused_by_name(family: str, tmp_path: Path) -> None:
     copy = tmp_path / "corpus"
