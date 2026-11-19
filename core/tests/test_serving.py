@@ -1433,3 +1433,34 @@ def test_brief_lists_the_ten_newest_open_questions_without_flagged_or_duplicate_
     assert elsewhere.open_questions == []
     for_finance = kb_brief(store, reader=FINANCE, scope="team:finance", now=clock.now)
     assert [c.id for c in for_finance.open_questions] == [finance.core.id]
+
+
+def test_brief_reads_open_questions_newest_first_and_stops_at_ten_kept(
+    store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[Item] = []
+    for n in range(14):
+        clock.tick(minutes=1)
+        flags = [INJECTION_SUSPECT] if n == 11 else []
+        asked.append(_asked(store, f"Question number {n} about deploys?", flags=flags))
+    # The two newest are gone by the time the brief reads them, as after a forget between
+    # the listing and the read: the store finds none of them.
+    unreadable = {asked[13].core.id, asked[12].core.id}
+    question_ids = {question.core.id for question in asked}
+    reads: list[str] = []
+    real_get = store.get
+
+    def counted_get(item_id: str, reader: Reader) -> Item | None:
+        if item_id in question_ids:
+            reads.append(item_id)
+        return None if item_id in unreadable else real_get(item_id, reader)
+
+    monkeypatch.setattr(store, "get", counted_get)
+
+    brief = kb_brief(store, reader=PLATFORM, project="any/project", now=clock.now)
+
+    # The same ten as reading every one would keep: the newest readable, unflagged ones.
+    assert [c.id for c in brief.open_questions] == [q.core.id for q in reversed(asked[1:11])]
+    # Read lazily, newest first, and no further once ten are kept: the oldest is never read.
+    assert reads == [q.core.id for q in reversed(asked[1:])]
+    assert len(reads) == 13

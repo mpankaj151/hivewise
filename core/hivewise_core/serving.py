@@ -629,24 +629,34 @@ def _briefed(items: Iterable[Item]) -> list[Citation]:
 def _open_questions(store: Store, *, reader: Reader, scope: str | None) -> list[Citation]:
     """The newest open questions in the brief's scopes, at most _BRIEF_QUESTIONS.
 
-    Each listed question is re-read through `reader` and dropped when that finds none; then
-    a duplicate (one linked `duplicate_of`) and a flagged one (`_briefed`) drop, and only
-    then are the newest, by (ingested_at, id), kept, so the brief lists the cap whenever
-    that many are eligible.
+    The listed questions are taken newest first, by (ingested_at, id), and each is re-read
+    through `reader` only when its turn comes: one that read finds none of, a duplicate
+    (one linked `duplicate_of`) and a flagged one (`_UNBRIEFED`) drop, and the reading
+    stops once the cap is kept, so the brief lists the cap whenever that many are eligible.
     """
-    listed = store.list_questions(scopes=_dispute_scopes(reader, scope))
-    read = (store.get(question.core.id, reader) for question in listed)
-    kept = [
-        question
-        for question in read
-        if question is not None
-        and question.core.kind is Kind.OPEN_QUESTION
-        and question.status is Status.ACTIVE
-        and in_scope(question, scope)
-        and duplicate_target(question) is None
-    ]
-    kept.sort(key=lambda question: (question.ingested_at or _EPOCH, question.core.id), reverse=True)
-    return _briefed(kept)[:_BRIEF_QUESTIONS]
+    listed = sorted(
+        store.list_questions(scopes=_dispute_scopes(reader, scope)), key=_newest_key, reverse=True
+    )
+    kept: list[Item] = []
+    for listed_question in listed:
+        if len(kept) == _BRIEF_QUESTIONS:
+            break
+        question = store.get(listed_question.core.id, reader)
+        if (
+            question is not None
+            and question.core.kind is Kind.OPEN_QUESTION
+            and question.status is Status.ACTIVE
+            and in_scope(question, scope)
+            and duplicate_target(question) is None
+            and not _UNBRIEFED.intersection(question.flags)
+        ):
+            kept.append(question)
+    return [_citation(question) for question in kept]
+
+
+def _newest_key(question: Item) -> tuple[datetime, str]:
+    """A question's place in the brief: its (ingested_at, id), newest last."""
+    return (question.ingested_at or _EPOCH, question.core.id)
 
 
 def _dispute_scopes(reader: Reader, scope: str | None) -> list[str] | None:
