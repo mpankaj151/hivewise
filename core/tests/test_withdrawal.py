@@ -25,6 +25,7 @@ from hivewise_core.disputes import RulingOutcome, open_or_join, rule
 from hivewise_core.errors import BudgetExhausted, NotAuthorised, NotFound, StoreError
 from hivewise_core.ingest import WriteOutcome, ingest
 from hivewise_core.ingest_context import IngestContext, notice_for_item
+from hivewise_core.matching import close_question
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Completion, FakeEmbedder, TokenBudget, Usage, data_payload
 from hivewise_core.owners import OwnersEntry, OwnersFile, route
@@ -1598,6 +1599,64 @@ def test_withdrawing_an_answer_reopens_its_questions_and_drops_its_proposals(
             store, logs.core.id, fact.core.id, person_id="p3", context=context, actor="p3"
         )
     assert str(raised.value) == fact.core.id
+
+
+def _closed_by_expert(store: Store, context: IngestContext, question_id: str, answer: Item) -> None:
+    """Close the question with `answer`, confirmed by Alice, its expert: not its asker, so
+    its asker, Carol, is told."""
+    with store.batch():
+        close_question(
+            store, _got(store, question_id), answer, confirmer="p1", context=context, actor="p1"
+        )
+
+
+def test_a_reclosed_question_leaves_its_asker_one_open_question_answered_notice(
+    store: Store, clock: FakeClock
+) -> None:  # the M4b notifier relies on this
+    context = _question_context(clock)
+    question = _asked(store, context, WINDOW)
+    qid = question.core.id
+    first = _kept(store, "The deploy window is Tuesday.")
+    _closed_by_expert(store, context, qid, first)
+    [told] = _open_notices(store, qid, NoticeKind.QUESTION_ANSWERED)
+    assert told.recipient == "p3"
+    clock.tick(hours=1)
+
+    # Withdrawn: the question reopens, and the notice saying it is answered is dismissed.
+    forget_item(store, first.core.id, person_id="p1", everyone=False, context=context, actor="p1")
+    assert _got(store, qid).status is Status.ACTIVE
+    assert _open_notices(store, qid, NoticeKind.QUESTION_ANSWERED) == []
+    dismissed = [n for n in store.notices_for(qid) if n.kind is NoticeKind.QUESTION_ANSWERED]
+    assert [(n.id, n.dismissed_at) for n in dismissed] == [(told.id, clock.now)]
+    clock.tick(hours=1)
+
+    # Closed again: exactly one open question_answered notice, the new close's.
+    second = _kept(store, "The deploy window moved to Wednesday.")
+    _closed_by_expert(store, context, qid, second)
+    [again] = _open_notices(store, qid, NoticeKind.QUESTION_ANSWERED)
+    assert again.recipient == "p3" and again.id != told.id
+
+
+def test_a_close_sends_no_second_question_answered_notice_while_one_waits(
+    store: Store, clock: FakeClock
+) -> None:
+    context = _question_context(clock)
+    question = _asked(store, context, WINDOW)
+    qid = question.core.id
+    # One left open by a reopen before reopening dismissed it (an M4a store's).
+    stale = notice_for_item(
+        question, kind=NoticeKind.QUESTION_ANSWERED, recipient="p3", now=clock.now
+    )
+    store.put_notice(stale, actor="t")
+    clock.tick(hours=1)
+
+    _closed_by_expert(store, context, qid, _kept(store, "The deploy window is Tuesday."))
+
+    assert [n.id for n in _open_notices(store, qid, NoticeKind.QUESTION_ANSWERED)] == [stale.id]
+    # The positive control: with none waiting, a close tells the asker.
+    other = _asked(store, context, "Where do deploy logs go?")
+    _closed_by_expert(store, context, other.core.id, _kept(store, "Deploy logs go to S3."))
+    assert len(_open_notices(store, other.core.id, NoticeKind.QUESTION_ANSWERED)) == 1
 
 
 def test_a_retracted_and_a_held_answer_reopen_alike(store: Store, clock: FakeClock) -> None:

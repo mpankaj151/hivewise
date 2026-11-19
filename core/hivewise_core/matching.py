@@ -341,7 +341,10 @@ def _close_one(
     for kind in (NoticeKind.ANSWER_PROPOSED, NoticeKind.QUESTION_ASSIGNED):
         dismiss_item_notices(store, question_id, kind, now=now, actor=actor)
     asker = asker_of(question)
-    if asker != confirmer:
+    answered_waits = has_open_notice(
+        store, question_id, NoticeKind.QUESTION_ANSWERED, recipient=asker
+    )
+    if asker != confirmer and not answered_waits:
         notice = notice_for_item(
             question, kind=NoticeKind.QUESTION_ANSWERED, recipient=asker, now=now
         )
@@ -366,7 +369,8 @@ def close_question(
     wider item; the question `answered`, audited `answer`, its state's `answered_by` the
     confirmer, `closed_at` now and `proposed_answers` emptied, the rest kept; its open
     `answer_proposed` and `question_assigned` notices dismissed; and one
-    `question_answered` notice to its asker, unless the asker is the confirmer.
+    `question_answered` notice to its asker, unless the asker is the confirmer or an open
+    one about the question already waits for them.
 
     The caller has checked the question is active and the answer live; an answer in a
     narrower or unrelated scope is a `ValueError`, before anything is written.
@@ -389,7 +393,9 @@ def reopen_question(store: Store, question_id: str, *, context: IngestContext, a
     Every link a close writes goes, so a later close never stacks a second one: each
     `answers` link to the question and each `answered_by` link from it. The question
     returns to active, audited `reopen`, its state's `answered_by` and `closed_at` cleared
-    and the rest kept. No notice is written: its asker sees it open again in `kb questions`.
+    and the rest kept, and its open `question_answered` notices are dismissed, since it is
+    answered no longer; a later close sends one afresh. No notice is written: its asker sees
+    it open again in `kb questions`.
     """
     question = store.get(question_id, INGEST_READER)
     if (
@@ -412,6 +418,9 @@ def reopen_question(store: Store, question_id: str, *, context: IngestContext, a
         question_id,
         state.model_copy(update={"answered_by": None, "closed_at": None}),
         actor=actor,
+    )
+    dismiss_item_notices(
+        store, question_id, NoticeKind.QUESTION_ANSWERED, now=context.now(), actor=actor
     )
     return True
 

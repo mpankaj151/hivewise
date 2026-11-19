@@ -186,7 +186,8 @@ def _withdraw_writes[T](
     2. Questions: each question the item answered, gathered before `remove()` (the targets
        of its `answers` links, and each question whose `answered_by` link points at it), is
        reopened (`reopen_question`): an answered one returns to active, its answers links
-       gone and `answered_by` and `closed_at` cleared. That covers every duplicate that
+       gone, `answered_by` and `closed_at` cleared and its open `question_answered` notices
+       dismissed. That covers every duplicate that
        closed with it, since each was linked to the item too. Then the item leaves every
        active question's proposed answers, and a question left with none has its open
        `answer_proposed` notices dismissed (`drop_proposals`).
