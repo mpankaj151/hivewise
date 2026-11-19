@@ -399,6 +399,10 @@ def test_a_source_state_round_trips() -> None:
     assert SourceState.model_validate(state.model_dump(mode="json")) == state
     with pytest.raises(StoreError):
         state.replace(failures=-1)
+    ran = state.replace(
+        opted_in_at=T0, next_run=T0 + timedelta(hours=1), spend={"extract": 120, "screen": 40}
+    )
+    assert SourceState.model_validate(ran.model_dump(mode="json")) == ran
 
     chunk = NeedsReviewChunk.build(
         id=new_item_id(),

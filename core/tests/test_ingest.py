@@ -1638,3 +1638,6 @@ def test_the_source_marker_names_its_source() -> None:
     )
     assert source_name(item) == "standup" and is_team_source(item)
     assert source_name(make_item()) is None and not is_team_source(make_item())
+    # A bare prefix still marks a team source (fail closed); callers compare with None.
+    bare = make_item(author=Author(person_id=None, display_name="x", harvester_id="source:"))
+    assert source_name(bare) == "" and is_team_source(bare) is True

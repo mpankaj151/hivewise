@@ -286,8 +286,10 @@ class OutboxMessage(_Record):
             named = self.notice_id is not None and len(self.recipients) == 1
         elif self.kind is MessageKind.DISPUTE_THREAD:
             named = self.dispute_id is not None and self.event is not None
-        else:
+        elif self.kind is MessageKind.REVIEW_QUEUE:
             named = self.source is not None and len(self.recipients) == 1
+        else:
+            named = False  # a kind no rule names fails closed
         if not named:
             raise ValueError("a message names what it is about")
         return self

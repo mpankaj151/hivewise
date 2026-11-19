@@ -551,7 +551,13 @@ def test_sources_worker_and_notifier_settings_load_and_validate(tmp_path: Path) 
     config = load_config(tmp_path)
     assert config.sources == []
     assert config.worker.enabled is False and config.worker.batch_documents == 5
+    assert config.worker.tick_seconds == 30
     assert config.notifier.max_per_recipient == 5 and config.notifier.window_hours == 24
+    assert config.notifier.retry_minutes == 5 and config.notifier.max_attempts == 8
+    (tmp_path / CONFIG_FILENAME).write_text("[worker]\nbatch_documents = 51\n")
+    with pytest.raises(ConfigError, match=r"worker\.batch_documents: ") as info:
+        load_config(tmp_path)
+    assert "51" not in str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
 
     # A [[sources]] table, written by hand on a server.
     (tmp_path / CONFIG_FILENAME).write_text(default_config_toml() + "\n" + SOURCE_TOML)
