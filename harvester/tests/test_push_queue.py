@@ -17,7 +17,12 @@ from hivewise_core import review
 from hivewise_core.config import CONFIG_FILENAME, build_classifier, default_config_toml
 from hivewise_core.errors import StoreError
 from hivewise_core.ingest import WriteOutcome, WriteResult
-from hivewise_core.ingest_context import INGEST_READER, KB_ADD_HARVESTER_ID
+from hivewise_core.ingest_context import (
+    INGEST_READER,
+    KB_ADD_HARVESTER_ID,
+    KB_ASK_HARVESTER_ID,
+    is_kb_ask,
+)
 from hivewise_core.keys import generate_private_key, public_key_text, verify_core, verify_payload
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.records import KeyRecord
@@ -244,6 +249,29 @@ def test_queue_sink_leaves_a_question_in_place(solo: Solo) -> None:
     [kept] = solo.store.list_candidates(solo.reader.person_id)
     assert kept.core.id == flagged.core.id
     assert "discard_candidate" not in [e.action for e in solo.store.query_audit()]
+
+
+def test_queue_sink_leaves_a_legacy_kb_ask_candidate_in_place(solo: Solo) -> None:
+    # A fact harvested under the kb-ask id before M4a reserved it is no question, so accept
+    # hands it to the sink: the sink refuses it by name, whatever its kind, and keeps its row.
+    signer = ensure_device_key(solo)
+    marker = Author(person_id=solo.person_id, display_name="Me", harvester_id=KB_ASK_HARVESTER_ID)
+    legacy = _candidate(solo, "Deploys happen on Tuesday.", author=marker)
+    assert not is_kb_ask(legacy)
+    report = _accept(solo, [legacy.core.id], signer)
+    assert report.written == [
+        WriteResult(id=legacy.core.id, outcome=WriteOutcome.REJECTED, reason="kb_ask_not_pushed")
+    ]
+    assert queued(solo) == [] and not (solo.directory / PUSH_QUEUE_DIR).exists()
+    [kept] = solo.store.list_candidates(solo.reader.person_id)
+    assert kept.core.id == legacy.core.id
+    assert "discard_candidate" not in [e.action for e in solo.store.query_audit()]
+
+    # The positive control: an ordinary candidate beside it is still queued.
+    pushed = _candidate(solo, "Builds run nightly.")
+    report = _accept(solo, [pushed.core.id], signer)
+    assert report.written == [WriteResult(id=pushed.core.id, outcome=WriteOutcome.QUEUED)]
+    assert [item.core.id for batch in queued(solo) for item in batch.items] == [pushed.core.id]
 
 
 def test_push_all_sends_oldest_first_deletes_on_200_and_keeps_the_batch_on_failure(

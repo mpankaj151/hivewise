@@ -219,7 +219,7 @@ The first open of an M3a store (db_version 2) by an M3b build adds its tokens ta
 
 ## Upgrading from M3b-2
 
-An M4a build opens an M3b-2 store with no migration, and a `kb.toml` without `[questions]` or `[team] default_scope` takes their defaults. `[solo] harvester_id = "kb-ask"`, the marker of a question `kb_ask` opened, is now reserved beside `kb-add` and `kb-rule`: a `kb.toml` that sets it is refused before the store opens (`[solo].harvester_id is reserved`), so `kb` refuses to start until it is renamed. Candidates already harvested under it stay in that person's queue, since only an `open_question` under that id is a question.
+An M4a build opens an M3b-2 store with no migration, and a `kb.toml` without `[questions]` or `[team] default_scope` takes their defaults. `[solo] harvester_id = "kb-ask"`, the marker of a question `kb_ask` opened, is now reserved beside `kb-add` and `kb-rule`: a `kb.toml` that sets it is refused before the store opens (`[solo].harvester_id is reserved`), so `kb` refuses to start until it is renamed. Candidates already harvested under it are no questions, since only an `open_question` under that id is one: they stay in that person's local queue and are never pushed. In team mode `kb review accept` prints `rejected ID: kb_ask_not_pushed` for each and keeps its row.
 
 ## Serving
 
