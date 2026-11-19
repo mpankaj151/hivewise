@@ -90,10 +90,18 @@ def opt_in(
     (`NotAuthorised`). A `digest` the owner read that is no longer the source's raises
     `StoreError` before anything is written. One batch then writes the state, its run counts
     kept and its schedule and failures reset, deletes every needs-review chunk of the source
-    harvested under another scope, and audits `source_opted_in`.
+    harvested under another scope, and audits `source_opted_in`. Both audit rows name the
+    source as their related_id, never an item.
     """
     if person_id != config.owner or person_id not in graph.readers_of(config.scope):
-        audit(store, action="refused_opt_in", item_id=None, actor=actor, now=now)
+        audit(
+            store,
+            action="refused_opt_in",
+            item_id=None,
+            related_id=config.name,
+            actor=actor,
+            now=now,
+        )
         raise NotAuthorised(NOT_THE_OWNER)
     current = source_digest(config, models)
     if digest is not None and digest != current:
@@ -119,7 +127,14 @@ def opt_in(
         for chunk in store.list_needs_review(config.name):
             if chunk.scope != config.scope:
                 store.delete_needs_review(chunk.id, actor=actor)
-        audit(store, action="source_opted_in", item_id=None, actor=actor, now=now)
+        audit(
+            store,
+            action="source_opted_in",
+            item_id=None,
+            related_id=config.name,
+            actor=actor,
+            now=now,
+        )
     return state
 
 
@@ -138,13 +153,14 @@ def opt_out(
     batch, then refused (`NotAuthorised`). One batch then clears the opt-in and the next
     run, discards every candidate of the source not yet written, approved or not, deletes
     every expired item of it and every needs-review chunk of it in any scope, and audits
-    `source_opted_out`. Items already accepted stay served.
+    `source_opted_out`, both audit rows naming the source as their related_id. Items already
+    accepted stay served.
     """
     state = store.get_source_state(name)
     if state is None:
         raise NotFound(name)
     if person_id != state.owner and not graph.is_admin(person_id):
-        audit(store, action="refused_opt_out", item_id=None, actor=actor, now=now)
+        audit(store, action="refused_opt_out", item_id=None, related_id=name, actor=actor, now=now)
         raise NotAuthorised(NOT_THE_OWNER)
     harvester_ids = [source_harvester_id(name)]
     with store.batch():
@@ -160,7 +176,7 @@ def opt_out(
             store.delete_item(item.core.id, actor=actor)
         for chunk in store.list_needs_review(name):
             store.delete_needs_review(chunk.id, actor=actor)
-        audit(store, action="source_opted_out", item_id=None, actor=actor, now=now)
+        audit(store, action="source_opted_out", item_id=None, related_id=name, actor=actor, now=now)
     return withdrawn
 
 

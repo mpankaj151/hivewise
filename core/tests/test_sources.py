@@ -119,7 +119,7 @@ def test_only_the_owner_opts_a_source_in(store: MemoryStore, clock: FakeClock) -
     assert (state.scope, state.owner, state.delegate) == ("team:platform", "p1", "p3")
     assert state.digest == source_digest(config, MODELS)
     assert store.get_source_state("standup") == state
-    assert actions(store, "source_opted_in") == [(None, None)]
+    assert actions(store, "source_opted_in") == [(None, "standup")]
     assert source_ready(config, state, models=MODELS, graph=graph_of(store)) is None
 
     for person_id in ("p3", "p2"):  # the delegate opts nothing in, nor does a stranger
@@ -135,7 +135,7 @@ def test_only_the_owner_opts_a_source_in(store: MemoryStore, clock: FakeClock) -
                 actor=person_id,
             )
         assert len(actions(store, "refused_opt_in")) == before + 1
-    assert actions(store, "refused_opt_in") == [(None, None), (None, None)]
+    assert actions(store, "refused_opt_in") == [(None, "standup"), (None, "standup")]
 
     with pytest.raises(StoreError, match="the source changed; read it again"):
         opt_in(
@@ -205,7 +205,7 @@ def test_the_owner_must_read_the_scope_to_opt_in(store: MemoryStore, clock: Fake
     with pytest.raises(NotAuthorised):
         opted_in(store)
     assert store.get_source_state("standup") is None
-    assert actions(store, "refused_opt_in") == [(None, None)]
+    assert actions(store, "refused_opt_in") == [(None, "standup")]
 
 
 def test_a_config_change_or_a_lost_scope_makes_a_source_unready(
@@ -321,7 +321,7 @@ def test_opting_out_discards_the_unwritten_queue(store: MemoryStore, clock: Fake
 
     with pytest.raises(NotAuthorised):
         opt_out(store, "standup", person_id="p3", graph=graph_of(store), now=T0, actor="p3")
-    assert actions(store, "refused_opt_out") == [(None, None)]
+    assert actions(store, "refused_opt_out") == [(None, "standup")]
     with pytest.raises(NotFound):
         opt_out(store, "nope", person_id="p1", graph=graph_of(store), now=T0, actor="p1")
     # Neither refusal changed anything.
@@ -339,7 +339,7 @@ def test_opting_out_discards_the_unwritten_queue(store: MemoryStore, clock: Fake
     for gone in (first, second, approved, stale):
         assert store.get(gone.core.id, INGEST_READER) is None
     assert store.list_needs_review("standup") == []
-    assert actions(store, "source_opted_out") == [(None, None)]
+    assert actions(store, "source_opted_out") == [(None, "standup")]
 
     # An admin may opt a source out too.
     opted_in(store)
@@ -415,7 +415,14 @@ def test_step_one_refuses_a_team_source_item_outside_its_opt_in(  # Review Focus
     opted_in(store)
     set_teams(store, "p1", [])
     _refused(store, clock, team_item("p1"), "approver_cannot_read_scope")
+    # The delegate still reads the scope, but the owner who opted in no longer does.
+    _refused(store, clock, team_item("p3"), "opt_in_not_current")
     set_teams(store, "p1", ["platform"])
+
+    # The stored state still names the delegate; the current config no longer does.
+    opted_in(store)
+    dropped = source_config(delegate=None)
+    _refused(store, clock, team_item("p3"), "opt_in_not_current", sources=[dropped])
 
     opted_in(store)
     other = ModelsConfig(classify=RoleConfig(model="other"))
@@ -486,12 +493,17 @@ def test_an_accept_under_a_void_opt_in_keeps_the_candidate(  # Review Focus 5
     opted_in(store)
     candidate = team_item(None)
     store.put_candidate(candidate)
+    # Approved earlier and pending write (an accept that stopped before the write): the
+    # consent check runs before the approval branch, so it is held back too.
+    pending = team_item(None, claim="Rollbacks need two approvals.")
+    store.put_candidate(pending)
+    store.approve(pending.core.id, "p1")
     graph: ScopeGraph = graph_of(store)
 
     def call(models: ModelsConfig) -> review.AcceptReport:
         return review.accept(
             store,
-            [candidate.core.id],
+            [candidate.core.id, pending.core.id],
             reviewer="p1",
             approver="p1",
             actor="p1",
@@ -502,10 +514,18 @@ def test_an_accept_under_a_void_opt_in_keeps_the_candidate(  # Review Focus 5
         )
 
     report = call(ModelsConfig(classify=RoleConfig(model="other")))
-    assert report.not_current == [candidate.core.id] and report.written == []
+    assert report.not_current == [candidate.core.id, pending.core.id] and report.written == []
     row = store.get(candidate.core.id, INGEST_READER)
     assert row is not None and row.status is Status.CANDIDATE and row.core.approval is None
+    held = store.get(pending.core.id, INGEST_READER)
+    assert held is not None and held.status is Status.CANDIDATE
+    assert held.core.approval is not None and held.core.approval.approver == "p1"
+    assert actions(store, "discard_candidate") == []
 
     opted_in(store)
     report = call(MODELS)
-    assert report.written[0].outcome is WriteOutcome.WRITTEN and report.not_current == []
+    assert [(r.id, r.outcome) for r in report.written] == [
+        (candidate.core.id, WriteOutcome.WRITTEN),
+        (pending.core.id, WriteOutcome.WRITTEN),
+    ]
+    assert report.not_current == []
