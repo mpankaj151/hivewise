@@ -40,7 +40,12 @@ from hivewise_core.config import Config
 from hivewise_core.config import build_roles as build_roles  # moved to core; re-exported
 from hivewise_core.connectors import Connector, Document, document_key
 from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError, StoreError
-from hivewise_core.ingest_context import is_kb_ask, knowledge_holders, tombstoned
+from hivewise_core.ingest_context import (
+    is_kb_ask,
+    is_team_source,
+    knowledge_holders,
+    tombstoned,
+)
 from hivewise_core.privacy.extract import ExtractionFailure
 from hivewise_core.privacy.pipeline import DocumentResult, PipelineConfig, Roles, run_document
 from hivewise_harvester.solo import Solo
@@ -406,12 +411,14 @@ class _Harvest:
         """Queue each candidate whose claim is not live, queued or forgotten: (queued, skipped).
 
         A question holds no claim: neither a live one nor a pending kb_ask one in the queue.
+        Nor does a team source's candidate naming the person as its linked speaker: it is in
+        no queue of theirs.
         """
         store, scope = self.solo.store, str(self.solo.scope)
         known = {
             item.content_hash
             for item in store.list_candidates(self.solo.reader.person_id)
-            if not is_kb_ask(item)
+            if not is_kb_ask(item) and not is_team_source(item)
         }
         known |= self.queued_hashes
         queued = skipped = 0

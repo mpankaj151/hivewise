@@ -521,7 +521,15 @@ def test_review_accept_over_http_writes_the_kb_add_candidate_by_its_approval(
     foreign = client.post("/v1/review/accept", json={"targets": [first]}, headers=p2)
     assert (foreign.status_code, foreign.json()) == (
         200,
-        {"data": {"written": [], "skipped_flagged": [], "not_found": [first], "stopped": None}},
+        {
+            "data": {
+                "written": [],
+                "skipped_flagged": [],
+                "not_found": [first],
+                "not_current": [],
+                "stopped": None,
+            }
+        },
     )
     rejected = client.post("/v1/review/reject", json={"item_ids": [first]}, headers=p2)
     assert (rejected.status_code, rejected.json()) == (200, {"data": []})

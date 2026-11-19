@@ -40,6 +40,11 @@ question (`is_kb_ask`), is written unsigned whatever the signer: ingest verifies
 approval. Ingest's step 1 rejects anything else unsigned, unless the context is
 server-side.
 
+A team source's candidate, approved or not, is first checked against its source's opt-in
+(`source_consent`, with the context's `sources` and `models`): while the opt-in does not
+stand its id is reported in `not_current`, and it is neither approved nor written, so it
+stays queued for an accept after a fresh opt-in.
+
 When the classify budget runs out, `accept` stops writing and says so in `stopped`. It
 still approves what later targets name, so the candidate in flight and every one after it
 stay pending write, and the next accept that names them writes them.
@@ -65,13 +70,14 @@ from ulid import ULID
 from hivewise_core.connectors import document_key
 from hivewise_core.errors import BudgetExhausted, CandidateError, NotFound
 from hivewise_core.ingest import WriteResult, check_person_input, ingest
-from hivewise_core.ingest_context import IngestContext, is_kb_add, is_kb_ask
+from hivewise_core.ingest_context import IngestContext, is_kb_add, is_kb_ask, source_name
 from hivewise_core.keys import sign_items
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.records import KeyRecord
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Item, Kind, SignedCore, Status
+from hivewise_core.sources import source_consent
 from hivewise_core.store import SEARCH_MAX, Reader, SearchQuery, Store
 
 # Why `edit` refuses a question (ruling F-1), whichever field it names.
@@ -92,6 +98,8 @@ class AcceptReport(BaseModel):
     written: list[WriteResult] = Field(default_factory=list)
     skipped_flagged: list[str] = Field(default_factory=list)
     not_found: list[str] = Field(default_factory=list)
+    # Team-source candidates whose source's opt-in no longer stands: kept, unapproved
+    not_current: list[str] = Field(default_factory=list)
     stopped: str | None = None  # "budget:classify" when writing stopped on the classify budget
 
 
@@ -280,7 +288,8 @@ def accept(
     """Approve and write what each target names in the queue `only` keeps through `ingest`
     with `context`; see the module docstring.
 
-    A target that names nothing in that queue is listed in `not_found`. An item named twice,
+    A target that names nothing in that queue is listed in `not_found`, and a team source's
+    candidate whose opt-in no longer stands in `not_current`. An item named twice,
     by a document and by its id, is handled once. A spent classify budget
     (`context.classifier.budget`) sets `stopped`; any other failure while writing raises.
     Either way the approved candidates not yet written stay pending write, to be retried by
@@ -311,7 +320,9 @@ def accept(
             if item.core.id in seen:
                 continue
             seen.add(item.core.id)
-            if item.core.approval is not None:
+            if not _consented(store, item, context):
+                report.not_current.append(item.core.id)
+            elif item.core.approval is not None:
                 approved.append(item)
             elif INJECTION_SUSPECT in item.flags and not include_flagged:
                 report.skipped_flagged.append(item.core.id)
@@ -328,6 +339,18 @@ def accept(
         elif report.stopped is None:
             _write(store, _signed(approved, signer), report, actor=actor, context=context)
     return report
+
+
+def _consented(store: Store, item: Item, context: IngestContext) -> bool:
+    """Whether the item may be approved and written: any item that is not a team source's,
+    and a team source's only while its opt-in stands (`source_consent`)."""
+    name = source_name(item)
+    if name is None:
+        return True
+    reason = source_consent(
+        store, name, configs=context.sources, models=context.models, graph=context.graph
+    )
+    return reason is None
 
 
 def _signed(

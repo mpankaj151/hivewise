@@ -7,7 +7,7 @@ from here, and it imports nothing from `ingest`, `disputes` or `serving`, so the
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -15,6 +15,7 @@ from enum import StrEnum
 from pydantic import BaseModel
 
 from hivewise_core.classify import ClassifyRole
+from hivewise_core.config import ModelsConfig, SourceConfig
 from hivewise_core.errors import NotFound
 from hivewise_core.owners import OwnersFile, Routing
 from hivewise_core.records import (
@@ -141,6 +142,9 @@ class IngestContext:
     `escalate_after` is how long an open question waits with its expert before it goes to the
     next one, and `auto_close_confidence` the match confidence at or above which a question
     closes with no confirmation (None: never).
+    `sources` and `models` are the server's `[[sources]]` and `[models]`: a team-source item
+    is written only while its source's opt-in stands against them, so with no sources every
+    one is refused.
     """
 
     classifier: ClassifyRole
@@ -155,6 +159,8 @@ class IngestContext:
     now: Callable[[], datetime] = _utc_now
     escalate_after: timedelta = timedelta(days=3)
     auto_close_confidence: float | None = None
+    sources: Sequence[SourceConfig] = ()
+    models: ModelsConfig = field(default_factory=ModelsConfig)
 
 
 def audit(

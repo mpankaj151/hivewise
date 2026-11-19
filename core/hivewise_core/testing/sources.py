@@ -1,6 +1,7 @@
 """Test helpers every team-source test module shares: a team document, a completer that
 records its prompts, the three model roles, the stored persons with a confirmed speaker name,
-and a check for a secret that reached a prompt JSON-escaped.
+a check for a secret that reached a prompt JSON-escaped, the standing source's config and its
+owner's opt-in.
 """
 
 from __future__ import annotations
@@ -10,12 +11,14 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Literal
 
+from hivewise_core.config import ModelsConfig, SourceConfig
 from hivewise_core.connectors import Document, Segment
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Completer, Completion, FakeEmbedder, OfflineCompleter, TokenBudget
 from hivewise_core.privacy.pipeline import Roles
-from hivewise_core.records import Identities, Person
+from hivewise_core.records import Identities, Person, SourceState
 from hivewise_core.scopes import ScopeGraph
+from hivewise_core.sources import opt_in
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import T0, TEAM_PERSONS, FakeClock
 
@@ -96,3 +99,41 @@ def graph_of(store: Store) -> ScopeGraph:
 def leaks(secret: str, text: str) -> bool:
     """Whether `secret` is in `text` as typed or JSON-escaped, as a team prompt carries it."""
     return secret in text or json.dumps(secret, ensure_ascii=False)[1:-1] in text
+
+
+# The model roles every core test passes as `models`: each one `fake`, the default.
+MODELS = ModelsConfig()
+
+
+def source_config(name: str = "standup", **overrides: Any) -> SourceConfig:
+    """The standing source: connector "fake", scope team:platform, owner p1, delegate p3,
+    with `overrides` laid over it."""
+    fields: dict[str, Any] = {
+        "name": name,
+        "connector": "fake",
+        "scope": "team:platform",
+        "owner": "p1",
+        "delegate": "p3",
+    }
+    return SourceConfig(**(fields | overrides))
+
+
+def opted_in(
+    store: Store,
+    config: SourceConfig | None = None,
+    *,
+    models: ModelsConfig = MODELS,
+    now: datetime = T0,
+) -> SourceState:
+    """`opt_in` of `config` (the standing source when None) with `models`, by its owner, in
+    the graph of the store's persons; the state as stored."""
+    source = config or source_config()
+    return opt_in(
+        store,
+        source,
+        models=models,
+        person_id=source.owner,
+        graph=ScopeGraph.from_persons(store.list_persons()),
+        now=now,
+        actor=source.owner,
+    )

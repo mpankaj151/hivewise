@@ -11,7 +11,10 @@
   the signature must hold over the core. The approver must read the item's scope now, in the
   context's graph; the signed approved_at is never consulted. A `kb_add` candidate carries
   no signature: it is verified by its approval, whose approver must be a known person who
-  reads the scope.
+  reads the scope. So is a team source's candidate (`_verify_team_source`): its source must
+  be opted in, in exactly the item's scope; its approver must be the source's owner or
+  delegate and read the scope now; and the opt-in must still stand against the context's
+  `[[sources]]` and `[models]`, checked before classify ever sees the text.
 - Step 2, the tombstone check. A forget tombstone blocks the claim; a retraction tombstone
   only a copy whose every source was captured before it.
 - Step 3, the exact-duplicate merge, always within the candidate's own scope. Every merge
@@ -101,8 +104,10 @@ from hivewise_core.ingest_context import (
     dismiss_item_notices,
     ingestion_order,
     is_kb_add,
+    is_team_source,
     knowledge_holders,
     notify_wider_conflict,
+    source_name,
     tombstoned,
 )
 from hivewise_core.ingest_context import WIDER_CONFLICT as WIDER_CONFLICT
@@ -128,6 +133,7 @@ from hivewise_core.schema import (
     canonical_signed_json,
 )
 from hivewise_core.scopes import ScopeGraph
+from hivewise_core.sources import source_consent
 from hivewise_core.store import InsertOutcome, Store
 from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY, base_trust, compute_trust
 
@@ -332,6 +338,8 @@ def _verify_and_authorise(store: Store, item: Item, context: IngestContext) -> s
     if core.approval is None:  # _require_approved refused it before anything was written
         raise CandidateError(f"ingest takes approved candidates; {core.id} is not")
     approver, scope = core.approval.approver, str(core.scope)
+    if is_team_source(item):
+        return _verify_team_source(store, item, context)
     if is_kb_add(item):
         # Verified by its approval: the approver is a known person who reads the scope now.
         # can_read alone would pass an unknown approver in their own person scope.
@@ -343,6 +351,35 @@ def _verify_and_authorise(store: Store, item: Item, context: IngestContext) -> s
             return problem
     # Read now, in the context's graph; the signed approved_at could be backdated.
     return None if context.graph.can_read(approver, scope) else "approver_cannot_read_scope"
+
+
+def _verify_team_source(store: Store, item: Item, context: IngestContext) -> str | None:
+    """Step 1 for a team source's candidate: the reason it is rejected, or None.
+
+    It carries no signature, whatever `context.server_side` is: its approval is its
+    provenance. Its source must be opted in, in the item's scope; its approver must be the
+    stored owner or delegate (a linked speaker is the author, never the reviewer) and read
+    the scope now; and the opt-in must still stand against the context's `[[sources]]` and
+    `[models]`. That last check runs here, before classify, so a void opt-in never sends the
+    item's text to the classify role.
+    """
+    name = source_name(item)
+    if item.core.approval is None or name is None:  # _verify_and_authorise checked both
+        raise CandidateError(f"ingest takes approved candidates; {item.core.id} is not")
+    approver, scope = item.core.approval.approver, str(item.core.scope)
+    state = store.get_source_state(name)
+    if state is None or state.opted_in_at is None:
+        return "source_not_opted_in"
+    if scope != state.scope:
+        return "scope_not_configured"
+    if approver not in (state.owner, state.delegate):
+        return "approver_not_source_reviewer"
+    if approver not in context.graph.readers_of(scope):
+        return "approver_cannot_read_scope"
+    consent = source_consent(
+        store, name, configs=context.sources, models=context.models, graph=context.graph
+    )
+    return None if consent is None else "opt_in_not_current"
 
 
 def _signature_problem(store: Store, item: Item, approver: str) -> str | None:

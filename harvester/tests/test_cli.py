@@ -54,6 +54,7 @@ from hivewise_core.records import (
     TombstoneKind,
     keyed_hash,
 )
+from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import (
     ITEM_ID_PATTERN,
     Author,
@@ -71,7 +72,7 @@ from hivewise_core.testing.factories import ALICE, BOB, T0, TEAM_PERSONS, make_i
 from hivewise_core.testing.questions import make_question
 from hivewise_harvester import cli, review, team
 from hivewise_harvester.cli import _common, app
-from hivewise_harvester.cli.review_cmd import _header
+from hivewise_harvester.cli.review_cmd import _accept_lines, _header
 from hivewise_harvester.harvest import HarvestStatus, build_roles, load_status, save_status
 from hivewise_harvester.keys import (
     DEVICE_KEY_FILENAME,
@@ -1666,6 +1667,30 @@ def test_a_reserved_harvester_id_is_refused(tmp_path: Path, reserved: str) -> No
     result = runner.invoke(app, ["status", "--dir", str(fresh)])
     assert result.exit_code == 1 and "[solo].harvester_id is reserved" in result.stderr
     assert sorted(path.name for path in fresh.iterdir()) == ["kb.toml"]
+
+
+def test_a_source_harvester_id_is_reserved(tmp_path: Path) -> None:
+    # A team source's marker: a device using it would pass its items off as a source's.
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    _rewrite_config(tmp_path, 'harvester_id = "kb-cli"', 'harvester_id = "source:standup"')
+    with pytest.raises(ConfigError) as raised:
+        open_solo(tmp_path)
+    assert str(raised.value).endswith("[solo].harvester_id is reserved")
+    assert "standup" not in str(raised.value)
+
+
+def test_accept_lines_name_a_void_opt_in() -> None:
+    assert _accept_lines(review.AcceptReport(not_current=["x"])) == (
+        [],
+        ["opt-in no longer current: x"],
+        1,
+    )
+    lines = _accept_lines(review.AcceptReport(not_current=["x\ny"]))[1]
+    assert lines == [f"opt-in no longer current: {one_line_safe('x\ny')}"]
+    # Beside a target not found, each prints, and the code is still 1.
+    report = review.AcceptReport(not_found=["a"], not_current=["b"])
+    assert _accept_lines(report) == ([], ["not found: a", "opt-in no longer current: b"], 1)
 
 
 def test_kb_status_counts_rejections_by_reason(tmp_path: Path) -> None:

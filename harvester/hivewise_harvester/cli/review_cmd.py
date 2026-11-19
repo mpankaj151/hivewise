@@ -76,7 +76,8 @@ _QUESTIONS = [KB_ASK_HARVESTER_ID]
 def _expire(solo: Solo) -> None:
     """Expire the stale candidates in the local queue. Off the team store that includes the
     solo person's flagged questions; on it the server's sweep expires flagged questions, so
-    only the operator's own candidates are expired here, as before."""
+    only the operator's own candidates are expired here, as before, and never a team
+    source's candidate naming them as its linked speaker (`team.mine_here`)."""
     window = timedelta(days=solo.config.harvest.review_expiry_days)
     questions = not solo.on_team_store
     expired = review.expire_candidates(
@@ -85,6 +86,7 @@ def _expire(solo: Solo) -> None:
         now=datetime.now(UTC),
         window=window,
         actor="review",
+        only=team.mine_here(solo),
         harvester_ids=_QUESTIONS if questions else (),
         reader=solo.reader if questions else None,
     )
@@ -541,8 +543,9 @@ def review_show(
 def _accept_lines(report: review.AcceptReport) -> tuple[list[str], list[str], int]:
     """What `kb review accept` prints for `report`, locally and with --server: the stdout
     lines (each write, the injection-suspect candidates skipped, a stop), the stderr lines
-    (each target not found, as one safe line), and the exit code, 1 when targets were not
-    found and nothing else happened."""
+    (each target not found, then each candidate whose source's opt-in no longer stands, as
+    one safe line), and the exit code, 1 when targets were not found or not current and
+    nothing else happened."""
     out = [write_line(result) for result in report.written]
     skipped = report.skipped_flagged
     if skipped:
@@ -556,7 +559,9 @@ def _accept_lines(report: review.AcceptReport) -> tuple[list[str], list[str], in
     if report.stopped is not None:
         out.append(f"stopped: {one_line_safe(report.stopped)}")
     err = [f"not found: {one_line_safe(missing)}" for missing in report.not_found]
-    code = 1 if report.not_found and not (report.written or skipped or report.stopped) else 0
+    err += [f"opt-in no longer current: {one_line_safe(stale)}" for stale in report.not_current]
+    refused = report.not_found or report.not_current
+    code = 1 if refused and not (report.written or skipped or report.stopped) else 0
     return out, err, code
 
 

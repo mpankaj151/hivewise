@@ -17,7 +17,7 @@ from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import build_classifier
 from hivewise_core.disputes import adopt_legacy_disagreements, legacy_disagreement_pairs
 from hivewise_core.errors import ConfigError
-from hivewise_core.ingest_context import IngestContext, is_kb_ask
+from hivewise_core.ingest_context import IngestContext, is_kb_ask, is_team_source
 from hivewise_core.owners import OwnersFile
 from hivewise_core.records import Dispute, Person
 from hivewise_core.schema import Item
@@ -161,6 +161,8 @@ def reviewable_here(solo: Solo) -> Callable[[Item], bool] | None:
     they are its reviewer: its `assigned_expert`, or, with none, an admin who did not ask
     it. So the operator never sees, settles or rewrites their own flagged question in a
     team or org scope, whatever role they hold; nor one whose scope they have since left.
+    A team source's candidate never passes, though it names the operator as its linked
+    speaker: it is reviewed by its source's owner or delegate on the server.
     """
     if not solo.on_team_store:
         return None
@@ -169,7 +171,7 @@ def reviewable_here(solo: Solo) -> Callable[[Item], bool] | None:
 
     def reviews(item: Item) -> bool:
         if not is_kb_ask(item):
-            return item.core.author.person_id == person_id
+            return item.core.author.person_id == person_id and not is_team_source(item)
         return reviews_question(item)
 
     return reviews
@@ -185,7 +187,8 @@ def mine_here(solo: Solo) -> Callable[[Item], bool] | None:
     admin who did not ask it). The expired items in the scopes they read are many members'
     review queues, so another member's expired candidate fails, and so does the operator's
     own expired flagged question in a team or org scope that someone else reviews: its
-    asker never revives it, as they never approve it.
+    asker never revives it, as they never approve it. A team source's item never passes, as
+    in `reviewable_here`.
     """
     if not solo.on_team_store:
         return None
@@ -197,7 +200,7 @@ def mine_here(solo: Solo) -> Callable[[Item], bool] | None:
         if not graph.can_read(person_id, str(item.core.scope)):
             return False
         if not is_kb_ask(item):
-            return item.core.author.person_id == person_id
+            return item.core.author.person_id == person_id and not is_team_source(item)
         return reviews_question(item)
 
     return mine
