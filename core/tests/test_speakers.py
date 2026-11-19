@@ -64,6 +64,31 @@ def test_a_body_is_never_rewritten_by_labelling() -> None:
     assert label_segments([seg("Carol C.", " \n "), seg("Priya", "ok")]).speakers == {"S1": "Priya"}
 
 
+def test_a_name_of_only_punctuation_is_no_speaker() -> None:
+    labelled = label_segments([seg("...", "a"), seg("Priya", "b"), seg("!!!", "c")])
+    assert [(s.speaker, s.text) for s in labelled.segments] == [
+        ("S?", "a"),
+        ("S1", "b"),
+        ("S?", "c"),
+    ]
+    assert labelled.speakers == {"S1": "Priya"}
+
+
+@pytest.mark.parametrize("speaker", ["Carol C.", "S", "S0x", "s1", "S1 ", "S??", "S\u0661", ""])
+def test_a_speaker_that_is_not_a_label_is_refused(speaker: str) -> None:
+    # A raw name fails closed at the model boundary, whatever its body; the message names
+    # no value.
+    for body in ["Fine.", "   "]:
+        with pytest.raises(ValueError, match="^a segment's speaker is not a label$"):
+            segment_chunks([seg("S1", "ok"), seg(speaker, body)], max_chars=500)
+    with pytest.raises(ValueError, match="^a segment's speaker is not a label$"):
+        encode_segment(speaker, "Fine.")
+    assert lines(segment_chunks([seg("S12", "a"), seg("S?", "b")], max_chars=500)[0]) == [
+        {"speaker": "S12", "text": "a"},
+        {"speaker": "S?", "text": "b"},
+    ]
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -162,7 +187,7 @@ def test_name_terms_hold_each_name_and_its_parts() -> None:
     ]
     assert name_terms(["Shah, Priya"]) == ["Shah, Priya", "Priya", "Shah"]
     assert name_terms(["(Priya) Shah:"]) == ["(Priya) Shah:", "Priya", "Shah"]
-    assert name_terms(["José Diaz"]) == ["José Diaz", "Diaz", "José"]
+    assert name_terms(["Jose\u0301 Diaz"]) == ["Jos\u00e9 Diaz", "Diaz", "Jos\u00e9"]
     assert name_terms(["Sean O'Brien"]) == ["Sean O'Brien", "O'Brien", "Sean"]
     assert name_terms(["  Priya  ", "Priya"]) == ["Priya"]
     assert name_terms([]) == []
@@ -184,3 +209,6 @@ def test_a_speaker_is_resolved_only_by_a_confirmed_speaker_name() -> None:
     alice = persons[0].model_copy(update={"identities": Identities(speaker_names=["Carol C."])})
     assert alice.person_id == "p1"
     assert resolve_speaker("Carol C.", [alice, *persons[1:]]) is None  # two persons hold it
+    # A name whose key is empty resolves to no one, even beside a confirmed name of the same.
+    dots = carol.model_copy(update={"identities": Identities(speaker_names=["..."])})
+    assert resolve_speaker("!!!", [dots]) is None

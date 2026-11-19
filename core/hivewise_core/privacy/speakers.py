@@ -34,6 +34,8 @@ SPEAKER_NAME_MAX = 80
 _RAW_BOUNDARIES = {ord(ch): f"\\u{ord(ch):04x}" for ch in "\u0085\u2028\u2029"}
 # No character encodes to more than six (a `\uXXXX` escape).
 _MAX_ESCAPE = 6
+# What `label_segments` writes in place of a speaker's name.
+_LABEL = re.compile(rf"S(?:[0-9]+|{re.escape(UNKNOWN_LABEL[1:])})")
 
 
 class Labelled(BaseModel):
@@ -45,8 +47,9 @@ class Labelled(BaseModel):
 
 def label_segments(segments: Sequence[Segment]) -> Labelled:
     """Label each speaker `S1`, `S2`, ... in order of first appearance, keyed by
-    `normalise_claim(name)`; a speaker that is None or blank is `UNKNOWN_LABEL`. Segments
-    whose text is blank are dropped; every other text is kept exactly as given."""
+    `normalise_claim(name)`; a speaker that is None, or whose key is empty (blank, or only
+    punctuation), is no speaker and is `UNKNOWN_LABEL`. Segments whose text is blank are
+    dropped; every other text is kept exactly as given."""
     labels: dict[str, str] = {}
     speakers: dict[str, str] = {}
     out: list[Segment] = []
@@ -54,10 +57,10 @@ def label_segments(segments: Sequence[Segment]) -> Labelled:
         if not segment.text.strip():
             continue
         name = segment.speaker
-        if name is None or not name.strip():
+        key = "" if name is None else normalise_claim(name)
+        if name is None or not key:
             label = UNKNOWN_LABEL
         else:
-            key = normalise_claim(name)
             if key not in labels:
                 labels[key] = f"S{len(labels) + 1}"
                 speakers[labels[key]] = name
@@ -67,7 +70,12 @@ def label_segments(segments: Sequence[Segment]) -> Labelled:
 
 
 def encode_segment(label: str, text: str) -> str:
-    """One JSON Lines line for one segment; it holds no `str.splitlines` boundary."""
+    """One JSON Lines line for one segment; it holds no `str.splitlines` boundary.
+
+    `label` must be a label (`S<n>` or `UNKNOWN_LABEL`), so a raw speaker name never reaches
+    a model: anything else raises `ValueError`, whose message names no value."""
+    if not _LABEL.fullmatch(label):
+        raise ValueError("a segment's speaker is not a label")
     return json.dumps({"speaker": label, "text": text}, ensure_ascii=False).translate(
         _RAW_BOUNDARIES
     )
@@ -94,10 +102,12 @@ def _fit(label: str, piece: str, *, max_chars: int, floor: int) -> list[str]:
 
 def _encoded_lines(segment: Segment, max_chars: int) -> list[str]:
     label = UNKNOWN_LABEL if segment.speaker is None else segment.speaker
+    # Checked before the blank skip, so a raw name fails closed whatever its body.
+    empty = encode_segment(label, "")
     body = segment.text.strip()
     if not body:
         return []
-    room = max_chars - len(encode_segment(label, ""))
+    room = max_chars - len(empty)
     floor = room // _MAX_ESCAPE
     if floor < 1:
         raise ValueError("max_chars cannot hold an encoded line")
@@ -117,7 +127,9 @@ def segment_chunks(segments: Sequence[Segment], *, max_chars: int) -> list[Chunk
     Each body is stripped; a blank one gives no line. A body too long for one line is cut
     where `cut_point` would cut it, each piece its own line under the same label, and a piece
     whose escapes still overflow is cut again, never below a sixth of the room a line leaves.
-    Lines are packed in order, joined by "\\n"; a chunk never breaks inside a line.
+    Lines are packed in order, joined by "\\n"; a chunk never breaks inside a line. A speaker
+    that is not a label (`S<n>` or `UNKNOWN_LABEL`; None is `UNKNOWN_LABEL`) raises
+    `ValueError`, so a raw name never reaches a model.
     """
     if max_chars < 1:
         raise ValueError("max_chars must be at least 1")
