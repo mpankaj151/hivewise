@@ -23,6 +23,7 @@ called, retried with backoff, and never written back over a state the server set
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Literal, Protocol
@@ -58,6 +59,8 @@ from hivewise_core.schema import LIVE_STATUSES, Item, LinkType, Status, new_item
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.sources import reviews_candidate, sources_reviewed_by
 from hivewise_core.store import Reader, Store
+
+logger = logging.getLogger(__name__)
 
 UNSENDABLE_FLAGS = frozenset({INJECTION_SUSPECT, KEY_COMPROMISED})
 
@@ -825,9 +828,14 @@ def _deliver_one(
             report.rate_limited.append(message.id)
         return
 
-    # 2. Render against membership as it is now, read for this message.
+    # 2. Render against membership as it is now, read for this message. A render that raises
+    # leaves the message as it is, logged by type, and stops no later message.
     graph = ScopeGraph.from_persons(store.list_persons())
-    rendered = render(store, message, configs=configs, graph=graph, public_url=public_url)
+    try:
+        rendered = render(store, message, configs=configs, graph=graph, public_url=public_url)
+    except Exception as exc:
+        logger.warning("message %s not rendered: %s", message.id, type(exc).__name__)
+        return
     if rendered is None:
         with store.batch():
             current = _pending(store, message.id)
@@ -930,7 +938,8 @@ def deliver_due(
     1. A NOTICE or REVIEW_QUEUE to a recipient already sent `max_per_recipient` direct
        messages in the window waits until the earliest of them leaves it.
     2. It is rendered against membership read for it now; a message that renders None is
-       retired (`retire_message`).
+       retired (`retire_message`). A render that raises leaves the message as it is, logged
+       by its id and the exception's type, and the run goes on to the next message.
     3. The attempt is recorded, with every item it may carry in `included` and the next try
        in `not_before`, before the transport is called.
     4. The transport is called outside any batch, with the message's id as its key.

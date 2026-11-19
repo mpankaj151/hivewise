@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -56,6 +57,8 @@ SOURCE_TEXT_ROLES = ("extract", "redact", "screen", "embed", "classify", "answer
 
 # What a base URL urlsplit cannot read hashes as, so its text never enters the digest.
 _INVALID_URL = "(invalid url)"
+
+logger = logging.getLogger(__name__)
 
 NOT_THE_OWNER = "not the source's owner"
 SOURCE_CHANGED = "the source changed; read it again"
@@ -276,6 +279,23 @@ def reviews_candidate(item: Item, states: Sequence[SourceState]) -> bool:
 # How the server builds a connector of each type from its `[[sources]]` table. M4b registers
 # none; M4c registers its two. A source whose type no builder knows is paused (Task 14).
 CONNECTOR_BUILDERS: dict[str, Callable[[SourceConfig], Connector]] = {}
+
+
+def build_connectors(sources: Sequence[SourceConfig]) -> dict[str, Connector]:
+    """A connector for each source whose type `CONNECTOR_BUILDERS` knows, by source name. A
+    builder that raises `HivewiseError` (a missing option or credential, say) leaves its
+    source out, logged by its name and the error's type; the worker then pauses it."""
+    built: dict[str, Connector] = {}
+    for config in sources:
+        builder = CONNECTOR_BUILDERS.get(config.connector)
+        if builder is None:
+            continue
+        try:
+            built[config.name] = builder(config)
+        except HivewiseError as exc:
+            logger.warning("%s: connector not built: %s", config.name, type(exc).__name__)
+    return built
+
 
 # A failed run waits at most this long before its next.
 MAX_BACKOFF = timedelta(hours=24)

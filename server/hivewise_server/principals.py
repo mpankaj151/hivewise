@@ -146,13 +146,16 @@ def resolve_caller(request: Request, *, ctx: ServerContext) -> Caller:
 
     The owners file is refreshed first, then the review queue's expiry sweep runs when it is
     due (`expire_review_queue`), then the open questions' sweep (`sweep_questions`), both
-    outside any acting block. A user the bearer middleware authenticated is the
+    outside any acting block. With `[worker] enabled` the two sweeps are `kb worker`'s alone,
+    so the schedule has one owner; the owners file is still refreshed here, since a request
+    must route by the file as it is. A user the bearer middleware authenticated is the
     kind its verified claims name; any other request carrying an Authorization header is
     Unauthenticated, never the cookie's person; else the session cookie names a person.
     """
     ctx.refresh_owners()
-    ctx.expire_review_queue()
-    ctx.sweep_questions()
+    if not ctx.config.worker.enabled:
+        ctx.expire_review_queue()
+        ctx.sweep_questions()
     graph = ctx.graph()
     user = request.scope.get("user")
     if isinstance(user, AuthenticatedUser):

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from datetime import timedelta
 from typing import Any, cast
 
 import pytest
 
+from hivewise_core import notifier
 from hivewise_core.config import NotifierConfig
 from hivewise_core.disputes import open_or_join
 from hivewise_core.errors import (
@@ -159,6 +161,48 @@ def test_a_due_message_is_sent_once_and_marked_sent(store: MemoryStore, clock: F
     )
     assert stored(store, later.id).state is MessageState.PENDING
     assert stored(store, later.id).attempts == 0
+
+
+def test_a_render_that_raises_stops_no_later_message(
+    store: MemoryStore,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """One message whose render raises is left as it is, logged by type, and every later
+    message is still delivered (Task 11 review, Minor 5)."""
+    notify(store, fact(store), NoticeKind.CONTESTED, "p3")
+    notify(store, fact(store, "Builds pin the toolchain."), NoticeKind.CONTESTED, "p3")
+    first, second = enqueue_notices(store, now=T0, actor="t")
+    real = notifier.render
+
+    def render_once(store: Store, message: OutboxMessage, **kwargs: Any) -> Rendered | None:
+        if message.id == first.id:
+            raise RuntimeError("boom-503")
+        return real(store, message, **kwargs)
+
+    monkeypatch.setattr(notifier, "render", render_once)
+    transport = FakeTransport()
+
+    with caplog.at_level(logging.INFO, logger="hivewise_core.notifier"):
+        report = deliver(store, transport, T0)
+
+    leaked = any("boom" in record.getMessage() for record in caplog.records)
+    assert not leaked
+    assert report.sent == [second.id]
+    assert [sent.key for sent in transport.sent] == [second.id]
+    left = stored(store, first.id)
+    assert (left.state, left.attempts, left.not_before, left.error) == (
+        MessageState.PENDING,
+        0,
+        T0,
+        None,
+    )
+    assert [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.name == "hivewise_core.notifier"
+    ] == [(logging.WARNING, f"message {first.id} not rendered: RuntimeError")]
 
 
 def test_a_recipient_who_lost_the_scope_gets_nothing(store: MemoryStore, clock: FakeClock) -> None:

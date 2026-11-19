@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import logging
 import os
 import re
 import shutil
@@ -22,6 +23,7 @@ from typer.testing import CliRunner
 from ulid import ULID
 
 import hivewise_server.main
+import hivewise_server.worker
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import (
     CONFIG_FILENAME,
@@ -70,8 +72,9 @@ from hivewise_core.schema import (
 from hivewise_core.store import Reader, SearchHit, SearchQuery, Store
 from hivewise_core.testing.factories import ALICE, BOB, T0, TEAM_PERSONS, make_item, make_key
 from hivewise_core.testing.questions import make_question
+from hivewise_core.wire import OutboxCounts, QuestionCounts, SourceStatus
 from hivewise_harvester import cli, review, team
-from hivewise_harvester.cli import _common, app
+from hivewise_harvester.cli import _common, _team_lines, app
 from hivewise_harvester.cli.review_cmd import _accept_lines, _header
 from hivewise_harvester.harvest import HarvestStatus, build_roles, load_status, save_status
 from hivewise_harvester.keys import (
@@ -4044,6 +4047,114 @@ def test_kb_server_runs_the_server_entry_point(
     result = runner.invoke(app, ["server", "--dir", str(tmp_path), "--host", "0.0.0.0"])
     assert result.exit_code == 0, result.output
     assert calls[-1] == (tmp_path, {"host": "0.0.0.0", "port": None})
+
+
+def test_kb_worker_runs_the_worker_entry_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The real entry point configures logging first: put back what it changes.
+    monkeypatch.setattr(logging, "basicConfig", lambda **kw: None)
+    for name in ("hivewise_server", "hivewise_core"):
+        monkeypatch.setattr(logging.getLogger(name), "level", logging.getLogger(name).level)
+    # It refuses a kb.toml without [server] and [oidc], naming them only.
+    (tmp_path / "kb.toml").write_text(default_config_toml())
+    result = runner.invoke(app, ["worker", "--dir", str(tmp_path), "--once"])
+    message = f"{tmp_path / 'kb.toml'}: [server] and [oidc] are required by kb server\n"
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", message)
+
+    calls: list[tuple[Path, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        hivewise_server.worker, "run", lambda directory, **kw: calls.append((directory, kw))
+    )
+    result = runner.invoke(app, ["worker", "--dir", str(tmp_path), "--once"])
+    assert result.exit_code == 0, result.output
+    assert calls == [(tmp_path, {"once": True})]
+    result = runner.invoke(app, ["worker", "--dir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert calls[-1] == (tmp_path, {"once": False})
+
+    def refuse(directory: Path, **kw: Any) -> None:
+        raise ConfigError("set [worker] enabled = true in kb.toml to run kb worker")
+
+    monkeypatch.setattr(hivewise_server.worker, "run", refuse)
+    result = runner.invoke(app, ["worker", "--dir", str(tmp_path)])
+    disabled = "set [worker] enabled = true in kb.toml to run kb worker\n"
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", disabled)
+
+
+def test_kb_worker_without_the_extra_names_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_find_spec = importlib.util.find_spec
+
+    def find_spec(name: str, *args: Any, **kwargs: Any) -> Any:
+        return None if name == "hivewise_server" else real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    result = runner.invoke(app, ["worker", "--dir", str(tmp_path)])
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", f"{_NO_SERVER_EXTRA}\n")
+
+
+def test_status_prints_source_and_outbox_lines() -> None:
+    def status(**kw: Any) -> SourceStatus:
+        return SourceStatus(
+            name="standup",
+            scope="team:platform",
+            connector="fake",
+            owner="p1",
+            delegate="p3",
+            digest="d" * 64,
+            opted_in=True,
+            ready=None,
+            paused=None,
+            last_ok=None,
+            next_run=None,
+            documents_waiting=0,
+            candidates_waiting=0,
+        ).model_copy(update=kw)
+
+    def lines(sources: list[SourceStatus], outbox: OutboxCounts) -> list[str]:
+        return _team_lines(
+            disputes_without_owner=[],
+            contested_unlisted=[],
+            flagged_notes=0,
+            notices=0,
+            held=0,
+            held_orphaned=[],
+            questions=QuestionCounts(),
+            questions_without_expert=[],
+            sources=sources,
+            outbox=outbox,
+        )
+
+    head = "source standup (team:platform):"
+    assert lines([status(opted_in=False)], OutboxCounts()) == [f"{head} not opted in"]
+    assert lines([status(ready="config_changed")], OutboxCounts()) == [f"{head} needs a new opt-in"]
+    assert lines(
+        [status(ready="owner_cannot_read_scope", paused="source:ConnectorError")], OutboxCounts()
+    ) == [f"{head} not ready: owner_cannot_read_scope"]
+    assert lines(
+        [status(paused="source:ConnectorError", documents_waiting=2)], OutboxCounts(pending=2)
+    ) == [
+        f"{head} paused: source:ConnectorError, 2 documents to review",
+        "outbox: 2 pending, 0 failed, 0 not deletable",
+    ]
+    assert lines([status()], OutboxCounts()) == [f"{head} ok"]
+    assert lines([], OutboxCounts()) == []
+    assert lines(
+        [status(spend={"extract": 120, "screen": 30}, needs_review=1, flagged_chunks=2)],
+        OutboxCounts(),
+    ) == [
+        f"{head} ok",
+        "  spend: extract 120, redact 0, screen 30; 1 chunks need review, 0 dropped, 2 flagged",
+    ]
+    # Text the server sent is one safe line.
+    hostile = status(name="standup\nforged: ok", paused="source:X\x1b[2J")
+    assert lines([hostile], OutboxCounts(failed=1, undeletable=3)) == [
+        "source standup forged: ok (team:platform): paused: source:X [2J",
+        "outbox: 0 pending, 1 failed, 3 not deletable",
+    ]
+    assert runner.invoke(app, ["worker", "--help"]).exit_code == 0
 
 
 # --- open questions in the review queue and in search ----------------------------------------

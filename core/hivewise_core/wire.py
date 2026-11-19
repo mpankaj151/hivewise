@@ -130,6 +130,15 @@ class QueueCounts(BaseModel):
     expired: int
 
 
+class OutboxCounts(BaseModel):
+    """The notifier's outbox as an admin's GET /v1/status counts it: the messages waiting to
+    be sent, those that failed for good, and those sent that could not be deleted."""
+
+    pending: int = 0
+    failed: int = 0
+    undeletable: int = 0
+
+
 class TeamStatus(BaseModel):
     """GET /v1/status: the team store as the signed-in person reads it.
 
@@ -139,7 +148,9 @@ class TeamStatus(BaseModel):
     what the caller's own review, notices and held lists hold. `questions` counts what
     `kb questions` shows the caller. `contested_unlisted`, `held_orphaned` and
     `questions_without_expert` (the readable open questions no eligible expert holds) are an
-    admin's lists, empty for anyone else."""
+    admin's lists, empty for anyone else. `sources` is each team source the caller owns,
+    is the delegate of, or as an admin sees (GET /v1/sources); `outbox` is an admin's
+    counts, all zero for anyone else."""
 
     person_id: str
     counts: dict[str, int]
@@ -152,6 +163,8 @@ class TeamStatus(BaseModel):
     held_orphaned: list[str]
     questions: QuestionCounts = Field(default_factory=QuestionCounts)
     questions_without_expert: list[str] = Field(default_factory=list)
+    sources: list[SourceStatus] = Field(default_factory=list)
+    outbox: OutboxCounts = Field(default_factory=OutboxCounts)
 
 
 class TombstoneEntry(BaseModel):
