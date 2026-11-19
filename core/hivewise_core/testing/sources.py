@@ -1,0 +1,98 @@
+"""Test helpers every team-source test module shares: a team document, a completer that
+records its prompts, the three model roles, the stored persons with a confirmed speaker name,
+and a check for a secret that reached a prompt JSON-escaped.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from datetime import datetime
+from typing import Any, Literal
+
+from hivewise_core.connectors import Document, Segment
+from hivewise_core.memory_store import MemoryStore
+from hivewise_core.models import Completer, Completion, FakeEmbedder, OfflineCompleter, TokenBudget
+from hivewise_core.privacy.pipeline import Roles
+from hivewise_core.records import Identities, Person
+from hivewise_core.scopes import ScopeGraph
+from hivewise_core.store import Store
+from hivewise_core.testing.factories import T0, TEAM_PERSONS, FakeClock
+
+
+def meeting(
+    *segments: tuple[str | None, str],
+    link: str = "meeting://standup/2026-10-01",
+    kind: Literal["meeting", "slack"] = "meeting",
+    captured_at: datetime = T0,
+) -> Document:
+    """A team document from the fake connector: one segment per (speaker, text) pair."""
+    return Document(
+        connector="fake",
+        link=link,
+        kind=kind,
+        text="",
+        segments=[Segment(speaker=speaker, text=text) for speaker, text in segments],
+        captured_at=captured_at,
+    )
+
+
+class RecordingCompleter:
+    """Wraps a completer and keeps every prompt it is sent, in order."""
+
+    def __init__(self, inner: Completer) -> None:
+        self._inner = inner
+        self.model_id: str = inner.model_id
+        self.prompts: list[str] = []
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        self.prompts.append(prompt)
+        return self._inner.complete_json(prompt, schema)
+
+
+def team_roles(
+    *,
+    extract: Completer | None = None,
+    redact: Completer | None = None,
+    screen: Completer | None = None,
+    limits: Mapping[str, int | None] | None = None,
+) -> Roles:
+    """The three roles, each an `OfflineCompleter` unless given, each budget `limits[role]`
+    (unlimited when absent)."""
+    given = limits or {}
+    return Roles(
+        extract=OfflineCompleter() if extract is None else extract,
+        redact=OfflineCompleter() if redact is None else redact,
+        screen=OfflineCompleter() if screen is None else screen,
+        budgets={
+            role: TokenBudget(role, given.get(role)) for role in ("extract", "redact", "screen")
+        },
+    )
+
+
+def speaker_persons() -> list[Person]:
+    """`TEAM_PERSONS`, with p3 (Carol) holding the confirmed speaker name "Carol C."."""
+    return [
+        person.replace(identities=Identities(speaker_names=["Carol C."]))
+        if person.person_id == "p3"
+        else person
+        for person in TEAM_PERSONS
+    ]
+
+
+def team_store(clock: FakeClock) -> MemoryStore:
+    """A memory store on `clock` holding `speaker_persons()`."""
+    store = MemoryStore(FakeEmbedder(16), clock=clock)
+    for person in speaker_persons():
+        store.put_person(person, actor="seed")
+    return store
+
+
+def graph_of(store: Store) -> ScopeGraph:
+    """The scope graph of the store's persons, read when called."""
+    return ScopeGraph.from_persons(store.list_persons())
+
+
+def leaks(secret: str, text: str) -> bool:
+    """Whether `secret` is in `text` as typed or JSON-escaped, as a team prompt carries it."""
+    return secret in text or json.dumps(secret, ensure_ascii=False)[1:-1] in text

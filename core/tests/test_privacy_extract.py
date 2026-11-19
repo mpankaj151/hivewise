@@ -23,9 +23,11 @@ from hivewise_core.models import (
 )
 from hivewise_core.privacy.extract import (
     EXTRACTION_SCHEMA,
+    AttributedItem,
     ExtractedItem,
     Extraction,
     ExtractionFailure,
+    attributed_json_schema,
     extract_chunk,
     extract_prompt,
     extraction_json_schema,
@@ -37,7 +39,9 @@ from hivewise_core.privacy.redact_model import (
     model_redact,
     redaction_prompt,
 )
+from hivewise_core.privacy.speakers import encode_segment
 from hivewise_core.schema import EXCERPT_MAX, Kind
+from hivewise_core.testing.sources import RecordingCompleter, meeting
 
 EXTRACTABLE = ["fact", "decision", "how-to", "preference"]
 CHUNK = Chunk(index=2, text="Deploys happen on Tuesday. We also use Postgres.")
@@ -563,3 +567,84 @@ def test_offline_completer_round_trips_extraction_and_redaction() -> None:
     assert redacted == ModelRedactionResult(items=extraction.items, verified=True)
     assert extract_budget.spent > 0
     assert redact_budget.spent > 0
+
+
+def _team_doc_and_chunk() -> tuple[Document, Chunk]:
+    doc = meeting(("Carol C.", "x")).model_copy(update={"segments": [], "participants": ["S1"]})
+    return doc, Chunk(index=0, text=encode_segment("S1", "x"))
+
+
+def test_the_attributed_prompt_asks_for_a_speaker_label_and_the_plain_one_is_unchanged() -> None:
+    doc, chunk = _team_doc_and_chunk()
+    plain = extract_prompt(doc, chunk)
+    attributed = extract_prompt(doc, chunk, attributed=True)
+    assert plain.splitlines()[0] == (
+        "You extract knowledge worth keeping from a record of a person's AI sessions and notes."
+    )
+    assert attributed.splitlines()[0] == (
+        "You extract knowledge worth keeping from a record of a team's meeting or message thread."
+    )
+    assert "speaker is the label of the person who stated the claim" in attributed
+    assert "speaker is the label of the person who stated the claim" not in plain
+    assert "Only the speaker field says who spoke." in attributed
+    assert "Only the speaker field says who spoke." not in plain
+    assert data_payload(attributed) == '{"speaker": "S1", "text": "x"}'
+    # The four lines come right after the Participants line, in order; the rest is the
+    # plain prompt's, line for line, with the attributed schema in place of the plain one.
+    lines = attributed.splitlines()
+    at = lines.index("Participants: S1")
+    added = lines[at + 1 : at + 5]
+    assert added[0].startswith('Each line of the record is one json object, {"speaker": ...')
+    assert added[1].startswith("Only the speaker field says who spoke.")
+    assert added[2].startswith("speaker is the label of the person who stated the claim")
+    assert added[3] == "excerpt quotes words from the text fields only, never the json around them."
+    schemas = {json.dumps(attributed_json_schema()): json.dumps(extraction_json_schema())}
+    assert json.dumps(attributed_json_schema()) in lines
+    rest = [schemas.get(line, line) for line in lines[1 : at + 1] + lines[at + 5 :]]
+    assert rest == plain.splitlines()[1:]
+    assert "speaker" not in extraction_json_schema()["$defs"]["ExtractedItem"]["properties"]
+    assert attributed_json_schema()["title"] == "AttributedExtraction"
+
+
+_SPOKEN: dict[str, Any] = {
+    "kind": "fact",
+    "claim": "The deploy window is Tuesday.",
+    "topics": [],
+    "project": None,
+    "valid_from": None,
+    "confidence": 0.9,
+    "excerpt": "deploy window is Tuesday",
+    "speaker": "S2",
+}
+
+
+def test_extract_chunk_keeps_the_speaker_label_through_model_redaction() -> None:
+    doc, chunk = _team_doc_and_chunk()
+    result = extract_chunk(
+        doc,
+        chunk,
+        completer=FakeCompleter([{"items": [dict(_SPOKEN)]}]),
+        budget=TokenBudget("extract", None),
+        attributed=True,
+    )
+    assert isinstance(result, Extraction)
+    assert isinstance(result.items[0], AttributedItem) and result.items[0].speaker == "S2"
+
+    redacted = model_redact(
+        result.items, completer=OfflineCompleter(), budget=TokenBudget("redact", None)
+    )
+    assert redacted.verified is True
+    assert isinstance(redacted.items[0], AttributedItem) and redacted.items[0].speaker == "S2"
+
+    recorder = RecordingCompleter(OfflineCompleter())
+    model_redact(result.items, completer=recorder, budget=TokenBudget("redact", None))
+    assert '"speaker"' not in recorder.prompts[0]
+
+    # Without attributed=True the plain schema refuses the extra field, on both attempts.
+    plain = extract_chunk(
+        doc,
+        chunk,
+        completer=FakeCompleter([{"items": [dict(_SPOKEN)]}, {"items": [dict(_SPOKEN)]}]),
+        budget=TokenBudget("extract", None),
+    )
+    assert isinstance(plain, ExtractionFailure)

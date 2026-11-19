@@ -43,7 +43,12 @@ REDACTION_SCHEMA: dict[str, Any] = ModelRedaction.model_json_schema()
 
 
 def redaction_prompt(items: Sequence[ExtractedItem]) -> str:
-    payload = json.dumps([item.model_dump(mode="json") for item in items], ensure_ascii=False)
+    # Only ExtractedItem's own fields: a subclass's (an AttributedItem's speaker label) are
+    # not the redact role's to see, and ModelRedaction would refuse them in its answer.
+    payload = json.dumps(
+        [item.model_dump(mode="json", include=set(ExtractedItem.model_fields)) for item in items],
+        ensure_ascii=False,
+    )
     return "\n".join(
         [
             "You remove personal details from knowledge items before other people read them.",
@@ -91,8 +96,12 @@ def _only_masked(original: str, redacted: str) -> bool:
 
 
 def _checked(original: ExtractedItem, answer: ExtractedItem) -> ExtractedItem | None:
-    """The original with the answer's masks applied, or None when the answer changed more."""
-    if answer.model_dump(exclude=_TEXT_FIELDS) != original.model_dump(exclude=_TEXT_FIELDS):
+    """The original with the answer's masks applied, or None when the answer changed more.
+
+    Only `ExtractedItem`'s fields are compared, and the original is copied, so a subclass's
+    own fields (an `AttributedItem`'s speaker) come back as they went in."""
+    kept = set(ExtractedItem.model_fields) - _TEXT_FIELDS
+    if answer.model_dump(include=kept) != original.model_dump(include=kept):
         return None
     if not (
         _only_masked(original.claim, answer.claim)

@@ -8,9 +8,20 @@ block; only text with no such cut point is cut hard at the limit, which can spli
 Each chunk then goes through `redact_text`, `screen_chunk` and `extract_chunk`, in that
 order, and `model_redact` covers the items extracted from the document.
 
+`run_team_document` takes a team document (a meeting or a message thread), which arrives as
+segments, each one speaker's words. Its speakers are labelled (`S1`, `S2`, ..., `S?`), and
+each body is cleaned, name-masked and redacted (`redact_text(names=...)`, every rule) before
+it is encoded as one JSON line, `{"speaker": <label>, "text": <body>}`, so no rule ever sees
+escaped text. Chunks break only between lines. From the screen on, both paths share
+`_extract_chunks`: a team chunk is screened as other people's speech, with the prescreen
+over its decoded bodies, and each item's speaker label becomes the candidate's author. No
+speaker's name reaches a model: the names of the speakers, the participants and every
+stored person are masked inside the text, and the prompts name participants by label.
+
 Deterministic before model: a chunk reaches the `screen` and `extract` roles, and its
 items the `redact` role, only as the text `redact_text` returned for it. A `RedactionError`
-drops that chunk, which is counted and logged, and the rest of the document continues.
+drops that chunk (or, in a team document, that segment), which is counted and logged, and
+the rest of the document continues.
 
 Budgets are checked between documents, never inside one (ruling R40): `run_document`
 raises `BudgetExhausted` before it starts when the screen or extract budget is already
@@ -21,20 +32,20 @@ run without moving the cursor past the document. A redact failure never does:
 `model_redact` gives back the items unverified, and every candidate of the document is
 flagged `redaction_unverified`.
 
-The `log` callable gets one line per event (a truncation or a dropped chunk), naming only
-the document key, a chunk index and counts, never source text, a claim or a secret.
+The `log` callable gets one line per event (a truncation or a dropped chunk or segment),
+naming only the document key, an index and counts, never source text, a claim or a secret.
 """
 
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, time
 
 from pydantic import BaseModel, Field
 
-from hivewise_core.connectors import Document, document_key
+from hivewise_core.connectors import Document, Segment, document_key
 from hivewise_core.errors import BudgetExhausted, RedactionError
 from hivewise_core.models import Completer, TokenBudget
 from hivewise_core.privacy.extract import ExtractedItem, ExtractionFailure, extract_chunk
@@ -42,6 +53,16 @@ from hivewise_core.privacy.filter import Chunk, chunk_text, clean_text, cut_poin
 from hivewise_core.privacy.redact import only_masks, redact_text
 from hivewise_core.privacy.redact_model import model_redact
 from hivewise_core.privacy.screen import screen_chunk
+from hivewise_core.privacy.speakers import (
+    SPEAKER_NAME_MAX,
+    decode_chunk,
+    label_segments,
+    name_terms,
+    resolve_speaker,
+    segment_chunks,
+)
+from hivewise_core.records import Person
+from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Author, Item, Scope, SignedCore, Source, Status, new_item_id
 
 INJECTION_SUSPECT = "injection_suspect"
@@ -57,6 +78,10 @@ SESSION_SOURCE = "session"
 MEMORY_SOURCE = "memory"
 MANUAL_SOURCE = "manual"
 MEMBER_SOURCE_TYPES = frozenset({SESSION_SOURCE, MEMORY_SOURCE, MANUAL_SOURCE})
+# The source types a team source's candidates carry: the team document's own kind.
+MEETING_SOURCE = "meeting"
+SLACK_SOURCE = "slack"
+TEAM_SOURCE_TYPES = frozenset({MEETING_SOURCE, SLACK_SOURCE})
 # M3 sets it on items ingested from a key after its reported compromise time. Nothing writes
 # it yet; kb_brief excludes it.
 KEY_COMPROMISED = "key_compromised"
@@ -65,6 +90,7 @@ _ROLES = frozenset({"extract", "redact", "screen"})
 # The roles whose spent budget stops a run, in the order a chunk meets them. A spent
 # redact budget only leaves candidates unverified.
 _STOPPING_ROLES = ("screen", "extract")
+_SESSION_KINDS = ("session_facets", "session_native")
 
 
 @dataclass
@@ -100,25 +126,30 @@ class DocumentResult(BaseModel):
     skipped_empty: int = 0
 
 
-def _redacted_or_none(value: str, blocklist: Sequence[str]) -> str | None:
+def _redacted_or_none(
+    value: str, blocklist: Sequence[str], names: Sequence[str] = ()
+) -> str | None:
     try:
-        return redact_text(value, blocklist=blocklist).text
+        return redact_text(value, blocklist=blocklist, names=names).text
     except RedactionError:
         return None  # fail closed: a value that cannot be redacted is not sent
 
 
-def _with_redacted_metadata(doc: Document, blocklist: Sequence[str]) -> Document:
+def _with_redacted_metadata(
+    doc: Document, blocklist: Sequence[str], names: Sequence[str] = ()
+) -> Document:
     """`doc` as prompts and candidates see it: its project and each participant passed
-    through `redact_text`, and a value whose redaction fails dropped (R42).
+    through `redact_text` (with `names`, a team document's name terms), and a value whose
+    redaction fails dropped (R42).
 
     The link is left alone: it is local data, stored as the candidate's source, and the
     extract prompt sends only its document key.
     """
-    project = None if doc.project is None else _redacted_or_none(doc.project, blocklist)
+    project = None if doc.project is None else _redacted_or_none(doc.project, blocklist, names)
     participants = [
         kept
         for name in doc.participants
-        if (kept := _redacted_or_none(name, blocklist)) is not None
+        if (kept := _redacted_or_none(name, blocklist, names)) is not None
     ]
     return doc.model_copy(update={"project": project, "participants": participants})
 
@@ -130,20 +161,29 @@ def build_candidate(
     scope: Scope,
     author: Author,
     flags: Sequence[str],
+    excerpts: bool = True,
 ) -> Item:
     """An unapproved candidate for one extracted item, sourced to the document it came from.
 
     A date the item states becomes midnight UTC that day, marked explicit; without one the
-    item is valid from when the document was captured.
+    item is valid from when the document was captured. The source's type is `session` for a
+    harvested session, `memory` for an agent-memory document, and otherwise the document's
+    kind (`meeting`, `slack`). With `excerpts` false the source carries no excerpt.
     """
     if extracted.valid_from is None:
         valid_from, explicit = doc.captured_at, False
     else:
         valid_from, explicit = datetime.combine(extracted.valid_from, time.min, tzinfo=UTC), True
+    if doc.kind in _SESSION_KINDS:
+        source_type = SESSION_SOURCE
+    elif doc.kind == "memory":
+        source_type = MEMORY_SOURCE
+    else:
+        source_type = doc.kind
     source = Source(
-        type=SESSION_SOURCE if doc.kind in ("session_facets", "session_native") else MEMORY_SOURCE,
+        type=source_type,
         link=doc.link,
-        excerpt=extracted.excerpt,
+        excerpt=extracted.excerpt if excerpts else None,
         captured_at=doc.captured_at,
     )
     core = SignedCore(
@@ -163,55 +203,60 @@ def build_candidate(
     return Item(core=core, status=Status.CANDIDATE, flags=sorted(set(flags)))
 
 
-def run_document(
+def _check_budgets(roles: Roles) -> None:
+    for role in _STOPPING_ROLES:
+        if roles.budgets[role].exhausted:
+            raise BudgetExhausted(role)
+
+
+@dataclass
+class _Extracted:
+    candidates: list[Item]
+    failures: list[ExtractionFailure]
+    flagged_chunks: int
+    redaction_verified: bool
+    skipped_empty: int
+
+
+def _extract_chunks(
     doc: Document,
+    chunks: Iterable[Chunk],
     *,
     roles: Roles,
     config: PipelineConfig,
     scope: Scope,
-    author: Author,
-    now: datetime,
-    log: Callable[[str], None] = lambda _: None,
-) -> DocumentResult:
-    """Turn one document into flagged candidates; see the module docstring for the order.
+    author_for: Callable[[ExtractedItem], Author],
+    attributed: bool,
+    excerpts: bool,
+) -> _Extracted:
+    """Screen and extract each already-redacted chunk, in order, then model-redact the
+    items and build the candidates. `chunks` is consumed lazily, one chunk at a time.
 
-    Raises `BudgetExhausted` before any work when the screen or extract budget is already
-    spent; once started, the document runs to completion whatever it costs (R40). The
-    document's project and participants are redacted once, before any prompt is built, and
-    the candidates carry the redacted project (R42). An item whose claim is nothing but
-    masks once redacted carries no knowledge and is skipped, counted in `skipped_empty`.
-    `now` is not used in M2a.
+    With `attributed` each chunk is a team chunk: the screen prompt is the team one, the
+    prescreen reads the chunk's decoded bodies, and the extract role answers with a speaker
+    label per item. Each candidate's author is `author_for(item)`. An item whose claim is
+    nothing but masks once redacted carries no knowledge and is skipped (`skipped_empty`).
     """
-    for role in _STOPPING_ROLES:
-        if roles.budgets[role].exhausted:
-            raise BudgetExhausted(role)
-    doc = _with_redacted_metadata(doc, config.blocklist)
-    key = document_key(doc.link)
-    text = clean_text(doc.text)
-    truncated = len(text) > config.max_document_chars
-    if truncated:
-        text = text[: cut_point(text, config.max_document_chars)]
-        log(f"truncated {key} to {len(text)} characters")
-
-    redactions: Counter[str] = Counter()
-    dropped = flagged = 0
+    flagged = 0
     failures: list[ExtractionFailure] = []
     extracted: list[ExtractedItem] = []
     suspect: list[bool] = []  # parallel to `extracted`: was the item's chunk flagged?
-    for raw in chunk_text(text, max_chars=config.chunk_chars):
-        try:
-            redaction = redact_text(raw.text, blocklist=config.blocklist)
-        except RedactionError:
-            dropped += 1
-            log(f"dropped chunk {raw.index} of {key}: redaction failed")
-            continue
-        redactions.update(redaction.counts)
-        chunk = Chunk(index=raw.index, text=redaction.text)
-        verdict = screen_chunk(chunk.text, completer=roles.screen, budget=roles.budgets["screen"])
+    for chunk in chunks:
+        verdict = screen_chunk(
+            chunk.text,
+            completer=roles.screen,
+            budget=roles.budgets["screen"],
+            attributed=attributed,
+            prescreen_text=decode_chunk(chunk.text) if attributed else None,
+        )
         if verdict.flagged:
             flagged += 1
         outcome = extract_chunk(
-            doc, chunk, completer=roles.extract, budget=roles.budgets["extract"]
+            doc,
+            chunk,
+            completer=roles.extract,
+            budget=roles.budgets["extract"],
+            attributed=attributed,
         )
         if isinstance(outcome, ExtractionFailure):
             # Keep the screen's verdict, so a reviewer still sees a suspect chunk as one.
@@ -235,16 +280,212 @@ def run_document(
             flags.append(LOW_CONFIDENCE)
         if not redacted.verified:
             flags.append(REDACTION_UNVERIFIED)
-        candidates.append(build_candidate(item, doc=doc, scope=scope, author=author, flags=flags))
-
-    return DocumentResult(
-        link=doc.link,
+        candidates.append(
+            build_candidate(
+                item,
+                doc=doc,
+                scope=scope,
+                author=author_for(item),
+                flags=flags,
+                excerpts=excerpts,
+            )
+        )
+    return _Extracted(
         candidates=candidates,
         failures=failures,
-        dropped_chunks=dropped,
         flagged_chunks=flagged,
-        redactions=dict(redactions),
         redaction_verified=redacted.verified,
-        truncated=truncated,
         skipped_empty=skipped,
+    )
+
+
+def run_document(
+    doc: Document,
+    *,
+    roles: Roles,
+    config: PipelineConfig,
+    scope: Scope,
+    author: Author,
+    now: datetime,
+    log: Callable[[str], None] = lambda _: None,
+) -> DocumentResult:
+    """Turn one document into flagged candidates; see the module docstring for the order.
+
+    Raises `BudgetExhausted` before any work when the screen or extract budget is already
+    spent; once started, the document runs to completion whatever it costs (R40). The
+    document's project and participants are redacted once, before any prompt is built, and
+    the candidates carry the redacted project (R42). An item whose claim is nothing but
+    masks once redacted carries no knowledge and is skipped, counted in `skipped_empty`.
+    A document with segments is refused (`ValueError`): it goes through
+    `run_team_document`. `now` is not used in M2a.
+    """
+    if doc.segments:
+        raise ValueError("a document with segments goes through run_team_document")
+    _check_budgets(roles)
+    doc = _with_redacted_metadata(doc, config.blocklist)
+    key = document_key(doc.link)
+    text = clean_text(doc.text)
+    truncated = len(text) > config.max_document_chars
+    if truncated:
+        text = text[: cut_point(text, config.max_document_chars)]
+        log(f"truncated {key} to {len(text)} characters")
+
+    redactions: Counter[str] = Counter()
+    dropped = 0
+
+    def redacted_chunks() -> Iterator[Chunk]:
+        # A generator, so each chunk is redacted just before it is screened.
+        nonlocal dropped
+        for raw in chunk_text(text, max_chars=config.chunk_chars):
+            try:
+                redaction = redact_text(raw.text, blocklist=config.blocklist)
+            except RedactionError:
+                dropped += 1
+                log(f"dropped chunk {raw.index} of {key}: redaction failed")
+                continue
+            redactions.update(redaction.counts)
+            yield Chunk(index=raw.index, text=redaction.text)
+
+    extracted = _extract_chunks(
+        doc,
+        redacted_chunks(),
+        roles=roles,
+        config=config,
+        scope=scope,
+        author_for=lambda _: author,
+        attributed=False,
+        excerpts=True,
+    )
+    return DocumentResult(
+        link=doc.link,
+        candidates=extracted.candidates,
+        failures=extracted.failures,
+        dropped_chunks=dropped,
+        flagged_chunks=extracted.flagged_chunks,
+        redactions=dict(redactions),
+        redaction_verified=extracted.redaction_verified,
+        truncated=truncated,
+        skipped_empty=extracted.skipped_empty,
+    )
+
+
+def run_team_document(
+    doc: Document,
+    *,
+    roles: Roles,
+    config: PipelineConfig,
+    scope: Scope,
+    harvester_id: str,
+    fallback_name: str,
+    persons: Sequence[Person],
+    now: datetime,
+    excerpts: bool = True,
+    log: Callable[[str], None] = lambda _: None,
+) -> DocumentResult:
+    """Turn one team document into flagged candidates, each authored by its speaker.
+
+    Refuses a document without segments (`ValueError`), then raises `BudgetExhausted`
+    before any work when the screen or extract budget is spent, as `run_document` does.
+    Each speaker is labelled; the name terms are every raw speaker name as given (a speaker
+    whose every segment is blank included), the labelled speakers, the document's
+    participants, and every stored person's display name and confirmed speaker names,
+    whether or not they speak. Each body is cleaned, cut at `max_document_chars` (every later
+    segment left out), and redacted with those names before it is encoded; a segment whose
+    redaction fails is dropped and reaches no model. The prompts name participants by label.
+
+    A candidate's author is the person its item's speaker label is linked to through a
+    confirmed speaker name (`resolve_speaker`), else that speaker's name as given, unlinked;
+    an item with no label, or a label the document does not hold, is unattributed and named
+    `fallback_name`. Every author carries `harvester_id`. `now` is not used yet.
+    """
+    if not doc.segments:
+        raise ValueError("a team document needs segments")
+    _check_budgets(roles)
+    labelled = label_segments(doc.segments)
+    linked = {label: resolve_speaker(name, persons) for label, name in labelled.speakers.items()}
+    names = name_terms(
+        [
+            *(segment.speaker for segment in doc.segments if segment.speaker is not None),
+            *labelled.speakers.values(),
+            *doc.participants,
+            *(
+                term
+                for person in persons
+                for term in (person.display_name, *person.identities.speaker_names)
+            ),
+        ]
+    )
+
+    key = document_key(doc.link)
+    redactions: Counter[str] = Counter()
+    dropped = 0
+    truncated = False
+    kept = 0  # characters of the bodies kept so far, before redaction
+    segments: list[Segment] = []
+    for i, segment in enumerate(labelled.segments):
+        body = clean_text(segment.text).strip()
+        if not body:
+            continue
+        room = config.max_document_chars - kept
+        if len(body) > room:
+            body = body[: cut_point(body, room)]
+            truncated = True
+        kept += len(body)
+        if truncated:
+            log(f"truncated {key} to {kept} characters")
+        try:
+            redaction = redact_text(body, blocklist=config.blocklist, names=names)
+        except RedactionError:
+            dropped += 1
+            log(f"dropped segment {i} of {key}: redaction failed")
+        else:
+            redactions.update(redaction.counts)
+            segments.append(Segment(speaker=segment.speaker, text=redaction.text))
+        if truncated:
+            break
+    chunks = segment_chunks(segments, max_chars=config.chunk_chars)
+    team_doc = _with_redacted_metadata(
+        doc.model_copy(
+            update={"text": "", "segments": [], "participants": list(labelled.speakers)}
+        ),
+        config.blocklist,
+        names=names,
+    )
+
+    def author_for(item: ExtractedItem) -> Author:
+        label = getattr(item, "speaker", None)
+        if label is not None and label in labelled.speakers:
+            person = linked[label]
+            if person is not None:
+                return Author(
+                    person_id=person.person_id,
+                    display_name=person.display_name,
+                    harvester_id=harvester_id,
+                )
+            name = one_line_safe(labelled.speakers[label], limit=SPEAKER_NAME_MAX)
+            return Author(
+                person_id=None, display_name=name or fallback_name, harvester_id=harvester_id
+            )
+        return Author(person_id=None, display_name=fallback_name, harvester_id=harvester_id)
+
+    extracted = _extract_chunks(
+        team_doc,
+        chunks,
+        roles=roles,
+        config=config,
+        scope=scope,
+        author_for=author_for,
+        attributed=True,
+        excerpts=excerpts,
+    )
+    return DocumentResult(
+        link=doc.link,
+        candidates=extracted.candidates,
+        failures=extracted.failures,
+        dropped_chunks=dropped,
+        flagged_chunks=extracted.flagged_chunks,
+        redactions=dict(redactions),
+        redaction_verified=extracted.redaction_verified,
+        truncated=truncated,
+        skipped_empty=extracted.skipped_empty,
     )

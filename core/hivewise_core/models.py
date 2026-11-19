@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import math
+import re
 from collections.abc import Sequence
 from typing import Any, Protocol
 
@@ -138,6 +139,42 @@ def _offline_answer(payload: str) -> dict[str, Any]:
     return {"status": "unknown", "answer": None, "citation_ids": []}
 
 
+def _offline_items(text: str) -> list[dict[str, Any]]:
+    """The one fact extraction keeps from `text`: its first sentence, or nothing."""
+    claim = _first_sentence(text)
+    item: dict[str, Any] = {
+        "kind": "fact",
+        "claim": claim,
+        "topics": [],
+        "project": None,
+        "valid_from": None,
+        "confidence": 0.6,
+        "excerpt": claim,
+    }
+    return [item] if claim else []
+
+
+_SPEAKER_LABEL = re.compile(r"S\d+")
+
+
+def _offline_spoken(payload: str) -> list[dict[str, Any]]:
+    """The fact a team chunk's first line gives, with that line's speaker label.
+
+    The line is one json object; its "text", when a string, is read as a member's chunk is.
+    The speaker is the object's "speaker" when that is `S<n>`, else None ("S?" included).
+    A first line that is not such an object gives nothing.
+    """
+    try:
+        line = json.loads(payload.split("\n", 1)[0])
+    except ValueError:
+        return []
+    if not isinstance(line, dict) or not isinstance(line.get("text"), str):
+        return []
+    speaker = line.get("speaker")
+    label = speaker if isinstance(speaker, str) and _SPEAKER_LABEL.fullmatch(speaker) else None
+    return [{**item, "speaker": label} for item in _offline_items(line["text"])]
+
+
 class OfflineCompleter:
     """Deterministic rule-based stand-in for every role. provider = "fake".
 
@@ -146,6 +183,11 @@ class OfflineCompleter:
     sentence as one fact, model redaction hands the items back unchanged, classify calls
     every pair unrelated and finds that no item answers a question (`QuestionMatch`), and an
     answer quotes the first retrieved citation.
+
+    A team chunk's extraction (`AttributedExtraction`) reads the block's first line (the text
+    before the first "\\n") as json: when it is an object whose "text" is a string, the item is
+    the one `Extraction` gives for that text, and its "speaker" is the object's "speaker" when
+    that matches `^S\\d+$`, else None ("S?" included). Any other first line gives no items.
     """
 
     model_id = "offline-rules-v1"
@@ -157,17 +199,9 @@ class OfflineCompleter:
             case "ScreenVerdict":
                 data = {"flagged": False, "reason": None}
             case "Extraction":
-                claim = _first_sentence(payload)
-                item: dict[str, Any] = {
-                    "kind": "fact",
-                    "claim": claim,
-                    "topics": [],
-                    "project": None,
-                    "valid_from": None,
-                    "confidence": 0.6,
-                    "excerpt": claim,
-                }
-                data = {"items": [item] if claim else []}
+                data = {"items": _offline_items(payload)}
+            case "AttributedExtraction":
+                data = {"items": _offline_spoken(payload)}
             case "ModelRedaction":
                 try:
                     data = {"items": json.loads(payload)}
