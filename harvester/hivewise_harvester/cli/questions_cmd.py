@@ -69,7 +69,9 @@ def _report_ask(result: AskResult, *, as_json: bool) -> int:
     else its line, or the blocked line on stderr; the exit code, 2 for a blocked question."""
     blocked = result.outcome == "blocked"
     if as_json:
-        typer.echo(result.model_dump_json(indent=2))
+        # As kb questions list --json prints: json.dumps escapes every non-ASCII character,
+        # so a control or bidi character in the server's text never reaches the terminal.
+        typer.echo(json.dumps(result.model_dump(mode="json"), indent=2))
     elif blocked:
         typer.echo(_BLOCKED_QUESTION, err=True)
     else:
@@ -123,8 +125,8 @@ def kb_ask_command(
     def body(solo: Solo) -> int:
         try:
             asked_in = solo.scope if scope is None else Scope.parse(scope)
-        except ValueError as exc:  # pydantic's ValidationError is a ValueError too
-            typer.echo(one_line_safe(str(exc)), err=True)
+        except ValueError:  # pydantic's ValidationError is one too: its text is not shown
+            typer.echo(f"not a scope: {one_line_safe(scope or '')}", err=True)
             return 2
         # The duplicate check classifies, so the classify spend is added to
         # harvest-status.json.

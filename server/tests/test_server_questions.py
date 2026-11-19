@@ -557,6 +557,15 @@ def test_remote_kb_ask_and_kb_questions_from_the_member_cli(
     server_block = status[status.index("server: testserver") :]
     assert "questions: 1 asked, 0 assigned to you, 1 to confirm" in server_block
 
+    rejected = kb("questions", "reject", question, answer)
+    assert rejected.stdout == f"rejected {answer} for {question}\n"
+    state = _stored(store, question).question_state
+    assert state is not None and state.proposed_answers == []
+    absent_question = new_item_id()
+    unknown = kb("questions", "reject", absent_question, answer, code=1)
+    assert unknown.stderr == f"not found: {absent_question}\n"
+    propose(store, question, answer, now=clock.now)
+
     confirmed = kb("questions", "confirm", question, answer)
     assert confirmed.stdout == f"answered {question} with {answer}\n"
     assert _stored(store, question).status is Status.ANSWERED

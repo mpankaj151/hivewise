@@ -22,11 +22,21 @@ from typer.testing import CliRunner
 
 from hivewise_core.config import CONFIG_FILENAME, build_embedder, load_config
 from hivewise_core.ingest_context import INGEST_READER
+from hivewise_core.questions import AskResult
 from hivewise_core.records import Person
-from hivewise_core.schema import ITEM_ID_PATTERN, Item, Kind, Status, new_item_id
+from hivewise_core.schema import (
+    ITEM_ID_PATTERN,
+    Author,
+    Item,
+    Kind,
+    QuestionState,
+    Scope,
+    Status,
+    new_item_id,
+)
 from hivewise_core.testing.factories import make_item
-from hivewise_core.testing.questions import propose
-from hivewise_harvester.cli import app
+from hivewise_core.testing.questions import make_question, propose
+from hivewise_harvester.cli import app, questions_cmd
 from hivewise_harvester.solo import open_solo
 from hivewise_postgres.store import PgStore
 
@@ -264,3 +274,86 @@ def test_kb_status_counts_questions(tmp_path: Path) -> None:
     assert data["questions"] == {"asked": 1, "assigned": 0, "proposals": 1}
     # The solo person is the admin, but a person-scope question has no admin fallback.
     assert data["questions_without_expert"] == []
+
+
+def test_kb_ask_of_a_forgotten_question_is_blocked(tmp_path: Path) -> None:
+    d = _init(tmp_path)
+    question_id, _ = _asked(d, QUESTION, "--topic", "deploys")
+    forgot = _kb("forget", question_id, "--dir", d)
+    assert forgot.exit_code == 0, forgot.output
+
+    blocked = _kb("ask", QUESTION, "--topic", "deploys", "--dir", d)
+    assert (blocked.exit_code, blocked.stdout, blocked.stderr) == (
+        2,
+        "",
+        "blocked: this question was forgotten and cannot be re-asked by this author\n",
+    )
+    as_json = _kb("ask", QUESTION, "--topic", "deploys", "--json", "--dir", d)
+    assert (as_json.exit_code, as_json.stderr) == (2, "")
+    data = json.loads(as_json.stdout)
+    assert (data["outcome"], data["id"]) == ("blocked", None)
+
+
+def test_kb_ask_refuses_a_malformed_scope_in_one_line(tmp_path: Path) -> None:
+    d = _init(tmp_path)
+    for given, shown in (("team:", "team:"), ("team\n\x1b[2J:x", "team [2J:x"), ("nope", "nope")):
+        result = _kb("ask", QUESTION, "--scope", given, "--dir", d)
+        assert (result.exit_code, result.stdout, result.stderr) == (
+            2,
+            "",
+            f"not a scope: {shown}\n",
+        )
+
+
+def test_kb_ask_json_escapes_control_and_bidi_characters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A hostile expert id, as a server might send one: the dump escapes it, as kb questions
+    # list --json does, so a terminal never acts on it.
+    d = _init(tmp_path)
+    hostile = "p1\u202e\x85x"
+    opened = AskResult(id=new_item_id(), outcome="opened", flagged=False, assigned_expert=hostile)
+    monkeypatch.setattr(questions_cmd, "kb_ask", lambda *args, **kwargs: opened)
+    result = _kb("ask", QUESTION, "--json", "--dir", d)
+    assert result.exit_code == 0, result.output
+    assert "\u202e" not in result.stdout and "\x85" not in result.stdout
+    assert "\\u202e" in result.stdout and "\\u0085" in result.stdout
+    assert json.loads(result.stdout)["assigned_expert"] == hostile
+
+
+@pytest.mark.parametrize("adapter_dir", ["postgres"], indirect=True)
+def test_kb_status_names_questions_without_an_expert_to_an_admin_only(
+    adapter_dir: Path,
+) -> None:
+    d = str(adapter_dir)
+    alice = Author(person_id="alice", display_name="Alice", harvester_id="h1")
+    embedder = build_embedder(load_config(adapter_dir).models.embed)
+
+    def put_operator(*, admin: bool) -> None:
+        with closing(PgStore(os.environ["HIVEWISE_PG_DSN"], embedder)) as store:
+            person = Person.build(
+                person_id="solo", display_name="Me", teams=["platform"], admin=admin
+            )
+            store.put_person(person, actor="t")
+
+    put_operator(admin=True)
+    with closing(PgStore(os.environ["HIVEWISE_PG_DSN"], embedder)) as store:
+        store.put_person(
+            Person.build(person_id="alice", display_name="Alice", teams=["platform"]), actor="t"
+        )
+        # An open question in team:platform that no eligible expert holds.
+        unrouted = make_question(
+            asker=alice,
+            scope=Scope(kind="team", id="platform"),
+            status=Status.ACTIVE,
+            question_state=QuestionState(),
+        )
+        store.insert([unrouted], actor="t")
+    assert _status(d)["questions_without_expert"] == [unrouted.core.id]
+    lines = _kb("status", "--dir", d).stdout.splitlines()
+    assert f"questions without an eligible expert: {unrouted.core.id}" in lines
+
+    put_operator(admin=False)  # still a reader of team:platform
+    assert _status(d)["questions_without_expert"] == []
+    lines = _kb("status", "--dir", d).stdout.splitlines()
+    assert not any(line.startswith("questions without an eligible expert") for line in lines)
