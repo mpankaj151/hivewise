@@ -4083,6 +4083,41 @@ def test_kb_worker_runs_the_worker_entry_point(
     assert (result.exit_code, result.stdout, result.stderr) == (1, "", disabled)
 
 
+def test_kb_worker_that_cannot_reach_the_database_for_its_lock_names_the_type_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real lock over a DSN nothing listens on: its first acquire raises StoreError,
+    which `kb worker` answers with one line naming the type, exit 1, no traceback."""
+    from types import SimpleNamespace
+
+    from hivewise_postgres.worker_lock import WorkerLock
+
+    password = "synthetic-pw-4b7e"
+    dsn = f"postgresql://synthetic:{password}@127.0.0.1:1/none?connect_timeout=2"
+    closed: list[str] = []
+    ctx = SimpleNamespace(
+        config=SimpleNamespace(worker=SimpleNamespace(enabled=True), sources=[]),
+        close=lambda: closed.append("close"),
+    )
+    monkeypatch.setattr(logging, "basicConfig", lambda **kw: None)
+    for name in ("hivewise_server", "hivewise_core"):
+        monkeypatch.setattr(logging.getLogger(name), "level", logging.getLogger(name).level)
+    monkeypatch.setattr(hivewise_server.worker.ServerContext, "open", lambda directory: ctx)
+    monkeypatch.setattr(hivewise_server.worker, "build_connectors", lambda sources: {})
+    monkeypatch.setattr(hivewise_server.worker, "build_transport", lambda config: None)
+    monkeypatch.setattr(hivewise_server.worker, "open_worker_lock", lambda c: WorkerLock(dsn))
+    ticked: list[int] = []
+    monkeypatch.setattr(hivewise_server.worker, "tick", lambda ctx, **kw: ticked.append(1))
+
+    result = runner.invoke(app, ["worker", "--dir", str(tmp_path), "--once"])
+
+    leaked = password in result.output
+    assert not leaked
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", "kb worker: StoreError\n")
+    assert (ticked, closed) == ([], ["close"])
+
+
 def test_kb_worker_without_the_extra_names_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

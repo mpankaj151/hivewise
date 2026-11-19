@@ -30,7 +30,7 @@ from hivewise_core.config import (
     load_config,
 )
 from hivewise_core.disputes import reroute_open_disputes
-from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError
+from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError, StoreError
 from hivewise_core.feedback import flagged_notes, unlisted_contested
 from hivewise_core.ingest import WriteOutcome, ingest
 from hivewise_core.ingest_context import (
@@ -973,6 +973,9 @@ def worker_command(
     except ConfigError as exc:  # it names sections and variables, never a value
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
+    except StoreError as exc:  # the database cannot be reached, for its lock or its store
+        typer.echo(f"kb worker: {type(exc).__name__}", err=True)
+        raise typer.Exit(1) from None
 
 
 # Seconds each request to the team server may take, and between two asks of the key status.
