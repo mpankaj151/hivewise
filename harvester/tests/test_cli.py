@@ -33,7 +33,7 @@ from hivewise_core.config import (
 )
 from hivewise_core.errors import ConfigError, HivewiseError, RedactionError, StoreError
 from hivewise_core.ingest import WriteOutcome, WriteResult, ingest
-from hivewise_core.ingest_context import DISAGREEMENT, INGEST_READER
+from hivewise_core.ingest_context import DISAGREEMENT, INGEST_READER, notice_for_item
 from hivewise_core.keys import (
     key_id_for,
     load_private_key_pem,
@@ -4120,6 +4120,62 @@ def test_the_team_store_review_queue_shows_only_flagged_questions_the_operator_r
     assert approved.status is Status.ACTIVE
     assert approved.core.approval is not None and approved.core.approval.approver == "solo"
     assert not list((adapter_dir / PUSH_QUEUE_DIR).glob("*.json"))
+
+
+def _platform_notice(directory: Path) -> Notice:
+    """On the team store: the operator, "solo", put in team:platform, and a wider_conflict
+    notice to them naming alice's team:platform item; the notice as stored."""
+    platform = make_item(claim="Platform deploys run on Tuesday.", author=ALICE)
+    with closing(_team_store(directory)) as store:
+        store.put_person(
+            Person.build(person_id="solo", display_name="Me", teams=["platform"], org="acme"),
+            actor="t",
+        )
+        store.insert([platform], actor="seed")
+        notice = notice_for_item(
+            platform, kind=NoticeKind.WIDER_CONFLICT, recipient="solo", now=datetime.now(UTC)
+        )
+        store.put_notice(notice, actor="seed")
+    return notice
+
+
+def _leave_platform(directory: Path) -> None:
+    """The operator leaves every team, as a membership change on the server leaves them."""
+    with closing(_team_store(directory)) as store:
+        store.put_person(
+            Person.build(person_id="solo", display_name="Me", teams=[], org="acme"), actor="t"
+        )
+        # The notice is kept, never dismissed: only what is shown changes.
+        assert len(store.list_notices("solo")) == 1
+
+
+@pytest.mark.parametrize("adapter_dir", ["postgres"], indirect=True)
+def test_team_store_status_counts_a_notice_only_while_its_item_is_read(
+    adapter_dir: Path,
+) -> None:  # Ruling T13-1
+    _platform_notice(adapter_dir)
+    # The positive control: while the operator reads team:platform the notice counts.
+    assert _status_json(adapter_dir)["notices"] == 1
+    _leave_platform(adapter_dir)
+    assert _status_json(adapter_dir)["notices"] == 0
+
+
+@pytest.mark.parametrize("adapter_dir", ["postgres"], indirect=True)
+def test_team_store_review_list_shows_a_notice_only_while_its_item_is_read(
+    adapter_dir: Path,
+) -> None:  # Ruling T13-1
+    d = str(adapter_dir)
+    notice = _platform_notice(adapter_dir)
+    assert notice.item_id is not None
+    # The positive control: while the operator reads team:platform the notice is listed.
+    code, lines, err = _review("list", "--dir", d)
+    assert (code, err) == (0, "")
+    assert lines[-2:] == ["notices:", _notice_line(notice)]
+    _leave_platform(adapter_dir)
+    code, lines, err = _review("list", "--dir", d)
+    assert (code, err) == (0, "")
+    assert "notices:" not in lines
+    assert not any(notice.id in line or notice.item_id in line for line in lines)
 
 
 def test_local_kb_search_does_not_list_an_open_question(tmp_path: Path) -> None:

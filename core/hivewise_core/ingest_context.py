@@ -275,8 +275,9 @@ def visible_notices(
     snapshot, so each is checked again at read time:
 
     - A notice naming an item is kept only while `store.get(item_id, reader)` finds the
-      item. A recipient who has left its scope no longer sees it, nor a notice about an item
-      erased since, and regaining the scope shows it again.
+      item. A recipient who has left its scope no longer sees it, and regaining the scope
+      shows it again. A notice about an item since erased (forgotten) is hidden too: the
+      rule fails closed, and such a notice names nothing its recipient can act on.
     - A notice naming no item, a co-contributor notice, carries only the recipient's own
       merged entry's source, so it is kept.
 
