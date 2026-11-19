@@ -593,11 +593,14 @@ def source_status(ctx: ServerContext, caller: Caller, config: SourceConfig) -> S
     """The configured source as the caller sees it (see `SourceStatus`).
 
     Its readiness is `source_ready` against the config and `[models]` the server runs with.
-    The waiting counts are what the caller's review lists of it: the queue of its harvester
-    id through the caller's reader, kept to its stored opt-in's scope (`reviews_candidate`),
-    so a caller who does not read the scope counts none and a candidate outside the opted-in
-    scope is not counted. `needs_review` counts the chunks the caller reads whose scope is
-    both the stored state's and the config's. With no stored state all are zero.
+    The waiting counts are of the candidates of the stored opt-in's scope that the caller
+    reads: the queue of its harvester id through the caller's reader, kept to that scope
+    (`reviews_candidate`), so a caller who does not read the scope counts none and a
+    candidate outside the opted-in scope is not counted. They are not tied to who reviews
+    them: an admin, or a person a new config names before the owner opts in again, counts
+    candidates their own review list does not show. `needs_review` counts the chunks the
+    caller reads whose scope is both the stored state's and the config's. With no stored
+    state all are zero.
     """
     models = ctx.config.models
     state = ctx.store.get_source_state(config.name)
@@ -698,22 +701,27 @@ def source_opt_in(ctx: ServerContext, caller: Caller, args: SourceRefArgs) -> So
 
     A name no source the caller sees has is `NotFound`; anyone but the owner reading the
     scope is refused by `opt_in` (`NotAuthorised`, audited `refused_opt_in`), which the
-    route answers as `NotFound`. No digest is `ValueError`, and a digest that is no longer
-    the source's is `StoreError`, with nothing written."""
+    route answers as `NotFound`, with or without a digest in the body, so every refused
+    attempt is audited. The owner's opt-in without a digest is `ValueError`, and a digest
+    that is no longer the source's is `StoreError`, with nothing written."""
     config = _visible(ctx, caller, args.name)
     if config is None or caller.person_id is None:
         raise NotFound("not found")
-    if args.digest is None:
+    graph = ctx.graph()
+    owner = caller.person_id == config.owner and caller.person_id in graph.readers_of(config.scope)
+    if args.digest is None and owner:
         raise ValueError("digest is required")
+    # Anyone else reaches `opt_in` to be refused and audited there. Without a digest it is
+    # given "", which no source's digest is, so even then nothing is opted in unread.
     opt_in(
         ctx.store,
         config,
         models=ctx.config.models,
         person_id=caller.person_id,
-        graph=ctx.graph(),
+        graph=graph,
         now=ctx.clock(),
         actor=caller.actor,
-        digest=args.digest,
+        digest="" if args.digest is None else args.digest,
     )
     return source_status(ctx, caller, config)
 

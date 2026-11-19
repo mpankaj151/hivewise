@@ -15,8 +15,8 @@ import pytest
 from starlette.testclient import TestClient
 
 from hivewise_core.config import RoleConfig
-from hivewise_core.ingest_context import INGEST_READER
-from hivewise_core.records import Person
+from hivewise_core.ingest_context import INGEST_READER, KB_ASK_HARVESTER_ID
+from hivewise_core.records import Person, Principal
 from hivewise_core.schema import Item, Status
 from hivewise_core.sources import source_digest
 from hivewise_core.store import SearchQuery, Store
@@ -25,6 +25,8 @@ from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import Seeded
 from hivewise_core.testing.sources import meeting, source_config
 from hivewise_server.context import ServerContext
+from hivewise_server.handlers import queue_ids
+from hivewise_server.principals import Caller
 from hivewise_server.testing import (
     agent_token,
     bearer,
@@ -100,6 +102,23 @@ def _expired_ids(client: TestClient, headers: dict[str, str]) -> list[str]:
     ]
 
 
+def _human(ctx: ServerContext, person_id: str) -> Caller:
+    """The caller `resolve_caller` gives a person in person, over the graph read now."""
+    return Caller(
+        principal=Principal(id=person_id, person_id=person_id, kind="human"),
+        person_id=person_id,
+        reader=ctx.graph().reader(person_id),
+        actor=person_id,
+        on_behalf_of=None,
+        token=None,
+        admin=False,
+    )
+
+
+def _audited(store: Store, since: int) -> list[str]:
+    return [event.action for event in store.query_audit()[since:] if event.action != "sign_in"]
+
+
 def _cited(client: TestClient, headers: dict[str, str]) -> list[str]:
     data = _post(client, "/v1/answer", {"question": "Do rollbacks need two approvals?"}, headers)
     return [citation["id"] for citation in data["citations"]]
@@ -116,6 +135,9 @@ def test_the_owner_and_the_delegate_review_a_sources_queue(
     assert queued_ids(client, p3) == [item_id]
     assert queued_ids(client, p2) == []
     assert queued_ids(client, person_bearer(issuer, "p0")) == []
+    assert queue_ids(ctx, _human(ctx, "p1")) == [KB_ASK_HARVESTER_ID, "source:standup"]
+    assert queue_ids(ctx, _human(ctx, "p3")) == [KB_ASK_HARVESTER_ID, "source:standup"]
+    assert queue_ids(ctx, _human(ctx, "p2")) == [KB_ASK_HARVESTER_ID]
     listed = client.get("/v1/review", headers=p1).json()["data"]
     assert [document["source_type"] for document in listed] == ["meeting"]
 
@@ -376,3 +398,69 @@ def test_sources_are_listed_to_their_reviewers_and_opted_in_only_by_the_owner(
         assert (refused.status_code, refused.json()) == (404, NOT_FOUND)
     assert _post(client, OPT_OUT, {"name": "standup"}, p1)["opted_in"] is False
     assert ctx.store.get(queued, INGEST_READER) is None
+
+
+def test_a_replaced_owner_lists_accepts_and_rejects_nothing(
+    client: TestClient, ctx: ServerContext, issuer: FakeIssuer, seeded: Seeded
+) -> None:
+    """The operator names a new owner; the stored opt-in still names p1. Review rights follow
+    the current config, so p1 loses the queue at once, while p3, whom both still name, keeps
+    it."""
+    p1, _, p3 = _bearers(issuer)
+    config = with_source(ctx)
+    [item_id] = seed_source_queue(ctx, config, DOC)
+    assert queued_ids(client, p1) == [item_id]
+
+    ctx.config.sources[0] = source_config(owner="p3", delegate=None)
+    assert queued_ids(client, p3) == [item_id]
+    assert queued_ids(client, p1) == []
+    assert queue_ids(ctx, _human(ctx, "p1")) == [KB_ASK_HARVESTER_ID]
+    report = _post(client, ACCEPT, {"targets": [item_id]}, p1)
+    assert report["not_found"] == [item_id] and report["written"] == []
+    assert _post(client, REJECT, {"item_ids": [item_id]}, p1) == []
+    stored = _stored(ctx.store, item_id)
+    assert stored.status is Status.CANDIDATE and stored.core.approval is None
+
+
+def test_a_removed_delegate_loses_the_expired_list_the_requeue_and_the_source(
+    client: TestClient, ctx: ServerContext, clock: FakeClock, issuer: FakeIssuer, seeded: Seeded
+) -> None:
+    p1, _, p3 = _bearers(issuer)
+    config = with_source(ctx)
+    [item_id] = seed_source_queue(ctx, config, DOC)
+    clock.tick(days=15)
+    assert item_id in ctx.expire_review_queue()
+    assert _expired_ids(client, p3) == [item_id]
+    assert [entry["name"] for entry in _sources(client, p3)] == ["standup"]
+
+    # The operator removes the delegate; the source is still configured.
+    ctx.config.sources[0] = source_config(delegate=None)
+    assert _expired_ids(client, p3) == []
+    refused = client.post(REQUEUE, json={"target": item_id}, headers=p3)
+    assert (refused.status_code, refused.json()) == (404, NOT_FOUND)
+    assert _stored(ctx.store, item_id).status is Status.EXPIRED
+    assert _sources(client, p3) == []
+    assert [entry["name"] for entry in _sources(client, p1)] == ["standup"]
+    assert _expired_ids(client, p1) == [item_id]
+
+
+def test_a_delegates_opt_in_without_a_digest_is_refused_and_audited(
+    client: TestClient, ctx: ServerContext, issuer: FakeIssuer, seeded: Seeded
+) -> None:
+    """With or without a digest, a delegate's opt-in is refused as not found and audited
+    `refused_opt_in`; only the owner is told a digest is required."""
+    p1, _, p3 = _bearers(issuer)
+    with_source(ctx, opt_in=False)
+    for body in ({"name": "standup"}, {"name": "standup", "digest": "0" * 64}):
+        since = len(ctx.store.query_audit())
+        refused = client.post(OPT_IN, json=body, headers=p3)
+        assert (refused.status_code, refused.json()) == (404, NOT_FOUND)
+        assert _audited(ctx.store, since) == ["refused_opt_in"]
+    assert ctx.store.get_source_state("standup") is None
+
+    since = len(ctx.store.query_audit())
+    missing = client.post(OPT_IN, json={"name": "standup"}, headers=p1)
+    assert missing.status_code == 400
+    assert missing.json() == {"error": "ValueError", "detail": "digest is required"}
+    assert _audited(ctx.store, since) == []
+    assert ctx.store.get_source_state("standup") is None

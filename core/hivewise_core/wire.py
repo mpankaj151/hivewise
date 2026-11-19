@@ -178,8 +178,9 @@ class SourceStatus(BaseModel):
     `options` and `excerpts` are the config's, so the owner sees what the digest covers;
     `digest` is that of the config now, the one an opt-in must name. `ready` is why the
     source may not send its text to a model now (`source_ready`), None when it may.
-    `documents_waiting` and `candidates_waiting` count what the caller's review lists of it,
-    and `needs_review` the chunks of its current scope the caller reads. `spend`,
+    `documents_waiting` and `candidates_waiting` count its candidates of the stored opt-in's
+    scope that the caller reads (not tied to who reviews them: an admin counts them too), and
+    `needs_review` the chunks of its current scope the caller reads. `spend`,
     `dropped_chunks` and `flagged_chunks` are its runs' totals, for `kb status`'s spend and
     health. A source no config names any more has `connector` "(removed)", no digest, and
     nothing waiting: its owner's only act is the opt-out."""
