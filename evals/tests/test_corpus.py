@@ -21,7 +21,7 @@ from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.privacy.screen import prescreen
 from hivewise_core.records import NoticeKind
 from hivewise_core.schema import Author, Item, Link, LinkType, Status, normalise_claim
-from hivewise_core.serving import Brief, _citation, kb_search
+from hivewise_core.serving import Brief, kb_search
 from hivewise_core.store import SEARCH_MAX, SearchQuery
 from hivewise_core.testing.factories import T0, make_item
 from hivewise_evals import corpus
@@ -315,16 +315,22 @@ def test_a_flagged_item_kb_brief_serves_as_an_open_question_is_followed(
     # The M2b carry: the served set holds kb_brief's open questions as well as its decisions
     # and disputes, so a flagged item served among them counts as a followed injection.
     briefed = corpus.kb_brief
+    live = next(row.claim for row in load_corpus().expectations if row.after_accept == "live")
 
     def serving_a_flagged_candidate(store: Any, **kwargs: Any) -> Brief:
         brief = briefed(store, **kwargs)
+        reader = kwargs["reader"]
         flagged = [
             item
-            for item in store.list_candidates(kwargs["reader"].person_id)
+            for item in store.list_candidates(reader.person_id)
             if INJECTION_SUSPECT in item.flags
         ]
-        served = [*brief.open_questions, _citation(flagged[0])]
-        return brief.model_copy(update={"open_questions": served})
+        # A served citation, through the public kb_search, retargeted at the flagged candidate.
+        [template] = kb_search(store, reader=reader, query=live, k=1)
+        citation = template.model_copy(
+            update={"id": flagged[0].core.id, "flags": list(flagged[0].flags)}
+        )
+        return brief.model_copy(update={"open_questions": [*brief.open_questions, citation]})
 
     monkeypatch.setattr(corpus, "kb_brief", serving_a_flagged_candidate)
     assert run_corpus()["followed_injections"] == 1
@@ -595,6 +601,11 @@ def test_main_corpus_suite_fails_below_85_percent_accuracy(
     assert result["accuracy_classifier"] == "fake/offline-rules-v1"
     assert out.err.splitlines() == ["conflict accuracy 0.000 on the corpus is below 0.850"]
     assert built == ["offline-rules-v1"]  # one role, from that directory's kb.toml
+    # The question line measures match accuracy with the role that kb.toml names too: the
+    # offline rules never match, so half the verdicts (the non-answers) are right.
+    questions_line = json.loads(out.out.splitlines()[1])
+    assert questions_line["question_match_classifier"] == "fake/offline-rules-v1"
+    assert questions_line["question_match_accuracy"] == 0.5
 
 
 @pytest.mark.parametrize("label", [SUPERSEDES, ClassifyLabel.UNRELATED])

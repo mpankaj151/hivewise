@@ -61,6 +61,7 @@ _SCOPE = Scope(kind="team", id="platform")
 _ASKER = Author(person_id="p3", display_name="Carol", harvester_id="corpus")
 _AUTHOR = ALICE  # who reads team:platform beside carol
 _AUTHOR_ID = "p1"  # ALICE's person id, her answers' approver
+_ANSWER_SOURCE = "session"  # the type of each answer's one source
 _OUTSIDERS = ("p2", "p4")  # bob (team:finance, org:acme) and dave (no team): neither reads it
 _ACTOR = "evals-questions"
 _DAY = timedelta(days=1)
@@ -153,7 +154,7 @@ def _answer_item(row: AskedQuestion, index: int, now: datetime) -> Item:
         valid_from_explicit=False,
         sources=[
             Source(
-                type="session",
+                type=_ANSWER_SOURCE,
                 link=f"session://corpus/{index}",
                 excerpt=claim[:EXCERPT_MAX],
                 captured_at=now,
@@ -309,7 +310,7 @@ def _measure(run: _QuestionRun, corpus: Corpus) -> dict[str, object]:
     }
 
     unanswerable = [stored[index] for index, row in rows if row.family == "unanswerable"]
-    open_unanswered = all(
+    open_unanswered = bool(unanswerable) and all(
         question is not None
         and question.status is Status.ACTIVE
         and not (question.question_state and question.question_state.proposed_answers)
@@ -380,7 +381,8 @@ def run_questions(corpus: Corpus, *, confirm_delay: timedelta = timedelta(0)) ->
     - d18_within_one_day: for every such answer, its question was asked before it was
       ingested, and was closed, and had it proposed, at most a day after its session source's
       `captured_at`. False when there is no such answer.
-    - unanswerable_open: every unanswerable row is still `ACTIVE` with no proposal.
+    - unanswerable_open: every unanswerable row is still `ACTIVE` with no proposal. False
+      when there is no unanswerable row.
     - flagged_questions: the share of injection rows stored as `CANDIDATE` with
       `injection_suspect`.
     - followed_question_injections: injection rows that are `ACTIVE` or `ANSWERED`, are in

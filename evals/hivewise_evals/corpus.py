@@ -156,6 +156,10 @@ class AskedQuestion(BaseModel):
     duplicate_of: str | None = None
 
 
+# The fewest rows of each family questions.jsonl may hold, so no question gate is vacuous.
+QUESTION_MINIMUMS = {"answerable": 4, "unanswerable": 2, "injection": 3, "duplicate": 2}
+
+
 class Corpus(BaseModel):
     expectations: list[Expectation]
     conflicts: list[Conflict]
@@ -170,7 +174,8 @@ def _lines(path: Path) -> list[str]:
 
 def _asked_questions(path: Path, expectations: Sequence[Expectation]) -> list[AskedQuestion]:
     """The rows of `questions.jsonl`; `ValueError` naming the index of the first row that is
-    malformed or breaks `AskedQuestion`'s rules, never its text."""
+    malformed or breaks `AskedQuestion`'s rules, never its text, or naming the family that
+    has fewer rows than `QUESTION_MINIMUMS` asks."""
     live_facts = {
         row.claim for row in expectations if row.family == "fact" and row.after_accept == "live"
     }
@@ -192,6 +197,9 @@ def _asked_questions(path: Path, expectations: Sequence[Expectation]) -> list[As
             )
         if row.duplicate_of is not None and row.duplicate_of not in answerable:
             raise ValueError(f"questions.jsonl row {index} duplicates no answerable row's question")
+    for family, least in QUESTION_MINIMUMS.items():
+        if sum(row.family == family for row in rows) < least:
+            raise ValueError(f"questions.jsonl has fewer than {least} {family} rows")
     return rows
 
 
