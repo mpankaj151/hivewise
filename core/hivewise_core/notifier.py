@@ -103,19 +103,24 @@ def _surely_held(message: OutboxMessage) -> bool:
 def _notice_due(store: Store, notice: Notice, *, reader: Reader, now: datetime) -> bool:
     """Whether the notice, visible to its recipient reading as `reader`, needs a message now.
 
-    A notice no message names does. Of the rest, only an `answer_proposed` notice does, when
-    none of its messages is pending, a day has passed since the latest was sent (or created,
-    when never sent), and its question holds a proposal whose claim a message would place
-    and which no message the recipient surely holds included.
+    A notice no message names does. So does one, of any kind, whose messages were all
+    cancelled, the latest created at least `PROPOSAL_RESEND_AFTER` ago (ruling T10-1): its
+    recipient never saw it, and it is visible to them again. Of the rest, only an
+    `answer_proposed` notice does, when none of its messages is pending, a day has passed
+    since the latest was sent (or created, when never sent), and its question holds a
+    proposal whose claim a message would place and which no message the recipient surely
+    holds included.
     """
     messages = store.list_messages(notice_id=notice.id)
     if not messages:
         return True
+    latest = max(messages, key=lambda message: (message.created_at, message.id))
+    if all(message.state is MessageState.CANCELLED for message in messages):
+        return now >= latest.created_at + PROPOSAL_RESEND_AFTER
     if notice.kind is not NoticeKind.ANSWER_PROPOSED or notice.item_id is None:
         return False
     if any(message.state is MessageState.PENDING for message in messages):
         return False
-    latest = max(messages, key=lambda message: (message.created_at, message.id))
     last = latest.sent_at if latest.sent_at is not None else latest.created_at
     if now < last + PROPOSAL_RESEND_AFTER:
         return False
@@ -133,8 +138,11 @@ def _notice_due(store: Store, notice: Notice, *, reader: Reader, now: datetime) 
 
 def enqueue_notices(store: Store, *, now: datetime, actor: str) -> list[OutboxMessage]:
     """Give each notice its recipient may see now (`visible_notices`, ruling T13-1) a
-    message, when `_notice_due` says it needs one, each in its own batch; the messages
-    created, in person and then notice order.
+    message, when `_notice_due` says it needs one; the messages created, in person and then
+    notice order.
+
+    `_notice_due` is read first outside any batch, so a notice that is not due opens none;
+    a due one is checked again inside its own batch, which writes its message.
 
     A notice its recipient cannot see now gets no message, so none is cancelled for it; a
     later run announces it once they read its item again.
@@ -145,6 +153,8 @@ def enqueue_notices(store: Store, *, now: datetime, actor: str) -> list[OutboxMe
     for person in persons:
         reader = graph.reader(person.person_id)
         for notice in visible_notices(store, person.person_id, reader=reader):
+            if not _notice_due(store, notice, reader=reader, now=now):
+                continue
             message = OutboxMessage.build(
                 id=new_item_id(),
                 kind=MessageKind.NOTICE,
@@ -313,13 +323,18 @@ def _render_answered(store: Store, question: Item, reader: Reader) -> Rendered |
 
 
 def _render_item_notice(notice: Notice, item: Item) -> Rendered:
-    """A `wider_conflict`, `held` or `contested` notice about the item."""
+    """A `wider_conflict`, `held` or `contested` notice about the item. A held notice
+    carries no excerpt; the other two carry it second, unless the item is flagged."""
     item_id = item.core.id
-    included: list[str] = []
-    excerpt = []
-    if notice.excerpt is not None and not _unsendable(item):
-        excerpt = [f"Excerpt: {notice.excerpt}"]
-        included.append(item_id)
+    if notice.kind is NoticeKind.HELD:
+        return Rendered(
+            title="An item signed by your revoked key is held",
+            lines=_safe(
+                [f"Item {item_id} is held until you re-approve or decline it: kb review held."]
+            ),
+        )
+    placed = notice.excerpt is not None and not _unsendable(item)
+    excerpt = [f"Excerpt: {notice.excerpt}"] if placed else []
     if notice.kind is NoticeKind.WIDER_CONFLICT:
         title = "A wider-scoped copy is needed"
         lines = [
@@ -327,10 +342,6 @@ def _render_item_notice(notice: Notice, item: Item) -> Rendered:
             *excerpt,
             "If it should hold there too, add a wider-scoped copy.",
         ]
-    elif notice.kind is NoticeKind.HELD:
-        title = "An item signed by your revoked key is held"
-        lines = [f"Item {item_id} is held until you re-approve or decline it: kb review held."]
-        included = []
     else:
         title = "An item is contested"
         lines = [
@@ -338,7 +349,7 @@ def _render_item_notice(notice: Notice, item: Item) -> Rendered:
             *excerpt,
             f"Confirm it with kb confirm {item_id}, or retract it.",
         ]
-    return Rendered(title=title, lines=_safe(lines), included=included)
+    return Rendered(title=title, lines=_safe(lines), included=[item_id] if placed else [])
 
 
 def _render_notice(store: Store, message: OutboxMessage, graph: ScopeGraph) -> Rendered | None:

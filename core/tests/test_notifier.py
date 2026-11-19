@@ -491,6 +491,60 @@ def test_a_proposal_only_maybe_delivered_is_announced_again(
     assert after_recall.notice_id == first.notice_id
 
 
+def test_a_proposal_surely_delivered_is_not_announced_again(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    q = carols_question(store)
+    f = fact(store)
+    propose(store, q.core.id, f.core.id, now=T0)
+    notify(store, q, NoticeKind.ANSWER_PROPOSED, "p3")
+    [first] = enqueue_notices(store, now=T0, actor="t")
+    # sent, then a recall the transport could not carry out: the recipient still holds it
+    store.put_message(
+        first.model_copy(
+            update={
+                "state": MessageState.UNDELETABLE,
+                "attempts": 1,
+                "sent_at": T0,
+                "included": [q.core.id, f.core.id],
+            }
+        ),
+        actor="t",
+    )
+    assert enqueue_notices(store, now=T0 + hours(25), actor="t") == []
+
+    # positive control: a day has passed, so a proposal it never carried is announced
+    e = fact(store, "Releases need two approvals.")
+    propose(store, q.core.id, e.core.id, now=T0 + hours(25))
+    [again] = enqueue_notices(store, now=T0 + hours(25), actor="t")
+    assert again.notice_id == first.notice_id
+
+
+def test_a_cancelled_notice_is_announced_once_its_recipient_reads_it_again(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    # ruling T10-1
+    f = fact(store)
+    notice = notify(store, f, NoticeKind.CONTESTED, "p3")
+    [first] = enqueue_notices(store, now=T0, actor="t")
+    set_teams(store, "p3", [])
+    # what Task 11's delivery writes when render gives None
+    store.put_message(first.model_copy(update={"state": MessageState.CANCELLED}), actor="t")
+    assert enqueue_notices(store, now=T0 + hours(25), actor="t") == []  # still no access
+
+    set_teams(store, "p3", ["platform"])
+    assert enqueue_notices(store, now=T0 + hours(23), actor="t") == []  # under a day
+    [second] = enqueue_notices(store, now=T0 + hours(24), actor="t")
+    assert second.notice_id == notice.id
+    assert second.recipients == ["p3"]
+    assert second.state is MessageState.PENDING
+    assert enqueue_notices(store, now=T0 + hours(25), actor="t") == []
+    assert enqueue_notices(store, now=T0 + hours(60), actor="t") == []
+    sent(store, second, T0 + hours(60))
+    assert enqueue_notices(store, now=T0 + hours(100), actor="t") == []
+    assert [m.id for m in store.list_messages(notice_id=notice.id)] == [first.id, second.id]
+
+
 def test_a_notice_its_recipient_cannot_see_gets_no_message(
     store: MemoryStore, clock: FakeClock
 ) -> None:
@@ -697,6 +751,28 @@ def test_a_review_queue_message_is_built_once_a_day_per_reviewer(
 
     opt_out(store, "standup", person_id="p1", graph=graph_of(store), now=T0 + hours(51), actor="p1")
     assert render(store, created[0], configs=CONFIGS, graph=graph_of(store), public_url=URL) is None
+
+
+def test_the_review_queue_cutoff_counts_a_message_in_any_state(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    opted_in(store)
+    store.put_candidate(team_candidate(claim="Deploys happen on Tuesday."))
+    to_p1, to_p3 = sorted(
+        enqueue_review_queues(store, configs=CONFIGS, graph=graph_of(store), now=T0, actor="t"),
+        key=lambda m: m.recipients[0],
+    )
+    store.put_message(
+        to_p1.model_copy(update={"state": MessageState.SENT, "sent_at": T0}), actor="t"
+    )
+    store.put_message(to_p3.model_copy(update={"state": MessageState.CANCELLED}), actor="t")
+    graph = graph_of(store)
+    later = T0 + hours(23)
+    assert enqueue_review_queues(store, configs=CONFIGS, graph=graph, now=later, actor="t") == []
+    day_after = enqueue_review_queues(
+        store, configs=CONFIGS, graph=graph, now=T0 + hours(25), actor="t"
+    )
+    assert sorted(m.recipients[0] for m in day_after) == ["p1", "p3"]
 
 
 def test_a_review_queue_holding_only_approved_candidates_waits_for_no_one(
