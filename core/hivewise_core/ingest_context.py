@@ -20,8 +20,10 @@ from hivewise_core.errors import NotFound
 from hivewise_core.owners import OwnersFile, Routing
 from hivewise_core.records import (
     AuditEvent,
+    MessageState,
     Notice,
     NoticeKind,
+    OutboxMessage,
     Tombstone,
     TombstoneKind,
     author_keys,
@@ -360,6 +362,80 @@ def dismiss_item_notices(
     for notice in waiting:
         store.dismiss_notice(notice.id, dismissed_at=now, actor=actor)
     return len(waiting)
+
+
+# The error a send that reached no address records: on a first attempt, such a message was
+# never delivered (a transport raises it only when no recipient received anything).
+_UNREACHABLE = "RecipientUnreachable"
+
+
+def retire_message(
+    store: Store, message: OutboxMessage, *, now: datetime, actor: str
+) -> MessageState | None:
+    """Withdraw the message: the one step every write that withdraws a message goes
+    through, and the only writer of CANCELLED. The state written, or None.
+
+    It runs inside the caller's batch, on the stored copy the caller has just read, and
+    takes no transport; `recall_due` deletes a confirmed send outside any batch.
+
+    - SENT: written RECALL, its transport_ref kept, so `recall_due` deletes it.
+    - PENDING and never attempted: written CANCELLED, audited `message_cancelled`.
+    - PENDING after an attempt, or FAILED after one, unless its only attempt failed with
+      RecipientUnreachable: it may have been delivered and holds no ref to delete by, so it
+      is written UNDELETABLE, audited `message_undeletable`. A RecipientUnreachable after
+      more than one attempt counts too (ruling T13-1): an earlier attempt that ended in a
+      retried TransportError may have delivered it.
+    - Any other row (FAILED by RecipientUnreachable on its one attempt; CANCELLED, RECALL,
+      DELETED or UNDELETABLE already) is left as stored.
+
+    Each audit row names the message's item_id and its id as related_id, at `now`.
+    """
+    state = message.state
+    action: str | None = None
+    if state is MessageState.SENT:
+        written = MessageState.RECALL
+    elif state is MessageState.PENDING and message.attempts == 0:
+        written, action = MessageState.CANCELLED, "message_cancelled"
+    elif message.attempts > 0 and (
+        state is MessageState.PENDING
+        or (
+            state is MessageState.FAILED and (message.error != _UNREACHABLE or message.attempts > 1)
+        )
+    ):
+        written, action = MessageState.UNDELETABLE, "message_undeletable"
+    else:
+        return None
+    store.put_message(message.replace(state=written), actor=actor)
+    if action is not None:
+        audit(
+            store,
+            action=action,
+            item_id=message.item_id,
+            related_id=message.id,
+            actor=actor,
+            now=now,
+        )
+    return written
+
+
+# The states a recall reaches: what may still be sent, or was sent or tried.
+_RECALLABLE = frozenset({MessageState.PENDING, MessageState.SENT, MessageState.FAILED})
+
+
+def recall_for_item(store: Store, item_id: str, *, now: datetime, actor: str) -> int:
+    """Retire every message that names the item, by item_id or in what an attempt carried
+    (`included`), and is PENDING, SENT or FAILED: each through `retire_message`, inside the
+    caller's batch; how many were written.
+
+    A SENT one becomes RECALL, for `recall_due` to delete; a PENDING one never attempted,
+    CANCELLED; one that may have been delivered and holds no ref, UNDELETABLE, for the
+    erasure report; a FAILED one by RecipientUnreachable, never delivered, is left as stored.
+    """
+    written = 0
+    for message in store.list_messages(names_item=item_id, states=_RECALLABLE):
+        if retire_message(store, message, now=now, actor=actor) is not None:
+            written += 1
+    return written
 
 
 def add_flag(store: Store, item_id: str, flag: str, *, actor: str) -> None:

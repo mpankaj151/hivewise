@@ -589,6 +589,20 @@ def test_sources_worker_and_notifier_settings_load_and_validate(tmp_path: Path) 
     assert "standup" not in str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
 
 
+def test_the_notifier_window_and_first_retry_are_bounded(tmp_path: Path) -> None:
+    # Bounded so no delay the notifier computes from them overflows a timedelta.
+    (tmp_path / CONFIG_FILENAME).write_text(
+        "[notifier]\nretry_minutes = 1440\nwindow_hours = 168\n"
+    )
+    config = load_config(tmp_path)
+    assert (config.notifier.retry_minutes, config.notifier.window_hours) == (1440, 168)
+    for field, value in (("retry_minutes", "99991"), ("window_hours", "99992")):
+        (tmp_path / CONFIG_FILENAME).write_text(f"[notifier]\n{field} = {value}\n")
+        with pytest.raises(ConfigError, match=rf"notifier\.{field}: ") as info:
+            load_config(tmp_path)
+        assert value not in str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+
+
 def test_build_roles_lives_in_core_and_the_harvester_still_exports_it() -> None:
     from hivewise_harvester.harvest import build_roles as old
 

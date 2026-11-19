@@ -294,11 +294,12 @@ class WorkerConfig(_Section):
 class NotifierConfig(_Section):
     """The notifier: at most `max_per_recipient` direct messages to one person in any
     `window_hours`, and a failed send retried from `retry_minutes`, doubling, at most
-    `max_attempts` times."""
+    `max_attempts` times. The window is at most a week and the first retry at most a
+    day, so no delay the notifier computes from them overflows."""
 
     max_per_recipient: int = Field(default=5, ge=1)
-    window_hours: int = Field(default=24, ge=1)
-    retry_minutes: int = Field(default=5, ge=1)
+    window_hours: int = Field(default=24, ge=1, le=168)
+    retry_minutes: int = Field(default=5, ge=1, le=1440)
     max_attempts: int = Field(default=8, ge=1)
 
 
