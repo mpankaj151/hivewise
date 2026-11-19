@@ -17,6 +17,7 @@ from hivewise_core.config import (
     build_classifier,
     build_completer,
     build_embedder,
+    build_roles,
     default_config_toml,
     load_config,
 )
@@ -370,8 +371,13 @@ def test_default_config_toml_parses_to_defaults() -> None:
     assert defaults["harvest"]["sessions"].pop("clis") == ["claude", "codex"]
     assert written["store"]["dsn_env"] == "HIVEWISE_PG_DSN"
     assert written["team"] == {}
+    # [[sources]], [worker] and [notifier] are a server's settings, written by hand.
+    for section in ("sources", "worker", "notifier"):
+        defaults.pop(section)
+    for section in ("server", "oidc", "sources", "worker", "notifier"):
+        assert section not in written
     for section in ("server", "oidc"):
-        assert section not in written and section not in defaults
+        assert section not in defaults
     assert written == defaults
 
 
@@ -531,3 +537,63 @@ def test_questions_settings_default_and_validate(tmp_path: Path) -> None:
         text.replace('# default_scope = "team:platform"', 'default_scope = "team:platform"')
     )
     assert load_config(tmp_path).team.default_scope == "team:platform"
+
+
+SOURCE_TOML = (
+    '[[sources]]\nname = "standup"\nconnector = "fake"\nscope = "team:platform"\nowner = "p1"\n'
+    'delegate = "p3"\n[sources.options]\nfolder = "standups"\n'
+)
+
+
+def test_sources_worker_and_notifier_settings_load_and_validate(tmp_path: Path) -> None:
+    # A default kb.toml has no sources and the default worker and notifier settings.
+    (tmp_path / CONFIG_FILENAME).write_text(default_config_toml())
+    config = load_config(tmp_path)
+    assert config.sources == []
+    assert config.worker.enabled is False and config.worker.batch_documents == 5
+    assert config.worker.tick_seconds == 30
+    assert config.notifier.max_per_recipient == 5 and config.notifier.window_hours == 24
+    assert config.notifier.retry_minutes == 5 and config.notifier.max_attempts == 8
+    (tmp_path / CONFIG_FILENAME).write_text("[worker]\nbatch_documents = 51\n")
+    with pytest.raises(ConfigError, match=r"worker\.batch_documents: ") as info:
+        load_config(tmp_path)
+    assert "51" not in str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+
+    # A [[sources]] table, written by hand on a server.
+    (tmp_path / CONFIG_FILENAME).write_text(default_config_toml() + "\n" + SOURCE_TOML)
+    [source] = load_config(tmp_path).sources
+    assert (source.name, source.connector, source.scope) == ("standup", "fake", "team:platform")
+    assert (source.owner, source.delegate) == ("p1", "p3")
+    assert source.every_minutes == 60 and source.excerpts is True
+    assert source.options == {"folder": "standups"}
+
+    # Each refusal names the field and never the value.
+    for old, new, field, value in (
+        ('scope = "team:platform"', 'scope = "person:p1"', "scope", "person:p1"),
+        ('scope = "team:platform"', 'scope = "platform"', "scope", "platform"),
+        ('name = "standup"', 'name = "Stand Up"', "name", "Stand Up"),
+        ('owner = "p1"', 'owner = "p1"\nevery_minutes = 1', "every_minutes", "1"),
+    ):
+        (tmp_path / CONFIG_FILENAME).write_text(SOURCE_TOML.replace(old, new))
+        with pytest.raises(ConfigError, match=rf"sources\.0\.{field}: ") as info:
+            load_config(tmp_path)
+        message = str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+        assert value not in message, new
+        if field == "scope":
+            assert "a source's scope is a team or an org scope" in message
+
+    # Two sources may not share a name.
+    (tmp_path / CONFIG_FILENAME).write_text(SOURCE_TOML + SOURCE_TOML)
+    with pytest.raises(ConfigError, match="two sources share a name") as info:
+        load_config(tmp_path)
+    assert "standup" not in str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+
+
+def test_build_roles_lives_in_core_and_the_harvester_still_exports_it() -> None:
+    from hivewise_harvester.harvest import build_roles as old
+
+    assert old is build_roles
+    roles = build_roles(Config())
+    assert set(roles.budgets) == {"extract", "redact", "screen"}
+    # A fake role is uncapped.
+    assert roles.budgets["extract"].limit is None

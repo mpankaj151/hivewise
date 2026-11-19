@@ -59,9 +59,13 @@ from hivewise_core.records import (
     Dispute,
     KBMeta,
     KeyRecord,
+    MessageState,
+    NeedsReviewChunk,
     Notice,
+    OutboxMessage,
     Person,
     Principal,
+    SourceState,
     TokenRecord,
     Tombstone,
     TombstoneKind,
@@ -100,7 +104,10 @@ from hivewise_core.store import (
     SearchQuery,
     Store,
     closed_dispute,
+    in_chunk_order,
+    in_message_order,
     insert_outcome,
+    message_matches,
     refuse_managed_collections,
     revoked_key,
     revoked_token,
@@ -437,6 +444,26 @@ class SqliteStore(ActingFor):
             by_reviewer = reviewer is not None and r["author_person_id"] == reviewer
             listed.append(self._load(r, None if by_reviewer else reader))
         return listed
+
+    def list_expired(
+        self, harvester_ids: Sequence[str], *, reader: Reader | None = None
+    ) -> list[Item]:
+        scopes = None if reader is None or reader.scopes is None else sorted(reader.scopes)
+        # A restricted reader with no scopes reads nothing.
+        if not harvester_ids or scopes == []:
+            return []
+        where = (
+            "status = ? AND json_extract(core_json, '$.author.harvester_id') "
+            f"IN ({_marks(len(harvester_ids))})"
+        )
+        params: list[Any] = [Status.EXPIRED.value, *harvester_ids]
+        if scopes is not None:
+            where += f" AND scope IN ({_marks(len(scopes))})"
+            params.extend(scopes)
+        rows = self._conn.execute(
+            f"SELECT * FROM items WHERE {where} ORDER BY id", params
+        ).fetchall()
+        return [self._load(r, reader) for r in rows]
 
     def discard_candidate(self, item_id: str, *, actor: str) -> None:
         with self._tx():
@@ -1369,6 +1396,136 @@ class SqliteStore(ActingFor):
             )
             self._audit_write(actor, "delete_notices_for", item_id)
         return cursor.rowcount
+
+    # --- team sources, the outbox and the needs-review bucket ----------------------------
+
+    def put_source_state(self, state: SourceState, *, actor: str) -> None:
+        with self._tx():
+            self._conn.execute(
+                "INSERT INTO source_states(name, record_json) VALUES (?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET record_json = excluded.record_json",
+                (state.name, state.model_dump_json()),
+            )
+            self._audit_write(actor, "put_source_state", None)
+
+    def get_source_state(self, name: str) -> SourceState | None:
+        row = self._conn.execute(
+            "SELECT record_json FROM source_states WHERE name = ?", (name,)
+        ).fetchone()
+        return None if row is None else SourceState.model_validate_json(row["record_json"])
+
+    def list_source_states(self) -> list[SourceState]:
+        rows = self._conn.execute("SELECT record_json FROM source_states ORDER BY name")
+        return [SourceState.model_validate_json(r["record_json"]) for r in rows]
+
+    def put_message(self, message: OutboxMessage, *, actor: str) -> None:
+        with self._tx():
+            self._conn.execute(
+                "INSERT INTO outbox(id, state, created_at, sent_at, record_json) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET state = excluded.state, "
+                "created_at = excluded.created_at, sent_at = excluded.sent_at, "
+                "record_json = excluded.record_json",
+                (
+                    message.id,
+                    message.state.value,
+                    dt_to_s(message.created_at),
+                    dt_to_s(message.sent_at),
+                    message.model_dump_json(),
+                ),
+            )
+            self._audit_write(actor, "put_message", message.item_id, message.id)
+
+    def get_message(self, message_id: str) -> OutboxMessage | None:
+        row = self._conn.execute(
+            "SELECT record_json FROM outbox WHERE id = ?", (message_id,)
+        ).fetchone()
+        return None if row is None else OutboxMessage.model_validate_json(row["record_json"])
+
+    def list_messages(
+        self,
+        *,
+        states: Collection[MessageState] | None = None,
+        recipient: str | None = None,
+        names_item: str | None = None,
+        notice_id: str | None = None,
+        dispute_id: str | None = None,
+        source: str | None = None,
+        sent_since: datetime | None = None,
+    ) -> list[OutboxMessage]:
+        where: list[str] = []
+        params: list[Any] = []
+        if states is not None:
+            if not states:
+                return []
+            values = sorted(MessageState(s).value for s in states)
+            where.append(f"state IN ({_marks(len(values))})")
+            params.extend(values)
+        if sent_since is not None:
+            where.append("sent_at >= ?")
+            params.append(dt_to_s(sent_since))
+        sql = "SELECT record_json FROM outbox"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        messages = (
+            OutboxMessage.model_validate_json(r["record_json"])
+            for r in self._conn.execute(sql, params)
+        )
+        return in_message_order(
+            m
+            for m in messages
+            if message_matches(
+                m,
+                states=states,
+                recipient=recipient,
+                names_item=names_item,
+                notice_id=notice_id,
+                dispute_id=dispute_id,
+                source=source,
+                sent_since=sent_since,
+            )
+        )
+
+    def put_needs_review(self, chunk: NeedsReviewChunk, *, actor: str) -> None:
+        with self._tx():
+            self._conn.execute(
+                "INSERT INTO needs_review(id, source, scope, created_at, record_json) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET source = excluded.source, "
+                "scope = excluded.scope, created_at = excluded.created_at, "
+                "record_json = excluded.record_json",
+                (
+                    chunk.id,
+                    chunk.source,
+                    chunk.scope,
+                    dt_to_s(chunk.created_at),
+                    chunk.model_dump_json(),
+                ),
+            )
+            self._audit_write(actor, "put_needs_review", None, chunk.id)
+
+    def list_needs_review(
+        self, source: str, *, reader: Reader | None = None
+    ) -> list[NeedsReviewChunk]:
+        scopes = None if reader is None or reader.scopes is None else sorted(reader.scopes)
+        # A restricted reader with no scopes reads nothing.
+        if scopes == []:
+            return []
+        sql = "SELECT record_json FROM needs_review WHERE source = ?"
+        params: list[Any] = [source]
+        if scopes is not None:
+            sql += f" AND scope IN ({_marks(len(scopes))})"
+            params.extend(scopes)
+        rows = self._conn.execute(sql, params)
+        return in_chunk_order(NeedsReviewChunk.model_validate_json(r["record_json"]) for r in rows)
+
+    def delete_needs_review(self, chunk_id: str, *, actor: str) -> bool:
+        with self._tx():
+            cursor = self._conn.execute("DELETE FROM needs_review WHERE id = ?", (chunk_id,))
+            removed = cursor.rowcount > 0
+            if removed:
+                self._audit_write(actor, "delete_needs_review", None, chunk_id)
+        return removed
 
     # --- withdrawal ----------------------------------------------------------------------
 

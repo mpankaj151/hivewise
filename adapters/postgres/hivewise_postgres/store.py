@@ -4,8 +4,8 @@ method; where the two could differ, this one follows SQLite's results.
 
 The role: the connection migrates as the DSN's user, grants the store's role (`[store]
 app_role`, hivewise_app by default) on its schema, and then runs as that role, which owns
-nothing, so every statement from the first query on is under the policies of 0001_init.sql,
-on a superuser DSN too.
+nothing, so every statement from the first query on is under the policies of 0001_init.sql
+and 0002_sources_outbox.sql, on a superuser DSN too.
 
 Transactions: the connection is autocommit, and `_tx()` is `self._conn.transaction()`. Every
 public method, the reads included, runs inside one, because the scope setting the policies
@@ -25,10 +25,11 @@ transaction, so the outermost transaction of a write is always a write.
 The scope setting: `_scoped(reader)` sets `hivewise.scopes` for the transaction, to '*' for no
 reader or an unrestricted one and to the reader's scopes joined by chr(31) otherwise, and
 restores the previous value afterwards. `_tx()` enters `_scoped(None)` first, so every
-mutator, and every read but the five below, runs as the store's own authority, after
-core's checks, and passes the `_write` policies. `get`, `search`, `history` and
-`counts_by_status` given a reader, and `list_candidates`' harvester_ids branch, run their
-queries inside `_scoped(reader)` and keep the same scope filters in Python and in SQL that
+mutator, and every read but the seven below, runs as the store's own authority, after
+core's checks, and passes the `_write` policies. `get`, `search`, `history`,
+`counts_by_status`, `list_expired` and `list_needs_review` given a reader, and
+`list_candidates`' harvester_ids branch, run their queries inside `_scoped(reader)` and
+keep the same scope filters in Python and in SQL that
 the SQLite adapter runs: row-level security enforces the reader's scopes a second time,
 never instead, and catches a filter the Python forgot.
 
@@ -75,9 +76,13 @@ from hivewise_core.records import (
     Dispute,
     KBMeta,
     KeyRecord,
+    MessageState,
+    NeedsReviewChunk,
     Notice,
+    OutboxMessage,
     Person,
     Principal,
+    SourceState,
     TokenRecord,
     Tombstone,
     TombstoneKind,
@@ -116,7 +121,10 @@ from hivewise_core.store import (
     SearchQuery,
     Store,
     closed_dispute,
+    in_chunk_order,
+    in_message_order,
     insert_outcome,
+    message_matches,
     refuse_managed_collections,
     revoked_key,
     revoked_token,
@@ -510,9 +518,30 @@ class PgStore(ActingFor):
         return [listed[item_id] for item_id in sorted(listed)]
 
     def _candidate_scopes(self, reader: Reader | None) -> list[str] | None:
-        """The scopes list_candidates' harvester_ids branch keeps, in SQL: the restricted
-        reader's, sorted, or None for no clause (no reader, or an unrestricted one)."""
+        """The scopes list_candidates' harvester_ids branch, list_expired and
+        list_needs_review keep, in SQL: the restricted reader's, sorted, or None for no clause
+        (no reader, or an unrestricted one)."""
         return None if reader is None or reader.scopes is None else sorted(reader.scopes)
+
+    def list_expired(
+        self, harvester_ids: Sequence[str], *, reader: Reader | None = None
+    ) -> list[Item]:
+        scopes = self._candidate_scopes(reader)
+        # A restricted reader with no scopes reads nothing.
+        if not harvester_ids or scopes == []:
+            return []
+        where = "status = %s AND core_json -> 'author' ->> 'harvester_id' = ANY(%s::text[])"
+        params: list[Any] = [Status.EXPIRED.value, list(harvester_ids)]
+        if scopes is not None:
+            where += " AND scope = ANY(%s::text[])"
+            params.append(scopes)
+        # Under the reader's scope setting, so row-level security keeps its scopes a second
+        # time; the clause above is the first.
+        with self._tx(write=False), self._scoped(reader):
+            rows = self._conn.execute(
+                f"SELECT * FROM items WHERE {where} ORDER BY id", params
+            ).fetchall()
+            return [self._load(r, reader) for r in rows]
 
     def discard_candidate(self, item_id: str, *, actor: str) -> None:
         with self._tx(write=True):
@@ -1486,6 +1515,136 @@ class PgStore(ActingFor):
             )
             self._audit_write(actor, "delete_notices_for", item_id)
         return cursor.rowcount
+
+    # --- team sources, the outbox and the needs-review bucket ----------------------------
+
+    def put_source_state(self, state: SourceState, *, actor: str) -> None:
+        with self._tx(write=True):
+            self._conn.execute(
+                "INSERT INTO source_states(name, record_json) VALUES (%s, %s::jsonb) "
+                "ON CONFLICT (name) DO UPDATE SET record_json = excluded.record_json",
+                (state.name, state.model_dump_json()),
+            )
+            self._audit_write(actor, "put_source_state", None)
+
+    def get_source_state(self, name: str) -> SourceState | None:
+        with self._tx(write=False):
+            row = self._conn.execute(
+                "SELECT record_json FROM source_states WHERE name = %s", (name,)
+            ).fetchone()
+        return None if row is None else SourceState.model_validate(row["record_json"])
+
+    def list_source_states(self) -> list[SourceState]:
+        with self._tx(write=False):
+            rows = self._conn.execute("SELECT record_json FROM source_states").fetchall()
+        # Sorted in Python, by code point as SQLite's ORDER BY name sorts.
+        return sorted(
+            (SourceState.model_validate(r["record_json"]) for r in rows), key=lambda s: s.name
+        )
+
+    def put_message(self, message: OutboxMessage, *, actor: str) -> None:
+        with self._tx(write=True):
+            self._conn.execute(
+                "INSERT INTO outbox(id, state, created_at, sent_at, record_json) "
+                "VALUES (%s, %s, %s, %s, %s::jsonb) "
+                "ON CONFLICT (id) DO UPDATE SET state = excluded.state, "
+                "created_at = excluded.created_at, sent_at = excluded.sent_at, "
+                "record_json = excluded.record_json",
+                (
+                    message.id,
+                    message.state.value,
+                    message.created_at,
+                    message.sent_at,
+                    message.model_dump_json(),
+                ),
+            )
+            self._audit_write(actor, "put_message", message.item_id, message.id)
+
+    def get_message(self, message_id: str) -> OutboxMessage | None:
+        with self._tx(write=False):
+            row = self._conn.execute(
+                "SELECT record_json FROM outbox WHERE id = %s", (message_id,)
+            ).fetchone()
+        return None if row is None else OutboxMessage.model_validate(row["record_json"])
+
+    def list_messages(
+        self,
+        *,
+        states: Collection[MessageState] | None = None,
+        recipient: str | None = None,
+        names_item: str | None = None,
+        notice_id: str | None = None,
+        dispute_id: str | None = None,
+        source: str | None = None,
+        sent_since: datetime | None = None,
+    ) -> list[OutboxMessage]:
+        where: list[str] = []
+        params: list[Any] = []
+        if states is not None:
+            if not states:
+                return []
+            where.append("state = ANY(%s::text[])")
+            params.append(sorted(MessageState(s).value for s in states))
+        if sent_since is not None:
+            where.append("sent_at >= %s")
+            params.append(sent_since)
+        statement = "SELECT record_json FROM outbox"
+        if where:
+            statement += " WHERE " + " AND ".join(where)
+        with self._tx(write=False):
+            rows = self._conn.execute(statement, params).fetchall()
+        return in_message_order(
+            m
+            for m in (OutboxMessage.model_validate(r["record_json"]) for r in rows)
+            if message_matches(
+                m,
+                states=states,
+                recipient=recipient,
+                names_item=names_item,
+                notice_id=notice_id,
+                dispute_id=dispute_id,
+                source=source,
+                sent_since=sent_since,
+            )
+        )
+
+    def put_needs_review(self, chunk: NeedsReviewChunk, *, actor: str) -> None:
+        with self._tx(write=True):
+            self._conn.execute(
+                "INSERT INTO needs_review(id, source, scope, created_at, record_json) "
+                "VALUES (%s, %s, %s, %s, %s::jsonb) "
+                "ON CONFLICT (id) DO UPDATE SET source = excluded.source, "
+                "scope = excluded.scope, created_at = excluded.created_at, "
+                "record_json = excluded.record_json",
+                (chunk.id, chunk.source, chunk.scope, chunk.created_at, chunk.model_dump_json()),
+            )
+            self._audit_write(actor, "put_needs_review", None, chunk.id)
+
+    def list_needs_review(
+        self, source: str, *, reader: Reader | None = None
+    ) -> list[NeedsReviewChunk]:
+        scopes = self._candidate_scopes(reader)
+        # A restricted reader with no scopes reads nothing.
+        if scopes == []:
+            return []
+        statement = "SELECT record_json FROM needs_review WHERE source = %s"
+        params: list[Any] = [source]
+        if scopes is not None:
+            statement += " AND scope = ANY(%s::text[])"
+            params.append(scopes)
+        # Under the reader's scope setting, so row-level security keeps its scopes a second
+        # time; the clause above is the first.
+        with self._tx(write=False), self._scoped(reader):
+            rows = self._conn.execute(statement, params).fetchall()
+        return in_chunk_order(NeedsReviewChunk.model_validate(r["record_json"]) for r in rows)
+
+    def delete_needs_review(self, chunk_id: str, *, actor: str) -> bool:
+        with self._tx(write=True):
+            cursor = self._conn.execute("DELETE FROM needs_review WHERE id = %s", (chunk_id,))
+            removed = cursor.rowcount > 0
+            if removed:
+                self._audit_write(actor, "delete_needs_review", None, chunk_id)
+        return removed
 
     # --- withdrawal ----------------------------------------------------------------------
 

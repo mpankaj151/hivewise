@@ -36,7 +36,7 @@ def test_open_turns_on_secure_delete(tmp_path: Path, where: str) -> None:
 
 def test_migrations_create_tables_and_are_idempotent(tmp_path: Path) -> None:
     conn = open_connection(tmp_path / "kb.sqlite")
-    assert apply_migrations(conn) == 3
+    assert apply_migrations(conn) == 4
     assert {
         "meta",
         "items",
@@ -54,9 +54,12 @@ def test_migrations_create_tables_and_are_idempotent(tmp_path: Path) -> None:
         "votes",
         "notices",
         "tokens",
+        "source_states",
+        "outbox",
+        "needs_review",
     } <= tables(conn)
-    assert apply_migrations(conn) == 3
-    assert conn.execute("select value from meta where key='db_version'").fetchone()[0] == "3"
+    assert apply_migrations(conn) == 4
+    assert conn.execute("select value from meta where key='db_version'").fetchone()[0] == "4"
 
 
 def test_a_version_1_store_upgrades_in_place(
@@ -84,7 +87,7 @@ def test_a_version_1_store_upgrades_in_place(
         upgraded._conn
     )
     assert (
-        upgraded._conn.execute("select value from meta where key='db_version'").fetchone()[0] == "3"
+        upgraded._conn.execute("select value from meta where key='db_version'").fetchone()[0] == "4"
     )
     upgraded.put_person(ALICE_PERSON, actor="p1")
     assert upgraded.list_persons() == [ALICE_PERSON]
@@ -101,8 +104,8 @@ def test_a_version_2_store_gains_the_tokens_table(
     monkeypatch.setattr(connection, "_migrations", lambda: up_to_2)
     assert apply_migrations(conn) == 2 and "tokens" not in tables(conn)
     monkeypatch.undo()
-    assert apply_migrations(conn) == 3 and "tokens" in tables(conn)
-    assert conn.execute("select value from meta where key='db_version'").fetchone()[0] == "3"
+    assert apply_migrations(conn) == 4 and "tokens" in tables(conn)
+    assert conn.execute("select value from meta where key='db_version'").fetchone()[0] == "4"
 
 
 def test_ensure_meta_creates_then_verifies(tmp_path: Path) -> None:
