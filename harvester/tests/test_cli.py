@@ -461,7 +461,8 @@ def test_kb_harvest_stops_on_budget_and_exits_1_on_a_model_outage(
         "memory: 0 documents, 0 candidates queued, 0 already known, 0 waiting",
         "stopped early: model:HivewiseError",
     ]
-    assert "503" not in err and "Traceback" not in err
+    # The error's text is never echoed (a bare "503" check also matched random tmp-path digits).
+    assert "completion request failed" not in err and "Traceback" not in err
 
 
 def _review(*args: str) -> tuple[int, list[str], str]:
