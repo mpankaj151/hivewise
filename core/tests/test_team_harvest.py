@@ -9,7 +9,7 @@ import pytest
 
 from hivewise_core.config import SourceConfig
 from hivewise_core.connectors import Document
-from hivewise_core.errors import ConnectorError, HivewiseError
+from hivewise_core.errors import ConnectorError, HivewiseError, StoreError
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Completion, FakeCompleter, OfflineCompleter
 from hivewise_core.privacy.pipeline import PipelineConfig
@@ -246,7 +246,86 @@ def test_an_opt_out_during_a_run_stops_it_and_is_not_undone(store: MemoryStore) 
     assert state is not None
     assert state.opted_in_at is None  # the end-of-run write did not restore it
     assert state.paused == "not_opted_in" and state.failures == 0 and state.last_run == NOW
+    assert state.next_run is None  # as opt_out left it
     assert store.get_cursor("source:standup", "team:platform") is None
+
+    # An opt-out the server commits after the last queue batch (during the final, empty
+    # fetch): the run ends with no stop, and its end-of-run write keeps next_run as opt_out
+    # left it, never scheduling a source no one has opted in.
+    opted_in(store)
+    connector = _OptOutOnFetch(store, FakeConnector([A, B]), nth=2)
+    run = harvest(store, source_config(), connector)
+    assert run.stopped is None and run.queued == 2
+    state = store.get_source_state("standup")
+    assert state is not None and state.opted_in_at is None
+    assert state.next_run is None
+
+
+class _OptOutOnFetch:
+    """A connector that commits the owner's opt-out just before its `nth` fetch answers."""
+
+    name = "fake"
+
+    def __init__(self, store: Store, inner: FakeConnector, *, nth: int) -> None:
+        self._store = store
+        self._inner = inner
+        self._nth = nth
+        self._calls = 0
+
+    def fetch_since(self, cursor: str | None, *, now: Any, limit: int) -> Any:
+        self._calls += 1
+        if self._calls == self._nth:
+            opt_out(
+                self._store,
+                "standup",
+                person_id="p1",
+                graph=graph_of(self._store),
+                now=NOW,
+                actor="p1",
+            )
+        return self._inner.fetch_since(cursor, now=now, limit=limit)
+
+
+class _FailingPut:
+    """A store whose `nth` put_candidate raises StoreError, inside its queue batch."""
+
+    def __init__(self, inner: Store, nth: int) -> None:
+        self._inner = inner
+        self._nth = nth
+        self._calls = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def put_candidate(self, item: Any) -> None:
+        self._calls += 1
+        if self._calls == self._nth:
+            raise StoreError("synthetic outage")
+        self._inner.put_candidate(item)
+
+
+def test_a_queue_failure_mid_batch_resumes_past_the_queued_documents(store: MemoryStore) -> None:
+    # Ruling T6-1: a step-4 store: or error: stop at document k > 0 advances past the k
+    # documents already queued, so none of them reaches a model again.
+    opted_in(store)
+    connector = FakeConnector([A, B])
+    failing = cast(Store, _FailingPut(store, 2))  # B's candidate fails to queue
+    run = harvest(failing, source_config(), connector)
+    assert (run.stopped, run.queued) == ("store:StoreError", 1)
+    assert cursor_of(store) == "1"
+    state = store.get_source_state("standup")
+    assert state is not None and state.failures == 1
+
+    connector.calls.clear()
+    extract = RecordingCompleter(OfflineCompleter())
+    again = harvest(store, source_config(), connector, roles=team_roles(extract=extract))
+    assert connector.calls[0] == "1"  # the next run starts at B
+    assert (again.queued, again.skipped_known) == (1, 0)
+    assert any("two approvals" in p for p in extract.prompts)  # positive control
+    resent = any("deploy window" in p for p in extract.prompts)
+    assert not resent  # A reached no model again
+    assert len(store.list_candidates(None, harvester_ids=["source:standup"])) == 2
+    assert cursor_of(store) == "2"
 
 
 class _OptOutOnPersons:

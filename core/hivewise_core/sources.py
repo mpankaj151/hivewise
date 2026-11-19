@@ -313,7 +313,8 @@ def pause_source(store: Store, name: str, reason: str, *, actor: str) -> SourceS
 class _Stop:
     """Why a run stopped. `kind` decides what the end-of-run write does: a `ready` stop (the
     opt-in no longer stands) and a `budget` stop are no failure. `resumable` is a stop in the
-    pipeline after which the cursor may move past the documents already queued (R47)."""
+    pipeline or in a queue batch after which the cursor may move past the documents already
+    queued (R47, ruling T6-1); a `ready` stop never is, since nothing more may be fetched."""
 
     reason: str
     kind: Literal["ready", "budget", "failure"] = "failure"
@@ -477,7 +478,8 @@ class _SourceHarvest:
 
     def _queue(self, result: DocumentResult) -> _Stop | None:
         """One batch: the readiness check again, then each candidate not yet known and each
-        extraction failure not yet kept. A stop writes nothing."""
+        extraction failure not yet kept. A stop writes nothing. A `store:` or `error:` stop is
+        resumable (ruling T6-1): the documents queued before this one reach no model again."""
         try:
             with self.store.batch():
                 reason = self._ready(self.store.list_persons())
@@ -486,9 +488,9 @@ class _SourceHarvest:
                 queued, skipped, added = self._put_candidates(result)
                 self._put_failures(result)
         except HivewiseError as exc:
-            return _Stop(f"store:{type(exc).__name__}")
+            return _Stop(f"store:{type(exc).__name__}", resumable=True)
         except Exception as exc:
-            return _Stop(f"error:{type(exc).__name__}")
+            return _Stop(f"error:{type(exc).__name__}", resumable=True)
         self.queued_hashes |= added
         for failure in result.failures:
             self.log(f"needs review: {document_key(failure.link)} chunk {failure.chunk_index}")
@@ -571,7 +573,8 @@ class _SourceHarvest:
 
     def record_state(self) -> None:
         """One batch: the stored state read again, with only its run fields changed, so the
-        write never undoes an opt-out made during the run."""
+        write never undoes an opt-out made during the run. A state with no opt-in keeps its
+        `next_run` as `opt_out` left it: a source no one has opted in is never scheduled."""
         every = timedelta(minutes=self.config.every_minutes)
         with self.store.batch():
             stored = self.store.get_source_state(self.config.name)
@@ -609,6 +612,8 @@ class _SourceHarvest:
                     "paused": stop.reason,
                     "next_run": self.now + backoff(every, failures),
                 }
+            if stored.opted_in_at is None:
+                fields.pop("next_run", None)
             self.store.put_source_state(stored.replace(**fields), actor=self.actor)
 
 
@@ -646,9 +651,10 @@ def dismiss_needs_review(
     actor: str,
 ) -> bool:
     """Delete a chunk the person reviews (`needs_review_for`) and True; False, with nothing
-    written, for any other id."""
-    shown = needs_review_for(store, person_id, configs=configs, graph=graph)
-    if all(chunk.id != chunk_id for chunk in shown):
-        return False
-    store.delete_needs_review(chunk_id, actor=actor)
+    written, for any other id. The check and the delete are one batch."""
+    with store.batch():
+        shown = needs_review_for(store, person_id, configs=configs, graph=graph)
+        if all(chunk.id != chunk_id for chunk in shown):
+            return False
+        store.delete_needs_review(chunk_id, actor=actor)
     return True
