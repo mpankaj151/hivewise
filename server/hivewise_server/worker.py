@@ -55,7 +55,13 @@ from hivewise_core.notifier import (
     recall_due,
 )
 from hivewise_core.privacy.pipeline import PipelineConfig
-from hivewise_core.sources import SourceRun, build_connectors, harvest_source, pause_source
+from hivewise_core.sources import (
+    SourceRun,
+    build_connectors,
+    harvest_source,
+    pause_source,
+    stop_unready,
+)
 from hivewise_postgres import open_worker_lock
 from hivewise_server.context import ServerContext
 
@@ -113,8 +119,9 @@ def _harvest(
 
     A source whose stored state holds no opt-in is skipped before any model client is
     built, since no opt-in can be ready. A stored `next_run` after now skips the source too.
-    A null `next_run` does not mean it is opted in: `harvest_source` asks `source_ready`
-    first and only pauses a source that is not ready.
+    A null `next_run` does not mean it is opted in. A due source that is not ready
+    (`source_ready`: its config changed, or its owner cannot read its scope) is paused by
+    `stop_unready` before its model roles are built, so it builds no client.
     """
     config = ctx.config
     pipeline = PipelineConfig(
@@ -132,6 +139,15 @@ def _harvest(
             connector = connectors.get(source.name)
             if connector is None:
                 pause_source(ctx.store, source.name, UNKNOWN_CONNECTOR, actor=ACTOR)
+                continue
+            # Asked before any model client is built: a source that will not run (its
+            # config changed, say) is paused as `harvest_source` would pause it, and builds
+            # none. `harvest_source` asks again, as the one gate before the fetch.
+            unready = stop_unready(
+                ctx.store, source, models=config.models, graph=ctx.graph(), actor=ACTOR, log=log
+            )
+            if unready is not None:
+                report.harvested.append(unready)
                 continue
             # Built afresh for this source alone, so its spend never reduces another's
             # budget in the same tick.

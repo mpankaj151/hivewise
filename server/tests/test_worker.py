@@ -189,17 +189,28 @@ def test_a_failing_harvest_setup_or_enqueue_stops_no_stage(
 def test_a_source_with_no_opt_in_builds_no_model_client(
     ctx: ServerContext, clock: FakeClock, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Neither a source with no opt-in nor one whose config changed since its opt-in builds
+    a model client on a tick (final review M-3); the changed one is still paused as not
+    ready, so `kb status` shows why."""
     with_source(ctx, opt_in=False)
     with_source(ctx, source_config("allhands"))
     opt_out(ctx.store, "allhands", person_id="p1", graph=ctx.graph(), now=clock(), actor="p1")
+    with_source(ctx, source_config("retro"))
+    ctx.config.sources[-1] = source_config("retro", excerpts=False)
     built: list[object] = []
     monkeypatch.setattr(worker, "build_roles", lambda config: built.append(config))
-    connectors = {"standup": FakeConnector([DOC]), "allhands": FakeConnector([DOC2])}
+    connectors = {
+        "standup": FakeConnector([DOC]),
+        "allhands": FakeConnector([DOC2]),
+        "retro": FakeConnector([DOC]),
+    }
 
     report = tick(ctx, connectors=connectors, transport=None)
 
-    assert (report.harvested, report.errors, built) == ([], [], [])
-    assert connectors["standup"].calls == [] and connectors["allhands"].calls == []
+    assert (report.errors, built) == ([], [])
+    assert [(run.name, run.stopped) for run in report.harvested] == [("retro", "config_changed")]
+    assert all(connector.calls == [] for connector in connectors.values())
+    assert _state(ctx.store, "retro").paused == "config_changed"
 
 
 def test_one_sources_spend_leaves_the_next_sources_budget_whole(  # Review Focus 3

@@ -345,6 +345,27 @@ class _Stop:
     resumable: bool = False
 
 
+def stop_unready(
+    store: Store,
+    config: SourceConfig,
+    *,
+    models: ModelsConfig,
+    graph: ScopeGraph,
+    actor: str = "worker",
+    log: Callable[[str], None] = lambda _: None,
+) -> SourceRun | None:
+    """None when the source is ready (`source_ready` over its stored state); else pause it
+    with the reason, log one line naming the source and the reason, and return the run
+    stopped there. `harvest_source`'s first step; the worker asks it before it builds any
+    model role, so a source that will not run builds no client (final review M-3)."""
+    reason = source_ready(config, store.get_source_state(config.name), models=models, graph=graph)
+    if reason is None:
+        return None
+    pause_source(store, config.name, reason, actor=actor)
+    log(f"{config.name}: not run, {reason}")
+    return SourceRun(name=config.name, stopped=reason)
+
+
 def harvest_source(
     store: Store,
     config: SourceConfig,
@@ -369,11 +390,9 @@ def harvest_source(
     fetched or recorded but the pause. A log line names document keys, chunk indexes,
     counts and type names only.
     """
-    reason = source_ready(config, store.get_source_state(config.name), models=models, graph=graph)
-    if reason is not None:
-        pause_source(store, config.name, reason, actor=actor)
-        log(f"{config.name}: not run, {reason}")
-        return SourceRun(name=config.name, stopped=reason)
+    unready = stop_unready(store, config, models=models, graph=graph, actor=actor, log=log)
+    if unready is not None:
+        return unready
     work = _SourceHarvest(
         store=store,
         config=config,
