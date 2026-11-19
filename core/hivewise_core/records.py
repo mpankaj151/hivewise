@@ -206,6 +206,112 @@ class Notice(_Record):
     dismissed_at: AwareDatetime | None = None
 
 
+# --- team sources and the notifier ---------------------------------------------------------
+
+
+class SourceState(_Record):
+    """A team source's stored state: the owner's opt-in and the digest of what they saw, the
+    run schedule, and the counts and spend of every run, added up across runs.
+
+    `failures` counts consecutive failed runs; `paused` is the reason the source is paused.
+    """
+
+    name: str
+    scope: str
+    owner: str
+    delegate: str | None = None
+    digest: str
+    opted_in_at: AwareDatetime | None = None
+    last_run: AwareDatetime | None = None
+    last_ok: AwareDatetime | None = None
+    next_run: AwareDatetime | None = None
+    failures: int = Field(default=0, ge=0)
+    paused: str | None = None
+    documents: int = 0
+    candidates: int = 0
+    skipped_known: int = 0
+    needs_review: int = 0
+    dropped_chunks: int = 0
+    flagged_chunks: int = 0
+    spend: dict[str, int] = Field(default_factory=dict)
+
+
+class MessageKind(StrEnum):
+    NOTICE = "notice"
+    DISPUTE_THREAD = "dispute_thread"
+    REVIEW_QUEUE = "review_queue"
+
+
+class MessageState(StrEnum):
+    PENDING = "pending"
+    SENT = "sent"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    RECALL = "recall"  # sent, to be deleted through the transport
+    DELETED = "deleted"
+    UNDELETABLE = "undeletable"
+
+
+class OutboxMessage(_Record):
+    """A message the notifier sends. It holds ids and times only, never text: the text is
+    rendered from the store, as it then is, when the message is sent.
+
+    `included` names the items whose text any attempt to send it may have carried, written
+    before each attempt; `error` is an exception's type name.
+    """
+
+    id: str = Field(min_length=26, max_length=26)
+    kind: MessageKind
+    recipients: list[str] = Field(min_length=1)  # person ids
+    notice_id: str | None = None
+    item_id: str | None = None
+    dispute_id: str | None = None
+    source: str | None = None
+    event: Literal["opened", "closed"] | None = None
+    state: MessageState = MessageState.PENDING
+    created_at: AwareDatetime
+    not_before: AwareDatetime
+    attempts: int = Field(default=0, ge=0)
+    sent_at: AwareDatetime | None = None
+    transport_ref: str | None = None
+    conversation: str | None = None
+    included: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+    @model_validator(mode="after")
+    def _names_what_it_is_about(self) -> OutboxMessage:
+        """A NOTICE names its notice and goes to one person; a DISPUTE_THREAD names its
+        dispute and event; a REVIEW_QUEUE names its source and goes to one person."""
+        if self.kind is MessageKind.NOTICE:
+            named = self.notice_id is not None and len(self.recipients) == 1
+        elif self.kind is MessageKind.DISPUTE_THREAD:
+            named = self.dispute_id is not None and self.event is not None
+        else:
+            named = self.source is not None and len(self.recipients) == 1
+        if not named:
+            raise ValueError("a message names what it is about")
+        return self
+
+
+class NeedsReviewChunk(_Record):
+    """A team source's needs-review bucket entry: a chunk whose extraction failed twice.
+
+    Its fields are `ExtractionFailure`'s plus the four that place it: `scope` is the
+    source's configured scope when the chunk was harvested, and `text` is the redacted chunk,
+    never shown in a repr.
+    """
+
+    id: str = Field(min_length=26, max_length=26)
+    source: str
+    scope: str
+    link: str
+    chunk_index: int = Field(ge=0)
+    text: str = Field(repr=False)
+    error: str
+    flagged: bool = False
+    created_at: AwareDatetime
+
+
 def author_keys(author: Author) -> list[str]:
     keys: list[str] = []
     if author.person_id is not None:

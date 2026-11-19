@@ -41,6 +41,9 @@ KB_ADD_HARVESTER_ID = "kb-add"
 KB_RULE_HARVESTER_ID = "kb-rule"
 # The author harvester_id that marks an open question the kb_ask tool or `kb ask` opened.
 KB_ASK_HARVESTER_ID = "kb-ask"
+# The prefix of the author harvester_id that marks a team source's candidate:
+# `source:<name>`, the name its `[[sources]]` table gives it.
+SOURCE_PREFIX = "source:"
 
 # The M2b flag on both sides of a contradiction, linked `related` both ways. M3a writes it no
 # more: it is read for a legacy pair not yet adopted as a dispute, and removed on adoption.
@@ -85,6 +88,24 @@ def is_kb_ask(item: Item) -> bool:
         item.core.author.harvester_id == KB_ASK_HARVESTER_ID
         and item.core.kind is Kind.OPEN_QUESTION
     )
+
+
+def source_harvester_id(name: str) -> str:
+    """The author harvester_id of the candidates the team source `name` queues."""
+    return f"{SOURCE_PREFIX}{name}"
+
+
+def source_name(item: Item) -> str | None:
+    """The team source an item came from, by its author's marker; None for any other item."""
+    harvester_id = item.core.author.harvester_id
+    if not harvester_id.startswith(SOURCE_PREFIX):
+        return None
+    return harvester_id.removeprefix(SOURCE_PREFIX)
+
+
+def is_team_source(item: Item) -> bool:
+    """Whether the item came from a team source, by its author's marker."""
+    return source_name(item) is not None
 
 
 def knowledge_holders(store: Store, content_hash: str, scope: str) -> list[Item]:

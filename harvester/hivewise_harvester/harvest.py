@@ -36,11 +36,11 @@ from pydantic import AwareDatetime, BaseModel
 
 from hivewise_connectors.agent_memory import AgentMemoryConnector
 from hivewise_connectors.sessions import SessionsConnector
-from hivewise_core.config import Config, build_completer
+from hivewise_core.config import Config
+from hivewise_core.config import build_roles as build_roles  # moved to core; re-exported
 from hivewise_core.connectors import Connector, Document, document_key
 from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError, StoreError
 from hivewise_core.ingest_context import is_kb_ask, knowledge_holders, tombstoned
-from hivewise_core.models import TokenBudget
 from hivewise_core.privacy.extract import ExtractionFailure
 from hivewise_core.privacy.pipeline import DocumentResult, PipelineConfig, Roles, run_document
 from hivewise_harvester.solo import Solo
@@ -160,26 +160,6 @@ def _fsync_directory(directory: Path) -> None:
 
 def _needs_review_count(directory: Path) -> int:
     return sum(1 for _ in (directory / NEEDS_REVIEW_DIR).glob("*.json"))
-
-
-def build_roles(config: Config) -> Roles:
-    """A completer for each model role, each with a fresh budget from [harvest.budget_tokens].
-
-    A role whose provider is "fake" runs the offline rules, which cost nothing, so its
-    budget is unlimited; its spend is still counted and reported (R40).
-    """
-    models, limits = config.models, config.harvest.budget_tokens
-    settings = {"extract": models.extract, "redact": models.redact, "screen": models.screen}
-    allowed = {"extract": limits.extract, "redact": limits.redact, "screen": limits.screen}
-    return Roles(
-        extract=build_completer(models.extract),
-        redact=build_completer(models.redact),
-        screen=build_completer(models.screen),
-        budgets={
-            role: TokenBudget(role, None if role_config.provider == "fake" else allowed[role])
-            for role, role_config in settings.items()
-        },
-    )
 
 
 def build_connectors(config: Config, *, only: Sequence[str] = ()) -> list[Connector]:

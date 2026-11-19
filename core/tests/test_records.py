@@ -12,10 +12,15 @@ from hivewise_core.records import (
     Identities,
     KBMeta,
     KeyRecord,
+    MessageKind,
+    MessageState,
+    NeedsReviewChunk,
     Notice,
     NoticeKind,
+    OutboxMessage,
     Person,
     Principal,
+    SourceState,
     TokenRecord,
     Vote,
     author_keys,
@@ -320,3 +325,101 @@ def test_notice_kind_is_an_enum_and_the_excerpt_is_capped() -> None:
     ):
         with pytest.raises(ValidationError):
             Notice.model_validate({**fields, **bad})
+
+
+def test_an_outbox_message_holds_ids_and_times_only() -> None:
+    # No text field: a message's text is rendered from the store when it is sent.
+    assert set(OutboxMessage.model_fields) == {
+        "id",
+        "kind",
+        "recipients",
+        "notice_id",
+        "item_id",
+        "dispute_id",
+        "source",
+        "event",
+        "state",
+        "created_at",
+        "not_before",
+        "attempts",
+        "sent_at",
+        "transport_ref",
+        "conversation",
+        "included",
+        "error",
+    }
+    notice = OutboxMessage.build(
+        id=new_item_id(),
+        kind=MessageKind.NOTICE,
+        recipients=["p1"],
+        notice_id=new_item_id(),
+        created_at=T0,
+        not_before=T0,
+    )
+    assert notice.state is MessageState.PENDING
+    assert notice.attempts == 0 and notice.included == []
+    thread = OutboxMessage.build(
+        id=new_item_id(),
+        kind=MessageKind.DISPUTE_THREAD,
+        recipients=["p1", "p3"],
+        dispute_id=new_item_id(),
+        event="opened",
+        created_at=T0,
+        not_before=T0,
+    )
+    assert thread.recipients == ["p1", "p3"]
+    queue = OutboxMessage.build(
+        id=new_item_id(),
+        kind=MessageKind.REVIEW_QUEUE,
+        recipients=["p1"],
+        source="standup",
+        created_at=T0,
+        not_before=T0,
+    )
+    assert queue.source == "standup"
+
+    base = notice.model_dump()
+    for bad in (
+        {"notice_id": None},  # a NOTICE with no notice_id
+        {"recipients": ["p1", "p3"]},  # a NOTICE with two recipients
+        {"kind": MessageKind.DISPUTE_THREAD, "dispute_id": new_item_id()},  # no event
+        {"kind": MessageKind.REVIEW_QUEUE},  # no source
+        {"recipients": []},
+        {**thread.model_dump(), "recipients": []},
+        {**queue.model_dump(), "recipients": []},
+    ):
+        with pytest.raises(StoreError) as refused:
+            OutboxMessage.build(**{**base, **bad})
+        assert str(refused.value) == "invalid OutboxMessage: ValidationError"
+
+
+def test_a_source_state_round_trips() -> None:
+    state = SourceState.build(name="standup", scope="team:platform", owner="p1", digest="d" * 64)
+    assert state.opted_in_at is None and state.failures == 0 and state.spend == {}
+    assert SourceState.model_validate(state.model_dump(mode="json")) == state
+    with pytest.raises(StoreError):
+        state.replace(failures=-1)
+
+    chunk = NeedsReviewChunk.build(
+        id=new_item_id(),
+        source="standup",
+        scope="team:platform",
+        link="meeting://standup/1",
+        chunk_index=0,
+        text='{"speaker": "S1", "text": "Rollbacks need two approvals."}',
+        error="ValidationError",
+        created_at=T0,
+    )
+    assert "Rollbacks" not in repr(chunk)
+    assert NeedsReviewChunk.model_validate(chunk.model_dump(mode="json")) == chunk
+    assert set(NeedsReviewChunk.model_fields) == {
+        "id",
+        "source",
+        "scope",
+        "link",
+        "chunk_index",
+        "text",
+        "error",
+        "flagged",
+        "created_at",
+    }
