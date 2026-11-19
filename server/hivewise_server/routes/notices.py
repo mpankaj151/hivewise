@@ -14,7 +14,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from hivewise_core.errors import NotFound
-from hivewise_core.ingest_context import audit
+from hivewise_core.ingest_context import audit, visible_notices
 from hivewise_core.records import Notice
 from hivewise_core.withdrawal import dismiss
 from hivewise_server.context import ServerContext
@@ -24,8 +24,9 @@ from hivewise_server.routes import RouteSpec, run_path_handler, run_read_handler
 
 
 def _notices(ctx: ServerContext, caller: Caller, person: str) -> list[Notice]:
-    """The person's undismissed notices, by created_at and then id."""
-    return ctx.store.list_notices(person)
+    """The person's undismissed notices they may still see (`visible_notices`), by
+    created_at and then id."""
+    return visible_notices(ctx.store, person, reader=caller.reader)
 
 
 async def list_notices(request: Request) -> Response:

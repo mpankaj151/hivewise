@@ -17,6 +17,7 @@ from starlette.responses import Response
 
 from hivewise_core import review
 from hivewise_core.feedback import flagged_notes, unlisted_contested
+from hivewise_core.ingest_context import visible_notices
 from hivewise_core.questions import question_counts, questions_without_expert
 from hivewise_core.wire import QueueCounts, TeamStatus
 from hivewise_core.withdrawal import orphaned_held
@@ -67,7 +68,7 @@ def _status(ctx: ServerContext, caller: Caller, person: str) -> TeamStatus:
         disputes_without_owner=unowned,
         contested_unlisted=[item.core.id for item in contested],
         flagged_notes=len(flagged_notes(ctx.store, reader=reader)),
-        notices=len(ctx.store.list_notices(person)),
+        notices=len(visible_notices(ctx.store, person, reader=reader)),
         held=len(review.held(ctx.store, person_id=person, reader=reader)),
         held_orphaned=[item.core.id for item in orphans],
         questions=questions,

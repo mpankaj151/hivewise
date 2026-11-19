@@ -265,6 +265,31 @@ def post_notice(store: Store, notice: Notice, *, graph: ScopeGraph, scope: str, 
     return True
 
 
+def visible_notices(
+    store: Store, person_id: str, *, reader: Reader, include_dismissed: bool = False
+) -> list[Notice]:
+    """The person's notices, in the store's order, that they may still see now: every place
+    that shows or counts a person's notices reads them through here (ruling T13-1).
+
+    `post_notice` checks the recipient only when it writes. A delivered notice is no
+    snapshot, so each is checked again at read time:
+
+    - A notice naming an item is kept only while `store.get(item_id, reader)` finds the
+      item. A recipient who has left its scope no longer sees it, nor a notice about an item
+      erased since, and regaining the scope shows it again.
+    - A notice naming no item, a co-contributor notice, carries only the recipient's own
+      merged entry's source, so it is kept.
+
+    `reader` is the person's own reader: on the server their caller's, in a local install
+    the `[solo]` one. It writes and dismisses nothing.
+    """
+    return [
+        notice
+        for notice in store.list_notices(person_id, include_dismissed=include_dismissed)
+        if notice.item_id is None or store.get(notice.item_id, reader) is not None
+    ]
+
+
 def _open_notices(
     store: Store, item_id: str, kind: NoticeKind, recipient: str | None = None
 ) -> list[Notice]:

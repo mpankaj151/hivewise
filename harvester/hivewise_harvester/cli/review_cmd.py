@@ -21,7 +21,7 @@ from hivewise_core import review
 from hivewise_core.config import build_classifier
 from hivewise_core.feedback import flagged_notes
 from hivewise_core.ingest import WriteOutcome, WriteResult
-from hivewise_core.ingest_context import KB_ASK_HARVESTER_ID
+from hivewise_core.ingest_context import KB_ASK_HARVESTER_ID, visible_notices
 from hivewise_core.records import Notice
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Kind, Status
@@ -257,7 +257,7 @@ def review_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -
         _echo_notes(
             [(item.core.id, vote.principal.id, vote.value, vote.note) for item, vote in notes]
         )
-        _echo_notices(solo.store.list_notices(solo.person_id))
+        _echo_notices(visible_notices(solo.store, solo.person_id, reader=solo.reader))
         return 0
 
     _with_solo(directory, body)

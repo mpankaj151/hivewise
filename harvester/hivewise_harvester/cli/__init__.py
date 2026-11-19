@@ -32,7 +32,12 @@ from hivewise_core.disputes import reroute_open_disputes
 from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError
 from hivewise_core.feedback import flagged_notes, unlisted_contested
 from hivewise_core.ingest import WriteOutcome, ingest
-from hivewise_core.ingest_context import KB_ASK_HARVESTER_ID, knowledge_holders, tombstoned
+from hivewise_core.ingest_context import (
+    KB_ASK_HARVESTER_ID,
+    knowledge_holders,
+    tombstoned,
+    visible_notices,
+)
 from hivewise_core.privacy.pipeline import MANUAL_SOURCE
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.project import normalise_project, project_for_cwd
@@ -522,7 +527,7 @@ def status(
             ],
             "contested_unlisted": [item.core.id for item in unlisted],
             "flagged_notes": len(flagged_notes(solo.store, reader=solo.reader)),
-            "notices": len(solo.store.list_notices(solo.person_id)),
+            "notices": len(visible_notices(solo.store, solo.person_id, reader=solo.reader)),
             "held": len(review.held(solo.store, person_id=solo.person_id, reader=solo.reader)),
             "held_orphaned": [item.core.id for item in orphaned],
             "questions": questions.model_dump(mode="json"),
