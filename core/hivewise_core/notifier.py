@@ -306,29 +306,49 @@ def _keep_thread(
     return opened
 
 
-def _close_thread(
-    store: Store, opened_id: str, *, graph: ScopeGraph, now: datetime, actor: str
-) -> OutboxMessage | None:
-    """Inside the caller's batch: for a SENT `opened` message whose dispute is closed and has
-    no `closed` message in any state, the `closed` message created among the same members;
-    when they differ, the `opened` message is retired instead and None returned."""
-    opened = store.get_message(opened_id)
-    if opened is None or opened.state is not MessageState.SENT or opened.dispute_id is None:
+def _close_action(
+    store: Store, opened: OutboxMessage, *, graph: ScopeGraph
+) -> Literal["close", "retire"] | None:
+    """What a SENT `opened` thread needs once its dispute is closed, read without writing:
+    "close" (a `closed` message among the same members), "retire" (its members changed, so
+    the thread is recalled), or None.
+
+    A dispute whose `closed` message was SENT is settled. One with a `closed` message in
+    another state (pending, cancelled, failed or recalled) gets none again, but its thread is
+    still retired when its members change, so no one who left keeps it.
+    """
+    if opened.state is not MessageState.SENT or opened.event != "opened":
         return None
-    dispute = store.get_dispute(opened.dispute_id)
+    dispute = None if opened.dispute_id is None else store.get_dispute(opened.dispute_id)
     if dispute is None or dispute.closed_at is None:
         return None
-    if any(m.event == "closed" for m in store.list_messages(dispute_id=dispute.id)):
+    closed = [m for m in store.list_messages(dispute_id=dispute.id) if m.event == "closed"]
+    if any(m.state is MessageState.SENT for m in closed):
         return None
     if set(dispute_participants(dispute, store=store, graph=graph)) != set(opened.recipients):
         # The conversation still holds a member who may no longer read the ruling.
+        return "retire"
+    return None if closed else "close"
+
+
+def _close_thread(
+    store: Store, opened_id: str, *, graph: ScopeGraph, now: datetime, actor: str
+) -> OutboxMessage | None:
+    """Inside the caller's batch: `_close_action` on the message as stored now, carried out;
+    the `closed` message created, if any."""
+    opened = store.get_message(opened_id)
+    if opened is None or opened.dispute_id is None:
+        return None
+    action = _close_action(store, opened, graph=graph)
+    if action == "retire":
         retire_message(store, opened, now=now, actor=actor)
+    if action != "close":
         return None
     closed = OutboxMessage.build(
         id=new_item_id(),
         kind=MessageKind.DISPUTE_THREAD,
         recipients=opened.recipients,
-        dispute_id=dispute.id,
+        dispute_id=opened.dispute_id,
         event="closed",
         conversation=opened.conversation,
         created_at=now,
@@ -352,7 +372,9 @@ def enqueue_dispute_threads(
     thread among the same members is left, so an unreachable recipient is not retried on
     every tick. A SENT `opened` message whose dispute is closed and has no `closed` message
     in any state gets one in its conversation, unless its members changed: then it is
-    retired and none is created.
+    retired and none is created. Its thread is retired too when its members change after a
+    `closed` message that was never sent. Only a thread that needs one of these opens a
+    batch, which reads it again.
     """
     created: list[OutboxMessage] = []
     for dispute in store.list_disputes(open_only=True):
@@ -366,6 +388,8 @@ def enqueue_dispute_threads(
         if message.kind is MessageKind.DISPUTE_THREAD and message.event == "opened"
     ]
     for opened in sent_threads:
+        if _close_action(store, opened, graph=graph) is None:
+            continue
         with store.batch():
             made = _close_thread(store, opened.id, graph=graph, now=now, actor=actor)
         if made is not None:
@@ -555,10 +579,10 @@ def _render_review_queue(
 
 
 def _readable_by_all(store: Store, item_id: str, readers: Sequence[Reader]) -> Item | None:
-    """The item, when every reader can read it; else None."""
+    """The item, when it is live and every reader can read it; else None."""
     found = None
     for reader in readers:
-        found = store.get(item_id, reader)
+        found = _live(store, item_id, reader)
         if found is None:
             return None
     return found
@@ -590,6 +614,9 @@ def _thread_opened(dispute: Dispute, readers: Sequence[Reader], store: Store) ->
 def _thread_closed(
     store: Store, message: OutboxMessage, dispute: Dispute, readers: Sequence[Reader]
 ) -> Rendered | None:
+    # Matched by conversation: a dispute has at most one SENT `opened` message (a thread
+    # whose members change is retired before another is opened), and its `closed` message
+    # copies that thread's conversation when it is created.
     opened = [
         each
         for each in store.list_messages(dispute_id=dispute.id, states={MessageState.SENT})
@@ -598,18 +625,24 @@ def _thread_closed(
     if not any(set(each.recipients) == set(message.recipients) for each in opened):
         return None
     title = one_line_safe(f"Dispute {dispute.id} is ruled")
-    if dispute.ruling_id is not None:
-        stored = store.get(dispute.ruling_id, INGEST_READER)
-        if stored is not None and stored.status in _RECALLED_STATUSES:
-            return None  # withdrawn before delivery: never sent
-        ruling = _readable_by_all(store, dispute.ruling_id, readers)
-        if ruling is not None and not _unsendable(ruling):
-            return Rendered(
-                title=title,
-                lines=_safe([f"Ruling {ruling.core.id}: {ruling.core.claim}"]),
-                included=[ruling.core.id],
-            )
-    return Rendered(title=title, lines=["Closed without a ruling."])
+    ruling_id = dispute.ruling_id
+    if ruling_id is None:
+        return Rendered(title=title, lines=["Closed without a ruling."])
+    stored = store.get(ruling_id, INGEST_READER)
+    if stored is not None and stored.status in _RECALLED_STATUSES:
+        return None  # withdrawn before delivery: never sent
+    ruling = _readable_by_all(store, ruling_id, readers)
+    if ruling is None:
+        return Rendered(title=title, lines=_safe([f"Ruling {ruling_id}"]))
+    if _unsendable(ruling):
+        return Rendered(
+            title=title, lines=_safe([f"Ruling {ruling_id}: flagged; its text is not sent."])
+        )
+    return Rendered(
+        title=title,
+        lines=_safe([f"Ruling {ruling_id}: {ruling.core.claim}"]),
+        included=[ruling_id],
+    )
 
 
 def _render_thread(store: Store, message: OutboxMessage, graph: ScopeGraph) -> Rendered | None:
@@ -652,8 +685,9 @@ def render(
     its participants now. An `opened` one is None once the dispute is closed; it lists each
     member, quoting a claim only when every recipient reads it and it is unflagged. A
     `closed` one is None unless the SENT `opened` message of its conversation has the same
-    recipients, and when its ruling is retracted or held; it quotes the ruling on the same
-    terms, else says the dispute closed without one.
+    recipients, and when its ruling is retracted or held. It quotes a live, unflagged ruling
+    every recipient reads; a flagged one by id only, saying its text is not sent; any other
+    by id alone; and with no ruling, says the dispute closed without one.
     """
     if message.kind is MessageKind.NOTICE:
         return _render_notice(store, message, graph)

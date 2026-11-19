@@ -15,7 +15,7 @@ from hivewise_core.memory_store import MemoryStore
 from hivewise_core.notifier import enqueue_dispute_threads, enqueue_notices
 from hivewise_core.owners import OwnersEntry, OwnersFile
 from hivewise_core.records import Dispute, MessageKind, MessageState, NoticeKind, OutboxMessage
-from hivewise_core.schema import Author, Item, Kind
+from hivewise_core.schema import Author, Item, Kind, Scope, Status
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import T0, FakeClock, make_dispute, make_item
 from hivewise_core.testing.questions import question_context
@@ -91,9 +91,11 @@ def another_dispute(store: Store, context: IngestContext, n: int) -> tuple[Dispu
     return open_or_join(store, a, c, context=context, actor="t"), a, c
 
 
-def ruling(store: Store, claim: str = "Deploys happen on Tuesday, by ruling.") -> Item:
-    """Alice's ACTIVE decision in team:platform, inserted."""
-    return inserted(store, claim, kind=Kind.DECISION)
+def ruling(
+    store: Store, claim: str = "Deploys happen on Tuesday, by ruling.", **overrides: Any
+) -> Item:
+    """Alice's ACTIVE decision in team:platform (overrides laid over it), inserted."""
+    return inserted(store, claim, kind=Kind.DECISION, **overrides)
 
 
 # --- opening ----------------------------------------------------------------------------------
@@ -262,7 +264,6 @@ def test_a_ruling_after_a_member_left_is_not_posted_into_the_old_thread(
     assert stored(store, opened.id).state is MessageState.RECALL
     deliver(store, transport, T0 + hours(1))
     assert len(transport.sent) == 1
-    assert not any(sent.conversation == "conv-1" for sent in transport.sent[1:])
 
 
 def test_a_ruling_closes_the_thread_in_its_conversation(
@@ -334,14 +335,36 @@ def test_a_flagged_ruling_is_not_quoted(
     store.close_dispute(dispute.id, closed_at=T0 + hours(1), ruling_id=r.core.id, actor="t")
     [closed] = threads(store, T0 + hours(1))
     deliver(store, transport, T0 + hours(1))
-    assert transport.sent[-1].rendered.lines == ["Closed without a ruling."]
+    assert transport.sent[-1].rendered.lines == [
+        f"Ruling {r.core.id}: flagged; its text is not sent."
+    ]
+    assert stored(store, closed.id).included == []
+
+
+@pytest.mark.parametrize("withheld", ["unreadable", "superseded"])
+def test_a_ruling_not_every_recipient_may_read_is_named_by_id(
+    store: MemoryStore, clock: FakeClock, dispute: Dispute, withheld: str
+) -> None:
+    threads(store, T0)
+    transport = FakeTransport()
+    deliver(store, transport, T0)
+    if withheld == "unreadable":  # in alice's own scope: carol cannot read it
+        r = ruling(store, "Alice alone reads this ruling.", scope=Scope(kind="person", id="p1"))
+    else:
+        r = ruling(store)
+        store.update_state(r.core.id, status=Status.SUPERSEDED, actor="t")
+    store.close_dispute(dispute.id, closed_at=T0 + hours(1), ruling_id=r.core.id, actor="t")
+    [closed] = threads(store, T0 + hours(1))
+    deliver(store, transport, T0 + hours(1))
+    assert transport.sent[-1].key == closed.id
+    assert transport.sent[-1].rendered.lines == [f"Ruling {r.core.id}"]
     assert stored(store, closed.id).included == []
 
 
 def test_a_closed_message_whose_recipients_left_is_not_sent(
     store: MemoryStore, clock: FakeClock, dispute: Dispute
 ) -> None:
-    threads(store, T0)
+    [opened] = threads(store, T0)
     transport = FakeTransport()
     deliver(store, transport, T0)
     store.close_dispute(dispute.id, closed_at=T0 + hours(1), ruling_id=None, actor="t")
@@ -350,6 +373,11 @@ def test_a_closed_message_whose_recipients_left_is_not_sent(
     report = deliver(store, transport, T0 + hours(1))
     assert report.cancelled == [closed.id]
     assert len(transport.sent) == 1
+
+    # the thread the departed member still holds is recalled, and nothing more is made
+    assert threads(store, T0 + hours(2)) == []
+    assert stored(store, opened.id).state is MessageState.RECALL
+    assert threads(store, T0 + hours(3)) == []
 
 
 # --- the rate limit and flags -----------------------------------------------------------------
