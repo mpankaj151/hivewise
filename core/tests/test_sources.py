@@ -13,7 +13,7 @@ from hivewise_core.ingest import WriteOutcome, WriteResult, ingest
 from hivewise_core.ingest_context import INGEST_READER, KB_ADD_HARVESTER_ID, IngestContext
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.owners import OwnersFile, route
-from hivewise_core.records import NeedsReviewChunk
+from hivewise_core.records import MessageKind, MessageState, NeedsReviewChunk, OutboxMessage
 from hivewise_core.schema import Approval, Author, Item, Scope, Source, Status, new_item_id
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.sources import (
@@ -378,6 +378,63 @@ def test_opting_out_discards_every_expired_item_of_the_source(
         assert store.get(item.core.id, INGEST_READER) is None
     assert store.get(allhands.core.id, INGEST_READER) is not None
     assert store.get(added.core.id, INGEST_READER) is not None
+
+
+def _message(**fields: Any) -> OutboxMessage:
+    """A NOTICE message to p1 created at T0, with `fields` laid over it."""
+    base: dict[str, Any] = {
+        "id": new_item_id(),
+        "kind": MessageKind.NOTICE,
+        "recipients": ["p1"],
+        "notice_id": new_item_id(),
+        "created_at": T0,
+        "not_before": T0,
+    }
+    return OutboxMessage.build(**(base | fields))
+
+
+def test_opting_out_recalls_the_messages_of_what_it_deletes(  # ruling J-1
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    opted_in(store)
+    stale = expired(store, team_item(None, claim="Hotfixes skip the queue."))
+    carried = expired(store, team_item(None, claim="Rollbacks need two approvals."))
+    queued = team_item(None, claim="Canaries run first.")
+    store.put_candidate(queued)
+    sent = {"state": MessageState.SENT, "attempts": 1, "sent_at": T0, "transport_ref": "ref-1"}
+    by_id = _message(item_id=stale.core.id, **sent)
+    by_included = _message(
+        kind=MessageKind.REVIEW_QUEUE,
+        notice_id=None,
+        source="standup",
+        included=[carried.core.id],
+        **sent,
+    )
+    queue = _message(
+        kind=MessageKind.REVIEW_QUEUE,
+        notice_id=None,
+        source="standup",
+        included=[queued.core.id],
+        **sent,
+    )
+    unrelated = _message(item_id=new_item_id(), **sent)
+    never = _message(item_id=stale.core.id)
+    for message in (by_id, by_included, queue, unrelated, never):
+        store.put_message(message, actor="t")
+
+    opt_out(store, "standup", person_id="p1", graph=graph_of(store), now=T0, actor="p1")
+
+    def state(message: OutboxMessage) -> MessageState:
+        got = store.get_message(message.id)
+        assert got is not None
+        return got.state
+
+    assert state(by_id) is MessageState.RECALL
+    assert state(by_included) is MessageState.RECALL
+    assert state(queue) is MessageState.RECALL
+    assert state(unrelated) is MessageState.SENT
+    assert state(never) is MessageState.CANCELLED
+    assert actions(store, "message_cancelled") == [(stale.core.id, never.id)]
 
 
 # --- ingest step 1 -----------------------------------------------------------------------------

@@ -732,7 +732,8 @@ def test_recalled_messages_are_deleted_through_the_transport(
     store.put_message(never, actor="t")
     store.put_message(delivered, actor="t")
     deleted = list(transport.deleted)
-    assert recall_due(store, transport, now=T0, actor="t") == [never.id, delivered.id]
+    settled = recall_due(store, transport, now=T0, actor="t")
+    assert sorted(settled) == sorted([never.id, delivered.id])  # the rows share created_at
     assert stored(store, never.id).state is MessageState.DELETED
     assert stored(store, delivered.id).state is MessageState.UNDELETABLE
     assert (delivered.item_id, delivered.id) in audited(store, "message_undeletable")

@@ -38,6 +38,7 @@ from hivewise_core.errors import BudgetExhausted, HivewiseError, NotAuthorised, 
 from hivewise_core.ingest_context import (
     audit,
     knowledge_holders,
+    recall_for_item,
     source_harvester_id,
     source_name,
     tombstoned,
@@ -172,7 +173,8 @@ def opt_out(
     No stored state is `NotFound`. Anyone else is audited `refused_opt_out`, outside any
     batch, then refused (`NotAuthorised`). One batch then clears the opt-in and the next
     run, discards every candidate of the source not yet written, approved or not, deletes
-    every expired item of it and every needs-review chunk of it in any scope, and audits
+    every expired item of it and every needs-review chunk of it in any scope, recalls every
+    message naming a candidate or item it removes (`recall_for_item`, ruling J-1), and audits
     `source_opted_out`, both audit rows naming the source as their related_id. Items already
     accepted stay served.
     """
@@ -192,8 +194,10 @@ def opt_out(
         # Core checks that serve nothing list with reader=None: these rows are discarded.
         for candidate in store.list_candidates(None, harvester_ids=harvester_ids):
             store.discard_candidate(candidate.core.id, actor=actor)
+            recall_for_item(store, candidate.core.id, now=now, actor=actor)
         for item in store.list_expired(harvester_ids, reader=None):
             store.delete_item(item.core.id, actor=actor)
+            recall_for_item(store, item.core.id, now=now, actor=actor)
         for chunk in store.list_needs_review(name):
             store.delete_needs_review(chunk.id, actor=actor)
         audit(store, action="source_opted_out", item_id=None, related_id=name, actor=actor, now=now)
