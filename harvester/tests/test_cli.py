@@ -4049,6 +4049,19 @@ def test_the_team_store_review_queue_shows_only_flagged_questions_the_operator_r
     shown = _invoke("review", "show", mine, "--dir", d)
     assert shown.exit_code == 0 and f"  {mine}  [open_question]" in shown.stdout
     assert _status_json(adapter_dir)["queue"]["flagged"] == 1
+    # Its reviewer may not rewrite alice's question, in any field (ruling F-1): they reject
+    # it, and she asks again.
+    for change in (["--claim", "Something else?"], ["--topic", "ops"]):
+        refused = _invoke("review", "edit", mine, *change, "--dir", d)
+        assert (refused.exit_code, refused.stdout, refused.stderr) == (
+            1,
+            "",
+            "a question cannot be edited; reject it and ask again\n",
+        )
+    unedited = stored(mine)
+    assert (unedited.core.claim, unedited.core.topics) == ("Who deploys on Fridays?", ["deploys"])
+    with closing(_team_store(adapter_dir)) as store:
+        assert [e for e in store.query_audit(item_id=mine) if e.action == "edit_candidate"] == []
     accepted = _invoke("review", "accept", mine, "--include-flagged", "--dir", d)
     assert (accepted.exit_code, accepted.stdout) == (0, f"written {mine}\n")
     assert stored(mine).status is Status.ACTIVE

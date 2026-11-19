@@ -672,7 +672,8 @@ def review_edit(
     topic: Annotated[list[str] | None, typer.Option(help="Repeatable; replaces the topics")] = None,
     directory: DirOption = Path("."),
 ) -> None:
-    """Rewrite an unapproved candidate's claim, kind or topics in your queue."""
+    """Rewrite an unapproved candidate's claim, kind or topics in your queue. A question
+    cannot be edited: reject it, and its asker asks again."""
     _check_person_input(claim, kind)
 
     def body(solo: Solo) -> int:

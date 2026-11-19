@@ -72,6 +72,9 @@ from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Item, Kind, SignedCore, Status
 from hivewise_core.store import SEARCH_MAX, Reader, SearchQuery, Store
 
+# Why `edit` refuses a question (ruling F-1), whichever field it names.
+QUESTION_NOT_EDITED = "a question cannot be edited; reject it and ask again"
+
 
 class QueueDocument(BaseModel):
     key: str
@@ -414,8 +417,10 @@ def edit(
     The edited core is validated afresh. Raises `ValueError` for a refused claim or kind,
     `RedactionError` when redaction fails, before anything is read or written, `NotFound`
     for an id that is not a candidate in the reviewer's queue (another person's included),
-    and `CandidateError` for an approved one and for a new kind on a question
-    (`is_kb_ask`). The queue is the reviewer's pool (see `queue`) kept by `only`.
+    and `CandidateError` for an approved one and for any edit of a question (`is_kb_ask`;
+    ruling F-1), before any store write: an edit would be audited as the asker, and the
+    excerpt would keep the original text. Its reviewer rejects it, and the asker asks
+    again. The queue is the reviewer's pool (see `queue`) kept by `only`.
     """
     check_person_input(claim=claim, kind=kind)
     if claim is not None:
@@ -426,8 +431,8 @@ def edit(
     item = next((c for c in pool if c.core.id == item_id), None)
     if item is None:
         raise NotFound(item_id)
-    if kind is not None and is_kb_ask(item):
-        raise CandidateError("a question's kind cannot be changed")
+    if is_kb_ask(item):
+        raise CandidateError(QUESTION_NOT_EDITED)
     changes: dict[str, object] = {}
     if claim is not None:
         changes["claim"] = claim

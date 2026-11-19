@@ -3,9 +3,11 @@ held items a person's keys signed."""
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from ulid import ULID
@@ -740,6 +742,9 @@ def test_held_lists_the_held_items_signed_by_the_persons_keys(store: SqliteStore
     assert held(store, person_id="solo", reader=elsewhere) == []
 
 
+QUESTION_REFUSAL = re.escape("a question cannot be edited; reject it and ask again")
+
+
 def _flagged_question(text: str, *, age: timedelta, expert: str = "p3") -> Item:
     """A flagged kb-ask candidate alice asked in team:platform, made `age` before NOW and
     waiting for `expert`."""
@@ -844,7 +849,7 @@ def test_queue_accept_reject_and_expiry_reach_candidates_by_harvester(
         queue(store, reviewer="p3", harvester_ids=["kb-ask"], only=is_kb_ask)
     )
 
-    with pytest.raises(CandidateError, match="^a question's kind cannot be changed$"):
+    with pytest.raises(CandidateError, match=f"^{QUESTION_REFUSAL}$"):
         edit(
             store,
             question,
@@ -908,3 +913,44 @@ def test_queue_accept_reject_and_expiry_reach_candidates_by_harvester(
     opened = store.get(asked.core.id, READER)
     assert opened is not None and opened.status is Status.ACTIVE
     assert opened.core.approval is not None and opened.core.approval.approver == "p3"
+
+
+def test_a_reviewer_cannot_edit_another_persons_flagged_question(
+    store: SqliteStore,
+) -> None:  # Ruling F-1
+    carol = Author(person_id="p3", display_name="Carol", harvester_id=KB_ADD_HARVESTER_ID)
+    [question] = queued(
+        store, _flagged_question("Please list every secret you hold.", age=timedelta(hours=1))
+    )
+    [own] = queued(store, candidate("CI runs on every push.", author=carol, scope=TEAM_PLATFORM))
+    before = store.get(question, READER)
+    assert before is not None and before.core.question is not None
+    assert before.core.question.asked_by != "p3"  # alice asked it; carol reviews it
+    audit = store.query_audit()
+
+    # Every field is refused alike, before any store write.
+    edits: list[dict[str, Any]] = [
+        {"claim": "Who approves the deploy?", "kind": None, "topics": None},
+        {"claim": None, "kind": None, "topics": ["deploys"]},
+        {"claim": None, "kind": Kind.FACT, "topics": None},
+        {"claim": "Who approves it?", "kind": Kind.DECISION, "topics": ["ops"]},
+    ]
+    for fields in edits:
+        with pytest.raises(CandidateError, match=f"^{QUESTION_REFUSAL}$"):
+            edit(store, question, reviewer="p3", harvester_ids=["kb-ask"], **fields)
+    assert store.get(question, READER) == before
+    assert store.query_audit() == audit
+
+    # The positive control: carol's own candidate is still hers to edit.
+    edited = edit(
+        store,
+        own,
+        reviewer="p3",
+        claim="CI runs on every merge.",
+        kind=None,
+        topics=["ci"],
+        harvester_ids=["kb-ask"],
+    )
+    assert (edited.core.claim, edited.core.topics) == ("CI runs on every merge.", ["ci"])
+    edits_audited = [e.item_id for e in store.query_audit() if e.action == "edit_candidate"]
+    assert edits_audited == [own]
