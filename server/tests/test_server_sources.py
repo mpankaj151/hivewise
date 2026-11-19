@@ -422,6 +422,50 @@ def test_a_replaced_owner_lists_accepts_and_rejects_nothing(
     assert stored.status is Status.CANDIDATE and stored.core.approval is None
 
 
+def test_a_replaced_owner_sees_the_source_only_to_opt_it_out(
+    client: TestClient, ctx: ServerContext, issuer: FakeIssuer, seeded: Seeded
+) -> None:
+    """The operator names a new owner before they opt in; the stored opt-in still names p1,
+    whose consent the queue rests on. p1 sees the source as the stored state shows it, opt-out
+    only, and may withdraw that consent; p1 never lists, accepts or rejects. A stranger gets
+    404 throughout."""
+    p1, p2, p3 = _bearers(issuer)
+    config = with_source(ctx)
+    [item_id] = seed_source_queue(ctx, config, DOC)
+    ctx.config.sources[0] = source_config(owner="p3", delegate=None)
+
+    [replaced] = _sources(client, p1)
+    assert replaced["name"] == "standup" and replaced["owner"] == "p1"
+    assert replaced["connector"] == "(owner replaced)" and replaced["ready"] == "owner_replaced"
+    assert replaced["opted_in"] is True and replaced["digest"] == ""
+    counts = (
+        replaced["needs_review"],
+        replaced["documents_waiting"],
+        replaced["candidates_waiting"],
+    )
+    assert counts == (0, 0, 0)
+    assert [entry["owner"] for entry in _sources(client, p3)] == ["p3"]
+    assert _sources(client, p2) == []
+
+    assert queued_ids(client, p1) == []
+    report = _post(client, ACCEPT, {"targets": [item_id]}, p1)
+    assert report["not_found"] == [item_id] and report["written"] == []
+    assert _post(client, REJECT, {"item_ids": [item_id]}, p1) == []
+    assert _stored(ctx.store, item_id).status is Status.CANDIDATE
+
+    refused = client.post(OPT_OUT, json={"name": "standup"}, headers=p2)
+    assert (refused.status_code, refused.json()) == (404, NOT_FOUND)
+    assert _stored(ctx.store, item_id).status is Status.CANDIDATE
+
+    data = _post(client, OPT_OUT, {"name": "standup"}, p1)
+    assert data["opted_in"] is False and data["connector"] == "(owner replaced)"
+    state = ctx.store.get_source_state("standup")
+    assert state is not None and state.opted_in_at is None
+    assert ctx.store.get(item_id, INGEST_READER) is None
+    assert _sources(client, p1) == []
+    assert queued_ids(client, p3) == []
+
+
 def test_a_removed_delegate_loses_the_expired_list_the_requeue_and_the_source(
     client: TestClient, ctx: ServerContext, clock: FakeClock, issuer: FakeIssuer, seeded: Seeded
 ) -> None:

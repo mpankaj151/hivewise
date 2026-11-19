@@ -285,6 +285,28 @@ def test_the_owner_opts_out_on_the_page(
     assert "not opted in" in _page(client)
 
 
+def test_a_replaced_owner_opts_out_on_the_page(
+    client: TestClient, ctx: ServerContext, signed_in: Callable[..., Person], seeded: Seeded
+) -> None:
+    """kb.toml names a new owner; the stored opt-in still names p1, whose page shows the
+    source with only the Opt out form, and no accept or reject of its queue."""
+    config = with_source(ctx)
+    [item_id] = seed_source_queue(ctx, config, DOC)
+    ctx.config.sources[0] = source_config(owner="p3", delegate=None)
+    signed_in("sub-p1")
+    page = _page(client)
+    assert "Source standup" in page and "kb.toml names another owner" in page
+    assert "Opt out" in page and "Opt in" not in page and item_id not in page
+    assert _well_formed(page)
+
+    form = hidden(page, "/review/sources/opt-out")
+    assert _done(client, "/review/sources/opt-out", form) == "/review?done=opted_out"
+    state = ctx.store.get_source_state("standup")
+    assert state is not None and state.opted_in_at is None
+    assert ctx.store.get(item_id, INGEST_READER) is None
+    assert "Source standup" not in _page(client)
+
+
 def test_an_accept_under_a_void_opt_in_says_so(
     client: TestClient, ctx: ServerContext, signed_in: Callable[..., Person], seeded: Seeded
 ) -> None:

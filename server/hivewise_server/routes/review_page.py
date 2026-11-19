@@ -40,7 +40,7 @@ from hivewise_core.review_page import (
     safe,
 )
 from hivewise_core.sources import SOURCE_TEXT_ROLES
-from hivewise_core.wire import SourceStatus
+from hivewise_core.wire import REMOVED_CONNECTOR, REPLACED_CONNECTOR, SourceStatus
 from hivewise_server import handlers
 from hivewise_server.context import ServerContext
 from hivewise_server.errors import BodyTooLarge, json_error
@@ -146,6 +146,13 @@ def _roles(ctx: ServerContext, roles: tuple[str, ...]) -> str:
     return f"<ul>\n{lines}\n</ul>"
 
 
+# The one line a source its stored owner may only opt out shows, by its connector.
+_OPT_OUT_ONLY = {
+    REMOVED_CONNECTOR: "removed from kb.toml",
+    REPLACED_CONNECTOR: "kb.toml names another owner now; you may only opt it out",
+}
+
+
 def _state_line(status: SourceStatus) -> str:
     """The first that applies; a removed source's is answered before this is asked."""
     if not status.opted_in:
@@ -201,8 +208,8 @@ def _what_opting_in_means(ctx: ServerContext, status: SourceStatus) -> list[str]
 def _source(ctx: ServerContext, caller: Caller, status: SourceStatus, csrf: str) -> str:
     owner = caller.person_id is not None and status.owner == caller.person_id
     parts = ["<section>", f"<h2>Source {safe(status.name)}</h2>"]
-    if status.connector == "(removed)":
-        parts.append("<p>removed from kb.toml</p>")
+    if status.connector in _OPT_OUT_ONLY:
+        parts.append(f"<p>{_OPT_OUT_ONLY[status.connector]}</p>")
         if owner:
             parts += _source_form(status, csrf, opt_in=False)
         return "\n".join([*parts, "</section>"])

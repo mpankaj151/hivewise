@@ -185,6 +185,12 @@ class TombstonePage(BaseModel):
     until: AwareDatetime
 
 
+# `SourceStatus.connector` of a source no config names, and of one whose config names another
+# owner, as its stored owner sees it.
+REMOVED_CONNECTOR = "(removed)"
+REPLACED_CONNECTOR = "(owner replaced)"
+
+
 class SourceStatus(BaseModel):
     """A team source as GET /v1/sources shows it to its owner, its delegate or an admin.
 
@@ -196,7 +202,9 @@ class SourceStatus(BaseModel):
     `needs_review` the chunks of its current scope the caller reads. `spend`,
     `dropped_chunks` and `flagged_chunks` are its runs' totals, for `kb status`'s spend and
     health. A source no config names any more has `connector` "(removed)", no digest, and
-    nothing waiting: its owner's only act is the opt-out."""
+    nothing waiting: its owner's only act is the opt-out. So has one whose config names
+    another owner, as the owner its stored state names sees it, with `connector`
+    "(owner replaced)" and `ready` "owner_replaced"."""
 
     name: str
     scope: str

@@ -67,7 +67,7 @@ from hivewise_core.sources import (
 )
 from hivewise_core.store import SEARCH_MAX
 from hivewise_core.tool_args import utc
-from hivewise_core.wire import SourceStatus
+from hivewise_core.wire import REMOVED_CONNECTOR, REPLACED_CONNECTOR, SourceStatus
 from hivewise_server.context import ServerContext
 from hivewise_server.principals import Caller, Unauthenticated, forbid
 
@@ -653,22 +653,33 @@ def source_status(ctx: ServerContext, caller: Caller, config: SourceConfig) -> S
     )
 
 
-def removed_source_status(ctx: ServerContext, caller: Caller, state: SourceState) -> SourceStatus:
+def removed_source_status(
+    ctx: ServerContext,
+    caller: Caller,
+    state: SourceState,
+    *,
+    replaced: bool = False,
+) -> SourceStatus:
     """A source whose state is stored but that no config names, as its stored owner or an
     admin sees it: its name, scope, owner and delegate as stored, connector "(removed)", no
     options or digest, `ready` "not_configured", and its runs' health. Nothing waiting is
     computed: no one reviews a removed source, and its owner's only act is the opt-out, which
-    discards its queue and every chunk."""
+    discards its queue and every chunk.
+
+    With `replaced`, the source is configured but its config names another owner, and the
+    caller is the owner the stored state names: shown the same way, with connector
+    "(owner replaced)" and `ready` "owner_replaced". Its stored owner's only act is again the
+    opt-out; review rights follow the current config."""
     return SourceStatus(
         name=state.name,
         scope=state.scope,
-        connector="(removed)",
+        connector=REPLACED_CONNECTOR if replaced else REMOVED_CONNECTOR,
         owner=state.owner,
         delegate=state.delegate,
         options={},
         digest="",
         opted_in=state.opted_in_at is not None,
-        ready="not_configured",
+        ready="owner_replaced" if replaced else "not_configured",
         paused=state.paused,
         last_ok=state.last_ok,
         next_run=state.next_run,
@@ -686,18 +697,36 @@ def _owns_stored(caller: Caller, state: SourceState) -> bool:
     return caller.admin or (caller.person_id is not None and state.owner == caller.person_id)
 
 
+def _replaced_owner(caller: Caller, state: SourceState, config: SourceConfig) -> bool:
+    """Whether the caller is a person, not an admin, whom the state names as its stored owner
+    while the source's config names neither them as owner nor as delegate: an owner the
+    operator replaced, who may still withdraw the opt-in the state records."""
+    person = caller.person_id
+    return (
+        not caller.admin
+        and person is not None
+        and state.owner == person
+        and person not in (config.owner, config.delegate)
+    )
+
+
 def sources_list(ctx: ServerContext, caller: Caller) -> list[SourceStatus]:
     """The status of each source the caller sees (`visible_sources`), in config order; then,
-    by name, each opted-in source no config names whose stored owner is the caller (every
-    one for an admin), so its owner can opt it out. Its delegate, whom no config names, does
-    not see it."""
+    by name, each opted-in source whose stored owner is the caller and that either no config
+    names (every one for an admin) or whose config names someone else as owner and does not
+    name the caller (a replaced owner), so its stored owner can opt it out. Neither gives a
+    review right. A delegate the config no longer names does not see it."""
     listed = [source_status(ctx, caller, config) for config in visible_sources(ctx, caller)]
-    configured = {config.name for config in ctx.config.sources}
+    configs = {config.name: config for config in ctx.config.sources}
     for state in ctx.store.list_source_states():
-        if state.name in configured or state.opted_in_at is None:
+        if state.opted_in_at is None:
             continue
-        if _owns_stored(caller, state):
-            listed.append(removed_source_status(ctx, caller, state))
+        config = configs.get(state.name)
+        if config is None:
+            if _owns_stored(caller, state):
+                listed.append(removed_source_status(ctx, caller, state))
+        elif _replaced_owner(caller, state, config):
+            listed.append(removed_source_status(ctx, caller, state, replaced=True))
     return listed
 
 
@@ -739,9 +768,10 @@ def source_opt_in(ctx: ServerContext, caller: Caller, args: SourceRefArgs) -> So
 def source_opt_out(ctx: ServerContext, caller: Caller, args: SourceRefArgs) -> SourceStatus:
     """Withdraw the named source's opt-in as its stored owner or an admin; its status.
 
-    The source is one the caller sees, or one no config names whose stored state names the
-    caller as owner (any such one for an admin; the check reads the stored state, never a
-    config), answered as `removed_source_status`. Any other name is `NotFound`; anyone but
+    The source is one the caller sees; or one whose stored state names the caller as owner
+    while no config names it (any such one for an admin) or its config names someone else
+    as owner and not the caller (a replaced owner); the check reads the stored state. Those
+    two are answered as `removed_source_status`. Any other name is `NotFound`; anyone but
     the stored owner or an admin is refused by `opt_out` (`NotAuthorised`, audited
     `refused_opt_out`), which the route answers as `NotFound`. The opt-out discards the
     source's queue, expired items and needs-review chunks; items already accepted stay
@@ -749,10 +779,17 @@ def source_opt_out(ctx: ServerContext, caller: Caller, args: SourceRefArgs) -> S
     if caller.person_id is None:
         raise NotFound("not found")
     config = _visible(ctx, caller, args.name)
+    replaced = False
     if config is None:
-        configured = any(each.name == args.name for each in ctx.config.sources)
-        stored = None if configured else ctx.store.get_source_state(args.name)
-        if stored is None or not _owns_stored(caller, stored):
+        configured = next((each for each in ctx.config.sources if each.name == args.name), None)
+        stored = ctx.store.get_source_state(args.name)
+        if stored is None:
+            raise NotFound("not found")
+        if configured is None:
+            allowed = _owns_stored(caller, stored)
+        else:
+            allowed = replaced = _replaced_owner(caller, stored, configured)
+        if not allowed:
             raise NotFound("not found")
     state = opt_out(
         ctx.store,
@@ -763,7 +800,7 @@ def source_opt_out(ctx: ServerContext, caller: Caller, args: SourceRefArgs) -> S
         actor=caller.actor,
     )
     if config is None:
-        return removed_source_status(ctx, caller, state)
+        return removed_source_status(ctx, caller, state, replaced=replaced)
     return source_status(ctx, caller, config)
 
 
