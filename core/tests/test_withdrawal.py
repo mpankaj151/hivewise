@@ -85,6 +85,8 @@ from hivewise_core.withdrawal import (
     reapprove,
     retract,
 )
+from hivewise_postgres.store import PgStore
+from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_sqlite.store import SqliteStore
 
 CAROL = Author(person_id="p3", display_name="Carol", harvester_id="h3")
@@ -1799,10 +1801,40 @@ def _naming(store: Store, item_id: str) -> dict[str, OutboxMessage]:
             error="RecipientUnreachable",
             included=[item_id],
         ),
+        # unreachable on attempt 2, after an attempt that may have delivered it (T13-1)
+        "unreachable_later": _put(
+            store,
+            state=MessageState.FAILED,
+            attempts=2,
+            error="RecipientUnreachable",
+            included=[item_id],
+        ),
     }
 
 
-def test_withdrawing_an_item_recalls_its_messages(store: Store, clock: FakeClock) -> None:
+@pytest.fixture(params=["memory", "sqlite", "postgres"])
+def recall_store(request: pytest.FixtureRequest, clock: FakeClock) -> Iterator[Store]:
+    """A store of each adapter for the recall test, Postgres included (skipped without
+    HIVEWISE_PG_DSN): `recall_for_item` reads the outbox inside the batch that wrote it."""
+    embedder = FakeEmbedder(dimension=64)
+    if request.param == "memory":
+        yield MemoryStore(embedder, clock=clock)
+        return
+    if request.param == "sqlite":
+        sqlite = SqliteStore(":memory:", embedder, clock=clock)
+        yield sqlite
+        sqlite.close()
+        return
+    with fresh_schema(require_dsn()) as dsn:
+        pg = PgStore(dsn, embedder, clock=clock)
+        try:
+            yield pg
+        finally:
+            pg.close()
+
+
+def test_withdrawing_an_item_recalls_its_messages(recall_store: Store, clock: FakeClock) -> None:
+    store = recall_store
     context = _context(clock)
     x = _kept(store, "Deploys happen on Tuesday.")
     messages = _naming(store, x.core.id)
@@ -1828,6 +1860,7 @@ def test_withdrawing_an_item_recalls_its_messages(store: Store, clock: FakeClock
         for e in store.query_audit()
     )
     assert _message_state(store, messages["unreachable"]) is MessageState.FAILED
+    assert _message_state(store, messages["unreachable_later"]) is MessageState.UNDELETABLE
     recalled = store.get_message(messages["sent"].id)
     assert recalled is not None
     assert recalled.transport_ref == "fake-1"
@@ -1852,3 +1885,12 @@ def test_withdrawing_an_item_recalls_its_messages(store: Store, clock: FakeClock
     assert held is not None
     assert held.status is Status.HELD
     assert _message_state(store, sent_z) is MessageState.RECALL
+
+    # and so does a decline of a held item
+    w = _held(store, clock, context, "Deploys pause at night.", key)
+    sent_w = _put(
+        store, item_id=w.core.id, state=MessageState.SENT, attempts=1, sent_at=T0, transport_ref="d"
+    )
+    decline(store, w.core.id, person_id="p1", context=context, actor="p1")
+    assert store.get(w.core.id, SOLO) is None
+    assert _message_state(store, sent_w) is MessageState.RECALL

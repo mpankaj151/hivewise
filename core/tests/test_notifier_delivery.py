@@ -723,13 +723,19 @@ def test_recalled_messages_are_deleted_through_the_transport(
     assert waiting.error == "TransportError"
     assert recall_due(store, transport, now=T0 + minutes(5), actor="t") == [third.id]
     assert stored(store, third.id).state is MessageState.DELETED
+    assert stored(store, third.id).error is None  # a settled recall keeps no stale error
 
-    # a recalled message with no ref is settled with no transport call
-    no_ref = by_hand(item_id=new_item_id(), state=MessageState.RECALL, attempts=1, sent_at=T0)
-    store.put_message(no_ref, actor="t")
+    # a recalled message with no ref is settled with no transport call: one never
+    # delivered is DELETED, one delivered is UNDELETABLE (ruling T13-2, failing closed)
+    never = by_hand(item_id=new_item_id(), state=MessageState.RECALL, attempts=1)
+    delivered = by_hand(item_id=new_item_id(), state=MessageState.RECALL, attempts=1, sent_at=T0)
+    store.put_message(never, actor="t")
+    store.put_message(delivered, actor="t")
     deleted = list(transport.deleted)
-    assert recall_due(store, transport, now=T0, actor="t") == [no_ref.id]
-    assert stored(store, no_ref.id).state is MessageState.DELETED
+    assert recall_due(store, transport, now=T0, actor="t") == [never.id, delivered.id]
+    assert stored(store, never.id).state is MessageState.DELETED
+    assert stored(store, delivered.id).state is MessageState.UNDELETABLE
+    assert (delivered.item_id, delivered.id) in audited(store, "message_undeletable")
     assert transport.deleted == deleted
 
     # a recalled or cancelled message is never sent by a later delivery
@@ -993,3 +999,85 @@ def test_a_recall_leaves_an_unreachable_failure_as_stored(store: MemoryStore) ->
     store.put_message(kept, actor="t")
     assert recall(store, item_id) == 0
     assert stored(store, kept.id) == kept
+
+    # after more than one attempt an earlier one may have delivered it (ruling T13-1)
+    retried = by_hand(
+        item_id=item_id, state=MessageState.FAILED, attempts=2, error="RecipientUnreachable"
+    )
+    store.put_message(retried, actor="t")
+    assert recall(store, item_id) == 1
+    assert stored(store, retried.id).state is MessageState.UNDELETABLE
+    assert (item_id, retried.id) in audited(store, "message_undeletable")
+
+
+def test_an_unreachable_failure_after_a_timed_out_send_is_undeletable(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    # ruling T13-1: attempt 1 reached the provider, then timed out; attempt 2 found no address
+    f = fact(store)
+    notify(store, f, NoticeKind.CONTESTED, "p3")
+    [message] = enqueue_notices(store, now=T0, actor="t")
+    transport = FakeTransport()
+    transport.after_send = raising(TransportError("timeout"))
+    deliver(store, transport, T0)
+    assert [s.key for s in transport.sent] == [message.id]
+    transport.after_send = None
+    transport.failures = [RecipientUnreachable("gone")]
+    assert deliver(store, transport, T0 + hours(2)).failed == [message.id]
+    failed = stored(store, message.id)
+    assert (failed.state, failed.attempts, failed.error) == (
+        MessageState.FAILED,
+        2,
+        "RecipientUnreachable",
+    )
+
+    context = question_context(clock, graph=graph_of(store))
+    forget_item(store, f.core.id, person_id="p1", everyone=False, context=context, actor="p1")
+
+    after = stored(store, message.id)
+    assert after.state is MessageState.UNDELETABLE
+    assert store.list_messages(names_item=f.core.id, states={MessageState.UNDELETABLE}) == [after]
+
+
+class SettledElsewhere:
+    """A transport whose delete first lets an overlapping run settle the row UNDELETABLE,
+    then answers that the message is gone."""
+
+    name = "settled-elsewhere"
+
+    def __init__(self, store: Store, message_id: str) -> None:
+        self._store = store
+        self._message_id = message_id
+        self.inner = FakeTransport()
+
+    def send(
+        self,
+        recipients: Any,
+        rendered: Rendered,
+        *,
+        key: str,
+        conversation: str | None = None,
+    ) -> Any:
+        return self.inner.send(recipients, rendered, key=key, conversation=conversation)
+
+    def delete(self, ref: str) -> bool:
+        with self._store.batch():
+            row = stored(self._store, self._message_id)
+            self._store.put_message(row.replace(state=MessageState.UNDELETABLE), actor="other")
+        return True
+
+
+def test_a_recall_settled_by_an_overlapping_run_is_not_overwritten(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    f = fact(store)
+    notify(store, f, NoticeKind.CONTESTED, "p3")
+    [message] = enqueue_notices(store, now=T0, actor="t")
+    deliver(store, FakeTransport(), T0)
+    recall(store, f.core.id)
+    assert stored(store, message.id).state is MessageState.RECALL
+
+    assert recall_due(store, SettledElsewhere(store, message.id), now=T0, actor="t") == []
+
+    assert stored(store, message.id).state is MessageState.UNDELETABLE
+    assert audited(store, "message_deleted") == []

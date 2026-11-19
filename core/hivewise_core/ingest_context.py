@@ -364,7 +364,8 @@ def dismiss_item_notices(
     return len(waiting)
 
 
-# The error a send that reached no address records: such a message was never delivered.
+# The error a send that reached no address records: on a first attempt, such a message was
+# never delivered (a transport raises it only when no recipient received anything).
 _UNREACHABLE = "RecipientUnreachable"
 
 
@@ -379,11 +380,13 @@ def retire_message(
 
     - SENT: written RECALL, its transport_ref kept, so `recall_due` deletes it.
     - PENDING and never attempted: written CANCELLED, audited `message_cancelled`.
-    - PENDING after an attempt, or FAILED after one whose error is not
-      RecipientUnreachable: it may have been delivered and holds no ref to delete by, so
-      it is written UNDELETABLE, audited `message_undeletable`.
-    - Any other row (FAILED by RecipientUnreachable; CANCELLED, RECALL, DELETED or
-      UNDELETABLE already) is left as stored.
+    - PENDING after an attempt, or FAILED after one, unless its only attempt failed with
+      RecipientUnreachable: it may have been delivered and holds no ref to delete by, so it
+      is written UNDELETABLE, audited `message_undeletable`. A RecipientUnreachable after
+      more than one attempt counts too (ruling T13-1): an earlier attempt that ended in a
+      retried TransportError may have delivered it.
+    - Any other row (FAILED by RecipientUnreachable on its one attempt; CANCELLED, RECALL,
+      DELETED or UNDELETABLE already) is left as stored.
 
     Each audit row names the message's item_id and its id as related_id, at `now`.
     """
@@ -395,7 +398,9 @@ def retire_message(
         written, action = MessageState.CANCELLED, "message_cancelled"
     elif message.attempts > 0 and (
         state is MessageState.PENDING
-        or (state is MessageState.FAILED and message.error != _UNREACHABLE)
+        or (
+            state is MessageState.FAILED and (message.error != _UNREACHABLE or message.attempts > 1)
+        )
     ):
         written, action = MessageState.UNDELETABLE, "message_undeletable"
     else:

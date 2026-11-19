@@ -718,9 +718,10 @@ class Transport(Protocol):
     """Sends a rendered message to person ids, each mapped to the transport's own address.
 
     `key` is the message's id: a transport that can deduplicate sends one message per key.
-    `send` raises `RecipientUnreachable` for a person it has no address for, and
-    `TransportError` for a failure worth another try. `delete` says whether the message is
-    gone.
+    `send` raises `RecipientUnreachable` for a person it has no address for, and only when
+    no recipient received anything; if any recipient may have received the message, it
+    raises plain `TransportError`, a failure worth another try, so the message stays on the
+    erasure report's side (ruling T13-1). `delete` says whether the message is gone.
     """
 
     name: str
@@ -999,7 +1000,7 @@ def _settle_recall(
         if state is None:
             store.put_message(current.replace(error=error), actor=actor)
             return True
-        store.put_message(current.replace(state=state), actor=actor)
+        store.put_message(current.replace(state=state, error=None), actor=actor)
         action = "message_deleted" if state is MessageState.DELETED else "message_undeletable"
         audit(
             store,
@@ -1016,18 +1017,22 @@ def recall_due(store: Store, transport: Transport, *, now: datetime, actor: str)
     """Delete each RECALL message through the transport, oldest first, outside any batch;
     the ids settled as DELETED or UNDELETABLE. Rows are kept, ids only.
 
-    One with no `transport_ref` holds nothing to delete by and is written DELETED, audited
-    `message_deleted`, with no transport call. Else `transport.delete(ref)`: True writes
-    DELETED, audited `message_deleted`; False writes UNDELETABLE, audited
+    One with no `transport_ref` holds nothing to delete by and makes no transport call: it
+    is written UNDELETABLE when it has a `sent_at`, since it was delivered, failing closed
+    (ruling T13-2), and DELETED when it was never delivered. Else `transport.delete(ref)`:
+    True writes DELETED, audited `message_deleted`; False writes UNDELETABLE, audited
     `message_undeletable`, for the erasure report; a `TransportError` leaves it RECALL with
-    `error` its type name, for the next run. Each write reads the message again and changes
-    nothing once it is no longer RECALL.
+    `error` its type name, for the next run. A settled row's `error` is cleared. Each write
+    reads the message again and changes nothing once it is no longer RECALL, so an
+    overlapping run may send a second delete for a row already settled but never writes
+    over it.
     """
     settled: list[str] = []
     for message in store.list_messages(states={MessageState.RECALL}):
         ref = message.transport_ref
         if ref is None:
-            outcome = MessageState.DELETED
+            delivered = message.sent_at is not None
+            outcome = MessageState.UNDELETABLE if delivered else MessageState.DELETED
         else:
             try:
                 gone = transport.delete(ref)
