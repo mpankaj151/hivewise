@@ -783,6 +783,34 @@ def test_kb_brief_command_prints_decisions(tmp_path: Path, monkeypatch: pytest.M
     assert code == 1 and "kb init" in out
 
 
+def test_kb_review_web_is_registered_and_the_moved_bodies_still_serve_the_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The module's kb review list, accept and reject tests are the regression check for
+    # local_queue, local_accept and local_reject; this pins the command that serves them.
+    from hivewise_harvester import review_web
+
+    code, out = run("review", "web", "--help")
+    assert code == 0 and "--port" in _plain(out)
+    served: list[tuple[str, int]] = []
+
+    def serve(solo: Solo, *, port: int = 0, echo: Callable[[str], None]) -> None:
+        served.append((solo.config.solo.person_id, port))
+        echo("served")
+
+    monkeypatch.setattr(review_web, "serve", serve)
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    assert run("review", "web", "--dir", d) == (0, "served\n")
+    assert run("review", "web", "--port", "8123", "--dir", d) == (0, "served\n")
+    person = open_solo(tmp_path)
+    try:
+        person_id = person.config.solo.person_id
+    finally:
+        person.store.close()
+    assert served == [(person_id, 0), (person_id, 8123)]
+
+
 def test_review_accept_names_each_write_outcome(tmp_path: Path) -> None:
     d = str(tmp_path)
     run("init", "--dir", d)
