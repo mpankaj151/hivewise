@@ -1285,6 +1285,9 @@ class ScopeLeakContract:
     def test_team_source_candidates_reach_only_their_reviewers(
         self, store: Store, clock: FakeClock, seeded: Seeded
     ) -> None:
+        """In `seed_team` only the source's reviewers read its scope, so at the store this
+        pins scope reading; that a reader of the scope who is no reviewer sees nothing is a
+        server rule, pinned by the server's leak suite."""
         config = source_config()
         opted_in(store, config)
         document = meeting(("Priya Shah", "Rollbacks need two approvals."))

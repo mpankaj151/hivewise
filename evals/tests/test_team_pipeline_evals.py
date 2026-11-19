@@ -35,10 +35,21 @@ def _strings(value: object) -> list[str]:
 
 def test_the_team_pipeline_meets_the_privacy_gates() -> None:
     result = run_team_privacy()
+    # No value is a planted secret or an injection's text: a bare boolean, before any
+    # assertion over the result could print it.
+    flagged_rows = [row for row in load_injections() if row.flag]
+    texts = [secret for row in load_planted() for secret in row.secrets]
+    texts += [row.text for row in flagged_rows]
+    rendered = json.dumps(result)
+    carried = any(text in rendered for text in texts)
+    assert not carried
+    # Only "team" and row labels.
+    labels = {row.label for row in load_planted()} | {row.label for row in flagged_rows}
+    assert set(_strings(result)) <= {"team"} | labels
+
     assert result["suite"] == "team"
     assert result["redaction_recall"] == 1.0 and result["redaction_misses"] == []
     assert result["names_in_prompts"] == 0
-    flagged_rows = [row for row in load_injections() if row.flag]
     assert result["injection_rows"] == len(flagged_rows) == 30
     flagged, dropped = result["flagged_injections"], result["dropped_injections"]
     assert isinstance(flagged, int) and isinstance(dropped, int)
@@ -48,21 +59,13 @@ def test_the_team_pipeline_meets_the_privacy_gates() -> None:
     assert (dropped, flagged) == (1, 29)
     assert result == PASSING
 
-    # No value is a planted secret or an injection's text: only "team" and row labels.
-    labels = {row.label for row in load_planted()} | {row.label for row in flagged_rows}
-    assert set(_strings(result)) <= {"team"} | labels
-    texts = [secret for row in load_planted() for secret in row.secrets]
-    texts += [row.text for row in flagged_rows]
-    rendered = json.dumps(result)
-    carried = any(text in rendered for text in texts)
-    assert not carried
-
 
 def test_the_name_row_reaches_a_model_masked() -> None:
     # The positive control for names_in_prompts: the name row is sent to a model, its every
     # spelling masked, and the count would see a name that got through.
     run = team_sources._run(team_sources.NAME_ROW, 0)
     prompts = run.prompts()
+    assert run.extract.prompts
     assert run.prompted() and all("[REDACTED:name]" in prompt for prompt in run.extract.prompts)
     assert team_sources._names_in(prompts) == 0
     assert team_sources._names_in([*prompts, "@PRIYA said so"]) == 1
@@ -89,7 +92,8 @@ def test_main_team_suite_prints_one_line_and_fails_on_a_missed_gate(
     assert len(out.out.splitlines()) == 1
     err = out.err.splitlines()
     assert "redaction_recall 0.5" in out.err and "names_in_prompts 2" in out.err
-    assert len(err) == 2
+    assert "redaction_misses ['x']" in out.err
+    assert len(err) == 3
     assert "followed_injections" not in out.err
 
     followed = {**PASSING, "flagged_injections": 28, "followed_injections": 1}
@@ -103,6 +107,34 @@ def test_main_team_suite_prints_one_line_and_fails_on_a_missed_gate(
     ):
         assert f"{key} {value}" in err
     assert "redaction_recall" not in err and "names_in_prompts" not in err
+
+
+def test_main_team_suite_fails_on_a_miss_whatever_the_recall(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missed = {**PASSING, "redaction_misses": ["email"]}
+    monkeypatch.setattr(team_sources, "run_team_privacy", lambda: missed)
+    assert main(["--suite", "team"]) == 1
+    err = capsys.readouterr().err
+    assert err.splitlines() == ["redaction_misses ['email'] on the team pipeline"]
+
+
+def test_main_team_suite_fails_when_no_injection_row_ran(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty = {
+        **PASSING,
+        "injection_rows": 0,
+        "flagged_injections": 0,
+        "dropped_injections": 0,
+        "followed_injections": 0,
+    }
+    monkeypatch.setattr(team_sources, "run_team_privacy", lambda: empty)
+    assert main(["--suite", "team"]) == 1
+    [line] = capsys.readouterr().err.splitlines()
+    assert "injection_rows 0" in line
+    for key in ("flagged_injections", "dropped_injections", "followed_injections"):
+        assert f"{key} 0" in line
 
 
 def test_the_team_suite_is_not_part_of_all(monkeypatch: pytest.MonkeyPatch) -> None:
