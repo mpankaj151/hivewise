@@ -91,7 +91,9 @@ def test_no_speaker_name_reaches_a_model_and_the_speaker_is_the_author() -> None
     # A "Last, First" name, decomposed in the speaker field and composed in the text.
     diaz = Recorders()
     run(
-        meeting(("Diaz, José", "Thanks José. Diaz owns the runbook. Deploys need a ticket.")),
+        meeting(
+            ("Diaz, Jose\u0301", "Thanks Jos\u00e9. Diaz owns the runbook. Deploys need a ticket.")
+        ),
         roles=diaz.roles(),
     )
     assert _labelled(diaz.prompts())

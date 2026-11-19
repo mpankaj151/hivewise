@@ -422,6 +422,7 @@ def run_team_document(
     truncated = False
     kept = 0  # characters of the bodies kept so far, before redaction
     segments: list[Segment] = []
+    # `i` counts the labelled segments, so blank source segments are not counted.
     for i, segment in enumerate(labelled.segments):
         body = clean_text(segment.text).strip()
         if not body:
