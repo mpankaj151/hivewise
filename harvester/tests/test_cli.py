@@ -4135,6 +4135,52 @@ def test_the_team_store_review_queue_shows_only_flagged_questions_the_operator_r
     assert not list((adapter_dir / PUSH_QUEUE_DIR).glob("*.json"))
 
 
+@pytest.mark.parametrize("adapter_dir", ["postgres"], indirect=True)
+def test_the_team_store_revives_an_expired_flagged_question_for_its_reviewer_only(
+    adapter_dir: Path,
+) -> None:
+    d = str(adapter_dir)
+    operator = Author(person_id="solo", display_name="Me", harvester_id="kb-cli")
+    alice = Author(person_id="alice", display_name="Alice", harvester_id="h1")
+    with closing(_team_store(adapter_dir)) as store:
+        store.put_person(
+            Person.build(person_id="solo", display_name="Me", teams=["platform"], admin=True),
+            actor="t",
+        )
+        store.put_person(
+            Person.build(person_id="alice", display_name="Alice", teams=["platform"]), actor="t"
+        )
+        # The operator asked one, which alice reviews; alice asked the other, theirs to review.
+        own = _flagged_question(store, operator, "alice")
+        reviewed = _flagged_question(store, alice, "solo")
+        for item_id in (own, reviewed):
+            store.update_state(item_id, status=Status.EXPIRED, actor="t")
+
+    def status_of(item_id: str) -> Status:
+        with closing(_team_store(adapter_dir)) as store:
+            item = store.get(item_id, INGEST_READER)
+        assert item is not None
+        return item.status
+
+    # The asker never revives their own expired flagged question in a team scope.
+    assert _not_found(_invoke("review", "requeue", own, "--dir", d), own)
+    assert _not_found(_invoke("review", "show", own, "--dir", d), own)
+    assert status_of(own) is Status.EXPIRED
+
+    # Its reviewer can.
+    shown = _invoke("review", "show", reviewed, "--dir", d)
+    assert shown.exit_code == 0 and f"  {reviewed}  [open_question]" in shown.stdout
+    assert own not in shown.stdout
+    requeued = _invoke("review", "requeue", reviewed, "--dir", d)
+    assert (requeued.exit_code, requeued.stdout, requeued.stderr) == (
+        0,
+        "requeued 1 candidates\n",
+        "",
+    )
+    assert status_of(reviewed) is Status.CANDIDATE
+    assert status_of(own) is Status.EXPIRED
+
+
 def _platform_notice(directory: Path) -> Notice:
     """On the team store: the operator, "solo", put in team:platform, and a wider_conflict
     notice to them naming alice's team:platform item; the notice as stored."""

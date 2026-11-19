@@ -128,18 +128,26 @@ def adopt_legacy_pairs(solo: Solo) -> list[Dispute]:
     return adopt_legacy_disagreements(solo.store, context=context, actor=solo.person_id)
 
 
-def own_rows(solo: Solo) -> Callable[[Item], bool] | None:
-    """The test that keeps the `[solo]` person's own items: None off the team store, where
-    every item is theirs. On the team store the expired items in the scopes they read are
-    many members' review queues, of which only the items they authored are theirs."""
-    if not solo.on_team_store:
-        return None
-    person_id = solo.person_id
+def _reviews_question_here(person_id: str, graph: ScopeGraph) -> Callable[[Item], bool]:
+    """Whether the person reviews a flagged question (`is_kb_ask`), as the server's
+    `_reviews_question` judges it, in a scope they read now in `graph`: they are its
+    `assigned_expert`, or, with none, an admin who did not ask it. Anything that is not a
+    question fails."""
+    admin = graph.is_admin(person_id)
 
-    def authored(item: Item) -> bool:
-        return item.core.author.person_id == person_id
+    def reviews(item: Item) -> bool:
+        question = item.core.question
+        if not is_kb_ask(item) or question is None:
+            return False
+        if not graph.can_read(person_id, str(item.core.scope)):
+            return False
+        state = item.question_state
+        expert = None if state is None else state.assigned_expert
+        if expert is not None:
+            return expert == person_id
+        return admin and person_id != question.asked_by
 
-    return authored
+    return reviews
 
 
 def reviewable_here(solo: Solo) -> Callable[[Item], bool] | None:
@@ -157,22 +165,42 @@ def reviewable_here(solo: Solo) -> Callable[[Item], bool] | None:
     if not solo.on_team_store:
         return None
     person_id = solo.person_id
-    graph = graph_for(solo)
-    admin = graph.is_admin(person_id)
+    reviews_question = _reviews_question_here(person_id, graph_for(solo))
 
     def reviews(item: Item) -> bool:
         if not is_kb_ask(item):
             return item.core.author.person_id == person_id
-        question = item.core.question
-        if question is None or not graph.can_read(person_id, str(item.core.scope)):
-            return False
-        state = item.question_state
-        expert = None if state is None else state.assigned_expert
-        if expert is not None:
-            return expert == person_id
-        return admin and person_id != question.asked_by
+        return reviews_question(item)
 
     return reviews
+
+
+def mine_here(solo: Solo) -> Callable[[Item], bool] | None:
+    """The test that keeps the expired items the `[solo]` person lists, shows and requeues
+    locally: None off the team store, where every item is theirs.
+
+    On the team store it mirrors the server's `mine`, which is `reviewable_here` for an item
+    in any status: an item in a scope they read now that they authored, when it is not a
+    question, or a flagged question they review (its `assigned_expert`, or, with none, an
+    admin who did not ask it). The expired items in the scopes they read are many members'
+    review queues, so another member's expired candidate fails, and so does the operator's
+    own expired flagged question in a team or org scope that someone else reviews: its
+    asker never revives it, as they never approve it.
+    """
+    if not solo.on_team_store:
+        return None
+    person_id = solo.person_id
+    graph = graph_for(solo)
+    reviews_question = _reviews_question_here(person_id, graph)
+
+    def mine(item: Item) -> bool:
+        if not graph.can_read(person_id, str(item.core.scope)):
+            return False
+        if not is_kb_ask(item):
+            return item.core.author.person_id == person_id
+        return reviews_question(item)
+
+    return mine
 
 
 def readable_disputes(solo: Solo) -> list[Dispute]:

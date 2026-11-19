@@ -475,7 +475,7 @@ def status(
             "flagged": sum(len(doc.flagged) for doc in documents),
             "pending_write": sum(len(doc.pending_write) for doc in documents),
             "expired": len(
-                review.expired_documents(solo.store, reader=solo.reader, only=team.own_rows(solo))
+                review.expired_documents(solo.store, reader=solo.reader, only=team.mine_here(solo))
             ),
         }
         batches = queued(solo)

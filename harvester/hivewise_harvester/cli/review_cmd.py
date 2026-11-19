@@ -249,7 +249,9 @@ def review_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -
             return 0
         for doc in documents:
             typer.echo(_header(doc))
-        expired = review.expired_documents(solo.store, reader=solo.reader, only=team.own_rows(solo))
+        expired = review.expired_documents(
+            solo.store, reader=solo.reader, only=team.mine_here(solo)
+        )
         _echo_expired(expired, server=False)
         if remote_mode(solo.config):
             return _remote_sections(solo)
@@ -518,7 +520,7 @@ def review_show(
             target,
             reviewer=solo.reader.person_id,
             reader=solo.reader,
-            only=team.own_rows(solo),  # the expired lookup: the operator's own items
+            only=team.mine_here(solo),  # the expired lookup: the items the operator revives
             harvester_ids=_QUESTIONS,
             queue_only=team.reviewable_here(solo),
         )
@@ -727,7 +729,7 @@ def review_requeue(
             target,
             reader=solo.reader,
             actor=solo.config.solo.person_id,
-            only=team.own_rows(solo),
+            only=team.mine_here(solo),
         )
         typer.echo(_requeued_line(len(ids)))
         return 0

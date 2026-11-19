@@ -17,8 +17,10 @@ queue at all: `accept` and `reject` resolve their targets against that queue, so
 answered as an absent one is. The server passes it to review just the `kb_add` candidates
 whose scope the reviewer reads. `expired_documents`, `find_document`'s expired lookup and
 `requeue` take it too, for the expired items: on the team store the CLI passes
-`team.own_rows`, so an operator sees and revives only their own expired items, not the
-other members' in the scopes they read. Off the team store the CLI passes none.
+`team.mine_here`, as the server passes `mine`, so an operator sees and revives only their
+own expired items and the expired flagged questions they review, not the other members'
+in the scopes they read, nor their own question someone else reviews. Off the team store
+the CLI passes none.
 `expire_candidates` takes it as well: the server's sweep passes `is_kb_add`, the CLI none.
 
 `accept` approves every unapproved candidate a target names, except an injection-suspect
