@@ -249,7 +249,7 @@ class ServerContext:
         questions. The reroute takes those whose expert is none or can no longer read the
         scope, and the escalation only those whose expert still reads it (ruling T9-1), so a
         question whose expert lost the scope is rerouted and never escalated, whichever runs
-        first.
+        first, and a reroute restarts the escalation window.
 
         It sweeps at most once per QUESTION_SWEEP_EVERY of the server's clock. A
         HivewiseError is logged by type once and leaves the last sweep's time, so the next

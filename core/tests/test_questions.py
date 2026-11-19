@@ -1,7 +1,7 @@
 """kb_ask: a question is refused outside its asker's scopes, checked, redacted, checked
 against tombstones and screened with its topics and link; it is tagged with the topics of
-its nearest readable neighbours when none are given; a flagged one waits as a candidate for
-its reviewer, and any other is opened through ingest.
+its nearest readable neighbours, inferred when no given topic survives redaction; a flagged
+one waits as a candidate for its reviewer, and any other is opened through ingest.
 
 Confirmation: the asker confirms a proposal at once, the assigned expert once the
 escalation window has passed since it was proposed; the question is answered and linked,

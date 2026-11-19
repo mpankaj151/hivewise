@@ -81,9 +81,7 @@ its approver (`_verify_question`): its asker, or, for a flagged one, its reviewe
 admin who is not its asker; either must read its scope. Step 2 is the tombstone check. In
 step 7 it is compared with the open questions in its scope (`matching`): a duplicate links
 `duplicate_of` to the earliest one and is not routed; any other is written with a fresh
-question state and assigned to its expert, never its asker. A minimum similarity for the
-shortlist is deferred to M3's tuning on the golden corpus, so M2b classifies up to
-`shortlist_k` pairs.
+question state and assigned to its expert, never its asker.
 """
 
 from __future__ import annotations
