@@ -11,6 +11,7 @@ directly. Every field printed, from the server or the store, is one safe line.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated
@@ -30,7 +31,7 @@ from hivewise_core.questions import (
     reroute_open_questions,
 )
 from hivewise_core.sanitize import one_line_safe
-from hivewise_core.schema import Scope
+from hivewise_core.schema import ITEM_ID_PATTERN, Scope
 from hivewise_core.serving import Citation
 from hivewise_core.wire import QuestionView
 from hivewise_harvester import team
@@ -50,6 +51,8 @@ questions_app = typer.Typer(
 )
 
 _BLOCKED_QUESTION = "blocked: this question was forgotten and cannot be re-asked by this author"
+# What a malformed answer id prints locally: the line the server's 400 prints in remote mode.
+_MALFORMED_ANSWER = "ValidationError"
 
 
 def _asked_line(result: AskResult) -> str:
@@ -228,7 +231,9 @@ AnswerArg = Annotated[str, typer.Argument(help="The proposed answer's item id")]
 def _settle(action: str, question: str, answer: str, directory: Path, line: str) -> None:
     """`kb questions confirm` or `reject` (`action`) of `answer` for `question`, printing
     `line` once it is done. A question you may not settle, or cannot read, answers as an
-    absent one."""
+    absent one. A malformed answer id is refused alike in both modes: the server's 400
+    prints `ValidationError` and exits 2, and locally the same line and code come before
+    the store is read."""
 
     def remote_body(solo: Solo, remote: Remote) -> int:
         path = "/v1/questions/" + segment(question) + "/" + action
@@ -242,6 +247,9 @@ def _settle(action: str, question: str, answer: str, directory: Path, line: str)
     settle = confirm_answer if action == "confirm" else reject_answer
 
     def body(solo: Solo) -> int:
+        if re.fullmatch(ITEM_ID_PATTERN, answer) is None:  # as the server's AnswerRefArgs
+            typer.echo(_MALFORMED_ANSWER, err=True)
+            return 2
         # Settling a proposal classifies nothing, so the context has no spend to keep.
         context = team.ingest_context(solo, build_classifier(solo.config))
         try:

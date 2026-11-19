@@ -564,6 +564,10 @@ def test_remote_kb_ask_and_kb_questions_from_the_member_cli(
     absent_question = new_item_id()
     unknown = kb("questions", "reject", absent_question, answer, code=1)
     assert unknown.stderr == f"not found: {absent_question}\n"
+    # A malformed answer id is the server's 400, printed as the local path prints one.
+    for command in ("confirm", "reject"):
+        malformed = kb("questions", command, question, "not-an-id", code=2)
+        assert (malformed.stdout, malformed.stderr) == ("", "ValidationError\n")
     propose(store, question, answer, now=clock.now)
 
     confirmed = kb("questions", "confirm", question, answer)

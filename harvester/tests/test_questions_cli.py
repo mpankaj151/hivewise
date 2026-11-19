@@ -261,6 +261,18 @@ def test_kb_questions_lists_confirms_and_rejects_locally(tmp_path: Path) -> None
     absent = new_item_id()
     missing = _kb("questions", "confirm", question_id, absent, "--dir", d)
     assert (missing.exit_code, missing.stdout, missing.stderr) == (1, "", f"not found: {absent}\n")
+    # A malformed answer id is refused as the server's 400 is printed in remote mode, and
+    # nothing is settled.
+    for command in ("confirm", "reject"):
+        for malformed in ("not-an-id", answer_id.lower(), answer_id + "X"):
+            refused = _kb("questions", command, question_id, malformed, "--dir", d)
+            assert (refused.exit_code, refused.stdout, refused.stderr) == (
+                2,
+                "",
+                "ValidationError\n",
+            )
+    state = _stored(tmp_path, question_id).question_state
+    assert state is not None and state.proposed_answers == [answer_id]
     confirmed = _kb("questions", "confirm", question_id, answer_id, "--dir", d)
     assert (confirmed.exit_code, confirmed.stdout) == (
         0,
