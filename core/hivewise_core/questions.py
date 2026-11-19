@@ -86,6 +86,7 @@ from hivewise_core.wire import QuestionCounts, QuestionView
 
 QUESTION_MAX = 500  # characters of question text, after strip(); a longer one is refused
 TOPIC_MAX = 64  # characters of one given topic
+TOPICS_MAX = 8  # given topics; every entry point (server, CLI, solo tool) shares the cap
 WHERE_MAX = 2000  # characters of the `where` link, after strip()
 TOPIC_NEIGHBOURS = 5  # the nearest live knowledge items topics are inferred from
 TOPICS_INFERRED = 3  # the commonest of their topics a question takes
@@ -179,7 +180,8 @@ def kb_ask(
     1. Unless `reader` reads `scope` and the asker is one of its readers in
        `context.graph`, it is audited `refused_ask`, outside any batch, and refused with
        `NotAuthorised`; nothing is redacted, screened or stored.
-    2. `ValueError` for an empty or over-long question, an over-long topic or `where`.
+    2. `ValueError` for an empty or over-long question, more than `TOPICS_MAX` topics, an
+       over-long topic or `where`.
     3. The question, `where` and each given topic are redacted deterministically; a topic
        that cleans to nothing, or to nothing but masks (`only_masks`), is dropped, and a
        `where` that cleans to nothing is a `ValueError`. A `RedactionError` propagates.
@@ -207,6 +209,8 @@ def kb_ask(
     if len(text) > QUESTION_MAX:
         raise ValueError(f"question is longer than {QUESTION_MAX} characters")
     given = list(topics or [])
+    if len(given) > TOPICS_MAX:
+        raise ValueError(f"at most {TOPICS_MAX} topics")
     if any(len(topic) > TOPIC_MAX for topic in given):
         raise ValueError(f"a topic is longer than {TOPIC_MAX} characters")
     if len(where.strip()) > WHERE_MAX:

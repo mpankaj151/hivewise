@@ -41,6 +41,7 @@ from hivewise_core.questions import (
     TOPIC_MAX,
     TOPIC_NEIGHBOURS,
     TOPICS_INFERRED,
+    TOPICS_MAX,
     WHERE_MAX,
     AskResult,
     confirm_answer,
@@ -189,7 +190,7 @@ def _open_ids(store: Store) -> list[str]:
 
 
 def test_the_limits() -> None:
-    assert (QUESTION_MAX, TOPIC_MAX, WHERE_MAX) == (500, 64, 2000)
+    assert (QUESTION_MAX, TOPIC_MAX, TOPICS_MAX, WHERE_MAX) == (500, 64, 8, 2000)
     assert (TOPIC_NEIGHBOURS, TOPICS_INFERRED) == (5, 3)
 
 
@@ -265,6 +266,7 @@ def test_kb_ask_refuses_empty_and_over_long_questions(store: Store, clock: FakeC
             {"where": "https://chat.example.test/t/" + "x" * 1973},
         ),
         ("a topic is longer than 64 characters", {"topics": ["x" * 65]}),
+        ("at most 8 topics", {"topics": [f"topic{n}" for n in range(9)]}),
     ]
     for message, given in refusals:
         arguments: dict[str, object] = {"topics": ["deploys"], **given}
@@ -277,6 +279,8 @@ def test_kb_ask_refuses_empty_and_over_long_questions(store: Store, clock: FakeC
     assert len(long_where) == 2000
     assert _ask(store, clock, "Who owns CI?", topics=["ci"], where=long_where).outcome == "opened"
     assert _ask(store, clock, "Who owns infra?", topics=["x" * 64]).outcome == "opened"
+    eight = [f"topic{n}" for n in range(8)]
+    assert _ask(store, clock, "Who owns the topics?", topics=eight).outcome == "opened"
 
 
 def _fact(claim: str, topics: Sequence[str], scope: Scope = TEAM_PLATFORM) -> Item:

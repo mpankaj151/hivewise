@@ -144,6 +144,20 @@ def test_kb_ask_opens_a_question_in_the_solo_store(tmp_path: Path) -> None:
     long = _kb("ask", "x" * 501, "--dir", d)
     assert (long.exit_code, long.stderr) == (2, "question is longer than 500 characters\n")
 
+    # One topic cap for every entry point: core refuses a ninth, before anything is stored.
+    def open_questions() -> list[str]:
+        listed = _kb("questions", "list", "--json", "--dir", d)
+        assert listed.exit_code == 0, listed.output
+        return [view["question"]["id"] for view in json.loads(listed.stdout)]
+
+    before = open_questions()
+    nine = [arg for n in range(9) for arg in ("--topic", f"topic{n}")]
+    many = _kb("ask", "Who owns the topic list?", *nine, "--dir", d)
+    assert (many.exit_code, many.stdout, many.stderr) == (2, "", "at most 8 topics\n")
+    assert open_questions() == before
+    eight, _ = _asked(d, "Who owns the topic list?", *nine[:16])
+    assert _stored(tmp_path, eight).core.topics == [f"topic{n}" for n in range(8)]
+
 
 def test_kb_ask_flags_a_planted_injection_and_review_accepts_it(tmp_path: Path) -> None:
     d = _init(tmp_path / "kb")

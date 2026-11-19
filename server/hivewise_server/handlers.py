@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from hivewise_core import serving
 from hivewise_core.feedback import FeedbackResult, kb_feedback
 from hivewise_core.ingest_context import KB_ASK_HARVESTER_ID, is_kb_add, is_kb_ask
-from hivewise_core.questions import TOPIC_MAX, AskResult, kb_ask
+from hivewise_core.questions import TOPIC_MAX, TOPICS_MAX, AskResult, kb_ask
 from hivewise_core.records import Principal
 from hivewise_core.review import (
     AcceptReport,
@@ -90,7 +90,7 @@ class AskArgs(_Args):
     where: str
     scope: str | None = None
     topics: list[Annotated[str, Field(max_length=TOPIC_MAX)]] | None = Field(
-        default=None, max_length=8
+        default=None, max_length=TOPICS_MAX
     )
 
 

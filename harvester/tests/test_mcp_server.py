@@ -277,6 +277,22 @@ def test_the_solo_kb_ask_tool_opens_a_question_and_refuses_in_team_mode(tmp_path
         [content] = empty.content
         assert isinstance(content, TextContent)
         assert content.text.endswith("question must not be empty")
+        # "Up to 8 tags": core refuses a ninth, here as on the server and in kb ask.
+        nine = [f"topic{n}" for n in range(9)]
+        many = _result(
+            server, "kb_ask", {"question": "Who owns it?", "where": "session://t", "topics": nine}
+        )
+        assert many.is_error
+        [content] = many.content
+        assert isinstance(content, TextContent)
+        assert content.text.endswith("at most 8 topics")
+        eight = _call(
+            server,
+            "kb_ask",
+            {"question": "Who owns it?", "where": "session://t", "topics": nine[:8]},
+        )
+        opened = solo.store.get(eight["id"], INGEST_READER)
+        assert opened is not None and opened.core.topics == nine[:8]
     finally:
         solo.store.close()
 
