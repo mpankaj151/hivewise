@@ -13,10 +13,12 @@ from typing import Any, Literal
 
 from hivewise_core.config import ModelsConfig, SourceConfig
 from hivewise_core.connectors import Document, Segment
+from hivewise_core.ingest_context import notice_for_item, post_notice
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Completer, Completion, FakeEmbedder, OfflineCompleter, TokenBudget
 from hivewise_core.privacy.pipeline import Roles
-from hivewise_core.records import Identities, Person, SourceState
+from hivewise_core.records import Identities, Notice, NoticeKind, Person, SourceState
+from hivewise_core.schema import Item
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.sources import opt_in
 from hivewise_core.store import Store
@@ -137,3 +139,17 @@ def opted_in(
         now=now,
         actor=source.owner,
     )
+
+
+def notify(
+    store: Store, item: Item, kind: NoticeKind, recipient: str, *, now: datetime = T0
+) -> Notice:
+    """A `kind` notice about the item for `recipient` at `now`, written through `post_notice`
+    in the graph of the store's persons and the item's scope; the notice. It asserts the
+    notice was written."""
+    notice = notice_for_item(item, kind=kind, recipient=recipient, now=now)
+    written = post_notice(
+        store, notice, graph=graph_of(store), scope=str(item.core.scope), actor="test"
+    )
+    assert written, "the recipient does not read the item's scope"
+    return notice
