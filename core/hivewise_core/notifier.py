@@ -471,6 +471,9 @@ def render(
 # An item a sent message carried that has since been retracted or held calls the message back.
 _RECALLED_STATUSES = frozenset({Status.RETRACTED, Status.HELD})
 
+# The states step 5 may write a just-sent message over: in flight, or retired while in flight.
+_RECALLABLE_IN_FLIGHT = frozenset({MessageState.PENDING, MessageState.UNDELETABLE})
+
 
 class Delivery(BaseModel):
     ref: str  # the transport's own id of the sent message
@@ -642,10 +645,12 @@ def _deliver_one(
             report.retried.append(message.id)
         return
 
-    # 5. Sent: SENT while nothing withdrew it meanwhile, else RECALL so it is deleted.
+    # 5. Sent: SENT while nothing withdrew it meanwhile, else RECALL so it is deleted. A
+    # row already SENT, RECALL or DELETED (ruling T11-1) is left as stored: no overlapping
+    # run may make a delivered message deleted, or a deleted one undeletable.
     with store.batch():
         current = store.get_message(message.id)
-        if current is None:
+        if current is None or current.state not in _RECALLABLE_IN_FLIGHT:
             return
         carried = [store.get(item_id, INGEST_READER) for item_id in rendered.included]
         intact = all(item is not None and item.status not in _RECALLED_STATUSES for item in carried)
@@ -697,7 +702,8 @@ def deliver_due(
        `RecipientUnreachable` fails it at once; another `TransportError` leaves it pending
        for a retry, until `max_attempts` fails it; any other exception propagates.
     5. It is written SENT, unless a recall, forget, retraction or hold was committed while it
-       was rendered or sent: then RECALL, so `recall_due` deletes it.
+       was rendered or sent: then RECALL, so `recall_due` deletes it. A row another run has
+       already written SENT, RECALL or DELETED is left as stored (ruling T11-1).
 
     Each write reads the message again in its own batch and changes nothing when its stored
     state is no longer PENDING (step 5 aside), so no copy read earlier is written back over a

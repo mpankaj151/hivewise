@@ -429,6 +429,51 @@ def test_a_recall_committed_before_the_attempt_sends_nothing(
     assert stored(store, second.id).state is MessageState.CANCELLED
 
 
+def test_a_retried_message_whose_recipient_lost_the_scope_is_undeletable(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    # standing ruling F15, at delivery: an attempted message is never cancelled
+    f = fact(store)
+    notify(store, f, NoticeKind.CONTESTED, "p3")
+    [message] = enqueue_notices(store, now=T0, actor="t")
+    transport = FakeTransport()
+    transport.failures = [TransportError("503")]
+    assert deliver(store, transport, T0).retried == [message.id]
+    set_teams(store, "p3", [])
+
+    report = deliver(store, transport, T0 + minutes(5))
+
+    assert report.cancelled == [message.id]
+    after = stored(store, message.id)
+    assert after.state is MessageState.UNDELETABLE
+    assert after.attempts == 1
+    assert (f.core.id, message.id) in audited(store, "message_undeletable")
+    assert audited(store, "message_cancelled") == []
+    assert transport.sent == []
+
+
+@pytest.mark.parametrize("overlapped", [MessageState.SENT, MessageState.DELETED])
+def test_a_row_another_run_settled_is_never_recalled(
+    store: MemoryStore, clock: FakeClock, overlapped: MessageState
+) -> None:
+    # ruling T11-1: step 5 recalls only a row it finds PENDING or UNDELETABLE
+    notify(store, fact(store), NoticeKind.CONTESTED, "p3")
+    [message] = enqueue_notices(store, now=T0, actor="t")
+    transport = FakeTransport()
+    settled: list[OutboxMessage] = []
+
+    def overlapping_run(key: str) -> None:
+        row = stored(store, key).replace(state=overlapped, sent_at=T0, transport_ref="other-1")
+        store.put_message(row, actor="other-run")
+        settled.append(row)
+
+    transport.after_send = overlapping_run
+    report = deliver(store, transport, T0)
+
+    assert stored(store, message.id) == settled[0]
+    assert message.id not in report.sent + report.cancelled
+
+
 # --- retire_message ---------------------------------------------------------------------------
 
 

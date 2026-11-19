@@ -9,7 +9,7 @@ from datetime import datetime
 from pydantic import BaseModel
 
 from hivewise_core.config import NotifierConfig, SourceConfig
-from hivewise_core.notifier import Delivery, DeliveryReport, Rendered, deliver_due
+from hivewise_core.notifier import Delivery, DeliveryReport, Rendered, Transport, deliver_due
 from hivewise_core.store import Store
 from hivewise_core.testing.sources import source_config
 
@@ -86,7 +86,7 @@ class FakeTransport:
 
 def deliver(
     store: Store,
-    transport: FakeTransport,
+    transport: Transport,
     now: datetime,
     settings: NotifierConfig | None = None,
     *,
