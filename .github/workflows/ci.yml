@@ -33,6 +33,8 @@ jobs:
       - run: uv run python -m hivewise_evals --threshold 1.0
       - name: corpus gates (scripted classifier; privacy, injections, conflict outcomes, disputes, cross-scope leaks)
         run: uv run python -m hivewise_evals --suite corpus
+      - name: team pipeline privacy gates (redaction recall, names in prompts, planted injections)
+        run: uv run python -m hivewise_evals --suite team
   compose-e2e:
     runs-on: ubuntu-latest
     # Compose interpolates the whole file for every subcommand, logs and down included, and
