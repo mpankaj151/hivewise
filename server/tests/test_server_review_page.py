@@ -28,7 +28,7 @@ from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import Seeded
 from hivewise_core.testing.sources import meeting, source_config
 from hivewise_server.context import ServerContext
-from hivewise_server.routes.review_page import REVIEW_TTL
+from hivewise_server.routes.review_page import PAGE_HEADERS, REVIEW_TTL
 from hivewise_server.session import seal
 from hivewise_server.testing import (
     HIDDEN,
@@ -103,6 +103,11 @@ def _well_formed(page: str) -> bool:
     return opened and NESTED.search(page) is None
 
 
+def _carries_page_headers(response: Any) -> bool:
+    """Whether the response carries every one of the page's headers, as the page does."""
+    return all(response.headers.get(name) == value for name, value in PAGE_HEADERS.items())
+
+
 def test_the_page_lists_the_queue_and_accepts_a_document(
     client: TestClient, ctx: ServerContext, signed_in: Callable[..., Person], seeded: Seeded
 ) -> None:
@@ -121,6 +126,7 @@ def test_the_page_lists_the_queue_and_accepts_a_document(
 
     posted = _post(client, "/review/accept", hidden(page.text, "/review/accept"))
     assert posted.status_code == 303 and posted.headers["location"] == "/review?done=accepted"
+    assert _carries_page_headers(posted)
     stored = _stored(ctx, item_id)
     assert stored.status is Status.ACTIVE
     assert stored.core.approval is not None and stored.core.approval.approver == "p1"
@@ -189,6 +195,7 @@ def test_the_page_refuses_a_bearer_a_stranger_and_a_forged_form(
     for origin in ("https://evil.example.test", "null"):
         crossed = _post(client, "/review/reject", form, Origin=origin)
         assert crossed.status_code == 403 and crossed.json() == CSRF
+        assert _carries_page_headers(crossed)
     nul = _post(client, "/review/reject", {**form, "item": "a\x00b"})
     assert nul.status_code == 400 and nul.json() == {"error": "ValueError"}
     assert _stored(ctx, item_id).status is Status.CANDIDATE

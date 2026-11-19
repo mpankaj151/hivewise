@@ -7,7 +7,8 @@ review route answers through `run_handler`, which keeps the order every JSON rou
 and `envelope`, the `data` envelope every serving answer is in. A human-only POST on one id
 in its path answers through `run_path_handler`, which refuses a non-human first and answers a
 malformed path id as an absent one (`path_id`); a human-only GET answers through
-`run_read_handler`, which refuses a non-human the same way.
+`run_read_handler`, which refuses a non-human the same way. The cookie-only HTML pages share
+`PAGE_CSP_HEADERS`, `bearer_refused` and `read_form`.
 """
 
 from __future__ import annotations
@@ -16,12 +17,14 @@ import json
 import re
 import sys
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from urllib.parse import parse_qs
 
 from pydantic import BaseModel
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from hivewise_core.errors import NotFound
+from hivewise_core.ingest_context import audit
 from hivewise_core.schema import ITEM_ID_PATTERN
 from hivewise_server.context import ServerContext
 from hivewise_server.errors import BodyInvalid, BodyTooLarge, ContentTypeError
@@ -52,6 +55,11 @@ MAX_BODY_BYTES = 4 * 1024 * 1024
 # of empty objects or zeros as wide as MAX_BODY_BYTES allows holds over a million, and is
 # refused before validation, canonicalisation or any key is read.
 MAX_JSON_NODES = 200_000
+# The cookie-only HTML pages (/enrol, /cli, /review) run nothing, load nothing, post only to
+# this server and are never framed.
+PAGE_CSP_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'"
+}
 
 
 def json_shape(value: object, *, node_limit: int = MAX_JSON_NODES) -> tuple[int, int]:
@@ -102,6 +110,37 @@ async def read_body(request: Request) -> bytes:
             raise BodyTooLarge()
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+async def read_form(request: Request) -> dict[str, str]:
+    """The posted URL-encoded form of a cookie-only HTML route: each field's last value, a
+    field posted twice read as the query's are. A body that is not UTF-8 posts nothing; a
+    body past MAX_BODY_BYTES is BodyTooLarge, unread (`read_body`)."""
+    try:
+        text = (await read_body(request)).decode("utf-8")
+    except UnicodeDecodeError:
+        text = ""
+    posted = parse_qs(text, keep_blank_values=True)
+    return {name: values[-1] for name, values in posted.items()}
+
+
+def bearer_refused(
+    ctx: ServerContext, request: Request, *, action: str, related_id: str | None = None
+) -> Response | None:
+    """For a cookie-only HTML route, the 401 a request carrying an Authorization header is
+    answered, which never falls back to the cookie: audited `action` as `anonymous` with
+    `related_id`, outside any batch. None for any other request."""
+    if "authorization" not in request.headers:
+        return None
+    audit(
+        ctx.store,
+        action=action,
+        item_id=None,
+        related_id=related_id,
+        actor="anonymous",
+        now=ctx.clock(),
+    )
+    return JSONResponse({"error": "unauthenticated"}, status_code=401)
 
 
 def ctx_of(request: Request) -> ServerContext:

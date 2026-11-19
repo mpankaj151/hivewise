@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from pydantic import ValidationError
 from starlette.requests import Request
@@ -30,10 +30,15 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 
 from hivewise_core.config import EmbedConfig, RoleConfig
 from hivewise_core.errors import NotAuthorised, NotFound, StoreError
-from hivewise_core.ingest_context import WriteOutcome, audit
+from hivewise_core.ingest_context import audit
 from hivewise_core.records import NeedsReviewChunk
-from hivewise_core.review import AcceptReport
-from hivewise_core.review_page import form_open, hidden_field, render_review_page, safe
+from hivewise_core.review_page import (
+    accepted_code,
+    form_open,
+    hidden_field,
+    render_review_page,
+    safe,
+)
 from hivewise_core.sources import SOURCE_TEXT_ROLES
 from hivewise_core.wire import SourceStatus
 from hivewise_server import handlers
@@ -47,8 +52,14 @@ from hivewise_server.handlers import (
     holds_nul,
 )
 from hivewise_server.principals import Caller, resolve_caller, session_person
-from hivewise_server.routes import Handler, RouteSpec, ctx_of, read_body
-from hivewise_server.routes.enrol import _HEADERS
+from hivewise_server.routes import (
+    PAGE_CSP_HEADERS,
+    Handler,
+    RouteSpec,
+    bearer_refused,
+    ctx_of,
+    read_form,
+)
 from hivewise_server.session import seal, unseal
 
 # How long the page's forms may wait for a click.
@@ -58,7 +69,7 @@ REVIEW_TTL = timedelta(minutes=60)
 # "append a request `Origin` header"), which `session_person`'s CSRF rule refuses.
 # `same-origin` keeps the page's origin on a same-origin POST and sends no referrer to any
 # other origin.
-PAGE_HEADERS = {**_HEADERS, "Cache-Control": "no-store", "Referrer-Policy": "same-origin"}
+PAGE_HEADERS = {**PAGE_CSP_HEADERS, "Cache-Control": "no-store", "Referrer-Policy": "same-origin"}
 BASE = "/review"
 REFUSED = "refused_review_page"
 # The roles that see a source's text in the harvest; the rest of SOURCE_TEXT_ROLES read its
@@ -73,10 +84,6 @@ _NEEDS_REVIEW = (
     "These chunks could not be extracted. Read them, add what matters with kb add, and "
     "dismiss them."
 )
-_ACCEPTED = frozenset(
-    {WriteOutcome.WRITTEN, WriteOutcome.MERGED, WriteOutcome.NOOP, WriteOutcome.QUEUED}
-)
-_REFUSED_OUTCOMES = frozenset({WriteOutcome.REJECTED, WriteOutcome.BLOCKED})
 
 # A form's fields as posted, the last value of a field posted twice.
 Form = dict[str, str]
@@ -106,22 +113,9 @@ def _refused(ctx: ServerContext, actor: str, error: str, *, status: int) -> JSON
 
 
 def _bearer_refused(ctx: ServerContext, request: Request) -> Response | None:
-    """The 401 for a request carrying an Authorization header, which never falls back to the
-    cookie; None for any other request."""
-    if "authorization" not in request.headers:
-        return None
-    return _refused(ctx, "anonymous", "unauthenticated", status=401)
-
-
-async def _form(request: Request) -> Form:
-    """The posted URL-encoded form; a body that is not UTF-8 posts nothing. A body past
-    MAX_BODY_BYTES is BodyTooLarge, unread (`read_body`)."""
-    try:
-        text = (await read_body(request)).decode("utf-8")
-    except UnicodeDecodeError:
-        text = ""
-    posted = parse_qs(text, keep_blank_values=True)
-    return {name: values[-1] for name, values in posted.items()}
+    """The 401 for a request carrying an Authorization header, audited
+    `refused_review_page` (`bearer_refused`); None for any other request."""
+    return bearer_refused(ctx, request, action=REFUSED)
 
 
 def _host(url: str) -> str:
@@ -294,7 +288,7 @@ async def _posted(request: Request, act: Act) -> Response:
         return refused
     caller = resolve_caller(request, ctx=ctx)
     try:
-        form = await _form(request)
+        form = await read_form(request)
     except BodyTooLarge:
         return _refused(ctx, caller.actor, "body_too_large", status=413)
     if holds_nul([*form, *form.values()]):
@@ -307,26 +301,6 @@ async def _posted(request: Request, act: Act) -> Response:
     with caller.acting(ctx.store):
         done = act(ctx, caller, form)
     return RedirectResponse(f"{BASE}?" + urlencode({"done": done}), status_code=303)
-
-
-def accepted_code(report: AcceptReport) -> str:
-    """The `done` code of an accept: `accepted` when anything was written or merged, else
-    why not, the first that applies."""
-    outcomes = [result.outcome for result in report.written]
-    if any(outcome in _ACCEPTED for outcome in outcomes):
-        return "accepted"
-    refused = [result for result in report.written if result.outcome in _REFUSED_OUTCOMES]
-    if refused:
-        if all(result.reason == "tombstone" for result in refused):
-            return "refused_tombstone"
-        return "refused"
-    if report.skipped_flagged:
-        return "skipped_flagged"
-    if report.not_current:
-        return "not_current"
-    if report.stopped is not None:
-        return "stopped"
-    return "not_found"
 
 
 def _accept(ctx: ServerContext, caller: Caller, form: Form) -> str:

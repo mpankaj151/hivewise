@@ -30,8 +30,8 @@ from hivewise_core.records import Person
 from hivewise_server.context import ServerContext
 from hivewise_server.oidc import s256
 from hivewise_server.principals import session_person
-from hivewise_server.routes import RouteSpec, ctx_of, json_body
-from hivewise_server.routes.enrol import _HEADERS, _escape
+from hivewise_server.routes import PAGE_CSP_HEADERS, RouteSpec, ctx_of, json_body
+from hivewise_server.routes.enrol import _escape
 from hivewise_server.session import seal, unseal
 
 __all__ = ["CHALLENGE_PATTERN", "CLI_CODE_TTL", "ROUTES", "CliTokenBody", "s256"]
@@ -103,7 +103,7 @@ async def cli_page(request: Request) -> Response:
         related_id=None,
         now=ctx.clock(),
     )
-    return HTMLResponse(page, headers={**_HEADERS, "Cache-Control": "no-store"})
+    return HTMLResponse(page, headers={**PAGE_CSP_HEADERS, "Cache-Control": "no-store"})
 
 
 def _code_person(ctx: ServerContext, body: CliTokenBody) -> Person | None:

@@ -20,7 +20,7 @@ import html
 import re
 import unicodedata
 from datetime import timedelta
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import urlencode
 
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -34,7 +34,7 @@ from hivewise_server.context import ServerContext
 from hivewise_server.errors import BodyInvalid, BodyTooLarge
 from hivewise_server.handlers import holds_nul, refuse_nul
 from hivewise_server.principals import Unauthenticated, session_person
-from hivewise_server.routes import RouteSpec, ctx_of, read_body
+from hivewise_server.routes import PAGE_CSP_HEADERS, RouteSpec, bearer_refused, ctx_of, read_form
 from hivewise_server.routes.auth import enrol_command
 from hivewise_server.routes.keys import KEYS_API_TEXT
 from hivewise_server.session import seal, unseal
@@ -45,10 +45,6 @@ ENROL_TTL = timedelta(minutes=10)
 LABEL_LIMIT = 64
 # How much of the key id the page shows: never the last 4 characters it asks for.
 SHOWN = 12
-# The pages run nothing, load nothing, post only here and are never framed.
-_HEADERS = {
-    "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'"
-}
 # The fields the link names, and those the form posts beside them.
 _LINK_FIELDS = ("key", "label", "person_id")
 _FORM_FIELDS = (*_LINK_FIELDS, "csrf", "confirm")
@@ -166,23 +162,16 @@ def _refused(
 
 
 def _bearer_refused(ctx: ServerContext, request: Request, key_id: str | None) -> Response | None:
-    """The 401 for a request carrying an Authorization header, which never falls back to the
-    cookie; None for any other request."""
-    if "authorization" not in request.headers:
-        return None
-    return _refused(ctx, "anonymous", key_id, "unauthenticated", status=401)
+    """The 401 for a request carrying an Authorization header, audited `refused_enrol` on
+    the key id (`bearer_refused`); None for any other request."""
+    return bearer_refused(ctx, request, action="refused_enrol", related_id=key_id)
 
 
 async def _form(request: Request) -> dict[str, str]:
     """The posted form's fields, "" for one not posted and the last value of one posted twice
-    (as the query's are read): the browser posts the form URL-encoded, and a body that is not
-    UTF-8 posts nothing. A body past MAX_BODY_BYTES is BodyTooLarge, unread (`read_body`)."""
-    try:
-        text = (await read_body(request)).decode("utf-8")
-    except UnicodeDecodeError:
-        text = ""
-    posted = parse_qs(text, keep_blank_values=True)
-    return {name: posted.get(name, [""])[-1] for name in _FORM_FIELDS}
+    (`read_form`)."""
+    posted = await read_form(request)
+    return {name: posted.get(name, "") for name in _FORM_FIELDS}
 
 
 def _page(ctx: ServerContext, person: Person, key: str, key_id: str, label: str) -> str:
@@ -235,7 +224,7 @@ async def enrol_page(request: Request) -> Response:
         return _refused(ctx, actor, None, "ValueError")
     if _shows_last_four(label, key_id):
         return _refused(ctx, actor, key_id, "label_shows_key_id")
-    return HTMLResponse(_page(ctx, person, key, key_id, label), headers=_HEADERS)
+    return HTMLResponse(_page(ctx, person, key, key_id, label), headers=PAGE_CSP_HEADERS)
 
 
 async def enrol_key(request: Request) -> Response:
@@ -292,7 +281,7 @@ async def enrol_key(request: Request) -> Response:
     except StoreError:  # the key id is enrolled for another person
         return _refused(ctx, actor, key_id, "StoreError", status=409)
     page = _ENROLLED_PAGE.format(key_id=_escape(key_id), name=_escape(person.display_name))
-    return HTMLResponse(page, headers=_HEADERS)
+    return HTMLResponse(page, headers=PAGE_CSP_HEADERS)
 
 
 async def key_status(request: Request) -> Response:

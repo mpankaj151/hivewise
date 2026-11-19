@@ -9,6 +9,7 @@ in the URL and reach no POST route), opens exactly as `<form method="post" actio
 and is never inside another: a document's accept form closes before its items' reject forms
 open. Every hidden field is written as `/enrol`'s page writes them, so one pattern reads
 them. A `done` code shows only its text in `DONE_MESSAGES`; any other code shows nothing.
+`accepted_code` names the code an accept's report answers, for every page that accepts.
 """
 
 from __future__ import annotations
@@ -16,8 +17,9 @@ from __future__ import annotations
 import html
 from collections.abc import Sequence
 
+from hivewise_core.ingest_context import WriteOutcome
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
-from hivewise_core.review import QueueDocument
+from hivewise_core.review import AcceptReport, QueueDocument
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Item
 
@@ -43,6 +45,31 @@ DONE_MESSAGES: dict[str, str] = {
 }
 
 EMPTY_QUEUE = "Nothing waits for your review."
+
+_ACCEPTED = frozenset(
+    {WriteOutcome.WRITTEN, WriteOutcome.MERGED, WriteOutcome.NOOP, WriteOutcome.QUEUED}
+)
+_REFUSED_OUTCOMES = frozenset({WriteOutcome.REJECTED, WriteOutcome.BLOCKED})
+
+
+def accepted_code(report: AcceptReport) -> str:
+    """The `done` code of an accept: `accepted` when anything was written or merged, else
+    why not, the first that applies."""
+    outcomes = [result.outcome for result in report.written]
+    if any(outcome in _ACCEPTED for outcome in outcomes):
+        return "accepted"
+    refused = [result for result in report.written if result.outcome in _REFUSED_OUTCOMES]
+    if refused:
+        if all(result.reason == "tombstone" for result in refused):
+            return "refused_tombstone"
+        return "refused"
+    if report.skipped_flagged:
+        return "skipped_flagged"
+    if report.not_current:
+        return "not_current"
+    if report.stopped is not None:
+        return "stopped"
+    return "not_found"
 
 
 def safe(value: str) -> str:
