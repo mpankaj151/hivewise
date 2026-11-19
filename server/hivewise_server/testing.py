@@ -15,7 +15,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
+import json
+import os
 import re
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -48,6 +51,7 @@ from hivewise_core.testing.factories import ALICE, BOB, T0, TEAM_PERSONS, FakeCl
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import ACME, FINANCE, Seeded, _Labels, _push, _vote
 from hivewise_core.withdrawal import compromise_key
+from hivewise_server.context import OWNERS_FILENAME
 
 if TYPE_CHECKING:
     # typer 0.27 vendors click, so its CliRunner's Result is typer's own, not click's.
@@ -110,6 +114,49 @@ def queued_ids(client: TestClient, headers: dict[str, str]) -> list[str]:
         item["core"]["id"] for document in response.json()["data"] for item in document["items"]
     ]
     return ids
+
+
+def add_queued(client: TestClient, headers: dict[str, str], claim: str, **body: Any) -> str:
+    """POST /v1/add, which must queue the claim: the candidate's id. Each claim gets its own
+    source link, so each candidate is a document of its own."""
+    link = f"https://wiki.example.test/{len(claim)}/{claim.split()[0].lower()}"
+    response = client.post(
+        "/v1/add", json={"claim": claim, "source_link": link, **body}, headers=headers
+    )
+    assert response.status_code == 201, response.text
+    data = response.json()["data"]
+    assert data["outcome"] == "queued"
+    assert isinstance(data["id"], str)
+    return data["id"]
+
+
+def ask(client: TestClient, headers: dict[str, str], question: str, **body: Any) -> dict[str, Any]:
+    """POST /v1/ask, which must answer 201: the `data` object, an AskResult. `where`
+    defaults to a synthetic chat thread."""
+    response = client.post(
+        "/v1/ask",
+        json={"question": question, "where": "https://chat.example.test/t/1", **body},
+        headers=headers,
+    )
+    assert response.status_code == 201, response.text
+    data: dict[str, Any] = response.json()["data"]
+    return data
+
+
+def write_owners(directory: Path, experts: dict[str, list[str]]) -> None:
+    """Write the server's owners.toml in `directory` from {topic: experts}, with an mtime
+    later than any it had before, so the next request reloads it (`refresh_owners`, which
+    keys on st_mtime_ns)."""
+    path = directory / OWNERS_FILENAME
+    previous = path.stat().st_mtime_ns if path.exists() else 0
+    path.write_text(
+        "".join(
+            f'[[owners]]\ntopic = "{topic}"\nexperts = {json.dumps(listed)}\n'
+            for topic, listed in experts.items()
+        )
+    )
+    stamp = max(time.time_ns(), previous + 10**9)
+    os.utime(path, ns=(stamp, stamp))
 
 
 def person_token(issuer: FakeIssuer, sub: str, **claims: Any) -> str:
@@ -555,7 +602,7 @@ def cli_login(
     signed_in(sub)  # the browser's jar now holds that person's session
     target = urlsplit(link)
     page = client.get(f"{target.path}?{target.query}")
-    assert page.status_code == 200, page.text
+    assert page.status_code == 200
     found = CLI_CODE.search(page.text)
     assert found is not None, "the sign-in page shows no code"
     kb("login", "--code", found.group(1), code=code)
@@ -611,14 +658,14 @@ def cli_enrol(
     TestClient or a real browser's httpx.Client on the server's origin."""
     [line, link] = kb("enrol", *first, "--wait", "0").stdout.splitlines()
     found = ENROL_LINE.fullmatch(line)
-    assert found is not None, line
+    assert found is not None
     key_id = found.group(1)
     if signed_in is not None:
         assert sub is not None, "signed_in needs sub"
         signed_in(sub)  # the browser's jar now holds that person's session
     target = urlsplit(link)
     page = client.get(f"{target.path}?{target.query}")
-    assert page.status_code == 200, page.text
+    assert page.status_code == 200
     hidden = {name: html.unescape(value) for name, value in HIDDEN.findall(page.text)}
     confirmed = client.post("/enrol", data={**hidden, "confirm": key_id[-4:]})
     assert confirmed.status_code == 200, confirmed.text

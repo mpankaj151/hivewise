@@ -9,9 +9,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+
+from pydantic import BaseModel
 
 from hivewise_core.classify import ClassifyRole
+from hivewise_core.errors import NotFound
 from hivewise_core.owners import OwnersFile, Routing
 from hivewise_core.records import (
     AuditEvent,
@@ -22,7 +26,7 @@ from hivewise_core.records import (
     author_keys,
     keyed_hash,
 )
-from hivewise_core.schema import SERVABLE_STATUSES, Item, Source, Status, new_item_id
+from hivewise_core.schema import SERVABLE_STATUSES, Item, Kind, Source, Status, new_item_id
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Reader, Store
 from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY
@@ -35,10 +39,30 @@ INGEST_READER = Reader(person_id="ingest", scopes=None)
 KB_ADD_HARVESTER_ID = "kb-add"
 # The author harvester_id that marks a ruling's item.
 KB_RULE_HARVESTER_ID = "kb-rule"
+# The author harvester_id that marks an open question the kb_ask tool or `kb ask` opened.
+KB_ASK_HARVESTER_ID = "kb-ask"
 
 # The M2b flag on both sides of a contradiction, linked `related` both ways. M3a writes it no
 # more: it is read for a legacy pair not yet adopted as a dispute, and removed on adoption.
 DISAGREEMENT = "disagreement"
+
+WIDER_CONFLICT = "wider_conflict"  # the flag on the narrower item of a cross-scope conflict
+
+
+class WriteOutcome(StrEnum):
+    WRITTEN = "written"
+    MERGED = "merged"
+    BLOCKED = "blocked"
+    REJECTED = "rejected"
+    NOOP = "noop"
+    QUEUED = "queued"  # a team-mode accept's sink queued it for kb push; nothing written here
+
+
+class WriteResult(BaseModel):
+    id: str
+    outcome: WriteOutcome
+    target_id: str | None = None
+    reason: str | None = None
 
 
 def is_kb_add(item: Item) -> bool:
@@ -49,6 +73,37 @@ def is_kb_add(item: Item) -> bool:
 def is_kb_rule(item: Item) -> bool:
     """Whether the item is a ruling, by its author's marker."""
     return item.core.author.harvester_id == KB_RULE_HARVESTER_ID
+
+
+def is_kb_ask(item: Item) -> bool:
+    """Whether the item is an open question kb_ask opened, by its author's marker and its kind.
+
+    The marker alone is not enough: before M4a `[solo] harvester_id = "kb-ask"` was allowed,
+    so a store can hold a harvested fact candidate with that id.
+    """
+    return (
+        item.core.author.harvester_id == KB_ASK_HARVESTER_ID
+        and item.core.kind is Kind.OPEN_QUESTION
+    )
+
+
+def knowledge_holders(store: Store, content_hash: str, scope: str) -> list[Item]:
+    """The live items in `scope` whose content hash is `content_hash`, ascending id, less every
+    open question: the one answer to "does a live item already hold this claim".
+
+    A question is never a merge target (spec Ingest), so a claim a question shares its text
+    with is still new.
+    """
+    return [
+        item
+        for item in store.find_by_content_hash(content_hash, scope)
+        if item.core.kind is not Kind.OPEN_QUESTION
+    ]
+
+
+def ingestion_order(item: Item) -> tuple[datetime, str]:
+    """When the item was ingested, ties by id. insert stamps every row's ingested_at."""
+    return item.ingested_at or item.core.valid_from, item.core.id
 
 
 def _utc_now() -> datetime:
@@ -62,6 +117,9 @@ class IngestContext:
     `server_side` marks an approval made on the server (a ruling, a held re-approval): it
     needs no signature. `source_authority` gives the trust a written item starts at, by its
     first source's type. `now` stamps every audit event core appends itself.
+    `escalate_after` is how long an open question waits with its expert before it goes to the
+    next one, and `auto_close_confidence` the match confidence at or above which a question
+    closes with no confirmation (None: never).
     """
 
     classifier: ClassifyRole
@@ -74,6 +132,8 @@ class IngestContext:
         default_factory=lambda: dict(DEFAULT_SOURCE_AUTHORITY)
     )
     now: Callable[[], datetime] = _utc_now
+    escalate_after: timedelta = timedelta(days=3)
+    auto_close_confidence: float | None = None
 
 
 def audit(
@@ -134,13 +194,19 @@ def tombstoned(store: Store, item: Item) -> bool:
     return False
 
 
+def in_scope(item: Item, scope: str | None) -> bool:
+    """Whether a call held to `scope` may name `item`: any item when `scope` is None, else
+    only one whose own scope is exactly `scope`. Every scoped serving result shares this rule."""
+    return scope is None or str(item.core.scope) == scope
+
+
 def servable(item: Item, *, scope: str | None, as_of: datetime | None) -> bool:
     """Whether a search in `scope` as of `as_of` could return `item`; see `kb_search`.
 
     Statuses follow the store's rule: servable items, and superseded ones too when `as_of` is
     set, each only while valid at `as_of`.
     """
-    if scope is not None and str(item.core.scope) != scope:
+    if not in_scope(item, scope):
         return False
     if as_of is None:
         return item.status in SERVABLE_STATUSES
@@ -199,6 +265,43 @@ def post_notice(store: Store, notice: Notice, *, graph: ScopeGraph, scope: str, 
     return True
 
 
+def notice_visible(store: Store, notice: Notice, *, reader: Reader) -> bool:
+    """Whether the notice may still be shown to its recipient reading as `reader` (ruling
+    T13-1); `visible_notices` keeps exactly these.
+
+    `post_notice` checks the recipient only when it writes. A delivered notice is no
+    snapshot, so it is checked again whenever it is read or acted on:
+
+    - A notice naming an item is shown only while `store.get(item_id, reader)` finds the
+      item. A recipient who has left its scope no longer sees it, and regaining the scope
+      shows it again. A notice about an item since erased (forgotten) is hidden too: the
+      rule fails closed, and such a notice names nothing its recipient can act on.
+    - A notice naming no item is shown only when it is a co-contributor notice, which
+      carries only the recipient's own merged entry's source. Any other kind with no item
+      is hidden, so a notice that should name an item and does not never gets through.
+    """
+    if notice.item_id is None:
+        return notice.kind is NoticeKind.CO_CONTRIBUTOR
+    return store.get(notice.item_id, reader) is not None
+
+
+def visible_notices(
+    store: Store, person_id: str, *, reader: Reader, include_dismissed: bool = False
+) -> list[Notice]:
+    """The person's notices, in the store's order, that they may still see now
+    (`notice_visible`): every place that shows or counts a person's notices reads them
+    through here (ruling T13-1).
+
+    `reader` is the person's own reader: on the server their caller's, in a local install
+    the `[solo]` one. It writes and dismisses nothing.
+    """
+    return [
+        notice
+        for notice in store.list_notices(person_id, include_dismissed=include_dismissed)
+        if notice_visible(store, notice, reader=reader)
+    ]
+
+
 def _open_notices(
     store: Store, item_id: str, kind: NoticeKind, recipient: str | None = None
 ) -> list[Notice]:
@@ -230,3 +333,31 @@ def dismiss_item_notices(
     for notice in waiting:
         store.dismiss_notice(notice.id, dismissed_at=now, actor=actor)
     return len(waiting)
+
+
+def add_flag(store: Store, item_id: str, flag: str, *, actor: str) -> None:
+    """Add `flag` to the item's current flags, keeping the rest; once only.
+
+    `update_state(flags=...)` replaces the whole list, so the current one is read first.
+    """
+    item = store.get(item_id, INGEST_READER)
+    if item is None:
+        raise NotFound(item_id)
+    if flag not in item.flags:
+        store.update_state(item_id, flags=[*item.flags, flag], actor=actor)
+
+
+def notify_wider_conflict(store: Store, item: Item, *, context: IngestContext, actor: str) -> None:
+    """Ask the narrower item's author, by one notice, to share a wider-scoped copy.
+
+    Only an author who reads the item's scope is asked (`post_notice`): notices go only to
+    readers of the item they change, and a linked author of a team item need not be one.
+    None is written while an undismissed one about the item waits.
+    """
+    person_id = item.core.author.person_id
+    if person_id is None or has_open_notice(store, item.core.id, NoticeKind.WIDER_CONFLICT):
+        return
+    notice = notice_for_item(
+        item, kind=NoticeKind.WIDER_CONFLICT, recipient=person_id, now=context.now()
+    )
+    post_notice(store, notice, graph=context.graph, scope=str(item.core.scope), actor=actor)

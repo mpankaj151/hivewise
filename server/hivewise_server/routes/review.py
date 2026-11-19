@@ -1,11 +1,11 @@
-"""A person's review of the candidates kb_add queued for them: GET /v1/review, POST
-/v1/review/accept and POST /v1/review/reject; and of those the server's sweep expired, GET
-/v1/review/expired and POST /v1/review/requeue.
+"""A person's review of the candidates kb_add queued for them and of the flagged questions
+they review: GET /v1/review, POST /v1/review/accept and POST /v1/review/reject; and of those
+the server's sweep expired, GET /v1/review/expired and POST /v1/review/requeue.
 
 Only a person in person reviews (an OIDC bearer or the session); an agent, a bot and an
-on-behalf-of caller are refused `humans_only`. Only kb_add candidates in scopes the reviewer
-reads now are listed, accepted or rejected, and only the reviewer's own expired ones are
-listed or requeued; see `handlers`.
+on-behalf-of caller are refused `humans_only`. Only the reviewer's own kb_add candidates and
+the flagged questions they review, in scopes they read now, are listed, accepted, rejected,
+and, once expired, listed or requeued; see `handlers`.
 """
 
 from __future__ import annotations
@@ -48,13 +48,13 @@ def _expired(ctx: ServerContext, caller: Caller, person: str) -> list[QueueDocum
 
 async def list_expired(request: Request) -> Response:
     """GET /v1/review/expired: `{"data": [QueueDocument...]}`, the caller's own expired kb_add
-    candidates, oldest document first."""
+    candidates and the expired flagged questions they review, oldest document first."""
     return await run_read_handler(request, _expired, human_action="review_expired")
 
 
 async def requeue(request: Request) -> Response:
     """POST /v1/review/requeue, body `{"target": ...}`: `{"data": [the ids requeued]}`; a
-    target naming none of the caller's own expired candidates answers 404."""
+    target naming none of the caller's expired candidates (`handlers.mine`) answers 404."""
     return await run_handler(
         request, RequeueArgs, handlers.review_requeue, human_action="review_requeue"
     )

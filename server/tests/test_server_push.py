@@ -21,7 +21,12 @@ from typer.testing import CliRunner
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import CONFIG_FILENAME, default_config_toml
 from hivewise_core.errors import CandidateError, StoreError
-from hivewise_core.ingest_context import INGEST_READER, KB_ADD_HARVESTER_ID, KB_RULE_HARVESTER_ID
+from hivewise_core.ingest_context import (
+    INGEST_READER,
+    KB_ADD_HARVESTER_ID,
+    KB_ASK_HARVESTER_ID,
+    KB_RULE_HARVESTER_ID,
+)
 from hivewise_core.keys import (
     generate_private_key,
     key_id_for,
@@ -357,6 +362,7 @@ def test_push_refuses_the_kb_add_marker(  # Review Focus 3
     link = Link(type=LinkType.RELATED, to_id=new_item_id())
     refused = {
         "kb_add_marker": marked(KB_ADD_HARVESTER_ID, "Deploys happen on Monday."),
+        "kb_ask_marker": marked(KB_ASK_HARVESTER_ID, "Deploys happen at noon."),
         "kb_rule_marker": marked(KB_RULE_HARVESTER_ID, "Deploys happen on Wednesday."),
         "ruling_source": alice.signed("Deploys happen on Thursday.", sources=[manual, ruling]),
         "open_question": alice.signed(

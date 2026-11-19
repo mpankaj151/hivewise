@@ -10,11 +10,12 @@ with the ruling. Serving reads a dispute's sides from its record, and only those
 read and a search could return.
 
 It imports nothing from `ingest` or `serving` (`serving` imports `ingest`, which imports this
-module), only the leaf `ingest_context` and `feedback`, whose `settle_live` is the one way a
-member leaving a dispute returns to active or contested. Every function writes plain store
-calls and opens no batch, except `rule`, which opens one for its writes, and
-`reroute_open_disputes` and `adopt_legacy_disagreements`, which open one per dispute or pair;
-so none of them is ever called inside a batch.
+module), only the leaf `ingest_context`, `feedback`, whose `settle_live` is the one way a
+member leaving a dispute returns to active or contested, and `matching`, for a ruling's step
+7. Every function writes plain store calls and opens no batch, except `rule`, which opens one
+for its writes and then runs step 7, which opens its own, and `reroute_open_disputes` and
+`adopt_legacy_disagreements`, which open one per dispute or pair; so none of them is ever
+called inside a batch.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from hivewise_core.ingest_context import (
     servable,
     tombstoned,
 )
+from hivewise_core.matching import match_deferring
 from hivewise_core.owners import Routing, route
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.records import Dispute, NoticeKind
@@ -265,8 +267,10 @@ def rule(
     dismiss its open `contested` notices, different contexts refine each and return it to
     active, its open `contested` notices dismissed, or to contested when its votes meet the
     threshold (`settle_live`, which notifies its topic owner); the dispute closes
-    with the ruling. Open-question matching (step 7) is M4's. It opens a batch, so it is
-    never called inside one.
+    with the ruling. Step 7 still runs, after that batch has committed: the ruling is
+    proposed to the open questions it answers (`match_deferring`), and a failure there is
+    audited `match_deferred`, never raised. It opens batches, so it is never called inside
+    one.
     """
     dispute = store.get_dispute(dispute_id)
     if dispute is None or dispute.closed_at is not None:
@@ -333,6 +337,7 @@ def rule(
         for member_id in dispute.item_ids:
             audit(store, action="reject_tombstone", item_id=member_id, actor=actor, now=now)
         raise
+    match_deferring(store, ruling.core.id, context=context, actor=actor)
     return RulingResult(
         dispute_id=dispute_id, ruling_id=ruling.core.id, outcome=outcome, superseded=superseded
     )

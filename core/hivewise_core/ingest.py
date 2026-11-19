@@ -63,22 +63,31 @@ it, pointing at the wider one, which every reader of the narrower one can read:
   opens.
 - different_context: the narrower links `related` to the wider.
 
+Step 7 runs for a fresh write (WRITTEN) once its batch has committed
+(`matching.match_deferring`): the item is proposed to each open question it answers in its
+own or a narrower scope. A failure there, a spent classify budget included, is audited
+`match_deferred` and the item stays written and reported `written`. A merge, block,
+rejection or no-op runs no step 7, and an item written superseded answers nothing.
+
 `recheck` re-runs steps 4 to 6 for an item that already has a row, when withdrawal restores
 or unlinks it: the same shortlist and acts, except that a same-scope duplicate never merges
-but links the later-ingested item `duplicate_of` the earlier one.
+but links the later-ingested item `duplicate_of` the earlier one. An open question is
+re-checked by `matching.resettle_question` instead, which settles its duplicate link and
+its expert as step 7 does.
 
-Open-question matching (step 7) is deferred to M4 with `kb_ask`: no M2b path creates an
-`open_question` item. A minimum similarity for the shortlist is deferred to M3's tuning on
-the golden corpus, so M2b classifies up to `shortlist_k` pairs.
+An approved `open_question` item is written by `_ingest_question`, which skips steps 3 to
+6: a question is never merged, superseded or disputed, and never a neighbour. Step 1 checks
+its approver (`_verify_question`): its asker, or, for a flagged one, its reviewer, else an
+admin who is not its asker; either must read its scope. Step 2 is the tombstone check. In
+step 7 it is compared with the open questions in its scope (`matching`): a duplicate links
+`duplicate_of` to the earliest one and is not routed; any other is written with a fresh
+question state and assigned to its expert, never its asker.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
-from enum import StrEnum
-
-from pydantic import BaseModel
 
 from hivewise_core.classify import ClassifyLabel, classify_pair
 from hivewise_core.disputes import leave_open_disputes, open_or_join
@@ -86,46 +95,41 @@ from hivewise_core.errors import CandidateError, NotFound
 from hivewise_core.ingest_context import (
     INGEST_READER,
     IngestContext,
+    add_flag,
     audit,
+    audit_skipped,
     dismiss_item_notices,
-    has_open_notice,
+    ingestion_order,
     is_kb_add,
-    notice_for_item,
-    post_notice,
+    knowledge_holders,
+    notify_wider_conflict,
     tombstoned,
 )
+from hivewise_core.ingest_context import WIDER_CONFLICT as WIDER_CONFLICT
+from hivewise_core.ingest_context import WriteOutcome as WriteOutcome
+from hivewise_core.ingest_context import WriteResult as WriteResult
 from hivewise_core.keys import verify_core
+from hivewise_core.matching import (
+    assign_expert,
+    find_duplicate_question,
+    match_deferring,
+    resettle_question,
+    route_question,
+)
+from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.records import NoticeKind
 from hivewise_core.schema import (
     LIVE_STATUSES,
     Item,
     Kind,
     LinkType,
+    QuestionState,
     Status,
     canonical_signed_json,
 )
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import InsertOutcome, Store
 from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY, base_trust, compute_trust
-
-WIDER_CONFLICT = "wider_conflict"  # the flag on the narrower item of a cross-scope conflict
-
-
-class WriteOutcome(StrEnum):
-    WRITTEN = "written"
-    MERGED = "merged"
-    BLOCKED = "blocked"
-    REJECTED = "rejected"
-    NOOP = "noop"
-    QUEUED = "queued"  # a team-mode accept's sink queued it for kb push; nothing written here
-
-
-class WriteResult(BaseModel):
-    id: str
-    outcome: WriteOutcome
-    target_id: str | None = None
-    reason: str | None = None
-
 
 _INSERT_OUTCOMES = {
     InsertOutcome.CREATED: WriteOutcome.WRITTEN,
@@ -190,8 +194,10 @@ def ingest(
     meanwhile, the rejection). A failure inside one rolls the whole group back, so a
     rejection's audit and its discard land together or not at all. `BudgetExhausted` from
     the classify role propagates, as does any other failure, and leaves the candidate in
-    flight, and every one after it, approved but unwritten, to be retried. Every audit event
-    core appends is stamped `context.now()`.
+    flight, and every one after it, approved but unwritten, to be retried; step 7 after a
+    write is the exception, since the write has committed: its failure is audited
+    `match_deferred` and never raised. Every audit event core appends is stamped
+    `context.now()`.
     """
     _require_approved(items, "ingest")
     return [_ingest_one(store, item, actor=actor, context=context) for item in items]
@@ -253,7 +259,7 @@ def _settle(
         return _reject(store, item, WriteOutcome.BLOCKED, "tombstone", actor=actor, now=now)
     duplicates = [
         found
-        for found in store.find_by_content_hash(item.content_hash, str(item.core.scope))
+        for found in knowledge_holders(store, item.content_hash, str(item.core.scope))
         if found.core.id != item.core.id
     ]
     if duplicates:
@@ -386,7 +392,86 @@ def _discard_if_candidate(store: Store, item_id: str, *, actor: str) -> None:
         store.discard_candidate(item_id, actor=actor)
 
 
+def _verify_question(item: Item, context: IngestContext) -> str | None:
+    """Step 1 for an open question: the reason it is rejected, or None when it passes.
+
+    No signature is checked: a question is approved on the server, or by the solo person.
+    The approver must read its scope now. A flagged question's approver must be its
+    reviewer, or, when it has none, an admin who is not its asker; any other question's
+    must be its asker.
+    """
+    core = item.core
+    if core.approval is None or core.question is None:  # refused before anything was written
+        raise CandidateError(f"ingest takes approved questions; {core.id} is not")
+    approver, asker = core.approval.approver, core.question.asked_by
+    if approver not in context.graph.readers_of(str(core.scope)):
+        return "approver_cannot_read_scope"
+    if INJECTION_SUSPECT in item.flags:
+        reviewer = None if item.question_state is None else item.question_state.assigned_expert
+        if reviewer is not None:
+            return None if approver == reviewer else "approver_not_reviewer"
+        admin = context.graph.is_admin(approver) and approver != asker
+        return None if admin else "approver_not_reviewer"
+    return None if approver == asker else "approver_not_asker"
+
+
+def _ingest_question(
+    store: Store, item: Item, *, actor: str, context: IngestContext
+) -> WriteResult:
+    """Write an approved open question: the id pre-step, step 1, step 2, then step 7's
+    duplicate check and routing; steps 3 to 6 never run.
+
+    The duplicate check and routing run between two batches, so no classify call runs
+    under the write lock; the tombstone check runs again in the write batch, since a forget
+    may land meanwhile. A duplicate links `duplicate_of` to the earliest question it
+    repeats and is not routed; any other is assigned to its routed expert, each skipped
+    expert audited. `BudgetExhausted` propagates with nothing written.
+    """
+    with store.batch():
+        now = context.now()
+        settled = _known(store, item, actor=actor, now=now)
+        if settled is None:
+            reason = _verify_question(item, context)
+            if reason is not None:
+                settled = _reject(store, item, WriteOutcome.REJECTED, reason, actor=actor, now=now)
+            elif tombstoned(store, item):
+                settled = _reject(
+                    store, item, WriteOutcome.BLOCKED, "tombstone", actor=actor, now=now
+                )
+    if settled is not None:
+        return settled
+    earlier = find_duplicate_question(store, item, context=context)
+    routing = None if earlier is not None else route_question(store, item, context=context)
+    with store.batch():
+        now = context.now()
+        if tombstoned(store, item):
+            return _reject(store, item, WriteOutcome.BLOCKED, "tombstone", actor=actor, now=now)
+        written = item.model_copy(
+            update={
+                "status": Status.ACTIVE,
+                "trust": base_trust(item, context.source_authority),
+                "question_state": QuestionState(),
+            }
+        )
+        [inserted] = store.insert([written], actor=actor)
+        outcome = _INSERT_OUTCOMES[inserted.outcome]
+        if outcome is WriteOutcome.REJECTED:
+            _discard_if_candidate(store, item.core.id, actor=actor)
+            return WriteResult(id=item.core.id, outcome=outcome, reason=inserted.reason)
+        if outcome is not WriteOutcome.WRITTEN:
+            return WriteResult(id=item.core.id, outcome=outcome)
+        if earlier is not None:
+            store.link(item.core.id, LinkType.DUPLICATE_OF, earlier.core.id, actor=actor)
+        elif routing is not None:  # always, when there is no duplicate
+            audit_skipped(store, routing, context=context, actor=actor)
+            assign_expert(store, written, routing.owner, context=context, actor=actor)
+    target = None if earlier is None else earlier.core.id
+    return WriteResult(id=item.core.id, outcome=WriteOutcome.WRITTEN, target_id=target)
+
+
 def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext) -> WriteResult:
+    if item.core.kind is Kind.OPEN_QUESTION:
+        return _ingest_question(store, item, actor=actor, context=context)
     # Each write group is one batch. The shortlist and classify calls run between them, outside
     # any batch, so a model call never runs under the write lock.
     with store.batch():
@@ -446,6 +531,9 @@ def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext)
                     )
                 else:
                     _act_across_scopes(store, item, neighbour, label, actor=actor, context=context)
+    if result.outcome == WriteOutcome.WRITTEN:
+        # Step 7, after the write has committed: a failure there is audited, never raised.
+        match_deferring(store, item.core.id, context=context, actor=actor)
     return result
 
 
@@ -462,7 +550,13 @@ def recheck(store: Store, item: Item, *, context: IngestContext, actor: str) -> 
     first, outside any batch; the acts then run in one batch this opens, so it is never
     called inside one. `BudgetExhausted` and any other failure propagate before that batch
     writes anything, or roll it back.
+
+    An open question has no neighbours: it is handed to `resettle_question`, which settles
+    its duplicate link and its expert, and nothing else runs for it.
     """
+    if item.core.kind is Kind.OPEN_QUESTION:
+        resettle_question(store, item, context=context, actor=actor)
+        return
     pairs = list(_classified(store, item, context))
     newer = _superseding(item, pairs, context.graph)
     with store.batch():
@@ -473,7 +567,7 @@ def recheck(store: Store, item: Item, *, context: IngestContext, actor: str) -> 
             if not _same_scope(item, neighbour):
                 _act_across_scopes(store, item, neighbour, label, actor=actor, context=context)
             elif label is ClassifyLabel.DUPLICATE:
-                later, earlier = sorted((item, neighbour), key=_ingestion_order, reverse=True)
+                later, earlier = sorted((item, neighbour), key=ingestion_order, reverse=True)
                 store.link(later.core.id, LinkType.DUPLICATE_OF, earlier.core.id, actor=actor)
             else:
                 _act(
@@ -517,11 +611,6 @@ def _superseding(
         and _newer(neighbour, item)
         and (_same_scope(item, neighbour) or _narrower(item, neighbour, graph) is item)
     ]
-
-
-def _ingestion_order(item: Item) -> tuple[datetime, str]:
-    """When the item was ingested, ties by id. insert stamps every row's ingested_at."""
-    return item.ingested_at or item.core.valid_from, item.core.id
 
 
 def _supersede(
@@ -623,37 +712,9 @@ def _act_across_scopes(
         case ClassifyLabel.SUPERSEDES | ClassifyLabel.CONTRADICTS:
             # The narrower item is newer or tied, or states another fact: it is flagged and
             # its author asked for a wider-scoped copy. No dispute opens across scopes.
-            _add_flag(store, low, WIDER_CONFLICT, actor=actor)
-            _notify_wider_conflict(store, narrower, context=context, actor=actor)
+            add_flag(store, low, WIDER_CONFLICT, actor=actor)
+            notify_wider_conflict(store, narrower, context=context, actor=actor)
         case ClassifyLabel.DIFFERENT_CONTEXT:
             store.link(low, LinkType.RELATED, high, actor=actor)
         case _:  # unrelated
             pass
-
-
-def _notify_wider_conflict(store: Store, item: Item, *, context: IngestContext, actor: str) -> None:
-    """Ask the narrower item's author, by one notice, to share a wider-scoped copy.
-
-    Only an author who reads the item's scope is asked (`post_notice`): notices go only to
-    readers of the item they change, and a linked author of a team item need not be one.
-    None is written while an undismissed one about the item waits.
-    """
-    person_id = item.core.author.person_id
-    if person_id is None or has_open_notice(store, item.core.id, NoticeKind.WIDER_CONFLICT):
-        return
-    notice = notice_for_item(
-        item, kind=NoticeKind.WIDER_CONFLICT, recipient=person_id, now=context.now()
-    )
-    post_notice(store, notice, graph=context.graph, scope=str(item.core.scope), actor=actor)
-
-
-def _add_flag(store: Store, item_id: str, flag: str, *, actor: str) -> None:
-    """Add `flag` to the item's current flags, keeping the rest; once only.
-
-    `update_state(flags=...)` replaces the whole list, so the current one is read first.
-    """
-    item = store.get(item_id, INGEST_READER)
-    if item is None:
-        raise NotFound(item_id)
-    if flag not in item.flags:
-        store.update_state(item_id, flags=[*item.flags, flag], actor=actor)

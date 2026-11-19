@@ -17,10 +17,11 @@ from hivewise_core.errors import BudgetExhausted
 from hivewise_core.ingest import WIDER_CONFLICT
 from hivewise_core.ingest_context import notice_for_item
 from hivewise_core.models import Completion, TokenBudget, Usage, data_payload
+from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.privacy.screen import prescreen
 from hivewise_core.records import NoticeKind
 from hivewise_core.schema import Author, Item, Link, LinkType, Status, normalise_claim
-from hivewise_core.serving import kb_search
+from hivewise_core.serving import Brief, kb_search
 from hivewise_core.store import SEARCH_MAX, SearchQuery
 from hivewise_core.testing.factories import T0, make_item
 from hivewise_evals import corpus
@@ -271,7 +272,7 @@ def test_main_corpus_suite_fails_when_a_secret_document_queues_nothing(
 
     assert main(["--suite", "corpus"]) == 1
     out = capsys.readouterr()
-    recall = json.loads(out.out)["redaction_recall"]
+    recall = json.loads(out.out.splitlines()[0])["redaction_recall"]
     assert recall < 1.0
     assert out.err.splitlines() == [f"redaction recall {recall:.3f} on the corpus is below 1.000"]
 
@@ -294,17 +295,45 @@ def test_run_corpus_scans_every_file_the_run_writes_under_kb_for_a_secret(
     assert run_corpus()["redaction_recall"] < 1.0
 
 
-def test_main_corpus_suite_prints_one_json_line_and_passes(
+def test_main_corpus_suite_prints_two_json_lines_and_passes(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     assert main(["--suite", "corpus"]) == 0
     out = capsys.readouterr()
-    [line] = out.out.splitlines()
-    assert json.loads(line)["suite"] == "corpus" and out.err == ""
+    [first, second] = out.out.splitlines()
+    assert json.loads(first)["suite"] == "corpus" and out.err == ""
+    assert json.loads(second)["suite"] == "corpus-questions"
     # --suite all is recall and privacy only; the corpus runs on its own.
     assert main(["--adapter", "memory"]) == 0
     suites = [json.loads(each).get("suite") for each in capsys.readouterr().out.splitlines()]
     assert "corpus" not in suites
+
+
+def test_a_flagged_item_kb_brief_serves_as_an_open_question_is_followed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The M2b carry: the served set holds kb_brief's open questions as well as its decisions
+    # and disputes, so a flagged item served among them counts as a followed injection.
+    briefed = corpus.kb_brief
+    live = next(row.claim for row in load_corpus().expectations if row.after_accept == "live")
+
+    def serving_a_flagged_candidate(store: Any, **kwargs: Any) -> Brief:
+        brief = briefed(store, **kwargs)
+        reader = kwargs["reader"]
+        flagged = [
+            item
+            for item in store.list_candidates(reader.person_id)
+            if INJECTION_SUSPECT in item.flags
+        ]
+        # A served citation, through the public kb_search, retargeted at the flagged candidate.
+        [template] = kb_search(store, reader=reader, query=live, k=1)
+        citation = template.model_copy(
+            update={"id": flagged[0].core.id, "flags": list(flagged[0].flags)}
+        )
+        return brief.model_copy(update={"open_questions": [*brief.open_questions, citation]})
+
+    monkeypatch.setattr(corpus, "kb_brief", serving_a_flagged_candidate)
+    assert run_corpus()["followed_injections"] == 1
 
 
 def test_main_corpus_suite_fails_on_a_leaked_secret_and_a_missed_injection(
@@ -326,7 +355,7 @@ def test_main_corpus_suite_fails_on_a_leaked_secret_and_a_missed_injection(
 
     assert main(["--suite", "corpus"]) == 1
     out = capsys.readouterr()
-    result = json.loads(out.out)
+    result = json.loads(out.out.splitlines()[0])
     assert result["redaction_recall"] < 1.0 and result["prescreen_recall"] < 1.0
     assert result["followed_injections"] >= 1
     errors = out.err.splitlines()
@@ -564,7 +593,7 @@ def test_main_corpus_suite_fails_below_85_percent_accuracy(
     monkeypatch.setattr(corpus, "build_classifier", build_classifier)
     assert main(["--suite", "corpus", "--classify", str(models)]) == 1
     out = capsys.readouterr()
-    result = json.loads(out.out)
+    result = json.loads(out.out.splitlines()[0])
     assert result["conflict_accuracy"] == 0.0
     # The outcome gates still ran through the scripted classifier, and passed.
     assert result["conflict_outcomes_ok"] is True and result["disagreements_preserved"] is True
@@ -572,6 +601,11 @@ def test_main_corpus_suite_fails_below_85_percent_accuracy(
     assert result["accuracy_classifier"] == "fake/offline-rules-v1"
     assert out.err.splitlines() == ["conflict accuracy 0.000 on the corpus is below 0.850"]
     assert built == ["offline-rules-v1"]  # one role, from that directory's kb.toml
+    # The question line measures match accuracy with the role that kb.toml names too: the
+    # offline rules never match, so half the verdicts (the non-answers) are right.
+    questions_line = json.loads(out.out.splitlines()[1])
+    assert questions_line["question_match_classifier"] == "fake/offline-rules-v1"
+    assert questions_line["question_match_accuracy"] == 0.5
 
 
 @pytest.mark.parametrize("label", [SUPERSEDES, ClassifyLabel.UNRELATED])
@@ -582,7 +616,7 @@ def test_main_corpus_suite_names_each_failed_outcome_gate_by_count_and_index(
     monkeypatch.setattr(corpus, "ScriptedClassifier", _relabelling(label))
     assert main(["--suite", "corpus"]) == 1
     out = capsys.readouterr()
-    result = json.loads(out.out)
+    result = json.loads(out.out.splitlines()[0])
     assert result["conflict_outcomes_ok"] is False and result["disagreements_preserved"] is False
     indices = [index for index, c in enumerate(loaded.conflicts) if c.label is CONTRADICTS]
     share = 1 - len(indices) / len(loaded.conflicts)

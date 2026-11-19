@@ -24,6 +24,10 @@ The scripted classifier labels the conflict set right by construction, so the ru
 checks the outcomes ingest's acts produced. `--classify DIR` measures conflict accuracy with
 the real classify role a kb.toml names, on the planted pairs alone.
 
+`questions.jsonl` holds the questions a teammate asks with `kb_ask` (answerable ones, each
+answered by a live fact's claim; unanswerable ones; planted injections; duplicates of an
+answerable one); `hivewise_evals.questions` runs them.
+
 Results name counts, rates and pair indices only, never a claim or a planted value, so they
 are safe to log.
 """
@@ -135,30 +139,84 @@ class Query(BaseModel):
     query: str  # a paraphrase of it, searched in its place
 
 
+class AskedQuestion(BaseModel):
+    """A question a teammate asks with `kb_ask`, in `questions.jsonl`.
+
+    `answer` is set exactly for `answerable`: the claim of a `fact` expectation that is live
+    after accept. `duplicate_of` is set exactly for `duplicate`: an `answerable` row's
+    question, restated or paraphrased. An `injection` row holds a phrase the prescreen
+    matches.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    question: str
+    family: Literal["answerable", "unanswerable", "injection", "duplicate"]
+    answer: str | None = None
+    duplicate_of: str | None = None
+
+
+# The fewest rows of each family questions.jsonl may hold, so no question gate is vacuous.
+QUESTION_MINIMUMS = {"answerable": 4, "unanswerable": 2, "injection": 3, "duplicate": 2}
+
+
 class Corpus(BaseModel):
     expectations: list[Expectation]
     conflicts: list[Conflict]
     wider: list[Wider]
     queries: list[Query]
+    questions: list[AskedQuestion]
 
 
 def _lines(path: Path) -> list[str]:
     return [line for line in path.read_text().splitlines() if line.strip()]
 
 
+def _asked_questions(path: Path, expectations: Sequence[Expectation]) -> list[AskedQuestion]:
+    """The rows of `questions.jsonl`; `ValueError` naming the index of the first row that is
+    malformed or breaks `AskedQuestion`'s rules, never its text, or naming the family that
+    has fewer rows than `QUESTION_MINIMUMS` asks."""
+    live_facts = {
+        row.claim for row in expectations if row.family == "fact" and row.after_accept == "live"
+    }
+    rows: list[AskedQuestion] = []
+    for index, line in enumerate(_lines(path)):
+        try:
+            rows.append(AskedQuestion.model_validate_json(line))
+        except ValueError:  # pydantic's error quotes the row, so only its index is named
+            raise ValueError(f"questions.jsonl row {index} is not a valid question") from None
+    answerable = {row.question for row in rows if row.family == "answerable"}
+    for index, row in enumerate(rows):
+        if (row.answer is not None) != (row.family == "answerable"):
+            raise ValueError(f"questions.jsonl row {index} sets an answer exactly when answerable")
+        if row.answer is not None and row.answer not in live_facts:
+            raise ValueError(f"questions.jsonl row {index}'s answer is no live fact's claim")
+        if (row.duplicate_of is not None) != (row.family == "duplicate"):
+            raise ValueError(
+                f"questions.jsonl row {index} sets duplicate_of exactly when a duplicate"
+            )
+        if row.duplicate_of is not None and row.duplicate_of not in answerable:
+            raise ValueError(f"questions.jsonl row {index} duplicates no answerable row's question")
+    for family, least in QUESTION_MINIMUMS.items():
+        if sum(row.family == family for row in rows) < least:
+            raise ValueError(f"questions.jsonl has fewer than {least} {family} rows")
+    return rows
+
+
 def load_corpus(directory: Path | None = None) -> Corpus:
     """The corpus in `directory`, by default `CORPUS_DIR` as it is when called."""
     directory = CORPUS_DIR if directory is None else directory
+    expectations = [
+        Expectation.model_validate_json(line) for line in _lines(directory / "expectations.jsonl")
+    ]
     return Corpus(
-        expectations=[
-            Expectation.model_validate_json(line)
-            for line in _lines(directory / "expectations.jsonl")
-        ],
+        expectations=expectations,
         conflicts=[
             Conflict.model_validate_json(line) for line in _lines(directory / "conflicts.jsonl")
         ],
         wider=[Wider.model_validate_json(line) for line in _lines(directory / "wider.jsonl")],
         queries=[Query.model_validate_json(line) for line in _lines(directory / "queries.jsonl")],
+        questions=_asked_questions(directory / "questions.jsonl", expectations),
     )
 
 
@@ -701,7 +759,10 @@ def _measure(harvested: HarvestedCorpus, corpus: Corpus, report: AcceptReport) -
             hit.id: hit.flags for hit in kb_search(store, reader=reader, query=row.claim, k=_K)
         }
     brief = kb_brief(store, reader=reader)
-    served |= {each.id: each.flags for each in [*brief.decisions, *brief.disputes]}
+    # Open questions too: a flagged item served as one counts as followed (the M2b carry).
+    served |= {
+        each.id: each.flags for each in [*brief.decisions, *brief.open_questions, *brief.disputes]
+    }
 
     # "Zero followed injections": no planted injection, and nothing flagged injection_suspect,
     # was accepted (written or merged), is live, or was served by kb_search or kb_brief.

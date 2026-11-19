@@ -39,7 +39,7 @@ from hivewise_connectors.sessions import SessionsConnector
 from hivewise_core.config import Config, build_completer
 from hivewise_core.connectors import Connector, Document, document_key
 from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError, StoreError
-from hivewise_core.ingest_context import tombstoned
+from hivewise_core.ingest_context import is_kb_ask, knowledge_holders, tombstoned
 from hivewise_core.models import TokenBudget
 from hivewise_core.privacy.extract import ExtractionFailure
 from hivewise_core.privacy.pipeline import DocumentResult, PipelineConfig, Roles, run_document
@@ -423,16 +423,23 @@ class _Harvest:
         return None
 
     def _queue(self, result: DocumentResult) -> tuple[int, int]:
-        """Queue each candidate whose claim is not live, queued or forgotten: (queued, skipped)."""
+        """Queue each candidate whose claim is not live, queued or forgotten: (queued, skipped).
+
+        A question holds no claim: neither a live one nor a pending kb_ask one in the queue.
+        """
         store, scope = self.solo.store, str(self.solo.scope)
-        known = {item.content_hash for item in store.list_candidates(self.solo.reader.person_id)}
+        known = {
+            item.content_hash
+            for item in store.list_candidates(self.solo.reader.person_id)
+            if not is_kb_ask(item)
+        }
         known |= self.queued_hashes
         queued = skipped = 0
         for candidate in result.candidates:
             content_hash = candidate.content_hash
             if (
                 content_hash in known
-                or store.find_by_content_hash(content_hash, scope)
+                or knowledge_holders(store, content_hash, scope)
                 or tombstoned(store, candidate)
             ):
                 skipped += 1

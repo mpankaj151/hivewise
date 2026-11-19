@@ -51,7 +51,12 @@ from ulid import ULID
 
 from hivewise_core.errors import CandidateError, ConfigError, HivewiseError, StoreError
 from hivewise_core.ingest import WriteOutcome, WriteResult
-from hivewise_core.ingest_context import INGEST_READER, is_kb_add
+from hivewise_core.ingest_context import (
+    INGEST_READER,
+    KB_ASK_HARVESTER_ID,
+    is_kb_add,
+    is_kb_ask,
+)
 from hivewise_core.keys import sign_payload
 from hivewise_core.schema import Item, Status
 from hivewise_harvester.harvest import _write_atomically, load_status, save_status
@@ -83,6 +88,10 @@ REJECTED_DIR = "rejected"
 PUSH_BATCH_ITEMS = 200
 # The reason queue_sink rejects a kb_add candidate with: kb_add is server-side in team mode.
 KB_ADD_SERVER_SIDE = "kb_add_server_side"
+# The reason queue_sink rejects a question with: a push refuses the kind, and a question is
+# approved where it is stored (`review.accept` writes it through ingest, never to the sink).
+# A legacy candidate under the kb-ask harvester id, of any kind, is rejected with it too.
+KB_ASK_NOT_PUSHED = "kb_ask_not_pushed"
 # The codes a 401 from the push route names; any other 401 counts as "unauthorised".
 _AUTH_CODES = frozenset({"unknown_key", "revoked_key", "stale_push", "bad_signature"})
 # The per-item rejections that can pass later, once the item is approved again: its items
@@ -309,11 +318,24 @@ def queue_sink(solo: Solo, key_id: str) -> Callable[[Sequence[Item]], list[Write
     A crash between the two leaves the candidates approved: the next accept queues them
     again, and the server's idempotent ingest answers the copy it already has `noop`. A
     `kb_add` candidate is never queued, since kb_add is server-side in team mode: its row
-    stays as it is and its result is REJECTED `kb_add_server_side`.
+    stays as it is and its result is REJECTED `kb_add_server_side`. Nor is any candidate
+    under the kb-ask harvester id (`KB_ASK_HARVESTER_ID`), whatever its kind: a question
+    (`is_kb_ask`), a second guard behind `review.accept`, which writes a question through
+    ingest and never hands one to the sink, and a legacy candidate harvested under that id
+    before M4a reserved it, which stays in the local queue. Its row stays as it is and its
+    result is REJECTED `kb_ask_not_pushed`.
     """
 
+    def kept(item: Item) -> str | None:
+        """The reason the item is never queued, or None when it is queued."""
+        if is_kb_add(item):
+            return KB_ADD_SERVER_SIDE
+        if is_kb_ask(item) or item.core.author.harvester_id == KB_ASK_HARVESTER_ID:
+            return KB_ASK_NOT_PUSHED
+        return None
+
     def sink(items: Sequence[Item]) -> list[WriteResult]:
-        pushed = [item for item in items if not is_kb_add(item)]
+        pushed = [item for item in items if kept(item) is None]
         if pushed:
             size = PUSH_BATCH_ITEMS
             for start in range(0, len(pushed), size):
@@ -321,9 +343,9 @@ def queue_sink(solo: Solo, key_id: str) -> Callable[[Sequence[Item]], list[Write
             for item in pushed:
                 solo.store.discard_candidate(item.core.id, actor=solo.person_id)
         return [
-            WriteResult(id=item.core.id, outcome=WriteOutcome.REJECTED, reason=KB_ADD_SERVER_SIDE)
-            if is_kb_add(item)
-            else WriteResult(id=item.core.id, outcome=WriteOutcome.QUEUED)
+            WriteResult(id=item.core.id, outcome=WriteOutcome.QUEUED)
+            if (reason := kept(item)) is None
+            else WriteResult(id=item.core.id, outcome=WriteOutcome.REJECTED, reason=reason)
             for item in items
         ]
 

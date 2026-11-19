@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 import pytest
 
+from hivewise_core.classify import question_match_json_schema, question_match_prompt
 from hivewise_core.errors import BudgetExhausted, CompletionInvalid, HivewiseError
 from hivewise_core.models import (
     DATA_CLOSE,
@@ -26,6 +27,8 @@ from hivewise_core.models import (
     structured_output_schema,
 )
 from hivewise_core.ranking import cosine
+from hivewise_core.testing.factories import make_item
+from hivewise_core.testing.questions import make_question
 
 
 def test_fake_embedder_is_deterministic_and_unit_length() -> None:
@@ -294,6 +297,15 @@ def test_offline_answers_classification_and_modelanswer() -> None:
     ans = oc.complete_json(prompt, {"title": "ModelAnswer"}).data
     assert ans == {"status": "answered", "answer": "Deploys on Tuesday.", "citation_ids": ["01ABC"]}
     assert oc.complete_json(data_block("[]"), {"title": "ModelAnswer"}).data["status"] == "unknown"
+
+
+def test_the_offline_completer_never_matches_a_question() -> None:
+    prompt = question_match_prompt(
+        make_question("When is the deploy window?"),
+        make_item(claim="The deploy window is Tuesday."),
+    )
+    completion = OfflineCompleter().complete_json(prompt, question_match_json_schema())
+    assert completion.data == {"answers": False, "confidence": 0.0}
 
 
 def test_offline_modelanswer_cites_the_first_citation_of_the_first_block() -> None:

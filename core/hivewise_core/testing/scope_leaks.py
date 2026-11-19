@@ -1,8 +1,9 @@
 """The scope-leak contract. Subclass, provide a `store` fixture, and every test runs against it.
 
-Every way an item, a dispute or a notice could cross a scope boundary, written once over the
-`Store` protocol and the core functions (spec Evaluation and testing: zero scope leaks; the
-note on dispute threads), so every adapter, Postgres in M3b too, passes the same pins.
+Every way an item, a dispute, a notice or an open question could cross a scope boundary,
+written once over the `Store` protocol and the core functions (spec Evaluation and testing:
+zero scope leaks; the note on dispute threads), so every adapter, Postgres in M3b too, passes
+the same pins.
 
 Each test reads as a person of `team_graph()`, over the team `seed_team` writes (the `seeded`
 fixture; the server's scope-leak suite seeds the same team). A leak test that passed on an
@@ -28,20 +29,55 @@ from hivewise_core.disputes import RulingOutcome, dispute_participants, rule, si
 from hivewise_core.errors import NotAuthorised, NotFound
 from hivewise_core.feedback import kb_feedback
 from hivewise_core.ingest import WIDER_CONFLICT, WriteOutcome, WriteResult, ingest
-from hivewise_core.ingest_context import IngestContext, notice_for_item, notice_for_source
+from hivewise_core.ingest_context import (
+    IngestContext,
+    notice_for_item,
+    notice_for_source,
+    visible_notices,
+)
 from hivewise_core.keys import generate_private_key, public_key_text, sign_items
 from hivewise_core.models import (
+    Completer,
     Completion,
+    FakeCompleter,
     FakeEmbedder,
     OfflineCompleter,
     TokenBudget,
     Usage,
     data_payload,
 )
-from hivewise_core.owners import OwnersFile
+from hivewise_core.owners import OwnersEntry, OwnersFile
+from hivewise_core.questions import (
+    AskResult,
+    confirm_answer,
+    kb_ask,
+    question_counts,
+    questions_for,
+    questions_without_expert,
+    reject_answer,
+)
 from hivewise_core.records import Dispute, KeyRecord, Notice, NoticeKind, Principal
-from hivewise_core.schema import Approval, Author, Item, Kind, Link, LinkType, Scope, Source, Status
-from hivewise_core.serving import ANSWER_K_MAX, kb_answer, kb_brief, kb_search
+from hivewise_core.schema import (
+    Approval,
+    Author,
+    Item,
+    Kind,
+    Link,
+    LinkType,
+    QuestionState,
+    Scope,
+    Source,
+    Status,
+    new_item_id,
+)
+from hivewise_core.scopes import ScopeGraph
+from hivewise_core.serving import (
+    ANSWER_K_MAX,
+    answered_questions,
+    kb_answer,
+    kb_brief,
+    kb_search,
+)
 from hivewise_core.store import SEARCH_MAX, Reader, SearchHit, SearchQuery, Store
 from hivewise_core.testing.factories import (
     ALICE,
@@ -55,6 +91,7 @@ from hivewise_core.testing.factories import (
     make_key,
     team_graph,
 )
+from hivewise_core.testing.questions import Scripted, make_question, propose, question_context
 from hivewise_core.withdrawal import compromise_key, retract
 
 CAROL = Author(person_id="p3", display_name="Carol", harvester_id="h3")
@@ -63,6 +100,8 @@ DAVE = Author(person_id="p4", display_name="Dave", harvester_id="h4")  # in no t
 PLATFORM = Scope(kind="team", id="platform")
 FINANCE = Scope(kind="team", id="finance")
 ACME = Scope(kind="org", id="acme")
+# Where every contract question is asked: a synthetic chat thread.
+ASKED_AT = "https://chat.example.test/t/leaks"
 
 
 @dataclass
@@ -176,6 +215,110 @@ def _served(store: Store, reader: Reader, question: str, *, now: datetime) -> se
     hits = store.search(SearchQuery(text=question, k=SEARCH_MAX), reader)
     cited = [*searched, *answer.citations, *brief.decisions, *brief.disputes]
     return {citation.id for citation in cited} | _hit_ids(hits)
+
+
+def _deploys(*experts: str) -> OwnersFile:
+    """An owners file listing `experts`, in order, for `deploys`, every contract question's
+    topic."""
+    return OwnersFile(entries=[OwnersEntry(topic="deploys", experts=list(experts))])
+
+
+def _ask(
+    store: Store,
+    context: IngestContext,
+    question: str,
+    *,
+    asker: Author,
+    scope: Scope,
+    reader: Reader | None = None,
+    screen: Completer | None = None,
+) -> AskResult:
+    """`asker` asks `question` in `scope`, tagged `deploys`, reading as `reader` (the asker's
+    reader in `context.graph` when None) and screened by `screen` (offline when None)."""
+    assert asker.person_id is not None
+    return kb_ask(
+        store,
+        question=question,
+        where=ASKED_AT,
+        scope=scope,
+        topics=["deploys"],
+        asker=asker,
+        reader=reader or context.graph.reader(asker.person_id),
+        screen_completer=screen or OfflineCompleter(),
+        screen_budget=TokenBudget("screen", None),
+        blocklist=(),
+        context=context,
+        actor=asker.person_id,
+    )
+
+
+def _opened(
+    store: Store, context: IngestContext, question: str, *, asker: Author, scope: Scope
+) -> AskResult:
+    """`_ask`, which must open the question: its result."""
+    asked = _ask(store, context, question, asker=asker, scope=scope)
+    assert asked.outcome == "opened" and asked.id is not None
+    return asked
+
+
+def _fact(
+    store: Store, context: IngestContext, claim: str, *, scope: Scope, author: Author
+) -> Item:
+    """`author`'s fact in `scope`, approved by them and ingested in `context`, so step 7
+    matches it against the open questions; the fact as stored."""
+    assert author.person_id is not None
+    approval = Approval(approver=author.person_id, approved_at=context.now())
+    fact = make_item(Status.CANDIDATE, claim=claim, scope=scope, author=author, approval=approval)
+    [result] = ingest(store, [fact], actor=author.person_id, context=context)
+    assert result.outcome is WriteOutcome.WRITTEN
+    return _stored(store, result.id)
+
+
+def _proposals(store: Store, question_id: str | None) -> list[str]:
+    """The question's stored `proposed_answers`."""
+    assert question_id is not None
+    state = _stored(store, question_id).question_state
+    assert state is not None
+    return state.proposed_answers
+
+
+def _without_teams(person_id: str) -> ScopeGraph:
+    """The team graph with `person_id` moved out of every team; their org is kept."""
+    return ScopeGraph.from_persons(
+        person.replace(teams=[]) if person.person_id == person_id else person
+        for person in TEAM_PERSONS
+    )
+
+
+def _listed_questions(store: Store) -> tuple[str, str]:
+    """Two active questions put straight into the store: bob's in team:finance, with no
+    expert, and carol's in team:platform, whose stale expert is bob, who never read it. Each
+    question listing would show bob both, were it not held to his scopes. Their ids,
+    finance first."""
+    active = Status.ACTIVE
+    finance = make_question("When does the ledger close?", asker=BOB, scope=FINANCE, status=active)
+    platform = make_question(
+        "When is the platform deploys window?",
+        asker=CAROL,
+        status=active,
+        question_state=QuestionState(assigned_expert="p2"),
+    )
+    store.insert([finance, platform], actor="ingest")
+    return finance.core.id, platform.core.id
+
+
+def _question_listings(store: Store, reader: Reader, clock: FakeClock) -> list[list[str]]:
+    """What each reader-facing question listing gives `reader`, as bob: `questions_for`,
+    `questions_without_expert` and the brief's open questions, each as sorted ids."""
+    context = question_context(clock)
+    involved = questions_for(store, person_id="p2", reader=reader, context=context)
+    unrouted = questions_without_expert(store, graph=team_graph(), reader=reader)
+    briefed = kb_brief(store, reader=reader, now=clock.now).open_questions
+    return [
+        sorted(view.question.id for view in involved),
+        sorted(question.core.id for question in unrouted),
+        sorted(citation.id for citation in briefed),
+    ]
 
 
 def seed_team(store: Store, clock: FakeClock) -> Seeded:
@@ -784,3 +927,321 @@ class ScopeLeakContract:
         # The dispute the held item left still lists its two members, and only those.
         brief = kb_brief(store, reader=graph.reader("p1"), now=clock.now)
         assert sorted(c.id for c in brief.disputes) == sorted([first.core.id, daves.core.id])
+
+    # --- open questions ------------------------------------------------------------------
+
+    def test_questions_and_proposals_go_only_to_readers(  # Review Focus 1
+        self, store: Store, seeded: Seeded, clock: FakeClock
+    ) -> None:
+        graph = team_graph()
+        question = "When is the platform deploys window?"
+        claim = "The platform deploys window is Tuesday morning."
+        org_question = "Who signs off acme deploys?"
+        org_claim = "Acme deploys are signed off by the release lead."
+        answers = {(question, claim): 0.9, (org_question, org_claim): 0.9}
+        context = question_context(clock, owners=_deploys("p1"), scripted=Scripted(answers=answers))
+        # Carol asks Q in team:platform, routed to alice; bob asks O in org:acme; alice's
+        # platform fact F is proposed for Q, and carol's org fact G for O.
+        asked = _opened(store, context, question, asker=CAROL, scope=PLATFORM)
+        assert asked.assigned_expert == "p1"
+        qid = asked.id
+        assert qid is not None
+        oid = _opened(store, context, org_question, asker=BOB, scope=ACME).id
+        clock.tick(hours=1)
+        fid = _fact(store, context, claim, scope=PLATFORM, author=ALICE).core.id
+        gid = _fact(store, context, org_claim, scope=ACME, author=CAROL).core.id
+        assert _proposals(store, qid) == [fid] and _proposals(store, oid) == [gid]
+        hidden = {qid, fid, *_ids(seeded.members["platform"]), seeded.items["person:p1"].core.id}
+
+        def searched(reader: Reader, text: str) -> set[str]:
+            found = kb_search(store, reader=reader, query=text, kinds=[Kind.OPEN_QUESTION])
+            return {citation.id for citation in found}
+
+        def briefed(reader: Reader) -> list[str]:
+            return [c.id for c in kb_brief(store, reader=reader, now=clock.now).open_questions]
+
+        # The positive controls: carol sees Q with F among its proposals, in her brief and
+        # in a search for open questions.
+        carol = graph.reader("p3")
+        [view] = questions_for(store, person_id="p3", reader=carol, context=context)
+        assert view.question.id == qid and [p.id for p in view.proposals] == [fid]
+        assert view.confirmable == [fid]
+        assert qid in briefed(carol)
+        assert qid in searched(carol, question)
+        assert qid in {n.item_id for n in visible_notices(store, "p3", reader=carol)}
+
+        # Q's expert goes stale: bob, who never read team:platform, is named, as a reroute
+        # missed would leave him. A reader of the scope sees him named.
+        state = _stored(store, qid).question_state
+        assert state is not None
+        stale = state.model_copy(update={"assigned_expert": "p2"})
+        store.update_question(qid, stale, actor="test")
+        [view] = questions_for(store, person_id="p3", reader=carol, context=context)
+        assert view.assigned_expert == "p2"
+
+        # Bob (finance) sees his own O with G proposed, and neither Q nor F on any list,
+        # though he is Q's named expert.
+        bob = graph.reader("p2")
+        [view] = questions_for(store, person_id="p2", reader=bob, context=context)
+        assert view.question.id == oid and [p.id for p in view.proposals] == [gid]
+        assert hidden.isdisjoint(p.id for p in view.proposals)
+        counted = question_counts(store, person_id="p2", reader=bob, context=context)
+        assert (counted.asked, counted.assigned, counted.proposals) == (1, 0, 1)
+        assert briefed(bob) == [oid]
+        assert oid in searched(bob, org_question)
+        assert hidden.isdisjoint(searched(bob, question))
+        bobs = store.list_notices("p2", include_dismissed=True)
+        assert hidden.isdisjoint(n.item_id for n in bobs)
+        assert oid in {n.item_id for n in visible_notices(store, "p2", reader=bob)}
+
+        # Dave, in no team and no org, sees nothing at all.
+        dave = graph.reader("p4")
+        assert questions_for(store, person_id="p4", reader=dave, context=context) == []
+        assert briefed(dave) == []
+        assert searched(dave, question) == set() and searched(dave, org_question) == set()
+        assert store.list_notices("p4", include_dismissed=True) == []
+
+        # Neither may confirm or reject F for Q; an absent question is NotFound.
+        for person_id in ("p2", "p4"):
+            for act in (confirm_answer, reject_answer):
+                with pytest.raises(NotAuthorised):
+                    act(store, qid, fid, person_id=person_id, context=context, actor=person_id)
+        with pytest.raises(NotFound):
+            confirm_answer(store, new_item_id(), fid, person_id="p2", context=context, actor="p2")
+        refused = [
+            (event.action, event.actor)
+            for event in store.query_audit(item_id=qid)
+            if event.action.startswith("refused_")
+        ]
+        assert refused == [
+            (f"refused_{act}_answer", person_id)
+            for person_id in ("p2", "p4")
+            for act in ("confirm", "reject")
+        ]
+
+        # Carol, moved out of team:platform, asked Q and no longer sees it or may confirm.
+        moved = _without_teams("p3")
+        away = question_context(clock, owners=_deploys("p1"), graph=moved)
+        reader = moved.reader("p3")
+        assert questions_for(store, person_id="p3", reader=reader, context=away) == []
+        assert qid not in briefed(reader)
+        assert hidden.isdisjoint(searched(reader, question))
+        # The notice that F was proposed for Q is no longer shown to her, nor counted, though
+        # it is kept: back in the team she sees it again (ruling T13-1).
+        assert hidden.isdisjoint(n.item_id for n in visible_notices(store, "p3", reader=reader))
+        assert qid in {n.item_id for n in store.list_notices("p3")}
+        with pytest.raises(NotAuthorised):
+            confirm_answer(store, qid, fid, person_id="p3", context=away, actor="p3")
+        assert _stored(store, qid).status is Status.ACTIVE and _proposals(store, qid) == [fid]
+        assert qid in {n.item_id for n in visible_notices(store, "p3", reader=carol)}
+        # Back in the team, her confirm closes it: the refusal was her move's.
+        closed = confirm_answer(store, qid, fid, person_id="p3", context=context, actor="p3")
+        assert closed.status is Status.ANSWERED
+
+    def test_a_notice_about_a_question_never_reaches_a_non_reader(
+        self, store: Store, seeded: Seeded, clock: FakeClock
+    ) -> None:
+        graph = team_graph()
+        # Bob (finance) is listed first for the topic, then alice.
+        context = question_context(clock, owners=_deploys("p2", "p1"))
+        bobs = store.list_notices("p2", include_dismissed=True)
+        asked = _opened(
+            store, context, "When is the platform deploys window?", asker=CAROL, scope=PLATFORM
+        )
+        assert asked.assigned_expert == "p1"
+        qid = asked.id
+        assert qid is not None
+        alices = store.list_notices("p1")
+        assert [n.item_id for n in alices if n.kind is NoticeKind.QUESTION_ASSIGNED] == [qid]
+        assert store.list_notices("p2", include_dismissed=True) == bobs
+        skipped = [e.related_id for e in store.query_audit() if e.action == "expert_skipped"]
+        assert skipped == ["p2"]
+
+        # An agent for dave asks in team:platform: refused before any screen call, whether
+        # its reader holds only dave's scopes or the team's too.
+        screen = FakeCompleter([])
+        counts = store.counts_by_status()
+        bound = Reader(person_id="p4", scopes=frozenset({str(PLATFORM)}))
+        for reader in (graph.reader("p4"), bound):
+            with pytest.raises(NotAuthorised):
+                _ask(
+                    store,
+                    context,
+                    "Who owns the platform deploys runbook?",
+                    asker=DAVE,
+                    scope=PLATFORM,
+                    reader=reader,
+                    screen=screen,
+                )
+        assert screen.prompts == [] and store.counts_by_status() == counts
+        refused = [(e.item_id, e.actor) for e in store.query_audit() if e.action == "refused_ask"]
+        assert refused == [(None, "p4"), (None, "p4")]
+
+        # Bob reads org:acme: with his own reader he asks there (the positive control). An
+        # agent of his bound to team:finance does not read it: its ask is refused by the
+        # reader alone, before any screen call.
+        org_question = "Who signs off acme deploys?"
+        assert _opened(store, context, "Who owns acme deploys?", asker=BOB, scope=ACME).id
+        counts = store.counts_by_status()
+        bound_to_finance = Reader(person_id="p2", scopes=frozenset({str(FINANCE)}))
+        with pytest.raises(NotAuthorised):
+            _ask(
+                store,
+                context,
+                org_question,
+                asker=BOB,
+                scope=ACME,
+                reader=bound_to_finance,
+                screen=screen,
+            )
+        assert screen.prompts == [] and store.counts_by_status() == counts
+        refused = [(e.item_id, e.actor) for e in store.query_audit() if e.action == "refused_ask"]
+        assert refused == [(None, "p4"), (None, "p4"), (None, "p2")]
+
+        # Alice's fact is proposed for two of carol's questions; past the window, alice, their
+        # expert, confirms each.
+        second = _opened(
+            store, context, "Who signs off platform deploys?", asker=CAROL, scope=PLATFORM
+        ).id
+        assert second is not None
+        claim = "Platform deploys are signed off by alice."
+        fid = _fact(store, context, claim, scope=PLATFORM, author=ALICE).core.id
+        for question_id in (qid, second):
+            propose(store, question_id, fid, now=clock.now)
+        clock.tick(days=3, minutes=1)
+
+        def answered_notices() -> list[str | None]:
+            notices = store.list_notices("p3", include_dismissed=True)
+            return [n.item_id for n in notices if n.kind is NoticeKind.QUESTION_ANSWERED]
+
+        # The positive control: while carol reads the scope, she is told Q was answered.
+        confirm_answer(store, qid, fid, person_id="p1", context=context, actor="p1")
+        assert answered_notices() == [qid]
+        # Once she has left team:platform, answering her second question tells her nothing.
+        away = question_context(clock, owners=_deploys("p2", "p1"), graph=_without_teams("p3"))
+        closed = confirm_answer(store, second, fid, person_id="p1", context=away, actor="p1")
+        assert closed.status is Status.ANSWERED
+        assert answered_notices() == [qid]
+
+    def test_a_narrower_item_never_answers_and_an_answer_is_named_only_to_readers(
+        self, store: Store, seeded: Seeded, clock: FakeClock
+    ) -> None:
+        graph = team_graph()
+        org_question = "Who signs off acme deploys?"
+        platform_question = "When is the platform deploys window?"
+        wide = "Acme deploys are signed off on Tuesday, in the platform deploys window."
+        narrow = "Platform deploys are signed off by alice."
+        answers = {(org_question, wide): 0.9, (platform_question, wide): 0.9}
+        answers[(org_question, narrow)] = 0.9
+        context = question_context(clock, owners=_deploys("p1"), scripted=Scripted(answers=answers))
+        oid = _opened(store, context, org_question, asker=BOB, scope=ACME).id
+        qid = _opened(store, context, platform_question, asker=CAROL, scope=PLATFORM).id
+        assert oid is not None and qid is not None
+        clock.tick(hours=1)
+
+        # The positive control: carol's org fact, as wide as O and wider than Q, is
+        # proposed for both.
+        org_fact = _fact(store, context, wide, scope=ACME, author=CAROL)
+        assert _proposals(store, oid) == [org_fact.core.id]
+        assert _proposals(store, qid) == [org_fact.core.id]
+        # Alice's platform fact, narrower than O, is never proposed for it: it is flagged,
+        # and its author, a reader, asked for a wider copy.
+        platform_fact = _fact(store, context, narrow, scope=PLATFORM, author=ALICE)
+        assert _proposals(store, oid) == [org_fact.core.id]
+        assert WIDER_CONFLICT in platform_fact.flags
+        alices = store.list_notices("p1")
+        wider = [n.item_id for n in alices if n.kind is NoticeKind.WIDER_CONFLICT]
+        assert platform_fact.core.id in wider
+        bobs = store.list_notices("p2", include_dismissed=True)
+        assert platform_fact.core.id not in {n.item_id for n in bobs}
+
+        # Carol confirms the org fact for Q: it is named as Q's answer only to Q's readers.
+        confirm_answer(store, qid, org_fact.core.id, person_id="p3", context=context, actor="p3")
+        answer = _stored(store, org_fact.core.id)
+        for person_id in ("p1", "p3"):
+            named = answered_questions(store, answer, reader=graph.reader(person_id), scope=None)
+            assert [each.id for each in named] == [qid]
+        for person_id in ("p2", "p4"):
+            reader = graph.reader(person_id)
+            assert answered_questions(store, answer, reader=reader, scope=None) == []
+        # Bob reads the org fact itself, and is served it naming no answered question.
+        cited = kb_search(store, reader=graph.reader("p2"), query=wide)
+        [citation] = [c for c in cited if c.id == org_fact.core.id]
+        assert citation.answers == []
+
+    def test_each_question_listing_re_reads_through_its_reader_alone(
+        self,
+        store: Store,
+        seeded: Seeded,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        finance, platform = _listed_questions(store)
+        # Every listing ignores the scopes it is given, so no scope filter stands in the
+        # store's query: only each listing's re-read through its reader.
+        original = store.list_questions
+
+        def unfiltered(*, scopes: Sequence[str] | None, **rest: Any) -> list[Item]:
+            return original(scopes=None, **rest)
+
+        monkeypatch.setattr(store, "list_questions", unfiltered)
+        # The positive control: an unrestricted reader is shown both, on every listing.
+        both = sorted([finance, platform])
+        assert _question_listings(store, SOLO, clock) == [both, both, both]
+        bob = team_graph().reader("p2")
+        assert _question_listings(store, bob, clock) == [[finance], [finance], [finance]]
+
+    def test_each_question_listing_filters_by_the_readers_scopes_alone(
+        self,
+        store: Store,
+        seeded: Seeded,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        finance, platform = _listed_questions(store)
+        # Every read by id is unrestricted, so no re-read stands: only the scopes each
+        # listing passes to the store's query.
+        asked: list[Sequence[str] | None] = []
+        listing, getting = store.list_questions, store.get
+
+        def recorded(*, scopes: Sequence[str] | None, **rest: Any) -> list[Item]:
+            asked.append(scopes)
+            return listing(scopes=scopes, **rest)
+
+        def unrestricted(item_id: str, reader: Reader) -> Item | None:
+            return getting(item_id, SOLO)
+
+        monkeypatch.setattr(store, "list_questions", recorded)
+        monkeypatch.setattr(store, "get", unrestricted)
+        # The positive control: an unrestricted reader is shown both, on every listing.
+        both = sorted([finance, platform])
+        assert _question_listings(store, SOLO, clock) == [both, both, both]
+        assert asked == [None, None, None]
+        asked.clear()
+        bob = team_graph().reader("p2")
+        assert bob.scopes is not None
+        assert _question_listings(store, bob, clock) == [[finance], [finance], [finance]]
+        assert asked == [sorted(bob.scopes)] * 3
+
+    def test_a_notice_naming_no_item_is_shown_only_as_a_co_contributor_notice(
+        self, store: Store, seeded: Seeded, clock: FakeClock
+    ) -> None:  # Ruling T13-1
+        bob = team_graph().reader("p2")
+        co_contributor = seeded.notices["p2"]
+        assert (co_contributor.kind, co_contributor.item_id) == (NoticeKind.CO_CONTRIBUTOR, None)
+        # The positive control: bob's own co-contributor notice, naming no item, is shown.
+        assert visible_notices(store, "p2", reader=bob) == [co_contributor]
+        # A notice of any other kind that names no item is hidden, though it is stored.
+        entry = Source(
+            type="session", link="session://bob/2", excerpt="ledger", captured_at=clock.now
+        )
+        itemless = [
+            notice_for_source(entry, kind=kind, recipient="p2", item_id=None, now=clock.now)
+            for kind in NoticeKind
+            if kind is not NoticeKind.CO_CONTRIBUTOR
+        ]
+        for notice in itemless:
+            store.put_notice(notice, actor="test")
+        stored = {notice.id for notice in store.list_notices("p2")}
+        assert {notice.id for notice in itemless} <= stored
+        assert visible_notices(store, "p2", reader=bob) == [co_contributor]

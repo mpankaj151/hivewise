@@ -30,6 +30,8 @@ from hivewise_core.schema import (
     Link,
     LinkType,
     MergedSource,
+    QuestionCore,
+    QuestionState,
     Scope,
     Source,
     Status,
@@ -43,6 +45,7 @@ from hivewise_core.store import (
     superseded_predecessors,
 )
 from hivewise_core.testing.factories import (
+    ALICE,
     ALICE_HUMAN,
     ALICE_PERSON,
     BOB,
@@ -1157,6 +1160,167 @@ class StoreContract:
         with store.batch():
             store.insert([c], actor="t")
         assert store.get(c.core.id, SOLO) is not None
+
+    # --- questions and candidate queues by harvester -------------------------------------
+
+    def test_list_candidates_by_reviewer_and_by_harvester(self, store: Store) -> None:
+        def ids(items: Sequence[Item]) -> list[str]:
+            return [item.core.id for item in items]
+
+        alice = make_item(Status.CANDIDATE, claim="Alice's queued claim.")
+        bob = make_item(
+            Status.CANDIDATE,
+            claim="When is the deploy window?",
+            author=Author(person_id="p2", display_name="Bob", harvester_id="kb-ask"),
+        )
+        standup = make_item(
+            Status.CANDIDATE,
+            claim="Standup says the deploy window moved.",
+            author=Author(person_id=None, display_name="Standup", harvester_id="source:standup"),
+        )
+        for candidate in (alice, bob, standup):
+            store.put_candidate(candidate)
+
+        assert ids(store.list_candidates("p1")) == [alice.core.id]
+        assert ids(store.list_candidates("p1", harvester_ids=["kb-ask"])) == sorted(
+            [alice.core.id, bob.core.id]
+        )
+        assert ids(store.list_candidates(None, harvester_ids=["source:standup"])) == [
+            standup.core.id
+        ]
+        assert store.list_candidates(None) == []
+
+        # The positive control first: a reader of team:platform reaches bob's question.
+        assert bob.core.id in ids(
+            store.list_candidates(None, harvester_ids=["kb-ask"], reader=PLATFORM)
+        )
+        # A reader of another team reaches none of it by harvester id.
+        assert store.list_candidates(None, harvester_ids=["kb-ask"], reader=FINANCE) == []
+        # The reviewer branch is not scoped by the reader.
+        assert ids(store.list_candidates("p1", harvester_ids=["kb-ask"], reader=FINANCE)) == [
+            alice.core.id
+        ]
+
+        # A candidate matching both ways is listed once, and an active item never.
+        both = make_item(
+            Status.CANDIDATE,
+            claim="Alice asks who owns the deploy window.",
+            author=Author(person_id="p1", display_name="Alice", harvester_id="kb-ask"),
+        )
+        store.put_candidate(both)
+        active = make_item(
+            claim="The deploy window is owned by platform.",
+            author=Author(person_id="p2", display_name="Bob", harvester_id="kb-ask"),
+        )
+        store.insert([active], actor="ingest")
+        assert ids(store.list_candidates("p1", harvester_ids=["kb-ask"])) == sorted(
+            [alice.core.id, bob.core.id, both.core.id]
+        )
+
+    def test_update_question_replaces_the_state_and_refuses_other_kinds(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        question = make_item(
+            kind=Kind.OPEN_QUESTION,
+            claim="When is the deploy window?",
+            question=QuestionCore(asked_by="p1", asked_at=T0, origin_link="kb://ask/1"),
+        )
+        answer = make_item(claim="The deploy window is Tuesday.")
+        store.insert([question, answer], actor="ingest")
+        store.link(question.core.id, LinkType.RELATED, answer.core.id, actor="ingest")
+        before = store.get(question.core.id, SOLO)
+        assert before is not None
+
+        clock.tick(minutes=5)
+        state = QuestionState(assigned_expert="p3", proposed_answers=[answer.core.id])
+        updated = store.update_question(question.core.id, state, actor="t")
+        assert updated.question_state is not None
+        assert updated.question_state.assigned_expert == "p3"
+        stored = store.get(question.core.id, SOLO)
+        assert stored is not None and stored.question_state == updated.question_state == state
+        assert stored.core == before.core and stored.status == before.status == Status.ACTIVE
+        assert stored.links == before.links == [Link(type=LinkType.RELATED, to_id=answer.core.id)]
+        last = store.query_audit(item_id=question.core.id)[-1]
+        assert (last.action, last.item_id) == ("update_question", question.core.id)
+
+        # A candidate question is updated alike.
+        candidate = make_item(
+            Status.CANDIDATE,
+            kind=Kind.OPEN_QUESTION,
+            claim="Who owns the deploy window?",
+            question=QuestionCore(asked_by="p1", asked_at=T0, origin_link="kb://ask/2"),
+        )
+        store.put_candidate(candidate)
+        flagged = QuestionState(assigned_expert="p3")
+        queued = store.update_question(candidate.core.id, flagged, actor="t")
+        assert queued.status == Status.CANDIDATE and queued.question_state == flagged
+        stored_candidate = store.get(candidate.core.id, SOLO)
+        assert stored_candidate is not None and stored_candidate.question_state == flagged
+
+        # Another kind is refused, and an absent id is not found.
+        with pytest.raises(StoreError, match="update_question takes an open_question item"):
+            store.update_question(answer.core.id, state, actor="t")
+        unchanged = store.get(answer.core.id, SOLO)
+        assert unchanged is not None and unchanged.question_state is None
+        with pytest.raises(NotFound):
+            store.update_question(new_item_id(), state, actor="t")
+
+        # It joins a batch: a raise after the update leaves the stored state as before.
+        with pytest.raises(RuntimeError), store.batch():
+            store.update_question(question.core.id, QuestionState(), actor="t")
+            raise RuntimeError("roll back")
+        rolled_back = store.get(question.core.id, SOLO)
+        assert rolled_back is not None and rolled_back.question_state == state
+
+    def test_list_questions_filters_by_scope_and_status_without_a_reader(
+        self, store: Store
+    ) -> None:
+        def question(status: Status, claim: str, scope: str = "team:platform") -> Item:
+            return make_item(
+                status,
+                kind=Kind.OPEN_QUESTION,
+                claim=claim,
+                scope=Scope.parse(scope),
+                author=ALICE if scope == "team:platform" else BOB,
+                question=QuestionCore(asked_by="p1", asked_at=T0, origin_link="kb://ask/1"),
+            )
+
+        platform = question(Status.ACTIVE, "When is the platform deploy window?")
+        finance = question(Status.ACTIVE, "When is the finance close?", "team:finance")
+        answered = question(Status.ANSWERED, "Who owns the deploy window?")
+        candidate = question(Status.CANDIDATE, "Who approves the deploy window?")
+        fact = make_item(claim="The deploy window is Tuesday.")
+        store.insert([platform, finance, answered, fact], actor="ingest")
+        store.put_candidate(candidate)
+
+        def ids(items: Sequence[Item]) -> list[str]:
+            return [item.core.id for item in items]
+
+        assert ids(store.list_questions(scopes=["team:platform"])) == [platform.core.id]
+        assert ids(store.list_questions(scopes=None)) == sorted([platform.core.id, finance.core.id])
+        assert store.list_questions(scopes=[]) == []
+        both = store.list_questions(
+            scopes=["team:platform"], statuses={Status.ANSWERED, Status.CANDIDATE}
+        )
+        assert ids(both) == sorted([answered.core.id, candidate.core.id])
+        everything = store.list_questions(
+            scopes=None, statuses={Status.ACTIVE, Status.ANSWERED, Status.CANDIDATE}
+        )
+        assert fact.core.id not in ids(everything) and len(everything) == 4
+
+    def test_neighbours_never_return_a_question(self, store: Store) -> None:
+        fact = make_item(claim="The deploy window is Tuesday.")
+        asked = make_item(
+            kind=Kind.OPEN_QUESTION,
+            claim="When is the deploy window?",
+            question=QuestionCore(asked_by="p1", asked_at=T0, origin_link="kb://ask/1"),
+        )
+        store.insert([fact, asked], actor="ingest")
+        probe = make_item(claim="The deploy window is Tuesday morning.")
+        hits = store.neighbours(probe, 10, ["team:platform"])
+        # The positive control first: the fact about the deploy window is a neighbour.
+        assert fact.core.id in {hit.item.core.id for hit in hits}
+        assert all(hit.item.core.kind is not Kind.OPEN_QUESTION for hit in hits)
 
     # --- supporting records ------------------------------------------------------------
 

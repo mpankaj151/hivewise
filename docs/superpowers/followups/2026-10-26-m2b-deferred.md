@@ -95,7 +95,7 @@ The final reviewer triaged these: all may stay deferred except those it named, w
 - Task 13: minor (deferred): ScriptedClassifier keys on the unordered pair (answers supersedes either direction); correctness depends on accept order.
 - Task 13: minor (deferred): dedupe_precision cannot see a missed merge; add dedupe recall.
 - Task 13: minor (deferred): corpus failures name no documents; return misses like privacy.py.
-- Task 13: minor (deferred): kb_brief served set skips open_questions (empty until M4).
+- Task 13: minor (deferred): kb_brief served set skips open_questions (empty until M4). (done M4a: the corpus run's served set includes kb_brief's open questions, Task 14)
 - Task 13: minor (deferred): top-level `from hivewise_evals import corpus` in __main__ makes the --threshold 1.0 gate import the harvester; import lazily in _corpus_suite.
 - Task 13: minor (deferred): _measure ~70 lines; split per metric; _lines duplicated with recall.py.
 - Task 14: minor (deferred): (done M3a) README Ingest says an exact duplicate merges for kb add too; kb add prints "already present" and writes nothing.

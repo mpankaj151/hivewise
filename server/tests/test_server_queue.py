@@ -17,7 +17,6 @@ from typing import Any
 
 import httpx
 import pytest
-from starlette.applications import Starlette
 from starlette.testclient import TestClient
 from typer.testing import CliRunner
 
@@ -32,13 +31,12 @@ from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_harvester.cli import app as cli_app
 from hivewise_harvester.cli.review_cmd import _header
 from hivewise_server import context as server_context
-from hivewise_server.app import build_app
 from hivewise_server.context import EXPIRY_SWEEP_EVERY, ServerContext
 from hivewise_server.testing import (
     MemberKb,
     Recorded,
-    Recording,
     UnclosedClient,
+    add_queued,
     agent_token,
     audit_rows,
     bearer,
@@ -63,34 +61,6 @@ P1_SCOPE = Scope(kind="person", id="p1")
 def clock() -> FakeClock:
     """The wall clock's now, so a candidate POST /v1/add made is as old as the clock says."""
     return wall_clock()
-
-
-@pytest.fixture
-def recorded() -> Recorded:
-    """Every request the app has seen, in order."""
-    return Recorded()
-
-
-@pytest.fixture
-def app(ctx: ServerContext, recorded: Recorded) -> Starlette:
-    """The server's app, recording what it sees into `recorded`."""
-    built = build_app(ctx)
-    built.add_middleware(Recording, recorded=recorded)
-    return built
-
-
-def _add(client: TestClient, headers: dict[str, str], claim: str, **body: Any) -> str:
-    """POST /v1/add, which must queue the claim: the candidate's id. Each claim gets its own
-    source link, so each candidate is a document of its own."""
-    link = f"https://wiki.example.test/{len(claim)}/{claim.split()[0].lower()}"
-    response = client.post(
-        "/v1/add", json={"claim": claim, "source_link": link, **body}, headers=headers
-    )
-    assert response.status_code == 201, response.text
-    data = response.json()["data"]
-    assert data["outcome"] == "queued"
-    assert isinstance(data["id"], str)
-    return data["id"]
 
 
 def _stored(store: Store, item_id: str) -> Item:
@@ -130,8 +100,8 @@ def test_the_sweep_expires_only_stale_unapproved_kb_add_candidates(
 ) -> None:
     persons(store)
     p1 = person_bearer(issuer, "p1")
-    stale = _add(client, p1, "Deploys happen on Tuesday.")
-    pending = _add(client, p1, "Rollbacks need a ticket.")
+    stale = add_queued(client, p1, "Deploys happen on Tuesday.")
+    pending = add_queued(client, p1, "Rollbacks need a ticket.")
     # A candidate the operator's CLI harvested onto the team store: not the server's to expire.
     harvested = make_item(Status.CANDIDATE, claim="Hotfixes skip review.", scope=P1_SCOPE)
     assert not is_kb_add(harvested) and harvested.core.author == ALICE
@@ -153,10 +123,11 @@ def test_the_sweep_expires_only_stale_unapproved_kb_add_candidates(
     assert (requeued.status_code, requeued.json()) == (200, {"data": [stale]})
     assert _status(store, stale) is Status.CANDIDATE
 
-    # The rate limit, by call count: one call per stored person when the sweep is due, and
-    # none within EXPIRY_SWEEP_EVERY of the last.
+    # The rate limit, by call count: one call per stored person and one for the flagged
+    # questions (reviewer None) when the sweep is due, and none within EXPIRY_SWEEP_EVERY of
+    # the last.
     real = server_context.expire_candidates
-    calls: list[str] = []
+    calls: list[str | None] = []
 
     def counting(*args: Any, **kwargs: Any) -> list[str]:
         calls.append(kwargs["reviewer"])
@@ -165,10 +136,12 @@ def test_the_sweep_expires_only_stale_unapproved_kb_add_candidates(
     monkeypatch.setattr(server_context, "expire_candidates", counting)
     clock.tick(minutes=11)
     _me(client, p1)
-    assert sorted(calls) == sorted(person.person_id for person in store.list_persons())
+    per_person = [reviewer for reviewer in calls if reviewer is not None]
+    assert sorted(per_person) == sorted(person.person_id for person in store.list_persons())
+    assert calls.count(None) == 1
     assert _status(store, stale) is Status.CANDIDATE
     _me(client, p1)
-    assert len(calls) == len(store.list_persons())
+    assert len(calls) == len(store.list_persons()) + 1
 
     # A failing sweep fails no request and leaves _swept_at, so the next request retries.
     # p1 signs in first: the sign-in's own requests read the persons too.
@@ -194,7 +167,8 @@ def test_the_sweep_expires_only_stale_unapproved_kb_add_candidates(
     warned = [r.getMessage() for r in caplog.records if r.name == "hivewise_server"]
     assert warned == ["review queue not swept: StoreError"]
     _me(client)
-    assert len(calls) == swept + len(store.list_persons())
+    assert len(calls) == swept + len(store.list_persons()) + 1
+    assert calls[swept:].count(None) == 1
     assert ctx._swept_at == clock.now
 
 
@@ -207,8 +181,8 @@ def test_requeue_and_the_expired_list_are_the_callers_own(
 ) -> None:
     persons(store)
     p1, p3 = person_bearer(issuer, "p1"), person_bearer(issuer, "p3")
-    alices = _add(client, p1, "Deploys happen on Tuesday.", scope="team:platform")
-    carols = _add(client, p3, "Rollbacks need a ticket.", scope="team:platform")
+    alices = add_queued(client, p1, "Deploys happen on Tuesday.", scope="team:platform")
+    carols = add_queued(client, p3, "Rollbacks need a ticket.", scope="team:platform")
     clock.tick(days=15)
     _me(client, p1)
     assert (_status(store, alices), _status(store, carols)) == (Status.EXPIRED, Status.EXPIRED)
@@ -264,7 +238,7 @@ def test_a_reviewer_who_lost_the_scope_sees_the_candidate_expire(
 ) -> None:
     persons(store)
     p1, root = person_bearer(issuer, "p1"), person_bearer(issuer, "p0")
-    lost = _add(client, p1, "Deploys happen on Tuesday.", scope="team:platform")
+    lost = add_queued(client, p1, "Deploys happen on Tuesday.", scope="team:platform")
     removed = client.patch("/v1/persons/p1", json={"teams": []}, headers=root)
     assert removed.status_code == 200, removed.text
     assert queued_ids(client, p1) == []  # the queue no longer lists what p1 cannot read
@@ -288,7 +262,7 @@ def test_remote_review_of_the_server_queue_from_the_member_cli(
     persons(store)
     text, _ = agent_token(client, signed_in, "sub-p1")
     agent = bearer(text)
-    first = _add(client, agent, "Deploys happen on Tuesday.")
+    first = add_queued(client, agent, "Deploys happen on Tuesday.")
     alice = store.get_person("p1")
     assert alice is not None
     directory = member_directory(tmp_path, alice)
@@ -317,7 +291,7 @@ def test_remote_review_of_the_server_queue_from_the_member_cli(
     unknown = kb("review", "accept", "--server", ABSENT, code=1)
     assert (unknown.stdout, unknown.stderr.splitlines()) == ("", [f"not found: {ABSENT}"])
 
-    second = _add(client, agent, "Rollbacks need a ticket.")
+    second = add_queued(client, agent, "Rollbacks need a ticket.")
     rejected = kb("review", "reject", "--server", second, ABSENT, code=0)
     assert rejected.stdout.splitlines() == [f"rejected {second}"]
     assert rejected.stderr.splitlines() == [f"not found: {ABSENT}"]
@@ -326,7 +300,7 @@ def test_remote_review_of_the_server_queue_from_the_member_cli(
     assert none.stderr.splitlines() == [f"not found: {ABSENT}"]
 
     # A third is left unreviewed past the window: the sweep expires it.
-    third = _add(client, agent, "Hotfixes need two approvals.")
+    third = add_queued(client, agent, "Hotfixes need two approvals.")
     clock.tick(days=15)
     cli_login(kb, client, signed_in, "sub-p1")  # the 12-hour session expired with the tick
     assert _status(store, third) is Status.EXPIRED

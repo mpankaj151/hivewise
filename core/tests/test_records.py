@@ -293,6 +293,9 @@ def test_notice_kind_is_an_enum_and_the_excerpt_is_capped() -> None:
         "co_contributor",
         "held",
         "contested",
+        "question_assigned",
+        "answer_proposed",
+        "question_answered",
     ]
     notice = Notice(
         id=new_item_id(),

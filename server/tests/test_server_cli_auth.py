@@ -64,7 +64,7 @@ def _verifier() -> str:
 def _code(client: TestClient, challenge: str) -> str:
     """The code GET /auth/cli shows the signed-in browser for `challenge`."""
     page = client.get("/auth/cli", params={"challenge": challenge})
-    assert page.status_code == 200, page.text
+    assert page.status_code == 200
     found = _CODE.search(page.text)
     assert found is not None
     return html.unescape(found.group(1))
@@ -100,7 +100,7 @@ def test_the_cli_page_needs_a_session_and_shows_a_code_bound_to_the_challenge(
 
     seen = len(store.query_audit())
     page = client.get("/auth/cli", params={"challenge": challenge})
-    assert page.status_code == 200, page.text
+    assert page.status_code == 200
     # The page shows the code: each check of its text is a bare boolean, so no failure
     # prints it.
     scripted = "<script" in page.text
@@ -193,7 +193,7 @@ def test_cli_code_exchange_refuses_foreign_and_stale_codes(
             "http://testserver", generate_private_key(), label="laptop", person_id=person.person_id
         )
     )
-    assert enrol_page.status_code == 200, enrol_page.text
+    assert enrol_page.status_code == 200
     found = _CSRF.search(enrol_page.text)
     assert found is not None
     enrol_csrf = html.unescape(found.group(1))

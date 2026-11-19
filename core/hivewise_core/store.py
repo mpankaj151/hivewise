@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 from enum import StrEnum
@@ -32,6 +32,7 @@ from hivewise_core.schema import (
     Kind,
     LinkType,
     MergedSource,
+    QuestionState,
     Scope,
     SignedCore,
     Source,
@@ -134,8 +135,8 @@ class Store(Protocol):
     """The spec's store interface as far as M3b needs it.
 
     Items, candidates and their supporting records, plus the team records: persons, keys,
-    tokens, disputes, votes and notices. Questions come later. Every mutating call takes an
-    actor and is audit-logged.
+    tokens, disputes, votes and notices. Questions: an `open_question` item's state changes
+    through `update_question`. Every mutating call takes an actor and is audit-logged.
     """
 
     # Acting for a person. Inside `with store.acting_for(person_id):` every audit row the store
@@ -161,7 +162,23 @@ class Store(Protocol):
     # and the stored ones stand.
     def put_candidate(self, item: Item) -> None: ...
     def edit_candidate(self, item_id: str, core: SignedCore) -> Item: ...
-    def list_candidates(self, reviewer: str) -> list[Item]: ...
+    def list_candidates(
+        self,
+        reviewer: str | None,
+        *,
+        harvester_ids: Sequence[str] = (),
+        reader: Reader | None = None,
+    ) -> list[Item]:
+        """The candidates waiting for a reviewer, each once, by id.
+
+        Every candidate whose author's person is `reviewer` (none of those when it is None),
+        and every candidate whose author's harvester id is in `harvester_ids`. A restricted
+        `reader` keeps only the harvester_ids branch's rows in scopes it reads, in the query
+        itself; the reviewer branch is unchanged by it. `reader=None` applies no scope clause,
+        and is for the server's expiry sweep alone.
+        """
+        ...
+
     def discard_candidate(self, item_id: str, *, actor: str) -> None: ...
     def approve(self, item_id: str, approver: str) -> Item: ...
     def insert(self, items: Sequence[Item], *, actor: str) -> list[InsertResult]: ...
@@ -193,14 +210,37 @@ class Store(Protocol):
     ) -> Item: ...
     def link(self, from_id: str, type: LinkType, to_id: str, *, actor: str) -> None: ...
     def unlink(self, from_id: str, type: LinkType, to_id: str, *, actor: str) -> None: ...
+    def update_question(self, item_id: str, state: QuestionState, *, actor: str) -> Item:
+        """Replace the question state of an `open_question` item of any status; return the
+        item as stored. NotFound when absent; StoreError for an item of another kind."""
+        ...
 
     # Reads
     def get(self, item_id: str, reader: Reader) -> Item | None: ...
     def search(self, query: SearchQuery, reader: Reader) -> list[SearchHit]: ...
-    def neighbours(self, item: Item, k: int, scopes: Sequence[str]) -> list[SearchHit]: ...
+    def neighbours(self, item: Item, k: int, scopes: Sequence[str]) -> list[SearchHit]:
+        """Live items in `scopes` nearest the item, never the item itself and never an
+        `open_question` (spec Ingest: questions are never merge targets or neighbours)."""
+        ...
+
     def history(self, item_id: str, reader: Reader) -> list[HistoryEntry]: ...
     def find_by_content_hash(self, content_hash: str, scope: str) -> list[Item]:
         """Live items in `scope` whose content_hash matches, ascending id."""
+        ...
+
+    def list_questions(
+        self,
+        *,
+        scopes: Sequence[str] | None,
+        statuses: Collection[Status] = frozenset({Status.ACTIVE}),
+    ) -> list[Item]:
+        """Every `open_question` item with one of `statuses` in one of `scopes`, by id, with
+        no cap.
+
+        scopes=None means every scope; an empty scopes returns [], never every scope. It
+        takes no reader: it is for core checks, as links_to is, and every reader-facing
+        caller re-reads each question it lists through `get` with its reader.
+        """
         ...
 
     # Erasure

@@ -14,7 +14,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from hivewise_core import serving
@@ -28,12 +27,10 @@ from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import CAROL, Seeded
 from hivewise_core.wire import DisputeMember, DisputeView
 from hivewise_harvester.cli.team_cmd import _member_line
-from hivewise_server.app import build_app
 from hivewise_server.context import ServerContext
 from hivewise_server.testing import (
     MemberKb,
     Recorded,
-    Recording,
     UnclosedClient,
     agent_token,
     audit_rows,
@@ -57,20 +54,6 @@ MASKED = "[REDACTED:aws-key]"
 NOT_FOUND = {"error": "not found"}
 HUMANS_ONLY = {"error": "humans_only"}
 ONE_OUTCOME = {"error": "ValueError", "detail": "give exactly one of keep, replace or contexts"}
-
-
-@pytest.fixture
-def recorded() -> Recorded:
-    """Every request the app has seen and every request body it has read, in order."""
-    return Recorded()
-
-
-@pytest.fixture
-def app(ctx: ServerContext, recorded: Recorded) -> Starlette:
-    """The server's app, recording what it sees into `recorded`."""
-    built = build_app(ctx)
-    built.add_middleware(Recording, recorded=recorded)
-    return built
 
 
 def _stored(store: Store, item_id: str) -> Item:

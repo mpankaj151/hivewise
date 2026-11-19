@@ -27,7 +27,8 @@ from hivewise_core.models import (
 )
 from hivewise_core.privacy.extract import ExtractedItem
 from hivewise_core.privacy.pipeline import Roles, build_candidate
-from hivewise_core.schema import Item, Kind
+from hivewise_core.schema import Item, Kind, Status
+from hivewise_core.testing.questions import make_question
 from hivewise_harvester.harvest import (
     NEEDS_REVIEW_DIR,
     STATUS_FILENAME,
@@ -258,6 +259,33 @@ def test_known_claims_are_skipped_live_and_queued(solo: Solo) -> None:
     assert [i.core.id for i in solo.store.find_by_content_hash(live.content_hash, SCOPE)] == [
         live.core.id
     ]
+
+
+def test_a_question_with_the_same_text_never_makes_a_claim_known(solo: Solo) -> None:
+    # A question holds no claim: neither a pending flagged one in the solo queue nor a live
+    # one, so a harvested claim with its text is queued, not skipped as known.
+    pending = make_question(
+        claim("alpha"),
+        asker=solo.author,
+        scope=solo.scope,
+        flags=["injection_suspect"],
+        approved=False,
+    )
+    solo.store.put_candidate(pending)
+    live = make_question(claim("bravo"), asker=solo.author, scope=solo.scope, status=Status.ACTIVE)
+    solo.store.insert([live], actor="solo")
+
+    result = harvest(
+        solo,
+        connectors=[StaticConnector("memory", [doc("alpha"), doc("bravo")])],
+        roles=roles(),
+        now=NOW,
+        log=quiet,
+    )
+
+    assert (result.sources["memory"].queued, result.sources["memory"].skipped_known) == (2, 0)
+    facts = [c.core.claim for c in solo.store.list_candidates("solo") if c.core.kind is Kind.FACT]
+    assert sorted(facts) == [claim("alpha"), claim("bravo")]
 
 
 def test_a_forgotten_claim_is_not_queued_again(solo: Solo) -> None:

@@ -22,22 +22,29 @@ from hivewise_harvester.keys import enrolment_url
 from hivewise_server.context import ServerContext
 from hivewise_server.principals import OBO_HEADER
 from hivewise_server.session import seal
-from hivewise_server.testing import audit_rows, bearer, bot_token, obo_grant, person_bearer, persons
+from hivewise_server.testing import (
+    HIDDEN,
+    audit_rows,
+    bearer,
+    bot_token,
+    obo_grant,
+    person_bearer,
+    persons,
+)
 
 # A person id of the shape sign_in mints, which no one here signed in as.
 OTHER = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
-_HIDDEN = re.compile(r'<input type="hidden" name="(\w+)" value="([^"]*)">')
 
 
 def _hidden(page: str) -> dict[str, str]:
     """The enrol form's hidden fields, unescaped."""
-    return {name: html.unescape(value) for name, value in _HIDDEN.findall(page)}
+    return {name: html.unescape(value) for name, value in HIDDEN.findall(page)}
 
 
 def _page(client: TestClient, key: Any, person_id: str, *, label: str = "laptop") -> str:
     """The enrol page `kb enrol`'s link opens, which must answer 200."""
     page = client.get(enrolment_url("http://testserver", key, label=label, person_id=person_id))
-    assert page.status_code == 200, page.text
+    assert page.status_code == 200
     return page.text
 
 

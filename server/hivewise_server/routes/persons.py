@@ -31,6 +31,7 @@ from starlette.responses import Response
 from hivewise_core.disputes import reroute_open_disputes
 from hivewise_core.errors import ConfigError, NotFound
 from hivewise_core.ingest_context import audit
+from hivewise_core.questions import reroute_open_questions
 from hivewise_core.records import Person
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import normalise_claim
@@ -291,7 +292,9 @@ def _update(
         _put(ctx, caller, new, "update_person")
     if (new.teams, new.org) != (person.teams, person.org):
         # Routing runs again when scope membership changes (spec Topic owners).
-        reroute_open_disputes(ctx.store, context=ctx.ingest_context(), actor=caller.actor)
+        context = ctx.ingest_context()
+        reroute_open_disputes(ctx.store, context=context, actor=caller.actor)
+        reroute_open_questions(ctx.store, context=context, actor=caller.actor)
     return _shown(caller, new)
 
 

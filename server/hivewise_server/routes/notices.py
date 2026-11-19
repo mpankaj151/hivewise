@@ -5,7 +5,9 @@ the recipient's review queue until dismissed).
 Both are private, so only a person in person runs them, and both are the caller's own: core's
 `dismiss` also lets an admin dismiss any notice, a clause for the solo person, so the route
 refuses anyone but the notice's recipient first. That refusal is audited `refused_dismiss`
-and answers exactly as an absent notice (404).
+and answers exactly as an absent notice (404). Both routes read a notice only through
+`notice_visible`: one about an item the caller can no longer read is not listed, and its
+dismissal answers as an absent notice and leaves it undismissed.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from hivewise_core.errors import NotFound
-from hivewise_core.ingest_context import audit
+from hivewise_core.ingest_context import audit, notice_visible, visible_notices
 from hivewise_core.records import Notice
 from hivewise_core.withdrawal import dismiss
 from hivewise_server.context import ServerContext
@@ -24,8 +26,9 @@ from hivewise_server.routes import RouteSpec, run_path_handler, run_read_handler
 
 
 def _notices(ctx: ServerContext, caller: Caller, person: str) -> list[Notice]:
-    """The person's undismissed notices, by created_at and then id."""
-    return ctx.store.list_notices(person)
+    """The person's undismissed notices they may still see (`visible_notices`), by
+    created_at and then id."""
+    return visible_notices(ctx.store, person, reader=caller.reader)
 
 
 async def list_notices(request: Request) -> Response:
@@ -37,9 +40,16 @@ def _dismiss(
     ctx: ServerContext, caller: Caller, person: str, notice_id: str, args: EmptyArgs
 ) -> Notice:
     """Dismiss the notice as `person`, its recipient; the notice as stored. A stored notice
-    of anyone else is refused, audited, as an absent one is answered."""
+    of anyone else is refused, audited, as an absent one is answered. So is the caller's own
+    notice that they may no longer see (`notice_visible`: its item is in a scope they have
+    left), which stays undismissed: a request about a notice its recipient is not shown
+    answers nothing about it."""
     notice = ctx.store.get_notice(notice_id)
-    if notice is not None and notice.recipient != person:
+    if notice is None:
+        raise NotFound("not found")
+    if notice.recipient == person and not notice_visible(ctx.store, notice, reader=caller.reader):
+        raise NotFound("not found")
+    if notice.recipient != person:
         audit(
             ctx.store,
             action="refused_dismiss",

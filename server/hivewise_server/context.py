@@ -1,6 +1,6 @@
 """What every request handler shares: the config, the team store, the OIDC client, the session
-secret, the serving roles, the owners file as last loaded, and the review queue's expiry
-sweep."""
+secret, the serving roles, the owners file as last loaded, the review queue's expiry sweep and
+the open questions' reroute and escalation sweep."""
 
 from __future__ import annotations
 
@@ -24,9 +24,10 @@ from hivewise_core.config import (
 )
 from hivewise_core.disputes import reroute_open_disputes
 from hivewise_core.errors import ConfigError, HivewiseError, NotFound
-from hivewise_core.ingest_context import IngestContext, is_kb_add
+from hivewise_core.ingest_context import KB_ASK_HARVESTER_ID, IngestContext, is_kb_add, is_kb_ask
 from hivewise_core.models import Completer, TokenBudget
 from hivewise_core.owners import OwnersFile
+from hivewise_core.questions import escalate_due, reroute_open_questions
 from hivewise_core.records import Person
 from hivewise_core.review import expire_candidates
 from hivewise_core.scopes import ScopeGraph
@@ -45,6 +46,10 @@ ISSUER_TIMEOUT = httpx.Timeout(3.0)
 # expiry window is days, so a sweep every ten minutes is soon enough, and it reads every
 # person's queue.
 EXPIRY_SWEEP_EVERY = timedelta(minutes=10)
+# How long after one sweep of the open questions (reroute, then escalation) the next waits:
+# the escalation window is days, so every ten minutes is soon enough, and it reads every open
+# question's audit rows.
+QUESTION_SWEEP_EVERY = timedelta(minutes=10)
 
 logger = logging.getLogger("hivewise_server")
 
@@ -79,6 +84,7 @@ class ServerContext:
     _owners: OwnersFile = field(default_factory=OwnersFile.empty, init=False, repr=False)
     _owners_mtime: int | None = field(default=None, init=False, repr=False)
     _swept_at: datetime | None = field(default=None, init=False, repr=False)
+    _questions_swept_at: datetime | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def open(
@@ -162,7 +168,8 @@ class ServerContext:
 
     def refresh_owners(self) -> None:
         """Load owners.toml again when its mtime, or its absence, changed since the last load,
-        then route again every open dispute without an eligible owner.
+        then route again every open dispute without an eligible owner and every open or flagged
+        question without an eligible expert, with one ingest context.
 
         The mtime is recorded only once the reroute returns, so a reroute that raises runs
         again on the next refresh. A malformed or unreadable file (a ConfigError, or an
@@ -182,18 +189,24 @@ class ServerContext:
             self._owners_mtime = mtime
             return
         self._owners = owners
-        reroute_open_disputes(self.store, context=self.ingest_context(), actor="server")
+        context = self.ingest_context()
+        reroute_open_disputes(self.store, context=context, actor="server")
+        reroute_open_questions(self.store, context=context, actor="server")
         self._owners_mtime = mtime
 
     def expire_review_queue(self) -> list[str]:
-        """Expire every person's unapproved kb_add candidates that have waited past `[harvest]
-        review_expiry_days` (spec Architecture > Review); the ids moved.
+        """Expire every person's unapproved kb_add candidates, and every flagged kb_ask
+        question, that have waited past `[harvest] review_expiry_days` (spec Architecture >
+        Review); the ids moved.
 
         It sweeps at most once per EXPIRY_SWEEP_EVERY of the server's clock, answering []
-        between sweeps. Only kb_add candidates are swept: one the operator's CLI harvested
-        onto the team store is that CLI's to expire. A HivewiseError (a StoreError among
-        them) is logged by type once and leaves the last sweep's time, so the next request
-        sweeps again. `resolve_caller` runs this right after `refresh_owners`, before any
+        between sweeps. Only kb_add candidates and flagged questions are swept: one the
+        operator's CLI harvested onto the team store is that CLI's to expire. The flagged
+        questions are swept after the per-person loop, in one call over the kb_ask harvester
+        id with no reviewer and no reader: a core sweep that serves nothing, so a flagged
+        question expires unapproved whoever its reviewer is. A HivewiseError (a StoreError
+        among them) is logged by type once and leaves the last sweep's time, so the next
+        request sweeps again. `resolve_caller` runs this right after `refresh_owners`, before any
         acting block and never inside a batch, so its audit rows carry the actor "server"
         and no on-behalf-of, and a failure fails no request.
         """
@@ -212,16 +225,55 @@ class ServerContext:
                     actor="server",
                     only=is_kb_add,
                 )
+            expired += expire_candidates(
+                self.store,
+                reviewer=None,
+                harvester_ids=[KB_ASK_HARVESTER_ID],
+                now=now,
+                window=window,
+                actor="server",
+                only=is_kb_ask,
+            )
         except HivewiseError as exc:
             logger.warning("review queue not swept: %s", type(exc).__name__)
             return expired
         self._swept_at = now
         return expired
 
+    def sweep_questions(self) -> None:
+        """Route again every open or flagged question whose expert can no longer read its
+        scope (`reroute_open_questions`), then escalate every open question left with its
+        expert past `[questions] escalate_days` (`escalate_due`), with one ingest context.
+
+        The order is reroute, then escalate, but it does not matter: the two act on disjoint
+        questions. The reroute takes those whose expert is none or can no longer read the
+        scope, and the escalation only those whose expert still reads it (ruling T9-1), so a
+        question whose expert lost the scope is rerouted and never escalated, whichever runs
+        first, and a reroute restarts the escalation window.
+
+        It sweeps at most once per QUESTION_SWEEP_EVERY of the server's clock. A
+        HivewiseError is logged by type once and leaves the last sweep's time, so the next
+        request sweeps again. `resolve_caller` runs this right after `expire_review_queue`,
+        before any acting block and never inside a batch, so its audit rows carry the actor
+        "server" and no on-behalf-of, and a failure fails no request.
+        """
+        now = self.clock()
+        swept = self._questions_swept_at
+        if swept is not None and now - swept < QUESTION_SWEEP_EVERY:
+            return
+        try:
+            context = self.ingest_context()
+            reroute_open_questions(self.store, context=context, actor="server")
+            escalate_due(self.store, context=context, actor="server")
+        except HivewiseError as exc:
+            logger.warning("questions not swept: %s", type(exc).__name__)
+            return
+        self._questions_swept_at = now
+
     def ingest_context(self, *, server_side: bool = False) -> IngestContext:
         """What ingest needs: a classify role with a fresh budget, the graph read now, the
-        owners file as last loaded, `[ingest]`, and the server's clock."""
-        settings = self.config.ingest
+        owners file as last loaded, `[ingest]`, `[questions]`, and the server's clock."""
+        settings, questions = self.config.ingest, self.config.questions
         return IngestContext(
             classifier=build_classifier(self.config),
             shortlist_k=settings.shortlist_k,
@@ -231,6 +283,8 @@ class ServerContext:
             contested_threshold=settings.contested_threshold,
             source_authority=settings.source_authority,
             now=self.clock,
+            escalate_after=timedelta(days=questions.escalate_days),
+            auto_close_confidence=questions.auto_close_confidence,
         )
 
     def person(self, person_id: str) -> Person:

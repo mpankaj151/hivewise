@@ -10,14 +10,14 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import build_classifier
 from hivewise_core.disputes import adopt_legacy_disagreements, legacy_disagreement_pairs
 from hivewise_core.errors import ConfigError
-from hivewise_core.ingest_context import IngestContext
+from hivewise_core.ingest_context import IngestContext, is_kb_ask
 from hivewise_core.owners import OwnersFile
 from hivewise_core.records import Dispute, Person
 from hivewise_core.schema import Item
@@ -98,8 +98,9 @@ def ingest_context(
     now: Callable[[], datetime] | None = None,
 ) -> IngestContext:
     """The context the solo install ingests with: `graph_for` (which upserts the `[solo]`
-    person), the owners file and `[ingest]`, its contested threshold and source authorities
-    included. `now` is the store's clock when given; the current time otherwise."""
+    person), the owners file, `[ingest]`, its contested threshold and source authorities
+    included, and `[questions]`. `now` is the store's clock when given; the current time
+    otherwise."""
     context = IngestContext(
         classifier=classifier,
         shortlist_k=solo.config.ingest.shortlist_k,
@@ -108,6 +109,8 @@ def ingest_context(
         server_side=server_side,
         contested_threshold=solo.config.ingest.contested_threshold,
         source_authority=solo.config.ingest.source_authority,
+        escalate_after=timedelta(days=solo.config.questions.escalate_days),
+        auto_close_confidence=solo.config.questions.auto_close_confidence,
     )
     return context if now is None else dataclasses.replace(context, now=now)
 
@@ -125,18 +128,79 @@ def adopt_legacy_pairs(solo: Solo) -> list[Dispute]:
     return adopt_legacy_disagreements(solo.store, context=context, actor=solo.person_id)
 
 
-def own_rows(solo: Solo) -> Callable[[Item], bool] | None:
-    """The test that keeps the `[solo]` person's own items: None off the team store, where
-    every item is theirs. On the team store the expired items in the scopes they read are
-    many members' review queues, of which only the items they authored are theirs."""
+def _reviews_question_here(person_id: str, graph: ScopeGraph) -> Callable[[Item], bool]:
+    """Whether the person reviews a flagged question (`is_kb_ask`), as the server's
+    `_reviews_question` judges it, in a scope they read now in `graph`: they are its
+    `assigned_expert`, or, with none, an admin who did not ask it. Anything that is not a
+    question fails."""
+    admin = graph.is_admin(person_id)
+
+    def reviews(item: Item) -> bool:
+        question = item.core.question
+        if not is_kb_ask(item) or question is None:
+            return False
+        if not graph.can_read(person_id, str(item.core.scope)):
+            return False
+        state = item.question_state
+        expert = None if state is None else state.assigned_expert
+        if expert is not None:
+            return expert == person_id
+        return admin and person_id != question.asked_by
+
+    return reviews
+
+
+def reviewable_here(solo: Solo) -> Callable[[Item], bool] | None:
+    """The test that keeps the candidates the `[solo]` person reviews in the local queue:
+    None off the team store, where every candidate is theirs.
+
+    On the team store it mirrors the server's `reviewable`. A candidate that is not a
+    question (`is_kb_ask`) passes only when the `[solo]` person authored it: the queue as it
+    was before M4a, so another member's fact candidate under the kb-ask harvester id never
+    reaches them. A flagged question passes only in a scope they read now, and only when
+    they are its reviewer: its `assigned_expert`, or, with none, an admin who did not ask
+    it. So the operator never sees, settles or rewrites their own flagged question in a
+    team or org scope, whatever role they hold; nor one whose scope they have since left.
+    """
     if not solo.on_team_store:
         return None
     person_id = solo.person_id
+    reviews_question = _reviews_question_here(person_id, graph_for(solo))
 
-    def authored(item: Item) -> bool:
-        return item.core.author.person_id == person_id
+    def reviews(item: Item) -> bool:
+        if not is_kb_ask(item):
+            return item.core.author.person_id == person_id
+        return reviews_question(item)
 
-    return authored
+    return reviews
+
+
+def mine_here(solo: Solo) -> Callable[[Item], bool] | None:
+    """The test that keeps the expired items the `[solo]` person lists, shows and requeues
+    locally: None off the team store, where every item is theirs.
+
+    On the team store it mirrors the server's `mine`, which is `reviewable_here` for an item
+    in any status: an item in a scope they read now that they authored, when it is not a
+    question, or a flagged question they review (its `assigned_expert`, or, with none, an
+    admin who did not ask it). The expired items in the scopes they read are many members'
+    review queues, so another member's expired candidate fails, and so does the operator's
+    own expired flagged question in a team or org scope that someone else reviews: its
+    asker never revives it, as they never approve it.
+    """
+    if not solo.on_team_store:
+        return None
+    person_id = solo.person_id
+    graph = graph_for(solo)
+    reviews_question = _reviews_question_here(person_id, graph)
+
+    def mine(item: Item) -> bool:
+        if not graph.can_read(person_id, str(item.core.scope)):
+            return False
+        if not is_kb_ask(item):
+            return item.core.author.person_id == person_id
+        return reviews_question(item)
+
+    return mine
 
 
 def readable_disputes(solo: Solo) -> list[Dispute]:

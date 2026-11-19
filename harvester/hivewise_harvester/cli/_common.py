@@ -178,7 +178,9 @@ def _merged_target(solo: Solo, item_id: str) -> str | None:
 
 @contextmanager
 def _classifier(solo: Solo) -> Iterator[ClassifyRole]:
-    """The classify role for one `kb review accept` or `kb add` run, with a fresh budget.
+    """The classify role for one `kb review accept`, `kb add`, local `kb ask` or local `kb
+    rule` run, with a fresh budget. A ruling spends it only in step 7, classifying the ruling
+    against open questions; a question spends it on its duplicate check.
 
     Its spend is added to harvest-status.json however the run ends, a stop on the budget or
     a crash included, so `kb status` shows it. The status file is read first, so an
@@ -384,8 +386,8 @@ def _text_leaves_machine(config: Config) -> list[str]:
         )
     if remote_mode(config):
         leaves.append(
-            "kb's remote commands send their arguments (search queries, projects, feedback "
-            "notes, ruling claims, revocation reasons) to "
+            "kb's remote commands send their arguments (search queries, questions, projects, "
+            "feedback notes, ruling claims, revocation reasons) to "
             f"{_host(config.team.server_url or '')}"
         )
     if models.embed.provider != "fake":

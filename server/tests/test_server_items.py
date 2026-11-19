@@ -14,7 +14,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from hivewise_core.ingest import WriteOutcome, ingest
@@ -28,12 +27,10 @@ from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import ACME, CAROL, Seeded
 from hivewise_core.wire import WithdrawalSummary
 from hivewise_harvester.solo import open_solo
-from hivewise_server.app import build_app
 from hivewise_server.context import ServerContext
 from hivewise_server.testing import (
     MemberKb,
     Recorded,
-    Recording,
     UnclosedClient,
     agent_token,
     audit_rows,
@@ -54,20 +51,6 @@ NOT_FOUND = {"error": "not found"}
 HUMANS_ONLY = {"error": "humans_only"}
 # The offset message kb key revoke exits 2 with.
 NEEDS_OFFSET = "--compromised-since needs a time with a UTC offset, e.g. 2026-10-27T09:00:00+00:00"
-
-
-@pytest.fixture
-def recorded() -> Recorded:
-    """Every request the app has seen and every request body it has read, in order."""
-    return Recorded()
-
-
-@pytest.fixture
-def app(ctx: ServerContext, recorded: Recorded) -> Starlette:
-    """The server's app, recording what it sees into `recorded`."""
-    built = build_app(ctx)
-    built.add_middleware(Recording, recorded=recorded)
-    return built
 
 
 def _forget_path(item_id: str) -> str:

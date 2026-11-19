@@ -10,7 +10,7 @@ agents with tokens of their own.
 The middleware verifies a bearer on every route, /mcp and ours alike; a route or a tool
 resolves the verified bearer, or the session cookie, to its caller through `resolve_caller`,
 which also applies a bot's suspension, an on-behalf-of grant and a revocation since the
-verifier ran. The five tools at /mcp and the serving routes call the same `handlers`.
+verifier ran. The six tools at /mcp and the serving routes call the same `handlers`.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from starlette.responses import Response
 from hivewise_core.errors import HivewiseError
 from hivewise_core.feedback import FeedbackResult
 from hivewise_core.ingest_context import audit
+from hivewise_core.questions import AskResult
 from hivewise_core.schema import Kind
 from hivewise_core.serving import ANSWER_K_MAX, AddResult, Answer, Brief, Citation
 from hivewise_core.store import SEARCH_MAX
@@ -43,7 +44,14 @@ from hivewise_core.tool_args import INSTRUCTIONS, AsOfArg, ProjectArg, ScopeArg
 from hivewise_server import handlers
 from hivewise_server.context import ServerContext
 from hivewise_server.errors import json_error, tool_error
-from hivewise_server.handlers import AddArgs, AnswerArgs, BriefArgs, FeedbackArgs, SearchArgs
+from hivewise_server.handlers import (
+    AddArgs,
+    AnswerArgs,
+    AskArgs,
+    BriefArgs,
+    FeedbackArgs,
+    SearchArgs,
+)
 from hivewise_server.identity import sign_in
 from hivewise_server.oidc import OidcError
 from hivewise_server.principals import Caller, Unauthenticated, resolve_caller
@@ -59,6 +67,7 @@ from hivewise_server.routes import (
     notices,
     persons,
     push,
+    questions,
     review,
     serving,
     status,
@@ -187,7 +196,7 @@ def _refusals() -> Iterator[None]:
 
 
 def _serve_tools(mcp: MCPServer, server_ctx: ServerContext) -> None:
-    """Register the five tools on `mcp`. Each resolves its caller from the request /mcp
+    """Register the six tools on `mcp`. Each resolves its caller from the request /mcp
     received, then calls its handler inside the caller's one acting block.
 
     Every tool is `async def` and never awaits: the store sees the event loop's one thread,
@@ -265,7 +274,7 @@ def _serve_tools(mcp: MCPServer, server_ctx: ServerContext) -> None:
         *,
         ctx: Context,
     ) -> Brief:
-        """Recent decisions and active disputes, newest first."""
+        """Recent decisions, open questions and active disputes, newest first."""
         with _refusals():
             caller = caller_of(ctx)
             args = BriefArgs(project=project, scope=scope, since=since)
@@ -300,6 +309,33 @@ def _serve_tools(mcp: MCPServer, server_ctx: ServerContext) -> None:
             )
             with caller.acting(store):
                 return handlers.add(server_ctx, caller, args)
+
+    @mcp.tool()
+    async def kb_ask(
+        question: Annotated[str, Field(description="The question, at most 500 characters")],
+        where: Annotated[
+            str, Field(description="Where it was asked: a URL, a session or a channel")
+        ],
+        scope: Annotated[
+            str | None,
+            Field(
+                description="The scope to open it in, of the form kind:id; by default your one "
+                "team, or a bot's one bound scope"
+            ),
+        ] = None,
+        topics: Annotated[
+            list[str] | None,
+            Field(description="Up to 8 tags that route it to an expert; inferred when left out"),
+        ] = None,
+        *,
+        ctx: Context,
+    ) -> AskResult:
+        """Ask the team an open question; it stays open until someone confirms an answer."""
+        with _refusals():
+            caller = caller_of(ctx)
+            args = AskArgs(question=question, where=where, scope=scope, topics=topics)
+            with caller.acting(store):
+                return handlers.ask(server_ctx, caller, args)
 
     @mcp.tool()
     async def kb_feedback(
@@ -354,6 +390,7 @@ def build_app(ctx: ServerContext, *, host: str | None = None, port: int | None =
         *serving.ROUTES,
         *review.ROUTES,
         *disputes.ROUTES,
+        *questions.ROUTES,
         *items.ROUTES,
         *held.ROUTES,
         *notices.ROUTES,

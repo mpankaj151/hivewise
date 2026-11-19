@@ -1,4 +1,4 @@
-"""Serving over MCP and HTTP as the caller: the five tools at /mcp and as JSON routes, through
+"""Serving over MCP and HTTP as the caller: the six tools at /mcp and as JSON routes, through
 one set of handlers, and a person's review of the candidates kb_add queued for them."""
 
 import os
@@ -20,6 +20,7 @@ from hivewise_core.testing.factories import ALICE_PERSON, make_dispute, make_ite
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_server.principals import OBO_HEADER
 from hivewise_server.testing import (
+    add_queued,
     audit_rows,
     bearer,
     bot_token,
@@ -55,20 +56,6 @@ def _seed(store: Store, claim: str, scope: Scope, **core: Any) -> Item:
     return item
 
 
-def _add(client: TestClient, headers: dict[str, str], claim: str, **body: Any) -> str:
-    """POST /v1/add, which must queue the claim: the candidate's id. Each claim gets its own
-    source link, so each candidate is a document of its own."""
-    link = f"https://wiki.example.test/{len(claim)}/{claim.split()[0].lower()}"
-    response = client.post(
-        "/v1/add", json={"claim": claim, "source_link": link, **body}, headers=headers
-    )
-    assert response.status_code == 201, response.text
-    data = response.json()["data"]
-    assert (data["outcome"], data["flagged"]) == ("queued", False)
-    assert isinstance(data["id"], str)
-    return data["id"]
-
-
 def _ids(citations: list[dict[str, Any]]) -> list[str]:
     return [citation["id"] for citation in citations]
 
@@ -85,7 +72,7 @@ def _candidate(store: Store, item_id: str) -> Item:
     return item
 
 
-# --- the five tools, as the caller ---------------------------------------------------------
+# --- the six tools, as the caller ----------------------------------------------------------
 
 
 def test_http_and_mcp_search_run_as_the_caller(
@@ -204,7 +191,8 @@ def test_kb_add_queues_in_the_actors_queue_with_the_marker_and_a_bot_adds_for_it
     persons(store)
     p1, p2 = person_bearer(issuer, "p1"), person_bearer(issuer, "p2")
 
-    added = _add(client, p1, "Deploys happen on Tuesday.")
+    added = add_queued(client, p1, "Deploys happen on Tuesday.")
+    assert _candidate(store, added).flags == []
     [candidate] = store.list_candidates("p1")
     assert candidate.core.id == added and candidate.core.scope == P1_SCOPE
     assert candidate.core.author == Author(
@@ -219,7 +207,8 @@ def test_kb_add_queues_in_the_actors_queue_with_the_marker_and_a_bot_adds_for_it
         client, issuer, "sub-p0", scopes=["team:platform"], owner="p1", label="Deploy bot"
     )
     bot = bearer(text)
-    by_bot = _add(client, bot, "Rollbacks need a ticket.")
+    by_bot = add_queued(client, bot, "Rollbacks need a ticket.")
+    assert _candidate(store, by_bot).flags == []
     [bots] = [c for c in store.list_candidates("p1") if c.core.id == by_bot]
     assert bots.core.scope == PLATFORM
     assert bots.core.author == Author(
@@ -249,7 +238,8 @@ def test_kb_add_queues_in_the_actors_queue_with_the_marker_and_a_bot_adds_for_it
         400,
         {"error": "ValueError", "detail": "scope is required for a bot bound to several scopes"},
     )
-    named = _add(client, bearer(several), "Ledgers close on Friday.", scope="org:acme")
+    named = add_queued(client, bearer(several), "Ledgers close on Friday.", scope="org:acme")
+    assert _candidate(store, named).flags == []
     [org] = [c for c in store.list_candidates("p1") if c.core.id == named]
     assert org.core.scope == ACME
     grant = obo_grant(client, record.token_id, headers=p2)
@@ -283,7 +273,8 @@ def test_kb_add_refuses_text_holding_nul_on_both_transports(
         assert audit_rows(store, seen) == [], field
     assert store.list_candidates("p1") == []
     # The positive control: without it, each transport queues the claim.
-    over_http = _add(client, p1, "Deploys happen on Tuesday.")
+    over_http = add_queued(client, p1, "Deploys happen on Tuesday.")
+    assert _candidate(store, over_http).flags == []
     over_mcp = mcp_call(client, "kb_add", {**body, "claim": "Rollbacks need a ticket."}, headers=p1)
     assert over_mcp["outcome"] == "queued"
     queued = sorted(c.core.id for c in store.list_candidates("p1"))
@@ -499,7 +490,10 @@ def test_request_bodies_are_validated_without_echoing_them(
     assert (refused.status_code, refused.json()) == (400, {"error": "ValidationError"})
     assert "query" not in refused.text
     # Every serving and review POST reads its body through the one JSON body reader.
-    routes = ["search", "answer", "brief", "add", "feedback", "review/accept", "review/reject"]
+    routes = [
+        *("search", "answer", "brief", "add", "ask", "feedback"),
+        *("review/accept", "review/reject"),
+    ]
     for route in routes:
         unknown = client.post(f"/v1/{route}", json={"zebra-field": "zebra"}, headers=p1)
         assert (unknown.status_code, unknown.json()) == (400, {"error": "ValidationError"}), route
@@ -518,8 +512,10 @@ def test_review_accept_over_http_writes_the_kb_add_candidate_by_its_approval(
 ) -> None:
     persons(store)
     p1, p2 = person_bearer(issuer, "p1"), person_bearer(issuer, "p2")
-    first = _add(client, p1, "Deploys happen on Tuesday.")
-    second = _add(client, p1, "Rollbacks need a ticket.")
+    first = add_queued(client, p1, "Deploys happen on Tuesday.")
+    assert _candidate(store, first).flags == []
+    second = add_queued(client, p1, "Rollbacks need a ticket.")
+    assert _candidate(store, second).flags == []
 
     # Another person's target is one they have no candidate for: not found, nothing written.
     foreign = client.post("/v1/review/accept", json={"targets": [first]}, headers=p2)
@@ -567,8 +563,10 @@ def test_review_lists_only_kb_add_candidates_whose_scope_the_reviewer_reads_now(
 ) -> None:
     persons(store)
     p1 = person_bearer(issuer, "p1")
-    own = _add(client, p1, "Deploys happen on Tuesday.")
-    team = _add(client, p1, "Rollbacks need a ticket.", scope="team:platform")
+    own = add_queued(client, p1, "Deploys happen on Tuesday.")
+    assert _candidate(store, own).flags == []
+    team = add_queued(client, p1, "Rollbacks need a ticket.", scope="team:platform")
+    assert _candidate(store, team).flags == []
     assert sorted(queued_ids(client, p1)) == sorted([own, team])
 
     persons(store, ALICE_PERSON.replace(teams=[]))  # an admin takes Alice off team:platform
@@ -586,7 +584,8 @@ def test_an_agent_cannot_approve_its_own_kb_add(
     persons(store)
     p1 = person_bearer(issuer, "p1")
     agent, token_id = _agent(client, issuer, "p1")
-    candidate = _add(client, agent, "Deploys happen on Tuesday.")
+    candidate = add_queued(client, agent, "Deploys happen on Tuesday.")
+    assert _candidate(store, candidate).flags == []
     [queued] = store.list_candidates("p1")  # waits in the queue of the person it is bound to
     assert queued.core.id == candidate and queued.core.author.display_name == "Alice"
 

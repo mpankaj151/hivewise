@@ -39,6 +39,7 @@ from hivewise_core.wire import TeamStatus, TombstonePage
 from hivewise_server.principals import OBO_HEADER
 from hivewise_server.session import SESSION_COOKIE
 from hivewise_server.testing import (
+    add_queued,
     agent_token,
     audit_rows,
     bearer,
@@ -76,20 +77,6 @@ def _stored(store: Store, item_id: str) -> Item:
     item = store.get(item_id, INGEST_READER)
     assert item is not None
     return item
-
-
-def _add(client: TestClient, headers: dict[str, str], claim: str, **body: Any) -> str:
-    """POST /v1/add, which must queue the claim: the candidate's id. Each claim gets its own
-    source link, so each candidate is a document of its own."""
-    link = f"https://wiki.example.test/{len(claim)}/{claim.split()[0].lower()}"
-    response = client.post(
-        "/v1/add", json={"claim": claim, "source_link": link, **body}, headers=headers
-    )
-    assert response.status_code == 201, response.text
-    data = response.json()["data"]
-    assert data["outcome"] == "queued"
-    assert isinstance(data["id"], str)
-    return data["id"]
 
 
 Snapshot = tuple[
@@ -368,7 +355,7 @@ def test_agents_bots_and_on_behalf_of_callers_are_refused_every_human_route(
     keep = seeded.members["platform"][0].core.id
     notice = seeded.notices["p1"].id
     held, other_held = held_by(store, seeded, count=2, now=clock)
-    lapsed = _add(client, p1, "Platform releases need two approvals.", scope=str(PLATFORM))
+    lapsed = add_queued(client, p1, "Platform releases need two approvals.", scope=str(PLATFORM))
     store.update_state(lapsed, status=Status.EXPIRED, actor="test")
     retractable = make_item(claim="Platform caches hold 60 s.", scope=PLATFORM, author=ALICE)
     store.insert([retractable], actor="test")
@@ -470,7 +457,7 @@ def test_a_cli_code_and_its_session_bind_exactly_one_person(
         """The code GET /auth/cli shows `sub`, signed in, for `verifier`'s challenge."""
         signed_in(sub)
         page = client.get("/auth/cli", params={"challenge": s256_challenge(verifier)})
-        assert page.status_code == 200, page.text
+        assert page.status_code == 200
         found = _CODE.search(page.text)
         assert found is not None
         return html.unescape(found.group(1))
@@ -545,7 +532,7 @@ def test_requeue_and_expired_queues_are_private(
     client: TestClient, store: Store, seeded: Seeded, issuer: FakeIssuer, clock: FakeClock
 ) -> None:
     p1, p2, p3 = (person_bearer(issuer, p) for p in ("p1", "p2", "p3"))
-    lapsed = _add(client, p1, "Platform releases need two approvals.", scope=str(PLATFORM))
+    lapsed = add_queued(client, p1, "Platform releases need two approvals.", scope=str(PLATFORM))
     clock.tick(days=15)
     swept = client.get("/me", headers=p1)  # the sweep runs when it is due
     assert swept.status_code == 200, swept.text

@@ -53,6 +53,7 @@ from hivewise_server.routes import push as push_route
 from hivewise_server.routes.persons import TEXT_LIMIT
 from hivewise_server.routes.push import MAX_PUSH_ITEMS
 from hivewise_server.testing import (
+    add_queued,
     audit_rows,
     bearer,
     bot_token,
@@ -101,19 +102,6 @@ def _mint(client: TestClient, headers: dict[str, str]) -> tuple[str, str]:
     response = client.post("/v1/tokens", json={"label": "agent", "kind": "person"}, headers=headers)
     assert response.status_code == 201, response.text
     return response.json()["token"], response.json()["record"]["token_id"]
-
-
-def _add(client: TestClient, headers: dict[str, str], claim: str, **body: Any) -> str:
-    """POST /v1/add, which must queue the claim: the candidate's id."""
-    link = f"https://example.test/{claim.split()[-1].strip('.').lower()}"
-    response = client.post(
-        "/v1/add", json={"claim": claim, "source_link": link, **body}, headers=headers
-    )
-    assert response.status_code == 201, response.text
-    data = response.json()["data"]
-    assert data["outcome"] == "queued", data
-    assert isinstance(data["id"], str)
-    return data["id"]
 
 
 def _signed(seeded: Seeded, signer: str, **core: Any) -> Item:
@@ -191,9 +179,9 @@ def test_unreadable_and_absent_ids_answer_alike(  # Review Focus 1
     key_id = seeded.keys["p1"][1].key_id
     agent_text, token_id = _mint(client, p1)
     _, bot = bot_token(client, issuer, "sub-p0", scopes=["team:platform"], owner="p1")
-    candidate = _add(client, p1, "Alice drafts the runbook.")  # in person:p1
+    candidate = add_queued(client, p1, "Alice drafts the runbook.")  # in person:p1
     # Bob's candidate in org:acme, which alice reads: still his private queue's.
-    shared = _add(client, p2, "Bob drafts the org budget.", scope="org:acme")
+    shared = add_queued(client, p2, "Bob drafts the org budget.", scope="org:acme")
 
     # The positive controls: each route acts for a caller who may act on its id.
     for headers, item_id in ((p1, platform), (p1, org), (p2, org)):
@@ -290,8 +278,8 @@ def test_unreadable_and_absent_ids_answer_alike(  # Review Focus 1
 
     # Review: the positive control, alice accepting and rejecting her own candidates, then
     # bob answered with the request's own id, a foreign candidate exactly as an absent one.
-    accepted_own = _add(client, p1, "Alice reviews the runbook.")
-    rejected_own = _add(client, p1, "Alice retires the runbook.")
+    accepted_own = add_queued(client, p1, "Alice reviews the runbook.")
+    rejected_own = add_queued(client, p1, "Alice retires the runbook.")
     mine = _data(client, "/v1/review/accept", {"targets": [accepted_own]}, p1)
     assert [(r["id"], r["outcome"]) for r in mine["written"]] == [(accepted_own, "written")]
     assert _data(client, "/v1/review/reject", {"item_ids": [rejected_own]}, p1) == [rejected_own]
@@ -474,7 +462,7 @@ def test_a_scope_the_caller_cannot_read_answers_as_an_absent_scope(
         assert _data(client, route, held, p2) == _data(client, route, nowhere, p2), route
         over_mcp = (mcp_call(client, tool, each, headers=p2) for each in (held, nowhere))
         assert next(over_mcp) == next(over_mcp), tool
-    added = _add(client, p1, "Platform builds run nightly.", scope="team:platform")
+    added = add_queued(client, p1, "Platform builds run nightly.", scope="team:platform")
     assert added in queued_ids(client, p1)
     claim = {"claim": "Bob reads platform.", "source_link": "https://example.test/bob"}
     refusals = [
@@ -513,7 +501,7 @@ def test_enrol_and_key_status_answer_another_persons_ids_as_absent_ones(
     assert bob.person_id == "p2"
     device = public_key_text(generate_private_key())
     page = client.get("/enrol", params={"key": device, "label": "laptop", "person_id": "p2"})
-    assert page.status_code == 200, page.text  # the positive control
+    assert page.status_code == 200  # the positive control
     mismatches = [
         client.get("/enrol", params={"key": device, "label": "laptop", "person_id": p})
         for p in ("p1", new_item_id())
@@ -557,7 +545,7 @@ def test_a_bot_never_reads_a_person_scope_and_stays_inside_its_binding(  # Revie
         400,
         {"error": "ValueError", "detail": "scope is required for a bot bound to several scopes"},
     )
-    queued = _add(client, bot, add["claim"], scope="team:platform")
+    queued = add_queued(client, bot, add["claim"], scope="team:platform")
     [candidate] = [c for c in store.list_candidates("p1") if c.core.id == queued]
     assert (candidate.core.author.person_id, candidate.core.author.display_name) == (
         "p1",
@@ -581,7 +569,7 @@ def test_a_bot_never_reads_a_person_scope_and_stays_inside_its_binding(  # Revie
         assert not _holds(mcp_call(client, tool, args, headers=acting), hidden), (tool, args)
     refused = client.post("/v1/add", json={**add, "scope": "person:p1"}, headers=acting)
     assert (refused.status_code, refused.json()) == (403, {"error": "forbidden_scope"})
-    landed = _add(client, acting, "Ops page the on-call lead.", scope="team:platform")
+    landed = add_queued(client, acting, "Ops page the on-call lead.", scope="team:platform")
     [candidate] = [c for c in store.list_candidates("p1") if c.core.id == landed]
     assert (candidate.core.author.person_id, candidate.core.author.display_name) == (
         "p1",
@@ -694,7 +682,7 @@ def test_review_queues_are_private_and_persons_list_only_co_members(
     client: TestClient, issuer: FakeIssuer, store: Store, seeded: Seeded
 ) -> None:
     p1, p2, p4, root = (person_bearer(issuer, p) for p in ("p1", "p2", "p4", "p0"))
-    candidate = _add(client, p1, "Alice drafts the runbook.")
+    candidate = add_queued(client, p1, "Alice drafts the runbook.")
     assert candidate in queued_ids(client, p1)  # the positive control
     assert candidate not in queued_ids(client, p2)
     report = _data(client, "/v1/review/accept", {"targets": [candidate]}, p2)
@@ -714,7 +702,7 @@ def test_review_queues_are_private_and_persons_list_only_co_members(
         assert (theirs.status_code, theirs.json()) == NOT_FOUND
 
     # A reviewer who lost the candidate's scope (handlers.reviewable) reviews it no more.
-    lost = _add(client, p1, "Platform deploys need a ticket.", scope="team:platform")
+    lost = add_queued(client, p1, "Platform deploys need a ticket.", scope="team:platform")
     assert lost in queued_ids(client, p1)
     assert client.patch("/v1/persons/p1", json={"teams": []}, headers=root).status_code == 200
     assert lost not in queued_ids(client, p1)
@@ -884,10 +872,10 @@ def test_a_push_answers_every_id_held_where_the_pusher_cannot_read_alike(
 ) -> None:
     bob = person_bearer(issuer, "p2")
     finance = seeded.items["team:finance"]
-    candidate = _add(client, bob, "Bob reconciles the ledger.")  # in person:p2
+    candidate = add_queued(client, bob, "Bob reconciles the ledger.")  # in person:p2
     # In org:acme, a scope alice reads: still bob's private queue's, so its scope class is
     # no more hers to learn than the person-scope candidate's.
-    shared = _add(client, bob, "Bob reconciles the org ledger.", scope="org:acme")
+    shared = add_queued(client, bob, "Bob reconciles the org ledger.", scope="org:acme")
     merged_id = _merge_into(store, finance)
     held = {
         finance.core.id: ("rejected", "id_conflict", None),

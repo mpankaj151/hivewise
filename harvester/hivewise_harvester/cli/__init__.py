@@ -1,5 +1,5 @@
 """The kb command line: init, add, search, status, forget, brief, serve, server, enrol, push,
-harvest, review, hook, key, disputes, rule, feedback, confirm and retract."""
+harvest, review, hook, key, disputes, rule, feedback, confirm, retract, ask and questions."""
 
 from __future__ import annotations
 
@@ -32,15 +32,22 @@ from hivewise_core.disputes import reroute_open_disputes
 from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError
 from hivewise_core.feedback import flagged_notes, unlisted_contested
 from hivewise_core.ingest import WriteOutcome, ingest
-from hivewise_core.ingest_context import tombstoned
+from hivewise_core.ingest_context import (
+    KB_ASK_HARVESTER_ID,
+    knowledge_holders,
+    tombstoned,
+    visible_notices,
+)
 from hivewise_core.privacy.pipeline import MANUAL_SOURCE
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.project import normalise_project, project_for_cwd
+from hivewise_core.questions import question_counts, questions_without_expert
 from hivewise_core.records import KeyRecord
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import (
     EXCERPT_MAX,
     ITEM_ID_PATTERN,
+    KNOWLEDGE_KINDS,
     Item,
     Kind,
     SignedCore,
@@ -50,7 +57,7 @@ from hivewise_core.schema import (
 )
 from hivewise_core.serving import Citation, _shadowed, kb_brief
 from hivewise_core.store import SearchQuery
-from hivewise_core.wire import TeamStatus, WithdrawalSummary
+from hivewise_core.wire import QuestionCounts, TeamStatus, WithdrawalSummary
 from hivewise_core.withdrawal import forget_item, orphaned_held
 from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
@@ -77,6 +84,7 @@ from hivewise_harvester.cli._common import (
     _with_solo,
     _withdrawal_classifier,
 )
+from hivewise_harvester.cli.questions_cmd import kb_ask_command, questions_app
 from hivewise_harvester.cli.review_cmd import _expire, review_app, write_line
 from hivewise_harvester.cli.team_cmd import (
     _echo_summary,
@@ -138,6 +146,8 @@ app.command(name="rule")(kb_rule)
 app.command(name="feedback")(kb_feedback)
 app.command(name="confirm")(kb_confirm)
 app.command(name="retract")(kb_retract)
+app.command(name="ask")(kb_ask_command)
+app.add_typer(questions_app, name="questions")
 hook_app = typer.Typer(help="Hooks an agent harness runs.", no_args_is_help=True)
 app.add_typer(hook_app, name="hook")
 
@@ -244,7 +254,7 @@ def add(
             extraction_confidence=1.0,
         )
         item = Item(core=core, status=Status.CANDIDATE)
-        existing = solo.store.find_by_content_hash(item.content_hash, str(solo.scope))
+        existing = knowledge_holders(solo.store, item.content_hash, str(solo.scope))
         if existing:
             typer.echo(f"already present: {existing[0].core.id}")
             return 0
@@ -356,8 +366,10 @@ def search(
         # A RedactionError stops the search before the store sees the query, reported as
         # kb add reports it.
         query = redact_text(text, blocklist=solo.config.privacy.blocklist).text
-        # Of a duplicate pair both found, only the wider or earlier copy, as kb_search shows.
-        hits = _shadowed(solo.store.search(SearchQuery(text=query, k=k, as_of=when), solo.reader))
+        # Of a duplicate pair both found, only the wider or earlier copy, as kb_search shows;
+        # and, as it does, knowledge items only: an open question is no answer.
+        searched = SearchQuery(text=query, k=k, as_of=when, kinds=set(KNOWLEDGE_KINDS))
+        hits = _shadowed(solo.store.search(searched, solo.reader))
         if as_json:
             typer.echo(json.dumps([_hit_dict(h) for h in hits], indent=2))
             return 0
@@ -399,11 +411,14 @@ def status(
     queue and the items it returned for re-review, the disputes no one is eligible to own,
     for an admin the contested items no listed expert is eligible for, the flagged feedback
     notes, how many notices wait for you, how many held items your keys signed, for an
-    admin the held items whose key's person cannot read them, and in remote mode whether
-    you are signed in to the team server, never the session itself. Signed in, the team
-    server's view for you follows: its item counts in the scopes you read, your kb_add queue
-    and expired documents there, and its disputes, contested items, flagged notes, notices
-    and held items as those lines count them here."""
+    admin the held items whose key's person cannot read them, the open questions you asked
+    or are assigned and those with an answer for you to confirm, for an admin the open
+    questions no eligible expert holds, and in remote mode whether you are signed in to the
+    team server, never the session itself. Signed in, the team server's view for you
+    follows: its item counts in the scopes you read, your kb_add queue and expired documents
+    there, and its disputes, contested items, flagged notes, notices, held items and
+    questions as those lines count them here. The queue counts the flagged questions you
+    review, never your own one waiting for another reviewer."""
 
     def body(solo: Solo) -> int:
         # The audit is read before this run writes anything, so the last activity it reports
@@ -430,20 +445,37 @@ def status(
             if context.graph.is_admin(solo.person_id)
             else []
         )
+        # Open questions no eligible expert holds are an admin's to see (spec Topic owners).
+        unrouted = (
+            questions_without_expert(solo.store, graph=context.graph, reader=solo.reader)
+            if context.graph.is_admin(solo.person_id)
+            else []
+        )
+        questions = question_counts(
+            solo.store, person_id=solo.person_id, reader=solo.reader, context=context
+        )
         meta = solo.store.get_meta()
         leaves = _text_leaves_machine(solo.config)
         remote = remote_mode(solo.config)
         session = _signed_in(solo) if remote else None
         server = _server_status(solo) if remote else None
         harvested = load_status(solo.directory)
-        documents = review.queue(solo.store, reviewer=solo.reader.person_id)
+        # The queue kb review lists: on the team store the flagged questions the operator
+        # reviews, never their own one waiting for another reviewer.
+        documents = review.queue(
+            solo.store,
+            reviewer=solo.reader.person_id,
+            only=team.reviewable_here(solo),
+            harvester_ids=[KB_ASK_HARVESTER_ID],
+            reader=solo.reader,
+        )
         queue = {
             "documents": len(documents),
             "candidates": sum(len(doc.items) for doc in documents),
             "flagged": sum(len(doc.flagged) for doc in documents),
             "pending_write": sum(len(doc.pending_write) for doc in documents),
             "expired": len(
-                review.expired_documents(solo.store, reader=solo.reader, only=team.own_rows(solo))
+                review.expired_documents(solo.store, reader=solo.reader, only=team.mine_here(solo))
             ),
         }
         batches = queued(solo)
@@ -495,9 +527,11 @@ def status(
             ],
             "contested_unlisted": [item.core.id for item in unlisted],
             "flagged_notes": len(flagged_notes(solo.store, reader=solo.reader)),
-            "notices": len(solo.store.list_notices(solo.person_id)),
+            "notices": len(visible_notices(solo.store, solo.person_id, reader=solo.reader)),
             "held": len(review.held(solo.store, person_id=solo.person_id, reader=solo.reader)),
             "held_orphaned": [item.core.id for item in orphaned],
+            "questions": questions.model_dump(mode="json"),
+            "questions_without_expert": [item.core.id for item in unrouted],
             # The session itself is never shown: only whom it is for, and until when.
             "signed_in": None
             if session is None
@@ -584,6 +618,8 @@ def status(
             notices=report["notices"],
             held=report["held"],
             held_orphaned=report["held_orphaned"],
+            questions=questions,
+            questions_without_expert=report["questions_without_expert"],
         ):
             typer.echo(line)
         if isinstance(server, TeamStatus):
@@ -602,6 +638,8 @@ def _team_lines(
     notices: int,
     held: int,
     held_orphaned: list[str],
+    questions: QuestionCounts,
+    questions_without_expert: list[str],
 ) -> list[str]:
     """The team-state lines `kb status` prints, for this machine's store and for the team
     server's view alike, each omitted when it is empty or zero; every id one safe line."""
@@ -622,6 +660,13 @@ def _team_lines(
         lines.append(f"held: {held}")
     if held_orphaned:
         lines.append(f"held without a reader to re-approve: {ids(held_orphaned)}")
+    if questions.asked or questions.assigned or questions.proposals:
+        lines.append(
+            f"questions: {questions.asked} asked, {questions.assigned} assigned to you, "
+            f"{questions.proposals} to confirm"
+        )
+    if questions_without_expert:
+        lines.append(f"questions without an eligible expert: {ids(questions_without_expert)}")
     return lines
 
 
@@ -660,6 +705,8 @@ def _server_lines(server_url: str, view: TeamStatus) -> list[str]:
             notices=view.notices,
             held=view.held,
             held_orphaned=view.held_orphaned,
+            questions=view.questions,
+            questions_without_expert=view.questions_without_expert,
         ),
     ]
 
@@ -804,8 +851,8 @@ _TEAM_STORE_SERVE = (
 
 @app.command()
 def serve(directory: DirOption = Path(".")) -> None:
-    """Serve kb_search, kb_answer, kb_brief and kb_add to an agent over MCP on stdio, from a
-    SQLite store; on the team store agents use kb server's /mcp."""
+    """Serve kb_search, kb_answer, kb_brief, kb_add, kb_ask and kb_feedback to an agent over
+    MCP on stdio, from a SQLite store; on the team store agents use kb server's /mcp."""
     if importlib.util.find_spec("mcp") is None:
         typer.echo(_NO_SERVE_EXTRA, err=True)
         raise typer.Exit(1)
