@@ -25,7 +25,22 @@ client_secret_env = "HIVEWISE_OIDC_CLIENT_SECRET"
 
 # The model roles the server runs. "fake" is offline and deterministic; "openai" works with
 # any OpenAI-compatible endpoint. A key is read only from the variable api_key_env names.
-# Extract and redact run on each member's machine during kb harvest, never here.
+# Extract and redact run on each member's machine during kb harvest, and here only for a
+# team source its owner has opted in.
+
+[models.extract]
+# Turns a team source's redacted text into candidate items.
+provider = "fake"
+model = "offline-rules-v1"
+base_url = "http://localhost:11434/v1"
+api_key_env = "HIVEWISE_MODEL_API_KEY"
+
+[models.redact]
+# Masks personal details the deterministic rules miss in a team source's candidates.
+provider = "fake"
+model = "offline-rules-v1"
+base_url = "http://localhost:11434/v1"
+api_key_env = "HIVEWISE_MODEL_API_KEY"
 
 [models.embed]
 # Embeds every item for search; the dimension is fixed once the store holds items.
@@ -55,3 +70,19 @@ provider = "fake"
 model = "offline-rules-v1"
 base_url = "http://localhost:11434/v1"
 api_key_env = "HIVEWISE_MODEL_API_KEY"
+
+# [[sources]]
+# name = "standup"            # lower-case letters, digits and hyphens
+# connector = "meetings"      # a connector type; none ships before M4c
+# scope = "team:platform"     # the one scope its items are written in
+# owner = "<person id>"       # opts the source in on /review, and reviews it
+# delegate = "<person id>"    # may review it too; optional
+# every_minutes = 60
+# excerpts = true
+#
+# [worker]
+# enabled = true              # then run exactly one `kb worker` beside the server
+#
+# [notifier]
+# max_per_recipient = 5       # messages to one person in window_hours
+# window_hours = 24
