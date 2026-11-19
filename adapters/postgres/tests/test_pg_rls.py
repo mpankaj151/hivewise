@@ -39,6 +39,7 @@ from hivewise_core.testing.factories import (
     ALICE_HUMAN,
     BOB,
     FINANCE,
+    PLATFORM,
     SOLO,
     T0,
     TEAM_PERSONS,
@@ -313,6 +314,25 @@ def test_the_sql_scope_filter_holds_with_row_security_seeing_everything(
     expired = _expired_source_item(store)
     assert [i.core.id for i in store.list_expired(["source:standup"], reader=SOLO)] == [expired]
     assert store.list_expired(["source:standup"], reader=FINANCE) == []
+    chunk = _platform_chunk(store)
+    assert [x.id for x in store.list_needs_review("standup", reader=SOLO)] == [chunk.id]
+    assert store.list_needs_review("standup", reader=FINANCE) == []
+
+
+def _platform_chunk(store: PgStore) -> NeedsReviewChunk:
+    """A team:platform needs-review chunk of the source standup, put."""
+    chunk = NeedsReviewChunk.build(
+        id=new_item_id(),
+        source="standup",
+        scope="team:platform",
+        link="meeting://standup/1",
+        chunk_index=0,
+        text='{"speaker": "S1", "text": "Rollbacks need two approvals."}',
+        error="ValidationError",
+        created_at=T0,
+    )
+    store.put_needs_review(chunk, actor="t")
+    return chunk
 
 
 def _expired_source_item(store: PgStore) -> str:
@@ -360,24 +380,16 @@ def test_an_expired_list_by_harvester_holds_only_what_row_security_lets_the_read
 def test_a_needs_review_list_holds_only_what_row_security_lets_the_reader_read(
     store: PgStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    chunk = NeedsReviewChunk.build(
-        id=new_item_id(),
-        source="standup",
-        scope="team:platform",
-        link="meeting://standup/1",
-        chunk_index=0,
-        text='{"speaker": "S1", "text": "Rollbacks need two approvals."}',
-        error="ValidationError",
-        created_at=T0,
-    )
-    store.put_needs_review(chunk, actor="t")
+    chunk = _platform_chunk(store)
     # No SQL scope clause stands, only the setting _scoped(reader) puts in place.
     monkeypatch.setattr(store, "_candidate_scopes", lambda reader: None)
     assert FINANCE.scopes is not None
     finance = _SeesAll(person_id=FINANCE.person_id, scopes=FINANCE.scopes)
 
-    # The positive control first.
+    # The positive controls first: an unrestricted reader, and a restricted platform reader,
+    # which only needs_review_read lets see the chunk under its own scope setting.
     assert [x.id for x in store.list_needs_review("standup", reader=SOLO)] == [chunk.id]
+    assert [x.id for x in store.list_needs_review("standup", reader=PLATFORM)] == [chunk.id]
     assert store.list_needs_review("standup", reader=finance) == []
 
 
