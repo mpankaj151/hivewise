@@ -1222,3 +1222,26 @@ class ScopeLeakContract:
         assert bob.scopes is not None
         assert _question_listings(store, bob, clock) == [[finance], [finance], [finance]]
         assert asked == [sorted(bob.scopes)] * 3
+
+    def test_a_notice_naming_no_item_is_shown_only_as_a_co_contributor_notice(
+        self, store: Store, seeded: Seeded, clock: FakeClock
+    ) -> None:  # Ruling T13-1
+        bob = team_graph().reader("p2")
+        co_contributor = seeded.notices["p2"]
+        assert (co_contributor.kind, co_contributor.item_id) == (NoticeKind.CO_CONTRIBUTOR, None)
+        # The positive control: bob's own co-contributor notice, naming no item, is shown.
+        assert visible_notices(store, "p2", reader=bob) == [co_contributor]
+        # A notice of any other kind that names no item is hidden, though it is stored.
+        entry = Source(
+            type="session", link="session://bob/2", excerpt="ledger", captured_at=clock.now
+        )
+        itemless = [
+            notice_for_source(entry, kind=kind, recipient="p2", item_id=None, now=clock.now)
+            for kind in NoticeKind
+            if kind is not NoticeKind.CO_CONTRIBUTOR
+        ]
+        for notice in itemless:
+            store.put_notice(notice, actor="test")
+        stored = {notice.id for notice in store.list_notices("p2")}
+        assert {notice.id for notice in itemless} <= stored
+        assert visible_notices(store, "p2", reader=bob) == [co_contributor]

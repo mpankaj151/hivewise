@@ -265,21 +265,32 @@ def post_notice(store: Store, notice: Notice, *, graph: ScopeGraph, scope: str, 
     return True
 
 
-def visible_notices(
-    store: Store, person_id: str, *, reader: Reader, include_dismissed: bool = False
-) -> list[Notice]:
-    """The person's notices, in the store's order, that they may still see now: every place
-    that shows or counts a person's notices reads them through here (ruling T13-1).
+def notice_visible(store: Store, notice: Notice, *, reader: Reader) -> bool:
+    """Whether the notice may still be shown to its recipient reading as `reader` (ruling
+    T13-1); `visible_notices` keeps exactly these.
 
     `post_notice` checks the recipient only when it writes. A delivered notice is no
-    snapshot, so each is checked again at read time:
+    snapshot, so it is checked again whenever it is read or acted on:
 
-    - A notice naming an item is kept only while `store.get(item_id, reader)` finds the
+    - A notice naming an item is shown only while `store.get(item_id, reader)` finds the
       item. A recipient who has left its scope no longer sees it, and regaining the scope
       shows it again. A notice about an item since erased (forgotten) is hidden too: the
       rule fails closed, and such a notice names nothing its recipient can act on.
-    - A notice naming no item, a co-contributor notice, carries only the recipient's own
-      merged entry's source, so it is kept.
+    - A notice naming no item is shown only when it is a co-contributor notice, which
+      carries only the recipient's own merged entry's source. Any other kind with no item
+      is hidden, so a notice that should name an item and does not never gets through.
+    """
+    if notice.item_id is None:
+        return notice.kind is NoticeKind.CO_CONTRIBUTOR
+    return store.get(notice.item_id, reader) is not None
+
+
+def visible_notices(
+    store: Store, person_id: str, *, reader: Reader, include_dismissed: bool = False
+) -> list[Notice]:
+    """The person's notices, in the store's order, that they may still see now
+    (`notice_visible`): every place that shows or counts a person's notices reads them
+    through here (ruling T13-1).
 
     `reader` is the person's own reader: on the server their caller's, in a local install
     the `[solo]` one. It writes and dismisses nothing.
@@ -287,7 +298,7 @@ def visible_notices(
     return [
         notice
         for notice in store.list_notices(person_id, include_dismissed=include_dismissed)
-        if notice.item_id is None or store.get(notice.item_id, reader) is not None
+        if notice_visible(store, notice, reader=reader)
     ]
 
 

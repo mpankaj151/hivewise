@@ -31,6 +31,7 @@ from hivewise_core.testing.scope_leaks import DAVE, Seeded
 from hivewise_server.context import ServerContext
 from hivewise_server.principals import OBO_HEADER
 from hivewise_server.testing import (
+    AuditRow,
     agent_token,
     ask,
     audit_rows,
@@ -373,13 +374,22 @@ def test_a_notice_is_shown_only_while_its_recipient_reads_its_item(  # Ruling T1
     client: TestClient, issuer: FakeIssuer, store: Store, seeded: Seeded, clock: FakeClock
 ) -> None:
     root, p3 = person_bearer(issuer, "p0"), person_bearer(issuer, "p3")
-    question = ask(client, p3, QUESTION, topics=DEPLOYS)["id"]
     answer = seeded.items["team:platform"].core.id
-    # A proposal and its notice to the asker, as ingest step 7 writes them.
-    propose(store, question, answer, now=clock.now)
-    stored = _stored(store, question)
-    notice = notice_for_item(stored, kind=NoticeKind.ANSWER_PROPOSED, recipient="p3", now=clock.now)
-    assert post_notice(store, notice, graph=team_graph(), scope="team:platform", actor="test")
+    notices = []
+    # Two of carol's questions, each proposed an answer with its notice to her, as ingest
+    # step 7 writes them.
+    for text in (QUESTION, "Who signs off platform deploys?"):
+        question = ask(client, p3, text, topics=DEPLOYS)["id"]
+        propose(store, question, answer, now=clock.now)
+        stored = _stored(store, question)
+        notice = notice_for_item(
+            stored, kind=NoticeKind.ANSWER_PROPOSED, recipient="p3", now=clock.now
+        )
+        assert post_notice(store, notice, graph=team_graph(), scope="team:platform", actor="t")
+        notices.append(notice)
+        clock.tick(seconds=1)
+    kept, dismissed = notices
+    assert kept.item_id is not None
 
     def shown() -> tuple[list[str], int]:
         """The ids GET /v1/notices lists for carol, and the count her status gives."""
@@ -387,18 +397,35 @@ def test_a_notice_is_shown_only_while_its_recipient_reads_its_item(  # Ruling T1
         assert listed.status_code == 200, listed.text
         return [each["id"] for each in listed.json()["data"]], _status(client, p3)["notices"]
 
-    # The positive control: while carol reads team:platform she is shown it, and it counts.
-    assert shown() == ([notice.id], 1)
+    def dismiss(notice_id: str) -> tuple[int, Any, list[AuditRow]]:
+        """POST its dismissal as carol: the status, the body and the audit rows it adds."""
+        since = len(store.query_audit())
+        response = client.post(f"/v1/notices/{notice_id}/dismiss", json={}, headers=p3)
+        return response.status_code, response.json(), audit_rows(store, since)
+
+    # The positive controls: while carol reads team:platform she is shown both, they count,
+    # and she dismisses one.
+    assert shown() == ([kept.id, dismissed.id], 2)
+    status, body, _ = dismiss(dismissed.id)
+    assert (status, body["data"]["id"]) == (200, dismissed.id)
+    assert shown() == ([kept.id], 1)
+
     # Moved out of the team, she is shown nothing naming the question, and counts none.
     _patch(client, root, "p3", teams=[])
-    ids, count = shown()
-    assert (ids, count) == ([], 0)
+    assert shown() == ([], 0)
     listed = client.get("/v1/notices", headers=p3)
-    assert question not in listed.text
-    # The notice is kept, never dismissed: back in the team she sees it again.
-    assert [each.id for each in store.list_notices("p3")] == [notice.id]
+    assert kept.item_id not in listed.text
+    # Her dismissal of the notice she is no longer shown answers as an unknown id does,
+    # names nothing, and dismisses nothing.
+    refused = dismiss(kept.id)
+    assert refused[:2] == (404, {"error": "not found"})
+    assert refused == dismiss(new_item_id())
+    held = store.get_notice(kept.id)
+    assert held is not None and held.dismissed_at is None
+    # The notice is kept: back in the team she sees it again.
+    assert [each.id for each in store.list_notices("p3")] == [kept.id]
     _patch(client, root, "p3", teams=["platform"])
-    assert shown() == ([notice.id], 1)
+    assert shown() == ([kept.id], 1)
 
 
 def test_an_admin_outside_the_scope_is_shown_no_unrouted_or_flagged_question(
