@@ -20,6 +20,8 @@ sources they review (`mine`).
 
 The owner of a source in `[[sources]]` opts it in and out here (`source_opt_in`,
 `source_opt_out`); its owner and delegate, and an admin, see its status (`sources_list`).
+The people who review a source read and dismiss its needs-review chunks
+(`needs_review_list`, `needs_review_dismiss`).
 """
 
 from __future__ import annotations
@@ -41,7 +43,7 @@ from hivewise_core.ingest_context import (
     source_harvester_id,
 )
 from hivewise_core.questions import TOPIC_MAX, TOPICS_MAX, AskResult, kb_ask
-from hivewise_core.records import Principal, SourceState
+from hivewise_core.records import NeedsReviewChunk, Principal, SourceState
 from hivewise_core.review import (
     AcceptReport,
     QueueDocument,
@@ -54,6 +56,8 @@ from hivewise_core.review import (
 from hivewise_core.schema import ITEM_ID_PATTERN, Author, Item, Kind, Scope
 from hivewise_core.serving import ANSWER_K_MAX, AddResult, Answer, Brief, Citation
 from hivewise_core.sources import (
+    dismiss_needs_review,
+    needs_review_for,
     opt_in,
     opt_out,
     reviews_candidate,
@@ -150,6 +154,12 @@ class SourceRefArgs(_Args):
 
     name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,39}$")
     digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+class ChunkRefArgs(_Args):
+    """The needs-review chunk a dismiss names, by id."""
+
+    chunk: str = Field(pattern=ITEM_ID_PATTERN)
 
 
 class EmptyArgs(_Args):
@@ -755,3 +765,29 @@ def source_opt_out(ctx: ServerContext, caller: Caller, args: SourceRefArgs) -> S
     if config is None:
         return removed_source_status(ctx, caller, state)
     return source_status(ctx, caller, config)
+
+
+def needs_review_list(ctx: ServerContext, caller: Caller) -> list[NeedsReviewChunk]:
+    """The needs-review chunks the caller reviews (`needs_review_for`): none unless the
+    caller is a person in person."""
+    if not caller.is_human or caller.person_id is None:
+        return []
+    return needs_review_for(
+        ctx.store, caller.person_id, configs=ctx.config.sources, graph=ctx.graph()
+    )
+
+
+def needs_review_dismiss(ctx: ServerContext, caller: Caller, args: ChunkRefArgs) -> bool:
+    """Dismiss a needs-review chunk the caller reviews and True (`dismiss_needs_review`);
+    False, with nothing written, for any other id or a caller who is not a person in
+    person."""
+    if not caller.is_human or caller.person_id is None:
+        return False
+    return dismiss_needs_review(
+        ctx.store,
+        args.chunk,
+        person_id=caller.person_id,
+        configs=ctx.config.sources,
+        graph=ctx.graph(),
+        actor=caller.actor,
+    )
