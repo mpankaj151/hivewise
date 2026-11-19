@@ -122,6 +122,7 @@ def test_the_page_lists_the_queue_and_accepts_a_document(
     assert "default-src 'none'" in page.headers["content-security-policy"]
     assert page.headers["cache-control"] == "no-store"
     assert page.headers["referrer-policy"] == "same-origin"
+    assert page.headers["x-content-type-options"] == "nosniff"
     assert _well_formed(page.text)
 
     posted = _post(client, "/review/accept", hidden(page.text, "/review/accept"))

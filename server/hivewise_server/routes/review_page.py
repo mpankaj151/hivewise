@@ -64,12 +64,17 @@ from hivewise_server.session import seal, unseal
 
 # How long the page's forms may wait for a click.
 REVIEW_TTL = timedelta(minutes=60)
-# The page runs nothing, loads nothing, posts only here, is never framed or kept. Never
+# The page runs nothing, loads nothing, posts only here, is never framed, kept or sniffed. Never
 # `no-referrer`: under it a browser sends `Origin: null` on the page's own form POSTs (Fetch,
 # "append a request `Origin` header"), which `session_person`'s CSRF rule refuses.
 # `same-origin` keeps the page's origin on a same-origin POST and sends no referrer to any
 # other origin.
-PAGE_HEADERS = {**PAGE_CSP_HEADERS, "Cache-Control": "no-store", "Referrer-Policy": "same-origin"}
+PAGE_HEADERS = {
+    **PAGE_CSP_HEADERS,
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "same-origin",
+    "X-Content-Type-Options": "nosniff",
+}
 BASE = "/review"
 REFUSED = "refused_review_page"
 # The roles that see a source's text in the harvest; the rest of SOURCE_TEXT_ROLES read its

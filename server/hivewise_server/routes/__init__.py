@@ -25,6 +25,7 @@ from starlette.responses import JSONResponse, Response
 
 from hivewise_core.errors import NotFound
 from hivewise_core.ingest_context import audit
+from hivewise_core.review_page import PAGE_CSP
 from hivewise_core.schema import ITEM_ID_PATTERN
 from hivewise_server.context import ServerContext
 from hivewise_server.errors import BodyInvalid, BodyTooLarge, ContentTypeError
@@ -56,10 +57,8 @@ MAX_BODY_BYTES = 4 * 1024 * 1024
 # refused before validation, canonicalisation or any key is read.
 MAX_JSON_NODES = 200_000
 # The cookie-only HTML pages (/enrol, /cli, /review) run nothing, load nothing, post only to
-# this server and are never framed.
-PAGE_CSP_HEADERS = {
-    "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'"
-}
+# this server and are never framed: core's one `PAGE_CSP`, which the local page shares.
+PAGE_CSP_HEADERS = {"Content-Security-Policy": PAGE_CSP}
 
 
 def json_shape(value: object, *, node_limit: int = MAX_JSON_NODES) -> tuple[int, int]:

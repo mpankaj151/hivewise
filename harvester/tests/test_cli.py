@@ -794,15 +794,29 @@ def test_kb_review_web_is_registered_and_the_moved_bodies_still_serve_the_cli(
     assert code == 0 and "--port" in _plain(out)
     served: list[tuple[str, int]] = []
 
-    def serve(solo: Solo, *, port: int = 0, echo: Callable[[str], None]) -> None:
+    def serve(
+        solo: Solo,
+        *,
+        port: int = 0,
+        echo: Callable[[str], None],
+        notify: Callable[[str], None] | None = None,
+    ) -> None:
         served.append((solo.config.solo.person_id, port))
         echo("served")
+        assert notify is not None
+        notify("a device-key notice")
 
     monkeypatch.setattr(review_web, "serve", serve)
     d = str(tmp_path)
     run("init", "--dir", d)
-    assert run("review", "web", "--dir", d) == (0, "served\n")
-    assert run("review", "web", "--port", "8123", "--dir", d) == (0, "served\n")
+    for args in ([], ["--port", "8123"]):
+        result = runner.invoke(app, ["review", "web", *args, "--dir", d])
+        # The URL on stdout; notices on stderr, as kb review accept prints them.
+        assert (result.exit_code, result.stdout, result.stderr) == (
+            0,
+            "served\n",
+            "a device-key notice\n",
+        )
     person = open_solo(tmp_path)
     try:
         person_id = person.config.solo.person_id

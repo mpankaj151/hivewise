@@ -15,6 +15,7 @@ role names only its type, through `notify`.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hmac
 import secrets
 from collections.abc import Callable, Mapping
@@ -26,24 +27,31 @@ from urllib.parse import parse_qs, urlencode
 
 from pydantic import BaseModel
 
-from hivewise_core.review_page import accepted_code, render_review_page
+from hivewise_core.errors import HivewiseError
+from hivewise_core.review_page import PAGE_CSP, accepted_code, render_review_page
 from hivewise_harvester.cli.review_cmd import local_accept, local_queue, local_reject
 from hivewise_harvester.solo import Solo
 
 # The largest form body the page reads.
 FORM_MAX = 64 * 1024
-# The page runs nothing, loads nothing, posts only to itself, is never framed, kept or
-# sniffed. Never `no-referrer`: under it a browser sends `Origin: null` on the page's own form
-# POSTs, which `respond` refuses. `same-origin` keeps the page's origin on its own POSTs and
-# sends no referrer, so no token, to any other origin.
+# The page runs nothing, loads nothing, posts only to itself (core's `PAGE_CSP`, as the
+# server's review page), is never framed, kept or sniffed. Never `no-referrer`: under it a
+# browser sends `Origin: null` on the page's own form POSTs, which `respond` refuses.
+# `same-origin` keeps the page's origin on its own POSTs and sends no referrer, so no token,
+# to any other origin.
 PAGE_HEADERS: dict[str, str] = {
-    "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
+    "Content-Security-Policy": PAGE_CSP,
     "Cache-Control": "no-store",
     "Referrer-Policy": "same-origin",
     "X-Content-Type-Options": "nosniff",
 }
 _HTML = "text/html; charset=utf-8"
 _TEXT = "text/plain; charset=utf-8"
+
+
+class PortUnavailable(HivewiseError):
+    """`serve` could not listen on the port asked for; the message names the port and, for
+    any reason but the port being taken, the error's type."""
 
 
 class PageResponse(BaseModel):
@@ -184,11 +192,24 @@ class ReviewHandler(BaseHTTPRequestHandler):
     """Answers each request through `respond`, as `handler_for` binds it. Every answer, the
     standard library's own errors included, carries `PAGE_HEADERS`, and none echoes the
     request. A connection that sends nothing is closed after `timeout` seconds, so it holds
-    the single thread no longer; each connection closes after its answer (HTTP/1.0)."""
+    the single thread no longer; each connection closes after its answer (HTTP/1.0).
+
+    `default_request_version` is HTTP/1.0, not the library's HTTP/0.9: `parse_request` assumes
+    it before it reads the request line's version, and under HTTP/0.9 the library writes no
+    status line and no header, so a malformed line's 400, a 505 and an HTTP/0.9 request
+    would be answered without `PAGE_HEADERS`. A connection the client resets or abandons
+    mid-answer ends quietly, with no traceback on the terminal."""
 
     timeout = 5
     protocol_version = "HTTP/1.0"
+    default_request_version = "HTTP/1.0"
     binding: ClassVar[_Binding]
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except ConnectionError:  # a reset, an abort or a broken pipe: nothing to answer
+            self.close_connection = True
 
     def _write(self, page: PageResponse) -> None:
         data = page.body.encode("utf-8")
@@ -250,14 +271,27 @@ def handler_for(solo: Solo, state: PageState, notify: Callable[[str], None]) -> 
     return Bound
 
 
-def serve(solo: Solo, *, port: int = 0, echo: Callable[[str], None]) -> None:
+def serve(
+    solo: Solo,
+    *,
+    port: int = 0,
+    echo: Callable[[str], None],
+    notify: Callable[[str], None] | None = None,
+) -> None:
     """Serve the page on 127.0.0.1:`port` (0: a port the system picks) until interrupted.
     The bound port is known only after the bind, so the token and host are made then; the
-    page's URL and how to stop are echoed, and the socket is closed at the end."""
-    server = HTTPServer(("127.0.0.1", port), ReviewHandler)
+    page's URL and how to stop are echoed, and the socket is closed at the end. The
+    handler's notices (the device key's, an exception's type) go to `notify`, or `echo` when
+    it is None. A port it cannot listen on raises PortUnavailable."""
+    try:
+        server = HTTPServer(("127.0.0.1", port), ReviewHandler)
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            raise PortUnavailable(f"port {port} in use") from None
+        raise PortUnavailable(f"could not listen on port {port}: {type(exc).__name__}") from None
     try:
         state = PageState(token=secrets.token_urlsafe(32), host=f"127.0.0.1:{server.server_port}")
-        server.RequestHandlerClass = handler_for(solo, state, echo)
+        server.RequestHandlerClass = handler_for(solo, state, echo if notify is None else notify)
         echo(f"review page: {page_url(state)}")
         echo("press Ctrl-C to stop")
         with contextlib.suppress(KeyboardInterrupt):

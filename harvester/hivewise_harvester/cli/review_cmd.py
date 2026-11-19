@@ -724,17 +724,23 @@ def review_reject(
 @review_app.command(name="web")
 def review_web_command(
     port: Annotated[
-        int, typer.Option("--port", help="The port to listen on; 0 lets the system pick one")
+        int,
+        typer.Option(
+            "--port", min=0, max=65535, help="The port to listen on; 0 lets the system pick one"
+        ),
     ] = 0,
     directory: DirOption = Path("."),
 ) -> None:
     """Serve the local queue as a web page on 127.0.0.1, at a URL holding a one-time token
     that this command prints; accept and reject there as kb review accept and reject do.
-    Press Ctrl-C to stop."""
+    Press Ctrl-C to stop. Device-key notices and the type of any error go to stderr, as kb
+    review accept prints them; a port already in use exits 1 with one line."""
     from hivewise_harvester import review_web
 
     def body(solo: Solo) -> int:
-        review_web.serve(solo, port=port, echo=typer.echo)
+        review_web.serve(
+            solo, port=port, echo=typer.echo, notify=lambda line: typer.echo(line, err=True)
+        )
         return 0
 
     _with_solo(directory, body)

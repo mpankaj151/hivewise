@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -17,6 +18,7 @@ from ulid import ULID
 from hivewise_core.connectors import document_key
 from hivewise_core.errors import HivewiseError
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
+from hivewise_core.review_page import PAGE_CSP
 from hivewise_core.schema import Source, Status
 from hivewise_core.testing.factories import make_item
 from hivewise_harvester import review_web
@@ -24,6 +26,7 @@ from hivewise_harvester.cli import app
 from hivewise_harvester.cli.review_cmd import local_queue
 from hivewise_harvester.review_web import (
     FORM_MAX,
+    PAGE_HEADERS,
     PageResponse,
     PageState,
     handler_for,
@@ -98,6 +101,12 @@ def status_of(solo: Solo, item_id: str) -> Status | None:
     return None if got is None else got.status
 
 
+def _carries_page_headers(written: bytes) -> bool:
+    """Whether a written answer's head holds every one of `PAGE_HEADERS`."""
+    head = written.partition(b"\r\n\r\n")[0]
+    return all(f"{name}: {value}".encode() in head for name, value in PAGE_HEADERS.items())
+
+
 def queued_ids(solo: Solo) -> list[str]:
     return [item.core.id for doc in local_queue(solo) for item in doc.items]
 
@@ -114,6 +123,7 @@ def test_the_local_page_lists_the_queue(solo: Solo) -> None:
     assert page.headers["Cache-Control"] == "no-store"
     assert page.headers["Referrer-Policy"] == "same-origin"
     assert page.headers["X-Content-Type-Options"] == "nosniff"
+    assert page.headers["Content-Security-Policy"] == PAGE_CSP  # core's, the server's too
     assert "default-src 'none'" in page.headers["Content-Security-Policy"]
     assert page.headers["Content-Type"] == "text/html; charset=utf-8"
     # A done code shows its text.
@@ -312,6 +322,19 @@ def test_the_handler_answers_from_memory_and_logs_nothing(
     too_long = _handle(solo, io.BytesIO(b"GET /" + b"r" * 70000 + b" HTTP/1.1\r\n\r\n"))
     assert too_long.written.getvalue().startswith(b"HTTP/1.0 414")
     assert b"no-store" in too_long.written.getvalue()
+    # The library's own 400 for a malformed request line, its 505, and an HTTP/0.9 request
+    # line, each a whole HTTP/1.0 answer with every page header.
+    garbage = _handle(solo, io.BytesIO(b"GARBAGE\r\n\r\n")).written.getvalue()
+    assert garbage.startswith(b"HTTP/1.0 400") and _carries_page_headers(garbage)
+    two = _handle(solo, io.BytesIO(b"GET / HTTP/2.0\r\n\r\n")).written.getvalue()
+    assert two.startswith(b"HTTP/1.0 505") and _carries_page_headers(two)
+    old = _handle(solo, io.BytesIO(f"GET {BASE}/\r\nHost: 127.0.0.1:9\r\n\r\n".encode()))
+    answered = old.written.getvalue()
+    assert answered.startswith(b"HTTP/1.0 200") and _carries_page_headers(answered)
+    assert b"Content-Type: text/html; charset=utf-8" in answered
+    for refused in (garbage, two, unsupported):
+        token_shown = TOKEN.encode() in refused
+        assert not token_shown
 
     # A whole reject through the handler.
     reject = _handle(solo, _Reader(post_head(len(right)).encode() + right))
@@ -329,6 +352,31 @@ def test_an_idle_connection_is_closed(solo: Solo, capsys: pytest.CaptureFixture[
     assert request.written.getvalue() == b""
     assert request.timeouts == [5]
     assert reader.closed
+    assert capsys.readouterr().err == ""
+
+
+class _Reset(_Idle):
+    """A request's reader on a connection the client reset."""
+
+    def readline(self, size: int = -1) -> bytes:
+        raise ConnectionResetError("reset")
+
+
+class _GoneRequest(_Request):
+    """A connection the client abandoned before the answer: every write breaks the pipe."""
+
+    def sendall(self, data: bytes) -> None:
+        raise BrokenPipeError("gone")
+
+
+def test_a_reset_or_abandoned_connection_ends_quietly(
+    solo: Solo, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reader = _Reset()
+    request = _handle(solo, reader)
+    assert request.written.getvalue() == b"" and reader.closed
+    gone = _GoneRequest(io.BytesIO(f"GET {BASE}/ HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n".encode()))
+    handler_for(solo, STATE, lambda _: None)(gone, ("127.0.0.1", 1), None)
     assert capsys.readouterr().err == ""
 
 
@@ -357,8 +405,13 @@ def test_serve_binds_first_then_names_the_bound_port(
     monkeypatch.setattr(review_web, "HTTPServer", _FakeServer)
     _FakeServer.made.clear()
     echoed: list[str] = []
-    review_web.serve(solo, echo=echoed.append)
+
+    def notify(line: str) -> None:
+        pass
+
+    review_web.serve(solo, echo=echoed.append, notify=notify)
     [server] = _FakeServer.made
+    assert server.RequestHandlerClass.binding.notify is notify
     assert server.address == ("127.0.0.1", 0) and server.closed
     url, stop = echoed
     assert url.startswith("review page: http://127.0.0.1:53124/r/") and url.endswith("/")
@@ -368,3 +421,32 @@ def test_serve_binds_first_then_names_the_bound_port(
     request = _Request(io.BytesIO(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:53124\r\n\r\n".encode()))
     server.RequestHandlerClass(request, ("127.0.0.1", 1), None)
     assert request.written.getvalue().startswith(b"HTTP/1.0 200")
+
+
+def _unavailable(error: OSError) -> type[Any]:
+    """An `HTTPServer` whose bind fails with `error`."""
+
+    class Unavailable:
+        def __init__(self, address: tuple[str, int], handler: type[Any]) -> None:
+            raise error
+
+    return Unavailable
+
+
+def test_a_port_it_cannot_listen_on_is_one_line_and_exit_1(
+    solo: Solo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = CliRunner()
+    taken = OSError(errno.EADDRINUSE, "Address already in use: 127.0.0.1:8123")
+    monkeypatch.setattr(review_web, "HTTPServer", _unavailable(taken))
+    result = runner.invoke(app, ["review", "web", "--port", "8123", "--dir", str(tmp_path)])
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", "port 8123 in use\n")
+    denied = PermissionError(errno.EACCES, "Permission denied: /secret/path")
+    monkeypatch.setattr(review_web, "HTTPServer", _unavailable(denied))
+    result = runner.invoke(app, ["review", "web", "--port", "80", "--dir", str(tmp_path)])
+    assert (result.exit_code, result.stderr) == (
+        1,
+        "could not listen on port 80: PermissionError\n",
+    )
+    out_of_range = runner.invoke(app, ["review", "web", "--port", "70000", "--dir", str(tmp_path)])
+    assert out_of_range.exit_code == 2

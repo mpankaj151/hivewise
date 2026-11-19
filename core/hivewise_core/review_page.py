@@ -10,6 +10,7 @@ and is never inside another: a document's accept form closes before its items' r
 open. Every hidden field is written as `/enrol`'s page writes them, so one pattern reads
 them. A `done` code shows only its text in `DONE_MESSAGES`; any other code shows nothing.
 `accepted_code` names the code an accept's report answers, for every page that accepts.
+`PAGE_CSP` is the policy every page it draws is served under.
 """
 
 from __future__ import annotations
@@ -22,6 +23,11 @@ from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.review import AcceptReport, QueueDocument
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Item
+
+# The Content-Security-Policy of every page this renderer draws, and of the server's other
+# cookie-only pages (/enrol, /cli): they run nothing, load nothing, post only to their own
+# origin and are never framed. Each front end builds its page headers from it.
+PAGE_CSP = "default-src 'none'; form-action 'self'; frame-ancestors 'none'"
 
 # The only text a `done` code can put on a page.
 DONE_MESSAGES: dict[str, str] = {
