@@ -1,5 +1,5 @@
-"""Row-level security on its own (Review Focus 4): the policies of 0001_init.sql enforce a
-reader's scopes even where no Python filter runs.
+"""Row-level security on its own (Review Focus 4): the policies of 0001_init.sql and
+0002_sources_outbox.sql enforce a reader's scopes even where no Python filter runs.
 
 These tests reach into the adapter on purpose. `store._conn` is the store's own connection,
 which runs as hivewise_app; raw SQL through it bypasses every Python-side scope filter, so
@@ -19,6 +19,7 @@ import pytest
 from hivewise_core.errors import NotFound
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.questions import questions_for, questions_without_expert
+from hivewise_core.records import NeedsReviewChunk
 from hivewise_core.schema import (
     Author,
     Item,
@@ -29,6 +30,7 @@ from hivewise_core.schema import (
     Scope,
     Source,
     Status,
+    new_item_id,
 )
 from hivewise_core.serving import kb_brief
 from hivewise_core.store import Reader, SearchQuery
@@ -308,6 +310,21 @@ def test_the_sql_scope_filter_holds_with_row_security_seeing_everything(
     assert store.counts_by_status(FINANCE) == {"active": 2}
     assert store.list_questions(scopes=["team:finance"]) == []
     assert store.list_candidates(None, harvester_ids=["kb-ask"], reader=FINANCE) == []
+    expired = _expired_source_item(store)
+    assert [i.core.id for i in store.list_expired(["source:standup"], reader=SOLO)] == [expired]
+    assert store.list_expired(["source:standup"], reader=FINANCE) == []
+
+
+def _expired_source_item(store: PgStore) -> str:
+    """A team:platform item of harvester source:standup, put as a candidate and expired."""
+    candidate = make_item(
+        Status.CANDIDATE,
+        claim="Standup says rollbacks need two approvals.",
+        author=Author(person_id=None, display_name="standup", harvester_id="source:standup"),
+    )
+    store.put_candidate(candidate)
+    store.update_state(candidate.core.id, status=Status.EXPIRED, actor="t")
+    return candidate.core.id
 
 
 def test_a_candidate_queue_by_harvester_holds_only_what_row_security_lets_the_reader_read(
@@ -324,6 +341,44 @@ def test_a_candidate_queue_by_harvester_holds_only_what_row_security_lets_the_re
     queued = store.list_candidates(None, harvester_ids=["kb-ask"], reader=SOLO)
     assert [c.core.id for c in queued] == [flagged.core.id]
     assert store.list_candidates(None, harvester_ids=["kb-ask"], reader=finance) == []
+
+
+def test_an_expired_list_by_harvester_holds_only_what_row_security_lets_the_reader_read(
+    store: PgStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expired = _expired_source_item(store)
+    # No SQL scope clause stands, only the setting _scoped(reader) puts in place.
+    monkeypatch.setattr(store, "_candidate_scopes", lambda reader: None)
+    assert FINANCE.scopes is not None
+    finance = _SeesAll(person_id=FINANCE.person_id, scopes=FINANCE.scopes)
+
+    # The positive control first.
+    assert [i.core.id for i in store.list_expired(["source:standup"], reader=SOLO)] == [expired]
+    assert store.list_expired(["source:standup"], reader=finance) == []
+
+
+def test_a_needs_review_list_holds_only_what_row_security_lets_the_reader_read(
+    store: PgStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chunk = NeedsReviewChunk.build(
+        id=new_item_id(),
+        source="standup",
+        scope="team:platform",
+        link="meeting://standup/1",
+        chunk_index=0,
+        text='{"speaker": "S1", "text": "Rollbacks need two approvals."}',
+        error="ValidationError",
+        created_at=T0,
+    )
+    store.put_needs_review(chunk, actor="t")
+    # No SQL scope clause stands, only the setting _scoped(reader) puts in place.
+    monkeypatch.setattr(store, "_candidate_scopes", lambda reader: None)
+    assert FINANCE.scopes is not None
+    finance = _SeesAll(person_id=FINANCE.person_id, scopes=FINANCE.scopes)
+
+    # The positive control first.
+    assert [x.id for x in store.list_needs_review("standup", reader=SOLO)] == [chunk.id]
+    assert store.list_needs_review("standup", reader=finance) == []
 
 
 def test_served_question_lists_hold_only_what_row_security_lets_the_reader_read(

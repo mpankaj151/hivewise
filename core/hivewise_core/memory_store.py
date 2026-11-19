@@ -22,9 +22,13 @@ from hivewise_core.records import (
     Dispute,
     KBMeta,
     KeyRecord,
+    MessageState,
+    NeedsReviewChunk,
     Notice,
+    OutboxMessage,
     Person,
     Principal,
+    SourceState,
     TokenRecord,
     Tombstone,
     TombstoneKind,
@@ -65,7 +69,10 @@ from hivewise_core.store import (
     SearchQuery,
     Store,
     closed_dispute,
+    in_chunk_order,
+    in_message_order,
     insert_outcome,
+    message_matches,
     refuse_managed_collections,
     revoked_key,
     revoked_token,
@@ -115,6 +122,9 @@ class MemoryStore(ActingFor):
         self._disputes: dict[str, Dispute] = {}
         self._votes: dict[str, dict[str, Vote]] = {}  # item_id -> principal id -> vote
         self._notices: dict[str, Notice] = {}
+        self._source_states: dict[str, SourceState] = {}
+        self._outbox: dict[str, OutboxMessage] = {}
+        self._needs_review: dict[str, NeedsReviewChunk] = {}
         # Every stored merged-source and corroboration entry id, in the order merge appended
         # it across all targets: SQLite's rowid order, which per-row lists cannot give.
         self._merge_order: list[str] = []
@@ -257,6 +267,21 @@ class MemoryStore(ActingFor):
                 reader is None or reader.can_read(item.core.scope)
             ):
                 listed.append(item if reader is None else self._visible(item, reader))
+        return listed
+
+    def list_expired(
+        self, harvester_ids: Sequence[str], *, reader: Reader | None = None
+    ) -> list[Item]:
+        harvesters = set(harvester_ids)
+        listed: list[Item] = []
+        for row in sorted(self._rows.values(), key=lambda r: r.item.core.id):
+            item = row.item
+            if item.status != Status.EXPIRED or item.core.author.harvester_id not in harvesters:
+                continue
+            if reader is None:
+                listed.append(item)
+            elif reader.can_read(item.core.scope):
+                listed.append(self._visible(item, reader))
         return listed
 
     def discard_candidate(self, item_id: str, *, actor: str) -> None:
@@ -941,6 +966,70 @@ class MemoryStore(ActingFor):
             del self._notices[notice_id]
         self._audit_write(actor, "delete_notices_for", item_id)
         return len(doomed)
+
+    # --- team sources, the outbox and the needs-review bucket ----------------------------
+
+    def put_source_state(self, state: SourceState, *, actor: str) -> None:
+        self._source_states[state.name] = state
+        self._audit_write(actor, "put_source_state", None)
+
+    def get_source_state(self, name: str) -> SourceState | None:
+        return self._source_states.get(name)
+
+    def list_source_states(self) -> list[SourceState]:
+        return [self._source_states[name] for name in sorted(self._source_states)]
+
+    def put_message(self, message: OutboxMessage, *, actor: str) -> None:
+        self._outbox[message.id] = message
+        self._audit_write(actor, "put_message", message.item_id, message.id)
+
+    def get_message(self, message_id: str) -> OutboxMessage | None:
+        return self._outbox.get(message_id)
+
+    def list_messages(
+        self,
+        *,
+        states: Collection[MessageState] | None = None,
+        recipient: str | None = None,
+        names_item: str | None = None,
+        notice_id: str | None = None,
+        dispute_id: str | None = None,
+        source: str | None = None,
+        sent_since: datetime | None = None,
+    ) -> list[OutboxMessage]:
+        return in_message_order(
+            m
+            for m in self._outbox.values()
+            if message_matches(
+                m,
+                states=states,
+                recipient=recipient,
+                names_item=names_item,
+                notice_id=notice_id,
+                dispute_id=dispute_id,
+                source=source,
+                sent_since=sent_since,
+            )
+        )
+
+    def put_needs_review(self, chunk: NeedsReviewChunk, *, actor: str) -> None:
+        self._needs_review[chunk.id] = chunk
+        self._audit_write(actor, "put_needs_review", None, chunk.id)
+
+    def list_needs_review(
+        self, source: str, *, reader: Reader | None = None
+    ) -> list[NeedsReviewChunk]:
+        return in_chunk_order(
+            c
+            for c in self._needs_review.values()
+            if c.source == source and (reader is None or reader.can_read(c.scope))
+        )
+
+    def delete_needs_review(self, chunk_id: str, *, actor: str) -> bool:
+        if self._needs_review.pop(chunk_id, None) is None:
+            return False
+        self._audit_write(actor, "delete_needs_review", None, chunk_id)
+        return True
 
     # --- withdrawal ----------------------------------------------------------------------
 

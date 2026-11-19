@@ -13,9 +13,14 @@ from hivewise_core.models import FakeEmbedder
 from hivewise_core.records import (
     AuditEvent,
     Identities,
+    MessageKind,
+    MessageState,
+    NeedsReviewChunk,
     Notice,
     NoticeKind,
+    OutboxMessage,
     Person,
+    SourceState,
     TombstoneKind,
     Vote,
     author_keys,
@@ -1745,6 +1750,169 @@ class StoreContract:
         assert store.notices_for(b) == [other]
         assert store.notices_for(new_item_id()) == []
         assert len(store.query_audit()) == audited  # a read: nothing is audited
+
+    # --- source states, the outbox and the needs-review bucket ----------------------------
+
+    def test_source_states_upsert_and_list_by_name(self, store: Store, clock: FakeClock) -> None:
+        assert store.get_source_state("standup") is None and store.list_source_states() == []
+        a = SourceState.build(name="standup", scope="team:platform", owner="p1", digest="d" * 64)
+        b = a.replace(name="allhands")
+        store.put_source_state(a, actor="t")
+        store.put_source_state(b, actor="t")
+        assert [s.name for s in store.list_source_states()] == ["allhands", "standup"]
+
+        ran = a.replace(opted_in_at=T0, documents=3, spend={"extract": 12})
+        store.put_source_state(ran, actor="t")
+        assert store.get_source_state("standup") == ran
+        assert len(store.list_source_states()) == 2
+        last = store.query_audit()[-1]
+        assert (last.action, last.item_id) == ("put_source_state", None)
+
+        # A put inside a batch that fails is rolled back with it.
+        with pytest.raises(RuntimeError), store.batch():
+            store.put_source_state(ran.replace(documents=9), actor="t")
+            raise RuntimeError("abort")
+        assert store.get_source_state("standup") == ran
+
+    def test_messages_upsert_and_list_by_every_filter(self, store: Store, clock: FakeClock) -> None:
+        def ids(messages: Sequence[OutboxMessage]) -> list[str]:
+            return [m.id for m in messages]
+
+        item, other, notice, dispute = (new_item_id() for _ in range(4))
+        m1 = OutboxMessage.build(
+            id=new_item_id(),
+            kind=MessageKind.NOTICE,
+            recipients=["p1"],
+            notice_id=notice,
+            item_id=item,
+            created_at=T0,
+            not_before=T0,
+        )
+        m2 = OutboxMessage.build(
+            id=new_item_id(),
+            kind=MessageKind.DISPUTE_THREAD,
+            recipients=["p1", "p3"],
+            dispute_id=dispute,
+            event="opened",
+            created_at=T0 + timedelta(minutes=1),
+            not_before=T0 + timedelta(minutes=1),
+            state=MessageState.SENT,
+            sent_at=T0 + timedelta(minutes=2),
+            included=[other],
+        )
+        m3 = OutboxMessage.build(
+            id=new_item_id(),
+            kind=MessageKind.REVIEW_QUEUE,
+            recipients=["p3"],
+            source="standup",
+            created_at=T0 + timedelta(minutes=3),
+            not_before=T0 + timedelta(minutes=3),
+        )
+        # Put out of order: the listing orders them, not the puts.
+        for message in (m3, m1, m2):
+            store.put_message(message, actor="t")
+
+        assert store.get_message(m1.id) == m1 and store.get_message(m2.id) == m2
+        assert store.get_message(new_item_id()) is None
+        assert ids(store.list_messages()) == [m1.id, m2.id, m3.id]
+        assert ids(store.list_messages(states={MessageState.PENDING})) == [m1.id, m3.id]
+        assert store.list_messages(states=set()) == []
+        assert ids(store.list_messages(recipient="p3")) == [m2.id, m3.id]
+        assert ids(store.list_messages(names_item=item)) == [m1.id]
+        assert ids(store.list_messages(names_item=other)) == [m2.id]
+        assert ids(store.list_messages(notice_id=notice)) == [m1.id]
+        assert ids(store.list_messages(dispute_id=dispute)) == [m2.id]
+        assert ids(store.list_messages(source="standup")) == [m3.id]
+        assert ids(store.list_messages(sent_since=T0 + timedelta(minutes=2))) == [m2.id]
+        assert store.list_messages(sent_since=T0 + timedelta(minutes=3)) == []
+        assert ids(store.list_messages(states={MessageState.SENT}, recipient="p1")) == [m2.id]
+        assert store.list_messages(states={MessageState.PENDING}, dispute_id=dispute) == []
+
+        store.put_message(m1.replace(state=MessageState.CANCELLED), actor="t")
+        stored = store.get_message(m1.id)
+        assert stored is not None and stored.state is MessageState.CANCELLED
+        assert len(store.list_messages()) == 3
+        assert ids(store.list_messages(states={MessageState.PENDING})) == [m3.id]
+        last = store.query_audit()[-1]
+        assert (last.action, last.item_id, last.related_id) == ("put_message", item, m1.id)
+
+    def test_needs_review_chunks_are_kept_by_source(self, store: Store, clock: FakeClock) -> None:
+        def chunk(
+            source: str, created_at: datetime, scope: str = "team:platform"
+        ) -> NeedsReviewChunk:
+            return NeedsReviewChunk.build(
+                id=new_item_id(),
+                source=source,
+                scope=scope,
+                link=f"meeting://{source}/1",
+                chunk_index=0,
+                text='{"speaker": "S1", "text": "Rollbacks need two approvals."}',
+                error="ValidationError",
+                created_at=created_at,
+            )
+
+        assert store.list_needs_review("standup") == []
+        a = chunk("standup", T0)
+        b = chunk("standup", T0 + timedelta(minutes=1))
+        c = chunk("allhands", T0)
+        for each in (b, a, c):
+            store.put_needs_review(each, actor="t")
+        assert [x.id for x in store.list_needs_review("standup")] == [a.id, b.id]
+        assert store.list_needs_review("standup")[0] == a
+        last = store.query_audit()[-1]
+        assert (last.action, last.item_id, last.related_id) == ("put_needs_review", None, c.id)
+
+        assert store.delete_needs_review(a.id, actor="t") is True
+        assert store.delete_needs_review(a.id, actor="t") is False
+        assert [x.id for x in store.list_needs_review("standup")] == [b.id]
+        deletes = [e for e in store.query_audit() if e.action == "delete_needs_review"]
+        assert [(e.item_id, e.related_id) for e in deletes] == [(None, a.id)]
+
+        d = chunk("standup", T0 + timedelta(minutes=2), scope="team:finance")
+        store.put_needs_review(d, actor="t")
+        # With no reader, every scope.
+        assert [x.id for x in store.list_needs_review("standup")] == [b.id, d.id]
+        # The positive control first: a reader of team:platform reaches its chunk.
+        assert [x.id for x in store.list_needs_review("standup", reader=PLATFORM)] == [b.id]
+        assert [x.id for x in store.list_needs_review("standup", reader=FINANCE)] == [d.id]
+        assert [x.id for x in store.list_needs_review("standup", reader=SOLO)] == [b.id, d.id]
+
+    def test_expired_items_are_listed_by_harvester_id(self, store: Store, clock: FakeClock) -> None:
+        def by(harvester_id: str, claim: str, status: Status = Status.CANDIDATE) -> Item:
+            author = Author(person_id=None, display_name="standup", harvester_id=harvester_id)
+            return make_item(status, claim=claim, author=author)
+
+        e1 = by("source:standup", "Rollbacks need two approvals.")
+        e2 = by("source:standup", "The deploy window is Tuesday.")
+        e3 = by("source:allhands", "The offsite is in March.")
+        e4 = make_item(
+            Status.CANDIDATE,
+            claim="Retention is 30 days.",
+            author=Author(person_id="p1", display_name="Alice", harvester_id="kb-add"),
+        )
+        c1 = by("source:standup", "Backups run nightly.")
+        for candidate in (e1, e2, e3, e4, c1):
+            store.put_candidate(candidate)
+        for expired in (e1, e2, e3, e4):
+            store.update_state(expired.core.id, status=Status.EXPIRED, actor="t")
+        a1 = by("source:standup", "The cache TTL is 60 seconds.", Status.ACTIVE)
+        store.insert([a1], actor="ingest")
+
+        def ids(items: Sequence[Item]) -> list[str]:
+            return [i.core.id for i in items]
+
+        # No other harvester's row, no candidate and no active row.
+        assert ids(store.list_expired(["source:standup"])) == sorted([e1.core.id, e2.core.id])
+        assert ids(store.list_expired(["source:standup", "source:allhands"])) == sorted(
+            [e1.core.id, e2.core.id, e3.core.id]
+        )
+        assert store.list_expired([]) == []
+        assert all(i.status is Status.EXPIRED for i in store.list_expired(["source:standup"]))
+        # Every row is in team:platform. The positive control first.
+        assert ids(store.list_expired(["source:standup"], reader=PLATFORM)) == sorted(
+            [e1.core.id, e2.core.id]
+        )
+        assert store.list_expired(["source:standup"], reader=FINANCE) == []
 
     # --- withdrawal lookups -------------------------------------------------------------------
 
