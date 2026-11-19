@@ -846,8 +846,12 @@ def _deliver_one(
         return
 
     # 3. Record the attempt, with every item it may carry, before the transport is called.
+    # A row whose attempts differ from this run's listing was attempted by another run since
+    # (ruling T14-1): that run sends it, so this one writes and sends nothing.
     with store.batch():
         current = _pending(store, message.id)
+        if current is not None and current.attempts != message.attempts:
+            current = None
         if current is not None:
             attempts = current.attempts + 1
             included = [
@@ -861,7 +865,7 @@ def _deliver_one(
             )
             store.put_message(attempted, actor=actor)
     if current is None:
-        return  # recalled meanwhile: nothing written, nothing sent
+        return  # recalled or attempted meanwhile: nothing written, nothing sent
 
     # 4. Send, outside any batch.
     try:
@@ -941,7 +945,9 @@ def deliver_due(
        retired (`retire_message`). A render that raises leaves the message as it is, logged
        by its id and the exception's type, and the run goes on to the next message.
     3. The attempt is recorded, with every item it may carry in `included` and the next try
-       in `not_before`, before the transport is called.
+       in `not_before`, before the transport is called. A message whose stored `attempts`
+       differ from those listed was attempted by another run meanwhile, and is neither
+       written nor sent (ruling T14-1), so two overlapping runs send it once.
     4. The transport is called outside any batch, with the message's id as its key.
        `RecipientUnreachable` fails it at once; another `TransportError` leaves it pending
        for a retry, until `max_attempts` fails it; any other exception propagates.

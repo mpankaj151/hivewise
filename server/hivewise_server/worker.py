@@ -11,23 +11,34 @@ It cannot share the server's event loop: the store is used from one thread and s
 store call or a batch, which Postgres serialises with the server's under the writer lock.
 With `[worker] enabled` the server leaves the two sweeps to it (`resolve_caller`).
 
-One worker runs per deployment, and nothing else delivers: `deliver_due` and `recall_due`
-are called only here, never by the server, and one worker's ticks run one after another, so
-no two delivery or recall runs overlap. Were a second worker started by mistake, each
-notifier write still reads its message again in its own batch and never writes over a state
-another run set (rulings T11-1, T13-1), and the transport is given the message id as its
-idempotency key, so a message is at worst sent twice under one key, never lost.
+One worker runs per store, and the store enforces it (ruling T14-1). `kb worker` is
+Postgres-only (`ServerContext.open` refuses SQLite; the memory store is for tests), and it
+holds a Postgres session advisory lock (`hivewise_postgres.worker_lock`) on a connection of
+its own: a second worker refuses to start, and each tick first checks that the lock is
+still held, taking it again after a lost connection, or is skipped. The server never calls
+`deliver_due`, `recall_due` or an `enqueue_*`, so no two delivery or recall runs overlap.
+Without the lock, two workers would each list a due message. `_deliver_one` would still send
+it once, since step 3 skips a message another run attempted after its listing. But both
+would harvest a due source, each sending its documents to the models on a budget of its
+own, and both would settle the same recall, so a deleted message could be recorded as
+undeletable.
 
 One source's failure, or one stage's, stops nothing: each source and each stage runs in its
-own `try`, and an error is reported as `<stage>:<exception type name>`, never its message.
+own `try`. An error is reported as `<stage>:<exception type name>`, never its message, and
+logged once as a warning; a harvest error also names its source. SIGTERM, which
+`docker stop` sends, stops the loop as Ctrl-C does, so the lock is released and the store
+closed.
 """
 
 from __future__ import annotations
 
 import logging
+import signal
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import FrameType
+from typing import Protocol
 
 from pydantic import BaseModel
 
@@ -45,12 +56,14 @@ from hivewise_core.notifier import (
 )
 from hivewise_core.privacy.pipeline import PipelineConfig
 from hivewise_core.sources import SourceRun, build_connectors, harvest_source, pause_source
+from hivewise_postgres import open_worker_lock
 from hivewise_server.context import ServerContext
 
 logger = logging.getLogger(__name__)
 
 ACTOR = "worker"
 NOT_ENABLED = "set [worker] enabled = true in kb.toml to run kb worker"
+LOCK_HELD = "another kb worker holds the lock"
 # The pause of a source no connector builder made: its type is unknown, or its builder failed.
 UNKNOWN_CONNECTOR = "config:unknown_connector"
 
@@ -73,10 +86,15 @@ def build_transport(config: Config) -> Transport | None:
     return None
 
 
-def _failed(report: TickReport, stage: str, exc: Exception, log: Callable[[str], None]) -> None:
+def _failed(report: TickReport, stage: str, exc: Exception, source: str | None = None) -> None:
+    """Record the stage's error by type and log it once as a warning, naming the source of a
+    harvest error (a config name, never text)."""
     error = f"{stage}:{type(exc).__name__}"
     report.errors.append(error)
-    log(f"stage failed: {error}")
+    if source is None:
+        logger.warning("worker stage failed: %s", error)
+    else:
+        logger.warning("worker stage failed: %s, source %s", error, source)
 
 
 def _sweeps(ctx: ServerContext) -> None:
@@ -93,8 +111,10 @@ def _harvest(
 ) -> None:
     """Run each configured source that is due, each in its own `try`.
 
-    A stored `next_run` after now skips the source. A null one does not mean it is opted in:
-    `harvest_source` asks `source_ready` first and only pauses a source that is not ready.
+    A source whose stored state holds no opt-in is skipped before any model client is
+    built, since no opt-in can be ready. A stored `next_run` after now skips the source too.
+    A null `next_run` does not mean it is opted in: `harvest_source` asks `source_ready`
+    first and only pauses a source that is not ready.
     """
     config = ctx.config
     pipeline = PipelineConfig(
@@ -105,7 +125,9 @@ def _harvest(
     for source in config.sources:
         try:
             state = ctx.store.get_source_state(source.name)
-            if state is not None and state.next_run is not None and state.next_run > ctx.clock():
+            if state is None or state.opted_in_at is None:
+                continue
+            if state.next_run is not None and state.next_run > ctx.clock():
                 continue
             connector = connectors.get(source.name)
             if connector is None:
@@ -129,19 +151,23 @@ def _harvest(
             )
             report.harvested.append(run)
         except Exception as exc:
-            _failed(report, "harvest", exc, log)
+            _failed(report, "harvest", exc, source.name)
 
 
 def _notify(ctx: ServerContext, report: TickReport, transport: Transport) -> None:
     """Enqueue every message due, recall what was withdrawn, then deliver. Review-queue
-    recipients follow the current `[[sources]]`, as review rights do."""
+    recipients follow the current `[[sources]]`, as review rights do. Each enqueue is
+    counted as it returns, so the messages a later failing call leaves written are counted."""
     store, configs = ctx.store, ctx.config.sources
-    created = enqueue_notices(store, now=ctx.clock(), actor=ACTOR)
-    created += enqueue_dispute_threads(store, graph=ctx.graph(), now=ctx.clock(), actor=ACTOR)
-    created += enqueue_review_queues(
-        store, configs=configs, graph=ctx.graph(), now=ctx.clock(), actor=ACTOR
+    report.enqueued += len(enqueue_notices(store, now=ctx.clock(), actor=ACTOR))
+    report.enqueued += len(
+        enqueue_dispute_threads(store, graph=ctx.graph(), now=ctx.clock(), actor=ACTOR)
     )
-    report.enqueued = len(created)
+    report.enqueued += len(
+        enqueue_review_queues(
+            store, configs=configs, graph=ctx.graph(), now=ctx.clock(), actor=ACTOR
+        )
+    )
     report.recalled = len(recall_due(store, transport, now=ctx.clock(), actor=ACTOR))
     report.delivered = deliver_due(
         store,
@@ -162,21 +188,33 @@ def tick(
     log: Callable[[str], None] = logger.info,
 ) -> TickReport:
     """One pass of the schedule: the sweeps, the harvest, then, only with a transport, the
-    notifier. Each stage runs in its own `try`; an exception is logged by its type, added to
-    `errors`, and the next stage runs. It never raises. With no transport nothing is
-    enqueued, so no backlog builds while the notifier is off."""
+    notifier. Each stage runs in its own `try`; an exception is added to `errors` by its
+    type and logged once, and the next stage runs. It never raises. With no transport
+    nothing is enqueued, so no backlog builds while the notifier is off. `log` takes the
+    harvest's INFO lines."""
     report = TickReport()
     try:
         _sweeps(ctx)
     except Exception as exc:
-        _failed(report, "sweeps", exc, log)
-    _harvest(ctx, report, connectors, log)
+        _failed(report, "sweeps", exc)
+    try:
+        _harvest(ctx, report, connectors, log)
+    except Exception as exc:
+        _failed(report, "harvest", exc)
     if transport is not None:
         try:
             _notify(ctx, report, transport)
         except Exception as exc:
-            _failed(report, "notify", exc, log)
+            _failed(report, "notify", exc)
     return report
+
+
+class ScheduleLock(Protocol):
+    """What `run_loop` needs of the worker lock (`hivewise_postgres.WorkerLock`)."""
+
+    def acquire(self) -> bool: ...
+    def ensure(self) -> bool: ...
+    def release(self) -> None: ...
 
 
 def run_loop(
@@ -186,26 +224,43 @@ def run_loop(
     transport: Transport | None,
     once: bool = False,
     sleep: Callable[[float], None] = time.sleep,
+    lock: ScheduleLock | None = None,
 ) -> None:
-    """Tick, then sleep `[worker] tick_seconds`, until `once` or a KeyboardInterrupt. Each
-    tick's errors are logged as warnings, so a stage that fails on every tick is seen.
-    `ConfigError` unless `[worker] enabled`."""
+    """Tick, then sleep `[worker] tick_seconds`, until `once` or a KeyboardInterrupt (which
+    SIGTERM raises under `run`). `ConfigError` unless `[worker] enabled`.
+
+    With a `lock`, it is taken first (`ConfigError` when another worker holds it) and
+    released however the loop ends. Each tick first checks that it is still held, taking it
+    again when it is not; a tick that cannot take it is skipped with one warning.
+    """
     if not ctx.config.worker.enabled:
         raise ConfigError(NOT_ENABLED)
     try:
+        if lock is not None and not lock.acquire():
+            raise ConfigError(LOCK_HELD)
         while True:
-            report = tick(ctx, connectors=connectors, transport=transport)
-            for error in report.errors:
-                logger.warning("worker stage failed: %s", error)
+            if lock is None or lock.ensure():
+                tick(ctx, connectors=connectors, transport=transport)
+            else:
+                logger.warning("worker lock not held: tick skipped")
             if once:
                 return
             sleep(ctx.config.worker.tick_seconds)
     except KeyboardInterrupt:
         return
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def _interrupt(signum: int, frame: FrameType | None) -> None:
+    """SIGTERM's handler: stop as Ctrl-C does."""
+    raise KeyboardInterrupt
 
 
 def run(directory: Path, *, once: bool = False) -> None:
-    """Run the schedule of the server whose kb.toml is in `directory`, then close its store.
+    """Run the schedule of the server whose kb.toml is in `directory` under the worker lock,
+    then release the lock and close the store, on SIGTERM too.
 
     The root logger stays at WARNING, and only Hivewise's server and core loggers are raised
     to INFO, so the INFO lines of `tick` and `harvest_source` (both written to this module's
@@ -220,12 +275,15 @@ def run(directory: Path, *, once: bool = False) -> None:
     logging.getLogger("hivewise_server").setLevel(logging.INFO)
     logging.getLogger("hivewise_core").setLevel(logging.INFO)
     ctx = ServerContext.open(directory)
+    previous = signal.signal(signal.SIGTERM, _interrupt)
     try:
         run_loop(
             ctx,
             connectors=build_connectors(ctx.config.sources),
             transport=build_transport(ctx.config),
             once=once,
+            lock=open_worker_lock(ctx.config),
         )
     finally:
+        signal.signal(signal.SIGTERM, previous)
         ctx.close()

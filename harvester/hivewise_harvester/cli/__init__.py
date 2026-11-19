@@ -928,6 +928,7 @@ def serve(directory: DirOption = Path(".")) -> None:
 
 
 _NO_SERVER_EXTRA = "kb server needs the server extra: uv pip install 'hivewise-harvester[server]'"
+_NO_WORKER_EXTRA = "kb worker needs the server extra: uv pip install 'hivewise-harvester[server]'"
 
 
 @app.command(name="server")
@@ -963,7 +964,7 @@ def worker_command(
     """Run the team server's schedule beside kb server: the review queue's expiry, the open
     questions' sweep, the team-source harvest and the notifier. Needs [worker] enabled."""
     if importlib.util.find_spec("hivewise_server") is None:
-        typer.echo(_NO_SERVER_EXTRA, err=True)
+        typer.echo(_NO_WORKER_EXTRA, err=True)
         raise typer.Exit(1)
     from hivewise_server.worker import run
 

@@ -34,6 +34,10 @@ APP_ROLE = "hivewise_app"
 # role grant: "hivewise" in ASCII.
 HIVEWISE_WRITE_LOCK = 0x6869766577697365
 
+# The namespace of the session advisory lock `kb worker` holds for its life, one per store
+# (`hivewise_postgres.worker_lock`): no two workers run one store's schedule at once.
+HIVEWISE_WORKER_LOCK = HIVEWISE_WRITE_LOCK + 1
+
 # The first statement of every transaction that reads or writes as the store's own authority:
 # under FORCE ROW LEVEL SECURITY an owner that is not a superuser sees nothing without it.
 _AS_THE_STORE = "SELECT set_config('hivewise.scopes', '*', true)"

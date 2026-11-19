@@ -28,6 +28,7 @@ from hivewise_core.matching import close_question
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.notifier import (
     PROPOSAL_RESEND_AFTER,
+    DeliveryReport,
     Rendered,
     apply_action,
     deliver_due,
@@ -49,7 +50,7 @@ from hivewise_core.store import Store
 from hivewise_core.testing.factories import T0, FakeClock, make_item
 from hivewise_core.testing.questions import make_question, propose, question_context
 from hivewise_core.testing.sources import graph_of, notify, team_store
-from hivewise_core.testing.transport import FakeTransport, deliver
+from hivewise_core.testing.transport import STANDING_SOURCES, FakeTransport, deliver
 from hivewise_core.withdrawal import forget_item, retract
 
 CAROL = Author(person_id="p3", display_name="Carol", harvester_id="h3")
@@ -203,6 +204,40 @@ def test_a_render_that_raises_stops_no_later_message(
         for record in caplog.records
         if record.name == "hivewise_core.notifier"
     ] == [(logging.WARNING, f"message {first.id} not rendered: RuntimeError")]
+
+
+def test_two_overlapping_delivery_runs_send_a_message_once(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    """Ruling T14-1: run B listed the message before run A recorded its attempt, and B's step
+    3 runs while A's send is in flight. Two transports stand for two worker processes over a
+    transport that does not deduplicate by key. B writes and sends nothing."""
+    item = fact(store)
+    notify(store, item, NoticeKind.CONTESTED, "p3")
+    [message] = enqueue_notices(store, now=T0, actor="t")
+    listed_by_b = stored(store, message.id)
+    a, b = FakeTransport(), FakeTransport()
+    settings: dict[str, Any] = {
+        "settings": NotifierConfig(),
+        "configs": STANDING_SOURCES,
+        "public_url": "https://kb.example.test",
+        "now": T0,
+    }
+    report_a, report_b = DeliveryReport(), DeliveryReport()
+    a.before_send = once(
+        lambda: notifier._deliver_one(store, b, listed_by_b, report_b, actor="B", **settings)
+    )
+
+    notifier._deliver_one(store, a, message, report_a, actor="A", **settings)
+
+    assert (len(a.sent), len(b.sent)) == (1, 0)
+    assert (report_a.sent, report_b) == ([message.id], DeliveryReport())
+    after = stored(store, message.id)
+    assert (after.state, after.attempts, after.transport_ref) == (
+        MessageState.SENT,
+        1,
+        "fake-1",
+    )
 
 
 def test_a_recipient_who_lost_the_scope_gets_nothing(store: MemoryStore, clock: FakeClock) -> None:

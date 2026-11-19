@@ -10,6 +10,7 @@ and message here is synthetic; no connector, model API or transport is called.
 from __future__ import annotations
 
 import logging
+import signal
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,8 @@ from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import Seeded
 from hivewise_core.testing.sources import FakeConnector, meeting, source_config, team_roles
 from hivewise_core.testing.transport import FakeTransport
+from hivewise_postgres.testing import fresh_schema, require_dsn
+from hivewise_postgres.worker_lock import WorkerLock
 from hivewise_server import worker
 from hivewise_server.context import ServerContext
 from hivewise_server.testing import person_bearer, seed_source_queue, wall_clock, with_source
@@ -132,10 +135,15 @@ def test_one_failing_source_or_stage_stops_nothing(  # Review Focus 3
 
 
 def test_a_source_whose_state_write_raises_stops_no_other_source(  # Review Focus 3
-    ctx: ServerContext, clock: FakeClock, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+    ctx: ServerContext,
+    clock: FakeClock,
+    seeded: Seeded,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """An exception escaping `harvest_source` (its end-of-run write, say) is that source's
-    alone: the next source still runs, and the error names the stage and a type."""
+    alone: the next source still runs, the error names the stage and a type, and it is
+    logged once, naming the source."""
     with_source(ctx)
     with_source(ctx, source_config("allhands"))
     real = worker.harvest_source
@@ -148,10 +156,50 @@ def test_a_source_whose_state_write_raises_stops_no_other_source(  # Review Focu
     monkeypatch.setattr(worker, "harvest_source", harvest)
     connectors = {"standup": FakeConnector([DOC]), "allhands": FakeConnector([DOC2])}
 
-    report = tick(ctx, connectors=connectors, transport=None)
+    with caplog.at_level(logging.INFO, logger="hivewise_server.worker"):
+        report = tick(ctx, connectors=connectors, transport=None)
 
+    leaked = any("boom" in record.getMessage() for record in caplog.records)
+    assert not leaked
     assert report.errors == ["harvest:RuntimeError"]
     assert [(run.name, run.queued) for run in report.harvested] == [("allhands", 1)]
+    assert [r.getMessage() for r in caplog.records if "failed" in r.getMessage()] == [
+        "worker stage failed: harvest:RuntimeError, source standup"
+    ]
+    assert [r.levelno for r in caplog.records if "failed" in r.getMessage()] == [logging.WARNING]
+
+
+def test_a_failing_harvest_setup_or_enqueue_stops_no_stage(
+    ctx: ServerContext, clock: FakeClock, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The harvest's own setup runs inside its stage's `try`, and the messages an enqueue
+    wrote before a later one raised are still counted."""
+    with_source(ctx)
+    monkeypatch.setattr(worker, "PipelineConfig", _raises(RuntimeError("boom-503")))
+    monkeypatch.setattr(worker, "enqueue_review_queues", _raises(RuntimeError("boom-503")))
+
+    report = tick(ctx, connectors={}, transport=FakeTransport())
+
+    assert report.errors == ["harvest:RuntimeError", "notify:RuntimeError"]
+    written = ctx.store.list_messages()
+    assert written  # the seed's notices were enqueued before the review queues raised
+    assert report.enqueued == len(written)
+
+
+def test_a_source_with_no_opt_in_builds_no_model_client(
+    ctx: ServerContext, clock: FakeClock, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with_source(ctx, opt_in=False)
+    with_source(ctx, source_config("allhands"))
+    opt_out(ctx.store, "allhands", person_id="p1", graph=ctx.graph(), now=clock(), actor="p1")
+    built: list[object] = []
+    monkeypatch.setattr(worker, "build_roles", lambda config: built.append(config))
+    connectors = {"standup": FakeConnector([DOC]), "allhands": FakeConnector([DOC2])}
+
+    report = tick(ctx, connectors=connectors, transport=None)
+
+    assert (report.harvested, report.errors, built) == ([], [], [])
+    assert connectors["standup"].calls == [] and connectors["allhands"].calls == []
 
 
 def test_one_sources_spend_leaves_the_next_sources_budget_whole(  # Review Focus 3
@@ -337,6 +385,7 @@ def test_run_loop_refuses_a_disabled_worker_and_stops_after_once(
         monkeypatch.setattr(logging.getLogger(name), "level", logging.NOTSET)
     monkeypatch.setattr(worker, "run_loop", lambda ctx, **kw: order.append("run_loop"))
     monkeypatch.setattr(worker.ServerContext, "open", lambda directory: ctx)
+    monkeypatch.setattr(worker, "open_worker_lock", lambda config: FakeLock())
     monkeypatch.setattr(ctx, "close", lambda: None)
 
     run(Path("unused"), once=True)
@@ -344,7 +393,8 @@ def test_run_loop_refuses_a_disabled_worker_and_stops_after_once(
     assert order == [logging.WARNING, "run_loop"]
     assert logging.getLogger("hivewise_server.worker").getEffectiveLevel() == logging.INFO
     assert logging.getLogger("hivewise_core").getEffectiveLevel() == logging.INFO
-    assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
+    for name in ("httpx", "httpcore", "anthropic", "openai"):
+        assert logging.getLogger(name).getEffectiveLevel() >= logging.WARNING, name
     caplog.clear()
     logging.getLogger("hivewise_server.worker").info("tick ok")
     assert any(
@@ -370,3 +420,118 @@ def test_run_loop_sleeps_between_ticks_until_interrupted(
     run_loop(ctx, connectors={}, transport=None, sleep=sleep)
 
     assert slept == [7, 7]
+
+
+class FakeLock:
+    """A worker lock answering `acquire` and each `ensure` from the lists given, recording
+    every call."""
+
+    def __init__(self, *, acquire: bool = True, ensure: tuple[bool, ...] = ()) -> None:
+        self.acquires = acquire
+        self.ensures = list(ensure)
+        self.calls: list[str] = []
+
+    def acquire(self) -> bool:
+        self.calls.append("acquire")
+        return self.acquires
+
+    def ensure(self) -> bool:
+        self.calls.append("ensure")
+        return self.ensures.pop(0) if self.ensures else True
+
+    def release(self) -> None:
+        self.calls.append("release")
+
+
+def test_run_loop_refuses_a_held_lock_and_skips_a_tick_whose_lock_is_lost(
+    ctx: ServerContext,
+    seeded: Seeded,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ctx.config.worker.enabled = True
+    ticks: list[int] = []
+    monkeypatch.setattr(worker, "tick", lambda ctx, **kw: ticks.append(1))
+
+    held = FakeLock(acquire=False)
+    with pytest.raises(ConfigError, match="another kb worker holds the lock"):
+        run_loop(ctx, connectors={}, transport=None, once=True, lock=held)
+    assert (held.calls, ticks) == (["acquire", "release"], [])
+
+    # The second tick's lock is lost and cannot be taken again: it is skipped, with one
+    # warning; the third tick runs.
+    flaky = FakeLock(ensure=(True, False, True))
+    slept: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        if len(slept) == 3:
+            raise KeyboardInterrupt
+
+    with caplog.at_level(logging.INFO, logger="hivewise_server.worker"):
+        run_loop(ctx, connectors={}, transport=None, sleep=sleep, lock=flaky)
+
+    assert len(ticks) == 2
+    assert flaky.calls == ["acquire", "ensure", "ensure", "ensure", "release"]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings == ["worker lock not held: tick skipped"]
+
+
+def test_sigterm_stops_the_worker_and_releases_the_lock_and_the_store(
+    ctx: ServerContext, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SIGTERM (`docker stop`) takes Ctrl-C's path: the loop ends, the lock is released, the
+    store closed and the previous handler put back. A fake `signal.signal` stands in; no
+    signal is sent."""
+    ctx.config.worker.enabled = True
+    handlers: list[tuple[int, Any]] = []
+
+    def fake_signal(signum: int, handler: Any) -> Any:
+        handlers.append((signum, handler))
+        return "previous"
+
+    lock = FakeLock()
+    events: list[str] = []
+
+    def tick_until_terminated(ctx: ServerContext, **kw: Any) -> None:
+        events.append("tick")
+        [(signum, handler)] = handlers
+        handler(signum, None)  # SIGTERM arrives mid-tick
+        events.append("unreachable")
+
+    monkeypatch.setattr(worker.signal, "signal", fake_signal)
+    monkeypatch.setattr(worker.logging, "basicConfig", lambda **kw: None)
+    for name in ("hivewise_server", "hivewise_core"):
+        monkeypatch.setattr(logging.getLogger(name), "level", logging.getLogger(name).level)
+    monkeypatch.setattr(worker.ServerContext, "open", lambda directory: ctx)
+    monkeypatch.setattr(worker, "open_worker_lock", lambda config: lock)
+    monkeypatch.setattr(worker, "tick", tick_until_terminated)
+    monkeypatch.setattr(ctx, "close", lambda: events.append("close"))
+
+    run(Path("unused"))
+
+    assert events == ["tick", "close"]
+    assert lock.calls == ["acquire", "ensure", "release"]
+    assert [signum for signum, _ in handlers] == [signal.SIGTERM, signal.SIGTERM]
+    assert handlers[1][1] == "previous"
+
+
+def test_a_second_worker_cannot_start_while_the_first_holds_the_lock(
+    ctx: ServerContext, seeded: Seeded
+) -> None:
+    ctx.config.worker.enabled = True
+    with fresh_schema(require_dsn()) as dsn:
+        first, second = WorkerLock(dsn), WorkerLock(dsn)
+        try:
+            assert first.acquire()
+            with pytest.raises(ConfigError, match="another kb worker holds the lock"):
+                run_loop(ctx, connectors={}, transport=None, once=True, lock=second)
+            assert not second.held()
+            first.release()
+            # The first stopped: the next worker starts, and releases the lock when done.
+            run_loop(ctx, connectors={}, transport=None, once=True, lock=second)
+            assert not second.held()
+            assert first.acquire()
+        finally:
+            first.release()
+            second.release()

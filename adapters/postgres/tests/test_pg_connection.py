@@ -10,7 +10,8 @@ from hivewise_core.models import FakeEmbedder
 from hivewise_core.testing.factories import SOLO, FakeClock, make_item
 from hivewise_postgres.connection import apply_migrations, open_connection
 from hivewise_postgres.store import PgStore
-from hivewise_postgres.testing import owner_with_schema, plain_connection
+from hivewise_postgres.testing import fresh_schema, owner_with_schema, plain_connection
+from hivewise_postgres.worker_lock import WorkerLock, worker_lock_key
 
 # Every table the migrations create, and the ones a restricted setting may read rows of.
 TABLES = {
@@ -264,3 +265,50 @@ def test_a_malformed_dsn_names_no_part_of_it(dsn: str) -> None:
     assert str(e.value) == "postgres: ProgrammingError"
     assert not any(part in str(e.value) for part in ("p%zz", "secret", "u:"))
     assert e.value.__cause__ is None and e.value.__suppress_context__
+
+
+# --- the kb worker lock ---------------------------------------------------------------------
+
+
+def _worker_lock_key(dsn: str) -> int:
+    """The worker lock key of the store `dsn` opens: pg_locks' two halves, joined as a
+    bigint, wrap to the same signed value."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        row = conn.execute("SELECT current_schema()").fetchone()
+    assert row is not None
+    return worker_lock_key(row[0])
+
+
+def test_one_worker_lock_per_store_retaken_after_a_lost_connection(
+    pg_dsn: str, pg_schema_dsn: str
+) -> None:
+    first, second = WorkerLock(pg_schema_dsn), WorkerLock(pg_schema_dsn)
+    try:
+        assert first.acquire() and first.held()
+        assert not second.acquire() and not second.held()
+        assert not second.ensure()
+        # Another store in the same database has a worker lock of its own.
+        with fresh_schema(pg_dsn) as other_dsn:
+            other = WorkerLock(other_dsn)
+            assert other.acquire()
+            other.release()
+
+        # The first worker's connection is lost: it no longer holds the lock, the second
+        # takes it, and the first cannot take it back.
+        with psycopg.connect(pg_dsn, autocommit=True) as admin:
+            admin.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory'"
+                " AND objsubid = 1 AND (classid::bigint << 32 | objid::bigint) = %s",
+                (_worker_lock_key(pg_schema_dsn),),
+            )
+        assert not first.held()
+        assert second.ensure()
+        assert not first.ensure()
+
+        # Released, it is free again: the first takes it on a new connection.
+        second.release()
+        assert first.ensure() and first.held()
+        assert "postgres" not in repr(first)  # no DSN in a repr
+    finally:
+        first.release()
+        second.release()

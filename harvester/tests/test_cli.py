@@ -4013,6 +4013,7 @@ def test_kb_push_without_team_mode_exits_2(tmp_path: Path, monkeypatch: pytest.M
 # --- kb server ----------------------------------------------------------------------------
 
 _NO_SERVER_EXTRA = "kb server needs the server extra: uv pip install 'hivewise-harvester[server]'"
+_NO_WORKER_EXTRA = "kb worker needs the server extra: uv pip install 'hivewise-harvester[server]'"
 
 
 def test_kb_server_without_the_extra_names_it(
@@ -4092,7 +4093,7 @@ def test_kb_worker_without_the_extra_names_it(
 
     monkeypatch.setattr(importlib.util, "find_spec", find_spec)
     result = runner.invoke(app, ["worker", "--dir", str(tmp_path)])
-    assert (result.exit_code, result.stdout, result.stderr) == (1, "", f"{_NO_SERVER_EXTRA}\n")
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", f"{_NO_WORKER_EXTRA}\n")
 
 
 def test_status_prints_source_and_outbox_lines() -> None:
