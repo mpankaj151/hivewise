@@ -382,7 +382,9 @@ def test_a_nul_in_a_segment_reaches_no_model_and_no_candidate() -> None:  # ruli
     )
     assert not lone
 
-    # Ruling RF2-2: every other document string is cleaned too, and a cleaned name still masks.
+    # Ruling RF2-2: the brief's case, a lone surrogate beside a space in a participant. A
+    # cleaned name still masks. (Metadata reaches no stored or prompted value, so its
+    # cleaning is not pinned by any output here; the next test pins the participants'.)
     named = Recorders()
     doc = meeting(
         (
@@ -398,6 +400,38 @@ def test_a_nul_in_a_segment_reaches_no_model_and_no_candidate() -> None:  # ruli
     assert any("[REDACTED:name]" in p for p in named.extract.prompts)
     for c in result.candidates:
         c.model_dump_json()
+
+
+def test_a_control_character_inside_a_name_is_masked() -> None:  # rulings RF1-1, R8-1, RF2-2
+    # A NUL or a lone surrogate inside a word of a participant's or a stored person's name,
+    # typed the same way in the text: masked only because the name and the text are cleaned
+    # alike (a mentioned Slack user reaches the pipeline only as a participant).
+    rec = Recorders()
+    names = {
+        "Quil\x00lon": "quil",  # a participant, a NUL inside the word
+        "Mar\ud83dgolis": "golis",  # a participant, a lone surrogate inside the word
+        "Thad\x00deus": "thad",  # a stored person, a NUL inside the word
+        "Ros\ud83dalind": "alind",  # a stored person, a lone surrogate inside the word
+    }
+    doc = meeting(
+        *[
+            ("Priya Shah", f"Rollbacks need {name} to approve before release {i} is cut.")
+            for i, name in enumerate(names)
+        ]
+    ).model_copy(update={"participants": ["Quil\x00lon", "Mar\ud83dgolis"]})
+    [p4] = [p for p in TEAM_PERSONS if p.person_id == "p4"]
+    stored = [
+        p4.model_copy(update={"person_id": "p8", "display_name": "Thad\x00deus"}),
+        p4.model_copy(update={"person_id": "p9", "display_name": "Ros\ud83dalind"}),
+    ]
+    result = _storable_run(doc, rec, [*speaker_persons(), *stored])
+    prompts = [*rec.extract.prompts, *rec.screen.prompts]
+    told = any(leaks(word, p.casefold()) for word in names.values() for p in prompts)
+    told = told or any(
+        word in c.core.claim.casefold() for word in names.values() for c in result.candidates
+    )
+    assert not told
+    assert result.candidates and result.redactions.get("name") == 4  # each name, once
 
 
 SAID = "Rollbacks need two approvals before the release branch is cut."

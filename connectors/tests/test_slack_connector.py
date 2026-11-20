@@ -27,7 +27,7 @@ from hivewise_core.privacy.pipeline import PipelineConfig, run_team_document
 from hivewise_core.privacy.speakers import SPEAKER_NAME_MAX
 from hivewise_core.records import Person
 from hivewise_core.schema import Scope
-from hivewise_core.slack import MAX_WAITS
+from hivewise_core.slack import MAX_WAITS, SlackClient
 from hivewise_core.sources import SourceRun, harvest_source
 from hivewise_core.testing.factories import FakeClock
 from hivewise_core.testing.slack import FakeSlack
@@ -184,13 +184,27 @@ def test_bot_and_system_messages_are_never_harvested() -> None:  # Review Focus 
         fake.say(CHANNEL, "U1", "   ", at(10, 5))
         # A human user's id on a message an app posted: its bot_id alone drops it.
         fake.say(CHANNEL, "U2", "relayed by a workflow", at(10, 6), bot_id="B7")
+        # No user, and nothing else that marks a bot: the no-user check alone drops it.
+        fake.say(CHANNEL, None, "anonymous words", at(10, 7))
+        # A human's words in an event that is no message: the type check alone drops it.
+        fake.say(CHANNEL, "U1", "typed otherwise", at(10, 8))
+        fake.channels[CHANNEL][-1]["type"] = "reaction"
 
     fake = workspace()
     fake.say(CHANNEL, "U1", "Rollbacks need two approvals.", at(9))
     noisy(fake)
     [doc] = fetch(fake).documents
     assert len(doc.segments) == 1
-    words = ("deploy finished", "deploy started", "says hi", "joined", "billing", "workflow")
+    words = (
+        "deploy finished",
+        "deploy started",
+        "says hi",
+        "joined",
+        "billing",
+        "workflow",
+        "anonymous",
+        "otherwise",
+    )
     harvested = any(word in s.text for s in doc.segments for word in words)
     assert not harvested
 
@@ -428,6 +442,9 @@ def test_a_rate_limit_after_a_built_day_keeps_that_day() -> None:  # ruling RF5-
         connector.fetch_since(result.next_cursor, now=at(25), limit=5)
     assert str(raised.value) == "slack:conversations.replies:ratelimited"
     assert len(fake.calls) == asked  # no Slack call
+    # The kept error is the run's at that cursor alone: another cursor reads as usual.
+    again = connector.fetch_since(None, now=at(25), limit=1)
+    assert [d.metadata["day"] for d in again.documents] == ["2026-09-30"]
 
     fake = said()
     sleeps: list[float] = []
@@ -463,6 +480,88 @@ def test_a_rate_limit_after_a_built_day_keeps_that_day() -> None:  # ruling RF5-
     with pytest.raises(ConnectorError) as raised:
         connector.fetch_since(None, now=at(25), limit=5)
     assert str(raised.value) == "slack:conversations.replies:ratelimited"
+
+
+def test_a_day_is_captured_no_later_than_the_harvest() -> None:
+    fake = workspace()
+    first = fake.say(CHANNEL, "U1", "We deploy on Tuesday.", at(9))
+    # A reply whose time is past the harvest's `now` (a clock skewed, or a fake's own).
+    fake.say(CHANNEL, "U2", "Agreed.", at(30), thread=first)
+    [doc] = fetch(fake, now=at(25)).documents
+    assert len(doc.segments) == 2 and doc.captured_at == at(25)
+
+
+def test_only_a_thread_parent_has_its_replies_read() -> None:
+    fake = workspace()
+    fake.say(CHANNEL, "U1", "We deploy on Tuesday.", at(9))
+    # A reply count on a message that names no thread of its own starts no thread read.
+    fake.channels[CHANNEL][-1]["reply_count"] = 1
+    [doc] = fetch(fake).documents
+    assert len(doc.segments) == 1
+    assert "conversations.replies" not in methods(fake)
+
+
+def test_a_days_users_are_its_own_not_the_runs(monkeypatch: pytest.MonkeyPatch) -> None:  # RF5-2
+    monkeypatch.setattr(slack_channel, "MAX_USERS_PER_DAY", 3)
+    fake = workspace()
+    fake.add_user("U6", "Dana Lee")
+    fake.add_user("U7", "Erin Moss")
+    fake.say(CHANNEL, "U1", "Rollbacks need <@U2> and <@U6>.", at(-15))  # 09-30: 3 users
+    # 10-01, in the same run: 4 users, though the run already knows three of them.
+    fake.say(CHANNEL, "U1", "Rollbacks need <@U2>, <@U6> and <@U7>.", at(9))
+    result = fetch(fake, backfill_days=1)
+    assert [d.metadata["day"] for d in result.documents] == ["2026-09-30"]
+    assert result.ignored == 1 and result.next_cursor == '{"day": "2026-10-01"}'
+
+
+def test_an_author_past_the_users_cap_is_never_looked_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # RF5-2: the author is counted before its own lookup
+    monkeypatch.setattr(slack_channel, "MAX_USERS_PER_DAY", 2)
+    fake = workspace()
+    fake.add_user("U6", "Dana Lee")
+    # History is read newest first: U1 and its mention U6 are the day's two users, then the
+    # earlier message's author U2 is the third.
+    fake.say(CHANNEL, "U2", "Standup moved to 10.", at(8))
+    fake.say(CHANNEL, "U1", "Rollbacks need <@U6>.", at(9))
+    result = fetch(fake)
+    assert result.documents == [] and result.ignored == 1
+    assert looked_up(fake) == ["U1", "U6"]
+
+
+def test_a_capped_read_that_reports_more_only_by_has_more_is_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # ruling RF6-1: `has_more` alone still means more
+    monkeypatch.setattr(slack_channel, "PAGE", 2)
+    monkeypatch.setattr(slack_channel, "MAX_PAGES", 2)
+    fake = workspace()
+    for i in range(5):
+        fake.say(CHANNEL, "U1", f"Rollbacks need two approvals, message {i}.", at(9, i))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """FakeSlack's answer, with the cursor dropped from every history page after the
+        first, so a page that has more says so by `has_more` alone."""
+        response = fake.handler(request)
+        method = request.url.path.rsplit("/", 1)[-1]
+        if method != "conversations.history" or b"cursor=" not in request.content:
+            return response
+        answer = json.loads(response.content)
+        answer["response_metadata"] = {"next_cursor": ""}
+        return httpx.Response(200, content=json.dumps(answer))
+
+    def client() -> SlackClient:
+        return SlackClient(fake.token, client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    connector = SlackChannelConnector(client(), CHANNEL)
+    result = connector.fetch_since(None, now=at(25), limit=5)
+    assert result.documents == [] and result.ignored == 1  # the second page, the last, has more
+    assert result.next_cursor == '{"day": "2026-10-01"}'
+
+    # Before the last page, `has_more` with no cursor to follow is a bad answer.
+    monkeypatch.setattr(slack_channel, "MAX_PAGES", 3)
+    with pytest.raises(ConnectorError) as raised:
+        SlackChannelConnector(client(), CHANNEL).fetch_since(None, now=at(25), limit=5)
+    assert str(raised.value) == "slack:conversations.history:bad_response"
 
 
 def _next_day(fake: FakeSlack) -> None:
