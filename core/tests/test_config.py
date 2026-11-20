@@ -589,6 +589,25 @@ def test_sources_worker_and_notifier_settings_load_and_validate(tmp_path: Path) 
     assert "standup" not in str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
 
 
+def test_a_source_connector_is_a_plain_type_name(tmp_path: Path) -> None:
+    # The opt-out-only view marks a source by the connector "(removed)" or "(owner
+    # replaced)", which no configured connector may hold.
+    for connector in ["meetings", "slack", "fake", "my-connector_2"]:
+        toml = SOURCE_TOML.replace('connector = "fake"', f'connector = "{connector}"')
+        (tmp_path / CONFIG_FILENAME).write_text(toml)
+        [source] = load_config(tmp_path).sources
+        assert source.connector == connector
+    for connector in ["(removed)", "(owner replaced)", "Meetings", "2fast", "", "a" * 41]:
+        toml = SOURCE_TOML.replace('connector = "fake"', f'connector = "{connector}"')
+        (tmp_path / CONFIG_FILENAME).write_text(toml)
+        with pytest.raises(ConfigError, match=r"sources\.0\.connector: ") as info:
+            load_config(tmp_path)
+        message = str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+        if connector:
+            told = connector in message
+            assert not told, connector
+
+
 def test_the_notifier_window_and_first_retry_are_bounded(tmp_path: Path) -> None:
     # Bounded so no delay the notifier computes from them overflows a timedelta.
     (tmp_path / CONFIG_FILENAME).write_text(

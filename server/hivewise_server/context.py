@@ -215,9 +215,11 @@ class ServerContext:
         team-source candidates are swept the same way, in one more call over the harvester id
         of every stored source state, made only when one is stored. A HivewiseError (a StoreError
         among them) is logged by type once and leaves the last sweep's time, so the next
-        request sweeps again. `resolve_caller` runs this right after `refresh_owners`, before any
-        acting block and never inside a batch, so its audit rows carry the actor "server"
-        and no on-behalf-of, and a failure fails no request.
+        request sweeps again. Any other exception is a bug, which a retry would only repeat: it
+        is logged once at ERROR by its type alone, the sweep's time is recorded, and the ids
+        moved before it are returned. It never raises. `resolve_caller` runs this right after
+        `refresh_owners`, before any acting block and never inside a batch, so its audit rows
+        carry the actor "server" and no on-behalf-of, and a failure fails no request.
         """
         now = self.clock()
         if self._swept_at is not None and now - self._swept_at < EXPIRY_SWEEP_EVERY:
@@ -257,6 +259,8 @@ class ServerContext:
         except HivewiseError as exc:
             logger.warning("review queue not swept: %s", type(exc).__name__)
             return expired
+        except Exception as exc:  # a bug: logged by type, never retried on every request
+            logger.error("review queue sweep failed: %s", type(exc).__name__)
         self._swept_at = now
         return expired
 
@@ -273,7 +277,9 @@ class ServerContext:
 
         It sweeps at most once per QUESTION_SWEEP_EVERY of the server's clock. A
         HivewiseError is logged by type once and leaves the last sweep's time, so the next
-        request sweeps again. `resolve_caller` runs this right after `expire_review_queue`,
+        request sweeps again. Any other exception is a bug, which a retry would only repeat:
+        it is logged once at ERROR by its type alone and the sweep's time is recorded.
+        It never raises. `resolve_caller` runs this right after `expire_review_queue`,
         before any acting block and never inside a batch, so its audit rows carry the actor
         "server" and no on-behalf-of, and a failure fails no request.
         """
@@ -288,6 +294,8 @@ class ServerContext:
         except HivewiseError as exc:
             logger.warning("questions not swept: %s", type(exc).__name__)
             return
+        except Exception as exc:  # a bug: logged by type, never retried on every request
+            logger.error("question sweep failed: %s", type(exc).__name__)
         self._questions_swept_at = now
 
     def ingest_context(self, *, server_side: bool = False) -> IngestContext:

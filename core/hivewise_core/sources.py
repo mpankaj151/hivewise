@@ -28,7 +28,7 @@ import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Literal, NoReturn
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel
@@ -174,37 +174,61 @@ def opt_out(
     """Withdraw the source's opt-in as its stored owner or an admin; the state as stored.
 
     No stored state is `NotFound`. Anyone else is audited `refused_opt_out`, outside any
-    batch, then refused (`NotAuthorised`). One batch then clears the opt-in and the next
-    run, discards every candidate of the source not yet written, approved or not, deletes
-    every expired item of it and every needs-review chunk of it in any scope, recalls every
-    message naming a candidate or item it removes (`recall_for_item`, ruling J-1), and audits
-    `source_opted_out`, both audit rows naming the source as their related_id. Items already
-    accepted stay served.
+    batch, then refused (`NotAuthorised`). One batch then reads the state again and checks
+    the owner again: a new owner's opt-in committed since the first read makes it write
+    nothing, and the refusal is audited and raised after it, exactly as the first. Else
+    that batch clears the opt-in and the next run, discards every candidate of the source
+    not yet written, approved or not, deletes every expired item of it and every
+    needs-review chunk of it in any scope, recalls every message naming a candidate or item
+    it removes (`recall_for_item`, ruling J-1), and audits `source_opted_out`, both audit
+    rows naming the source as their related_id. Items already accepted stay served.
     """
     state = store.get_source_state(name)
     if state is None:
         raise NotFound(name)
-    if person_id != state.owner and not graph.is_admin(person_id):
-        audit(store, action="refused_opt_out", item_id=None, related_id=name, actor=actor, now=now)
-        raise NotAuthorised(NOT_THE_OWNER)
+    if not _may_opt_out(state, person_id, graph):
+        _refuse_opt_out(store, name, now=now, actor=actor)
     harvester_ids = [source_harvester_id(name)]
+    withdrawn: SourceState | None = None  # None: refused on the second read
     with store.batch():
         current = store.get_source_state(name)
         if current is None:
             raise NotFound(name)
-        withdrawn = current.replace(opted_in_at=None, next_run=None)
-        store.put_source_state(withdrawn, actor=actor)
-        # Core checks that serve nothing list with reader=None: these rows are discarded.
-        for candidate in store.list_candidates(None, harvester_ids=harvester_ids):
-            store.discard_candidate(candidate.core.id, actor=actor)
-            recall_for_item(store, candidate.core.id, now=now, actor=actor)
-        for item in store.list_expired(harvester_ids, reader=None):
-            store.delete_item(item.core.id, actor=actor)
-            recall_for_item(store, item.core.id, now=now, actor=actor)
-        for chunk in store.list_needs_review(name):
-            store.delete_needs_review(chunk.id, actor=actor)
-        audit(store, action="source_opted_out", item_id=None, related_id=name, actor=actor, now=now)
+        if _may_opt_out(current, person_id, graph):
+            withdrawn = current.replace(opted_in_at=None, next_run=None)
+            store.put_source_state(withdrawn, actor=actor)
+            # Core checks that serve nothing list with reader=None: these rows are discarded.
+            for candidate in store.list_candidates(None, harvester_ids=harvester_ids):
+                store.discard_candidate(candidate.core.id, actor=actor)
+                recall_for_item(store, candidate.core.id, now=now, actor=actor)
+            for item in store.list_expired(harvester_ids, reader=None):
+                store.delete_item(item.core.id, actor=actor)
+                recall_for_item(store, item.core.id, now=now, actor=actor)
+            for chunk in store.list_needs_review(name):
+                store.delete_needs_review(chunk.id, actor=actor)
+            audit(
+                store,
+                action="source_opted_out",
+                item_id=None,
+                related_id=name,
+                actor=actor,
+                now=now,
+            )
+    if withdrawn is None:
+        _refuse_opt_out(store, name, now=now, actor=actor)
     return withdrawn
+
+
+def _may_opt_out(state: SourceState, person_id: str, graph: ScopeGraph) -> bool:
+    """Whether `person_id` is the state's stored owner or an admin."""
+    return person_id == state.owner or graph.is_admin(person_id)
+
+
+def _refuse_opt_out(store: Store, name: str, *, now: datetime, actor: str) -> NoReturn:
+    """Audit `refused_opt_out`, outside any batch, and refuse as `opt_out` refuses anyone
+    but the owner or an admin."""
+    audit(store, action="refused_opt_out", item_id=None, related_id=name, actor=actor, now=now)
+    raise NotAuthorised(NOT_THE_OWNER)
 
 
 def source_ready(

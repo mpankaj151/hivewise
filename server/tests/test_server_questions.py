@@ -408,6 +408,62 @@ def test_the_question_sweep_escalates_and_fails_no_request(
     assert ctx._questions_swept_at == clock.now
 
 
+def test_a_buggy_question_sweep_fails_no_request_and_waits_for_its_interval(
+    ctx: ServerContext,
+    client: TestClient,
+    seeded: Seeded,
+    issuer: FakeIssuer,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A programming error in the sweep is no HivewiseError: logged by its type alone, and
+    # its time recorded, so it is not retried on every request. The expiry sweep keeps its
+    # own time and still runs.
+    calls: list[int] = []
+    expiries: list[int] = []
+    real_expire = server_context.expire_candidates
+
+    def buggy(*args: Any, **kwargs: Any) -> list[Item]:
+        calls.append(1)
+        raise RuntimeError("boom-detail")
+
+    def counting(*args: Any, **kwargs: Any) -> list[str]:
+        expiries.append(1)
+        return real_expire(*args, **kwargs)
+
+    monkeypatch.setattr(server_context, "reroute_open_questions", buggy)
+    monkeypatch.setattr(server_context, "expire_candidates", counting)
+    p1 = person_bearer(issuer, "p1")
+    with caplog.at_level(logging.WARNING, logger="hivewise_server"):
+        first = client.get("/v1/status", headers=p1)
+        assert first.status_code == 200, first.text
+        assert len(calls) == 1
+        assert ctx._questions_swept_at == clock.now
+        assert ctx._swept_at == clock.now  # the expiry sweep still ran
+        swept = len(expiries)
+        assert swept > 0
+        again = client.get("/v1/status", headers=p1)
+        assert again.status_code == 200, again.text
+        assert len(calls) == 1
+        assert len(expiries) == swept
+        clock.tick(minutes=10)
+        third = client.get("/v1/status", headers=p1)
+        assert third.status_code == 200, third.text
+        assert len(calls) == 2
+        assert len(expiries) == 2 * swept
+
+    assert "RuntimeError" in caplog.text
+    told = "boom-detail" in caplog.text
+    assert not told
+    errors = [
+        (r.levelno, r.getMessage())
+        for r in caplog.records
+        if r.name == "hivewise_server" and r.levelno >= logging.ERROR
+    ]
+    assert errors == [(logging.ERROR, "question sweep failed: RuntimeError")] * 2
+
+
 def test_one_sweep_reroutes_a_lost_expert_and_escalates_nothing(  # Ruling T9-1
     client: TestClient,
     issuer: FakeIssuer,

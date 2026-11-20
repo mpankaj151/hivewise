@@ -261,7 +261,9 @@ class SourceConfig(_Section):
     """
 
     name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,39}$")
-    connector: str = Field(min_length=1, max_length=40)
+    # A plain type name, so never the "(removed)" or "(owner replaced)" the opt-out-only
+    # view of a source shows.
+    connector: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,39}$")
     scope: str
     owner: str = Field(min_length=1)
     delegate: str | None = None
