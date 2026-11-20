@@ -11,6 +11,9 @@ raised only when nothing was posted: before any call for a missing address, or w
 refused the conversation or the post with a word that says so. Every other failure, a
 timeout or a rate limit among them, may follow a post that arrived, so it is a plain
 `TransportError` the outbox retries. No call waits: the client's `waits_left` stays 0.
+No other exception leaves `send` or `delete` (ruling T9-4): any other is a `TransportError`
+naming its type alone, and each error is raised outside the handler that caught its cause,
+so it carries no other exception.
 """
 
 from __future__ import annotations
@@ -145,11 +148,11 @@ def slack_message(rendered: Rendered, *, key: str, buttons: bool) -> dict[str, s
     return message
 
 
-def _failure(exc: SlackError, unreachable: frozenset[str]) -> TransportError:
+def _failure(error: str, unreachable: frozenset[str]) -> TransportError:
     """`RecipientUnreachable` when Slack's word says nothing was posted, else a retry."""
-    if exc.error in unreachable:
-        return RecipientUnreachable(f"slack:{exc.error}")
-    return TransportError(f"slack:{exc.error}")
+    if error in unreachable:
+        return RecipientUnreachable(f"slack:{error}")
+    return TransportError(f"slack:{error}")
 
 
 def _text(answer: dict[str, Any], *path: str) -> str | None:
@@ -188,6 +191,16 @@ class SlackTransport:
             addresses.append(address)
         return addresses
 
+    def _call(self, method: str, unreachable: frozenset[str], **params: str) -> dict[str, Any]:
+        """Slack's answer to `method`; a refusal is `_failure` of its word, raised outside
+        the handler so it carries no other exception (ruling T9-4)."""
+        error = ""
+        try:
+            return self.client.call(method, **params)
+        except SlackError as exc:
+            error = exc.error
+        raise _failure(error, unreachable)
+
     def send(
         self,
         recipients: Sequence[str],
@@ -199,22 +212,36 @@ class SlackTransport:
         """One message to the conversation of the recipients' linked ids; its ref is
         `<channel>:<ts>`. A stored `conversation` is posted to only when Slack opens that
         same id for the recipients' ids now, so a ruling never reaches an id re-linked to
-        someone else since its thread opened."""
-        users = ",".join(self._addresses(recipients))
+        someone else since its thread opened. Any exception but `RecipientUnreachable` and
+        `TransportError` is TransportError("slack:<Type>"), carrying no other exception
+        (ruling T9-4)."""
+        failed = ""
         try:
-            opened = self.client.call("conversations.open", users=users)
-        except SlackError as exc:
-            raise _failure(exc, _UNREACHABLE_OPEN) from None
+            return self._send(recipients, rendered, key=key, conversation=conversation)
+        except TransportError:
+            raise
+        except Exception as exc:
+            failed = type(exc).__name__
+        # Raised outside the handler, so it carries no other exception.
+        raise TransportError(f"slack:{failed}")
+
+    def _send(
+        self,
+        recipients: Sequence[str],
+        rendered: Rendered,
+        *,
+        key: str,
+        conversation: str | None,
+    ) -> Delivery:
+        users = ",".join(self._addresses(recipients))
+        opened = self._call("conversations.open", _UNREACHABLE_OPEN, users=users)
         channel = _text(opened, "channel", "id")
         if channel is None:
             raise TransportError("slack:bad_response")
         if conversation is not None and channel != conversation:
             raise RecipientUnreachable("slack:conversation_changed")
         message = slack_message(rendered, key=key, buttons=self.buttons)
-        try:
-            posted = self.client.call("chat.postMessage", channel=channel, **message)
-        except SlackError as exc:
-            raise _failure(exc, _UNREACHABLE_POST) from None
+        posted = self._call("chat.postMessage", _UNREACHABLE_POST, channel=channel, **message)
         ts = _text(posted, "ts")
         if ts is None:
             # Slack said ok, so the message may be there: a retry, never unreachable.
@@ -225,16 +252,31 @@ class SlackTransport:
     def delete(self, ref: str) -> bool:
         """Whether the message `ref` names is gone: True when deleted or already gone, False
         when Slack can never delete it or the ref names no message; a failure that may
-        pass is a `TransportError`."""
+        pass is a `TransportError`, and so, by its type alone, is any other exception
+        (ruling T9-4)."""
+        failed = ""
+        try:
+            return self._delete(ref)
+        except TransportError:
+            raise
+        except Exception as exc:
+            failed = type(exc).__name__
+        # Raised outside the handler, so it carries no other exception.
+        raise TransportError(f"slack:{failed}")
+
+    def _delete(self, ref: str) -> bool:
         channel, _, ts = ref.rpartition(":")
         if not channel or not ts:
             return False
+        error = ""
         try:
             self.client.call("chat.delete", channel=channel, ts=ts)
+            return True
         except SlackError as exc:
-            if exc.error in _GONE:
-                return True
-            if exc.error in _UNDELETABLE:
-                return False
-            raise TransportError(f"slack:{exc.error}") from None
-        return True
+            error = exc.error
+        if error in _GONE:
+            return True
+        if error in _UNDELETABLE:
+            return False
+        # Raised outside the handler, so it carries no other exception.
+        raise TransportError(f"slack:{error}")

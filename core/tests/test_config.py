@@ -686,7 +686,14 @@ def test_the_email_section_validates(tmp_path: Path) -> None:
         assert "no login without TLS" in message and "kb-user" not in message
 
     # The sender is one plain address, never a display name or a list.
-    for sender in ("Hivewise <kb@example.test>", "kb@example.test, x@example.test", "kb"):
+    for sender in (
+        "Hivewise <kb@example.test>",
+        "kb@example.test, x@example.test",
+        "kb",
+        "=?utf-8?q?x=0D=0ABcc=3A_m=40evil=2Etest?=@example.test",
+        "=?x?=@example.test",
+        ".kb@example.test",
+    ):
         message = refused(EMAIL_TOML.replace('"kb@example.test"', f'"{sender}"'))
         assert "sender is not an address" in message and sender not in message
 
@@ -698,6 +705,12 @@ def test_the_email_section_validates(tmp_path: Path) -> None:
         message = refused(EMAIL_TOML + line)
         assert value not in message
     assert "host" in refused(EMAIL_TOML.replace('"smtp.example.test"', '""'))
+
+    # A username SMTP cannot send as ASCII is refused, and never quoted.
+    message = refused(EMAIL_TOML + 'username = "kb-usér"\n')
+    told = "kb-us" in message
+    assert not told
+    assert "username is not ASCII" in message
 
     # A password written here by mistake is refused, and the refusal never quotes it.
     message = refused(EMAIL_TOML + 'password = "pw-synthetic"\n')

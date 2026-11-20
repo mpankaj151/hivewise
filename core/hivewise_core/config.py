@@ -18,7 +18,7 @@ from pydantic import (
 
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.errors import ConfigError
-from hivewise_core.identities import verified_email
+from hivewise_core.identities import header_address
 from hivewise_core.models import (
     ANTHROPIC_BASE_URL,
     AnthropicCompleter,
@@ -319,9 +319,17 @@ class EmailConfig(_Section):
     @field_validator("sender")
     @classmethod
     def _one_plain_address(cls, value: str) -> str:
-        """One plain address, as a verified notice address is. The message names no value."""
-        if verified_email(value, True) != value:
+        """One plain address a header carries as it is. The message names no value."""
+        if not header_address(value):
             raise ValueError("sender is not an address")
+        return value
+
+    @field_validator("username")
+    @classmethod
+    def _an_ascii_username(cls, value: str | None) -> str | None:
+        """ASCII, as SMTP's login sends it. The message names no value."""
+        if value is not None and not value.isascii():
+            raise ValueError("username is not ASCII")
         return value
 
     @model_validator(mode="after")

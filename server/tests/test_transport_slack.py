@@ -421,3 +421,35 @@ def test_a_recipient_who_lost_the_scope_gets_no_slack_message(
     [message] = store.list_messages(notice_id=notice.id)
     assert fake.calls == []
     assert report.cancelled == [message.id]
+
+
+def test_no_other_exception_leaves_the_slack_transport(
+    transport: SlackTransport, fake: FakeSlack
+) -> None:
+    # Ruling T9-4: only RecipientUnreachable and TransportError leave the transport, each
+    # carrying no other exception.
+    errors: list[TransportError] = []
+    for method in ("conversations.open", "chat.postMessage", "chat.delete"):
+        for failure in (
+            RuntimeError("secret-detail"),
+            UnicodeEncodeError("ascii", "secret-detail", 0, 1, "secret-detail"),
+        ):
+            fake.fail[method] = [failure]
+            with pytest.raises(TransportError) as raised:
+                if method == "chat.delete":
+                    transport.delete("D0TEST:1700000000.000100")
+                else:
+                    transport.send(["p1"], NOTE, key=KEY)
+            assert type(raised.value) is TransportError
+            chained = raised.value.__cause__ is not None or raised.value.__context__ is not None
+            assert not chained
+            assert str(raised.value) == f"slack:{type(failure).__name__}"
+            errors.append(raised.value)
+    told = any("secret-detail" in f"{e!s} {e!r}" for e in errors)
+    assert not told
+
+    # A mapped Slack refusal carries no other exception either.
+    fake.fail["chat.postMessage"] = [refused("internal_error")]
+    with pytest.raises(TransportError) as raised:
+        transport.send(["p1"], NOTE, key=KEY)
+    assert raised.value.__context__ is None and raised.value.__cause__ is None

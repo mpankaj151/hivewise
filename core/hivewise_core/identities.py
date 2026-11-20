@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from datetime import datetime
+from email.headerregistry import Address
 
 from hivewise_core.records import Person
 from hivewise_core.sanitize import one_line_safe
@@ -104,3 +105,15 @@ def verified_email(email: str | None, verified: bool | None) -> str | None:
     if line != email.strip() or len(line) > NOTIFY_EMAIL_MAX:
         return None
     return line if re.fullmatch(_PLAIN_EMAIL, line) else None
+
+
+def header_address(address: str) -> bool:
+    """Whether `address` is one plain address (`verified_email`) that an email header
+    carries as it is: it holds no encoded word (`=?`), which the header parser would
+    decode, and that parser reads it as the same address."""
+    if verified_email(address, True) != address or "=?" in address:
+        return False
+    try:
+        return Address(addr_spec=address).addr_spec == address
+    except Exception:  # the parser's refusal, of whatever type: no such address
+        return False
