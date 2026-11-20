@@ -3,8 +3,10 @@
 A meeting file names its speakers by its own marks. A `.vtt` cue names one in a voice tag
 (`<v Name>`) or as `Name: ` at its start. A `.md` or `.docx` line names one as `Name: text`,
 `**Name:** text` or `**Name**: text`, after an optional list marker and time stamp, where `Name`
-is one to five words, the first starting with an upper-case letter. A later line of the same
-block stays with that speaker; any other text is unattributed.
+is one to five words, the first starting with an upper-case letter, and not a heading label
+of `NOT_SPEAKERS` (`Decision:`, `Action items:`, `Notes:`, ...): such a line is unattributed
+text, kept whole, so that its word is neither a speaker nor masked (final review I-1). A later
+line of the same block stays with that speaker; any other text is unattributed.
 
 Every input is untrusted, so every stage is O(n) in time and memory (controller ruling RF4-1).
 Each pattern is a module constant used only as its comment says (ruling R7-1), checked on a
@@ -56,6 +58,20 @@ BOLD_TURN = re.compile(r"\*\*(?P<name>[^*:\n]{1,80})\*\*:\s+(?P<text>\S.*)")
 PLAIN_TURN = re.compile(r"(?P<name>[^:\n]{1,80}):\s+(?P<text>\S.*)")
 _TURNS = (BOLD_COLON_TURN, BOLD_TURN, PLAIN_TURN)
 
+# The labels of meeting notes' headings, case-folded with single spaces: a turn-shaped line
+# whose name is one of them is unattributed text, never a speaker and never a mask term.
+NOT_SPEAKERS = frozenset(
+    {
+        "a", "action", "action item", "action items", "actions", "agenda", "attendees",
+        "background", "blockers", "context", "date", "decision", "decisions", "follow up",
+        "follow ups", "follow-up", "follow-ups", "followup", "followups", "location",
+        "next step", "next steps", "note", "notes", "notes and actions", "outcome", "outcomes",
+        "owner", "owners", "participants", "proposal", "proposals", "q", "question",
+        "questions", "risk", "risks", "status", "summary", "time", "title", "to do", "to-do",
+        "todo", "todos", "topic", "topics", "update", "updates",
+    }
+)  # fmt: skip
+
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _PARAGRAPH = _W + "p"
 _TEXT = _W + "t"
@@ -69,13 +85,20 @@ class MeetingParseError(HivewiseError):
     `"not a docx file"`, `"docx refused"` or `"unsupported file type"`, never the file's text."""
 
 
+def is_heading_label(name: str) -> bool:
+    """`name`, case-folded with its spaces collapsed, is one of `NOT_SPEAKERS`."""
+    return " ".join(name.casefold().split()) in NOT_SPEAKERS
+
+
 def is_speaker_name(name: str) -> bool:
     """One to five words of at most `SPEAKER_NAME_MAX` characters, the first starting with an
-    upper-case letter."""
+    upper-case letter, and no heading label."""
     name = name.strip()
     if not 1 <= len(name) <= SPEAKER_NAME_MAX:
         return False
-    return SPEAKER_NAME.fullmatch(name) is not None and name[0].isupper()
+    if SPEAKER_NAME.fullmatch(name) is None or not name[0].isupper():
+        return False
+    return not is_heading_label(name)
 
 
 class _Assembly:
@@ -115,8 +138,12 @@ class _Assembly:
             self._pieces = None
 
 
-def _turn(line: str) -> tuple[str, str] | None:
-    """The speaker and text of a line that starts a turn, else None."""
+_HEADING = "heading"  # what `_turn` answers for a line headed by a label of `NOT_SPEAKERS`
+
+
+def _turn(line: str) -> tuple[str, str] | str | None:
+    """The speaker and text of a line that starts a turn, `_HEADING` for a turn-shaped line
+    whose name is a heading label, else None."""
     pos = 0
     marker = LIST_MARKER.match(line)
     if marker is not None:
@@ -126,7 +153,11 @@ def _turn(line: str) -> tuple[str, str] | None:
         pos = stamp.end()
     for pattern in _TURNS:
         match = pattern.fullmatch(line, pos)
-        if match is not None and is_speaker_name(match["name"]):
+        if match is None:
+            continue
+        if is_heading_label(match["name"]):
+            return _HEADING
+        if is_speaker_name(match["name"]):
             return match["name"].strip(), match["text"].strip()
     return None
 
@@ -149,7 +180,9 @@ class _Blocks:
             self.end_block()
             return
         turn = _turn(line)
-        if turn is not None:
+        if turn == _HEADING and not (self.assembly.is_open and self.assembly.speaker is None):
+            self.assembly.open(None, line.strip())  # a heading ends a speaker's turn
+        elif isinstance(turn, tuple):
             self.assembly.open(*turn)
         elif self._in_block:
             self.assembly.extend("\n", line.strip())

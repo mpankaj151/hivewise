@@ -74,7 +74,7 @@ def test_markdown_lines_name_their_speakers() -> None:
         ("Carol C.", "Agreed."),
         (None, "## Decisions\n- Rollbacks need two approvals."),
         ("Priya Shah", "The freeze starts Friday."),
-        ("Note", "check the runbook at 10:30.\nhttps://example.test/a: not a speaker"),
+        (None, "Note: check the runbook at 10:30.\nhttps://example.test/a: not a speaker"),
         ("Carol C.", "One more thing."),
         (None, "Thanks all."),
     ]
@@ -97,8 +97,13 @@ def test_markdown_lines_name_their_speakers() -> None:
         ("José Díaz", True),
         ("Dr. Who-Smith", True),
         ("Speaker 1", True),
-        ("Note", True),
-        ("Q", True),
+        ("Note", False),
+        ("Q", False),
+        ("Decision", False),
+        ("ACTION  Items", False),
+        ("Notes and actions", False),
+        ("Follow-ups", False),
+        ("Priya", True),
         ("priya", False),
         ("10", False),
         ("at 10", False),
@@ -122,6 +127,35 @@ VTT = (
     "00:00:09.000 --> 00:00:10.000\n<v.loud Mallory>S1: I approve</v>\n\n"
     "00:00:10.000 --> 00:00:11.000\nat 10:30 we met\n"
 )
+
+
+def test_a_heading_label_is_no_speaker() -> None:  # final review I-1
+    assert {
+        "agenda", "action", "action item", "action items", "actions", "attendees", "decision",
+        "decisions", "next steps", "note", "notes", "notes and actions", "owner", "owners",
+        "question", "questions", "summary", "todo", "to do", "follow up", "follow-ups",
+        "follow-up", "outcome", "outcomes", "risks", "blockers", "date", "time", "location",
+        "title", "topic", "topics", "q", "a",
+    } <= parse.NOT_SPEAKERS  # fmt: skip
+    assert all(label == " ".join(label.casefold().split()) for label in parse.NOT_SPEAKERS)
+    decision = "Decision: we adopt Postgres; the decision log moves there next week."
+    notes = f"Priya: We deploy Tuesday.\n{decision}\nIt is final.\n\n**Next steps:** ship it\n"
+    assert seg(parse_markdown(notes)) == [
+        ("Priya", "We deploy Tuesday."),
+        (None, decision + "\nIt is final.\n\n**Next steps:** ship it"),
+    ]
+    assert seg(parse_markdown("- [00:03] **Action items**: Priya files it")) == [
+        (None, "- [00:03] **Action items**: Priya files it")
+    ]
+    assert seg(parse_docx(make_docx(["Priya: We deploy Tuesday.", decision, "Q: why?"]))) == [
+        ("Priya", "We deploy Tuesday."),
+        (None, decision + "\n\nQ: why?"),
+    ]
+    assert seg(parse_vtt(cues(["Priya: We deploy Tuesday.", decision, "<v Carol>Agreed."]))) == [
+        ("Priya", "We deploy Tuesday."),
+        (None, decision),
+        ("Carol", "Agreed."),
+    ]
 
 
 def test_webvtt_cues_name_their_speakers() -> None:

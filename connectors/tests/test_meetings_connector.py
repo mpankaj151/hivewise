@@ -509,6 +509,34 @@ def test_a_meeting_document_runs_through_the_team_pipeline(tmp_path: Path) -> No
     assert result.candidates[0].core.sources[0].type == "meeting"
 
 
+def test_a_heading_label_is_neither_a_speaker_nor_masked(tmp_path: Path) -> None:  # I-1
+    notes = (
+        "Priya Shah: Rollbacks need two approvals.\n\n"
+        "Decision: we adopt Postgres; the decision log moves there next week.\n"
+    )
+    put(tmp_path / "a.md", notes, minutes(1))
+    [doc] = fetch(tmp_path, 5).documents
+    assert [s.speaker for s in doc.segments] == ["Priya Shah", None]
+    extract = RecordingCompleter(OfflineCompleter())
+    result = run_team_document(
+        doc,
+        roles=team_roles(extract=extract),
+        config=PipelineConfig(),
+        scope=Scope.parse("team:platform"),
+        harvester_id="source:standup",
+        fallback_name="standup",
+        persons=speaker_persons(),
+        now=NOW,
+    )
+    kept = any("the decision log moves there" in p for p in extract.prompts)
+    assert kept
+    masked = any("[REDACTED:name] log" in p for p in extract.prompts)
+    assert not masked
+    authors = {c.core.author.display_name for c in result.candidates}
+    assert "Decision" not in authors
+    assert "Priya Shah" in authors
+
+
 def test_an_oversized_file_is_ignored_and_the_next_is_served(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:  # RF3-1, Review Focus 2
