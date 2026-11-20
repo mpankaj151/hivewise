@@ -71,12 +71,25 @@ class KBMeta(_Record):
 
 
 class Identities(_Record):
-    """A person's linked identities. Speaker names are linked only once confirmed."""
+    """A person's linked identities. Speaker names are linked only once confirmed.
+
+    `slack_user_id` alone is a claim; it is an address only once `slack_linked_at` records
+    an admin's link (`hivewise_core.identities.slack_address`). `notify_email` is the email
+    the OIDC issuer verified at sign-in, which only sign-in sets.
+    """
 
     oidc_subject: str | None = None
     slack_user_id: str | None = None
     git_email: str | None = None
     speaker_names: list[str] = Field(default_factory=list)
+    slack_linked_at: AwareDatetime | None = None
+    notify_email: str | None = None
+
+    @model_validator(mode="after")
+    def _linked_id(self) -> Self:
+        if self.slack_linked_at is not None and self.slack_user_id is None:
+            raise ValueError("a linked Slack id needs an id")
+        return self
 
 
 class Person(_Record):

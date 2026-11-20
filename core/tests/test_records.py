@@ -122,6 +122,15 @@ def test_identities_default_to_unlinked_and_forbid_extras() -> None:
         linked.git_email = "b@example.com"  # type: ignore[misc]
 
 
+def test_a_linked_time_needs_a_slack_id() -> None:
+    with pytest.raises(StoreError):
+        Identities.build(slack_linked_at=T0)
+    linked = Identities.build(slack_user_id="U1", slack_linked_at=T0)
+    assert (linked.slack_user_id, linked.slack_linked_at) == ("U1", T0)
+    blank = Identities()
+    assert (blank.slack_linked_at, blank.notify_email) == (None, None)
+
+
 def test_person_needs_an_id_and_a_name_and_defaults_to_a_non_admin() -> None:
     alice = Person(person_id="p1", display_name="Alice", teams=["platform"], org="acme")
     bob = Person(person_id="p2", display_name="Bob", teams=["finance"], org="acme")
