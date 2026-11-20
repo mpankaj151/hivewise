@@ -1,6 +1,7 @@
 """The Slack Web API client and the fake workspace it is tested against. No test opens a
 socket: every request is answered by `FakeSlack.handler` through `httpx.MockTransport`."""
 
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qsl
@@ -410,6 +411,43 @@ def test_the_identity_is_asked_once() -> None:
         )
     ]
     assert fake.client().identity().url == "https://x.test/"
+
+
+def test_a_workspace_url_that_is_not_a_plain_url_is_refused() -> None:  # fail closed at the source
+    def identity_of(url: str) -> SlackIdentity | SlackError:
+        fake = FakeSlack()
+        answer = {"ok": True, "team_id": "T", "user_id": "U", "url": url}
+        # ASCII-escaped JSON, as Slack's may be, so a lone surrogate arrives as an escape.
+        fake.fail["auth.test"] = [httpx.Response(200, content=json.dumps(answer))]
+        try:
+            return fake.client().identity()
+        except SlackError as exc:
+            return exc
+
+    refused = [
+        "https://acme\x00.slack.com/",  # a NUL
+        "https://acme\ud83d.slack.com/",  # a lone surrogate
+        "https://acme .slack.com/",  # a space
+        "https://acme.slack.com/\t",  # a control character
+        "https://acmé.slack.com/",  # outside RFC 3986's characters
+        "https://acme.slack.com/<x>",  # outside RFC 3986's characters
+        "https://acme.slack.com/" + "a" * 234,  # 257 characters
+        "https://" + "a" * 100_000,  # hostile length
+        "https:///archives",  # no host
+        "https://",  # no host
+        "https://[/",  # a host urlsplit refuses
+    ]
+    for url in refused:
+        result = identity_of(url)
+        named = isinstance(result, SlackError) and url in str(result)
+        assert not named  # the error names no value
+        assert isinstance(result, SlackError)
+        assert (result.method, result.error) == ("auth.test", "bad_response")
+    longest = "https://acme.slack.com/" + "a" * 233  # 256 characters: kept
+    for url in (longest, "https://acme-test.slack.com/", "https://x.test:443/a-b_c~d%20/"):
+        result = identity_of(url)
+        assert isinstance(result, SlackIdentity)
+        assert result.url == (url if url.endswith("/") else url + "/")
 
 
 def test_a_method_name_cannot_retarget_the_request() -> None:

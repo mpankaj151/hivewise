@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import os
 import re
+import string
 import time
 from collections.abc import Callable, Generator, Iterator
 from types import TracebackType
 from typing import Any, Self
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict
@@ -47,6 +49,12 @@ _ESCAPES: dict[int, str] = {
     ord(">"): "&gt;",
 }
 _ELLIPSIS = "…"
+
+# The workspace url `auth.test` gives, which every Slack link is built from: at most this long,
+# and only RFC 3986's characters (unreserved, reserved, and `%`), so no whitespace, control
+# character, lone surrogate or other non-ASCII text. Plain str checks, no pattern (R7-1).
+MAX_WORKSPACE_URL = 256
+_URL_CHARS = frozenset(string.ascii_letters + string.digits + "-._~:/?#[]@!$&'()*+,;=%")
 
 type Param = str | int | bool | None
 
@@ -252,7 +260,8 @@ class SlackClient:
                 return
 
     def identity(self) -> SlackIdentity:
-        """`auth.test`, asked once per client and kept."""
+        """`auth.test`, asked once per client and kept. A url that is not a plain `https://`
+        url with a host (`_workspace_url`) is `bad_response`, naming no value."""
         if self._identity is None:
             answer = self.call("auth.test")
             team_id, user_id, url = (answer.get(k) for k in ("team_id", "user_id", "url"))
@@ -260,13 +269,28 @@ class SlackClient:
                 isinstance(team_id, str)
                 and isinstance(user_id, str)
                 and isinstance(url, str)
-                and url.startswith("https://")
+                and _workspace_url(url)
             ):
                 raise SlackError("auth.test", "bad_response")
             if not url.endswith("/"):
                 url += "/"
             self._identity = SlackIdentity(team_id=team_id, user_id=user_id, url=url)
         return self._identity
+
+
+def _workspace_url(url: str) -> bool:
+    """Whether `url` is fit to build stored links from: `https://`, at most
+    `MAX_WORKSPACE_URL` characters (checked first, so the rest is bounded), only RFC 3986's
+    characters, and a host."""
+    if len(url) > MAX_WORKSPACE_URL or not url.startswith("https://"):
+        return False
+    if not all(char in _URL_CHARS for char in url):
+        return False
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        return False
+    return bool(host)
 
 
 def _answer(method: str, response: httpx.Response) -> dict[str, Any]:
