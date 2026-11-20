@@ -416,10 +416,13 @@ def _text_leaves_machine(config: Config) -> list[str]:
         )
     # The notifier's transports, in the order it tries them (controller ruling RF1-2). Only a
     # host is named: never the SMTP username, sender, password variable or port.
-    email = config.notifier.email
-    email_host = email.host if email is not None else "an unknown host"
     for transport in config.notifier.transports:
-        host = "slack.com" if transport == "slack" else email_host
+        if transport == "slack":
+            host = "slack.com"
+        else:
+            # Config refuses "email" in transports without [notifier.email].
+            assert config.notifier.email is not None
+            host = config.notifier.email.host
         leaves.append(
             "notices and dispute threads (item claims, excerpts, question text) are sent to "
             f"{host} by the notifier"

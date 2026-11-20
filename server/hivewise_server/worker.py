@@ -157,7 +157,7 @@ def build_transport(ctx: ServerContext) -> Transport | None:
     if not names:
         return None
     if len(names) != len(set(names)):
-        raise ConfigError("[notifier] transports names a transport twice")
+        raise ConfigError("a transport is named twice")
     missing = missing_transport_section(config)
     if missing is not None:
         raise ConfigError(missing)
@@ -400,6 +400,8 @@ def run(directory: Path, *, once: bool = False) -> None:
             lock=open_worker_lock(ctx.config),
         )
     finally:
-        close_built(connectors, transport)
-        signal.signal(signal.SIGTERM, previous)
-        ctx.close()
+        # Each step runs whatever the one before raised: callbacks run last-in, first-out.
+        with contextlib.ExitStack() as closing:
+            closing.callback(ctx.close)
+            closing.callback(signal.signal, signal.SIGTERM, previous)
+            closing.callback(close_built, connectors, transport)

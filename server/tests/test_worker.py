@@ -30,7 +30,7 @@ from hivewise_core.ingest_context import source_harvester_id
 from hivewise_core.notifier import Rendered, enqueue_review_queues
 from hivewise_core.records import MessageKind, MessageState, OutboxMessage, SourceState
 from hivewise_core.schema import new_item_id
-from hivewise_core.slack import MAX_WAITS
+from hivewise_core.slack import MAX_WAITS, SlackClient
 from hivewise_core.sources import build_connectors, opt_out
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import FakeClock
@@ -712,7 +712,11 @@ def test_the_email_domain_is_the_public_urls_host_alone(  # ruling C5
 def test_a_transport_named_without_its_section_is_a_config_error(
     ctx: ServerContext, seeded: Seeded
 ) -> None:
-    """A config changed after it was loaded is checked again, naming sections only."""
+    """A config changed after it was loaded is checked again, with the loader's words."""
+    ctx.config.slack = SlackConfig()
+    ctx.config.notifier.transports = ["slack", "slack"]
+    with pytest.raises(ConfigError, match="^a transport is named twice$"):
+        build_transport(ctx)
     ctx.config.slack = None
     ctx.config.notifier.transports = ["slack"]
     with pytest.raises(
@@ -843,6 +847,45 @@ def test_run_closes_every_slack_client_it_built(
     assert len(handed) == 1
     assert len(made) == 3
     assert all(client.is_closed for client in made)
+
+
+def test_a_close_that_raises_still_restores_the_handler_and_closes_the_store(
+    ctx: ServerContext, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each of `run`'s three closing steps runs whatever the one before raised."""
+    fake = FakeSlack()
+    _fake_slack_http(monkeypatch, fake)
+    monkeypatch.setenv("HIVEWISE_SLACK_BOT_TOKEN", FakeSlack.token)
+    ctx.config.worker.enabled = True
+    ctx.config.slack = SlackConfig()
+    ctx.config.sources.append(
+        source_config("chat", connector="slack", options={"channel": "C0PLATFORM"})
+    )
+    handlers: list[tuple[int, Any]] = []
+
+    def fake_signal(signum: int, handler: Any) -> Any:
+        handlers.append((signum, handler))
+        return "previous"
+
+    def failing_close(self: SlackClient) -> None:
+        raise RuntimeError("close-boom")
+
+    closed: list[str] = []
+    monkeypatch.setattr(worker.signal, "signal", fake_signal)
+    monkeypatch.setattr(worker.logging, "basicConfig", lambda **kw: None)
+    for name in ("hivewise_server", "hivewise_core"):
+        monkeypatch.setattr(logging.getLogger(name), "level", logging.getLogger(name).level)
+    monkeypatch.setattr(worker.ServerContext, "open", lambda directory: ctx)
+    monkeypatch.setattr(worker, "open_worker_lock", lambda config: FakeLock())
+    monkeypatch.setattr(worker, "tick", lambda ctx, **kw: None)
+    monkeypatch.setattr(ctx, "close", lambda: closed.append("close"))
+    monkeypatch.setattr(SlackClient, "close", failing_close)
+
+    with pytest.raises(RuntimeError, match="close-boom"):
+        run(Path("unused"), once=True)
+
+    assert [handler for _, handler in handlers][1:] == ["previous"]
+    assert closed == ["close"]
 
 
 def test_a_tick_harvests_a_meetings_folder_and_announces_its_queue_in_slack(
