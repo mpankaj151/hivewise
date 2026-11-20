@@ -1,6 +1,6 @@
 """Persons over HTTP: who a caller sees, and the admin API, the only path by which a person's
-teams, org, admin flag, display name and linked identities change after sign-in (spec Identity
-and scopes > People).
+teams, org, admin flag, display name and linked identities (but `notify_email`, which sign-in
+alone sets) change after sign-in (spec Identity and scopes > People).
 
 Every handler resolves its caller, then reads its body (its only await), then runs its store
 calls inside the caller's one acting block. A bot neither reads nor administers persons: it is
@@ -30,6 +30,7 @@ from starlette.responses import Response
 
 from hivewise_core.disputes import reroute_open_disputes
 from hivewise_core.errors import ConfigError, NotFound
+from hivewise_core.identities import link_slack
 from hivewise_core.ingest_context import audit
 from hivewise_core.questions import reroute_open_questions
 from hivewise_core.records import Person
@@ -44,7 +45,8 @@ from hivewise_server.routes import RouteSpec, ctx_of, envelope, run_handler
 
 # What a refusal of text holding U+0000 names, on every persons route.
 PERSONS_API_TEXT = "persons API text"
-# The fields only an admin sets; a person also links their own Slack and git identities.
+# The fields only an admin sets; a person also sets their own Slack and git identities,
+# though their own Slack id stays a claim until an admin links it.
 ADMIN_FIELDS = frozenset({"display_name", "teams", "org", "admin"})
 # Every text a person record holds is one line of at most sign-in's display-name length: a
 # display name longer is cut to it, an identifier longer refused.
@@ -236,11 +238,17 @@ def _updated(person: Person, body: UpdatePersonBody) -> Person:
     if body.admin is not None:
         fields["admin"] = body.admin
         fields["admin_demoted"] = not body.admin
-    linked = {
+    linked: dict[str, object] = {
         name: None if value is None else _line(name, value)
         for name, value in (("slack_user_id", body.slack_user_id), ("git_email", body.git_email))
         if name in given
     }
+    if "slack_user_id" in linked:
+        # A Slack id stays linked only while it is the id already stored; any other is a
+        # claim, and null clears the id and its link alike.
+        stored = person.identities.slack_user_id
+        same = stored is not None and linked["slack_user_id"] == stored
+        linked["slack_linked_at"] = person.identities.slack_linked_at if same else None
     if linked:
         fields["identities"] = person.identities.replace(**linked)
     return person.replace(**fields)
@@ -280,6 +288,10 @@ def _update(
     with ctx.store.batch():
         person, others = _fresh(ctx, person_id)
         new = _updated(person, body)
+        cleared: list[Person] = []
+        slack_line = new.identities.slack_user_id  # `_updated` ran `_line` on it first
+        if caller.admin and body.slack_user_id is not None and slack_line is not None:
+            new, cleared = link_slack(new, others, slack_line, now=ctx.clock())
         if body.display_name is not None and name_held(others, normalise_claim(new.display_name)):
             raise ValueError("display name is held by another person")
         try:
@@ -290,6 +302,16 @@ def _update(
         if person.admin and not new.admin and not any(p.admin for p in others):
             raise ValueError("the last admin cannot step down")
         _put(ctx, caller, new, "update_person")
+        for other in cleared:
+            ctx.store.put_person(other, actor=caller.actor)
+            audit(
+                ctx.store,
+                action="unlink_slack",
+                item_id=None,
+                related_id=other.person_id,
+                actor=caller.actor,
+                now=ctx.clock(),
+            )
     if (new.teams, new.org) != (person.teams, person.org):
         # Routing runs again when scope membership changes (spec Topic owners).
         context = ctx.ingest_context()
@@ -395,6 +417,12 @@ async def update(request: Request) -> Response:
     holds (`name_held`), put one team in two orgs, or leave no admin, as the store holds the
     persons inside the write's batch, is refused with nothing written. A change of teams or
     org routes every open dispute again, at once.
+
+    A person's own `slack_user_id` is a claim: stored, linked only while it is the id already
+    linked. An admin's is a link (`link_slack`): refused (400, nothing written) unless it is
+    one Slack user id and no other person holds it linked; each other person who only
+    claimed it loses the claim, audited `unlink_slack`. Null clears the id and its link. No
+    body sets `slack_linked_at` or `notify_email`.
     """
     person_id = request.path_params["person_id"]
     return await run_handler(request, UpdatePersonBody, partial(_update, person_id=person_id))

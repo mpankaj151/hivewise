@@ -152,3 +152,40 @@ def test_a_held_name_is_disambiguated_by_the_person_id_within_80_characters() ->
     holders.append(Person(person_id="p4", display_name=once))
     twice = unique_display_name(long, PID, holders)
     assert twice == "N" * 51 + f" ({PID})" and len(twice) == DISPLAY_NAME_LIMIT
+
+
+def test_sign_in_keeps_the_verified_email_for_notices(store: Store, clock: FakeClock) -> None:
+    claims = Claims(sub="s1", email="alice@example.test", email_verified=True)
+    first = sign_in(store, claims, admin_emails=[], now=clock())
+    assert first.identities.notify_email == "alice@example.test"
+    unverified = Claims(sub="s2", email="bob@example.test", email_verified=False)
+    assert sign_in(store, unverified, admin_emails=[], now=clock()).identities.notify_email is None
+
+    # A later sign-in stores a new verified email.
+    moved = claims.model_copy(update={"email": "alice@new.example.test"})
+    sign_in(store, moved, admin_emails=[], now=clock())
+    stored = store.get_person(first.person_id)
+    assert stored is not None and stored.identities.notify_email == "alice@new.example.test"
+
+    # Claims with no email change no address and write nothing but sign_in.
+    seen = len(store.query_audit())
+    assert sign_in(store, Claims(sub="s1"), admin_emails=[], now=clock()) == stored
+    assert store.get_person(first.person_id) == stored
+    assert _actions(store, seen) == [("sign_in", first.person_id)]
+    # Nor does a verified email that is not one plain address.
+    forged = Claims(sub="s1", email="x@y.test\nBcc: z@y.test", email_verified=True)
+    assert sign_in(store, forged, admin_emails=[], now=clock()) == stored
+    assert store.get_person(first.person_id) == stored
+
+
+def test_a_verified_address_is_one_persons(store: Store, clock: FakeClock) -> None:
+    shared = Claims(sub="s1", email="shared@example.test", email_verified=True)
+    old = sign_in(store, shared, admin_emails=[], now=clock())
+    seen = len(store.query_audit())
+    again = Claims(sub="s2", email="Shared@Example.test", email_verified=True)
+    new = sign_in(store, again, admin_emails=[], now=clock())
+    fresh, stale = store.get_person(new.person_id), store.get_person(old.person_id)
+    assert fresh is not None and fresh.identities.notify_email == "Shared@Example.test"
+    assert stale is not None and stale.identities.notify_email is None
+    rows = [(e.action, e.related_id) for e in store.query_audit()[seen:]]
+    assert ("unlink_email", old.person_id) in rows
