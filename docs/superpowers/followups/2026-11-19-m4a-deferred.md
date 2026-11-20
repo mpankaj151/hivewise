@@ -100,9 +100,9 @@ M4a, open questions, was built from `docs/superpowers/plans/2026-11-15-hivewise-
 
 ## Carried to M4b, M4c and later
 
-- **Live screen on questions (follow-up):** let `run_questions` take a screen role from the config's `[models.screen]`, add injection rows the deterministic prescreen misses, and measure a live screen on questions.
-- **A buggy sweep (M4c, both sweeps):** log its type and record the sweep time, so a programming error is not retried on every request (T11-1).
-- **An expired flagged question whose reviewer left the scope** is never rerouted and can be requeued by no one. It is never served (final-review Minor 6).
+- **Live screen on questions (follow-up):** let `run_questions` take a screen role from the config's `[models.screen]`, add injection rows the deterministic prescreen misses, and measure a live screen on questions. (done M4c-1: Task 12)
+- **A buggy sweep (M4c, both sweeps):** log its type and record the sweep time, so a programming error is not retried on every request (T11-1). (done M4c-1: Task 2)
+- **An expired flagged question whose reviewer left the scope** is never rerouted and can be requeued by no one. It is never served (final-review Minor 6). (decided M4c-1: deferred to M5)
 - **Notice flags (M4b notifier):** a notice from an approved flagged question carries its excerpt with no flag. The M4b notifier's render must not send flagged text (final-review Minor 7). (decided M4b: Task 10 render)
 - **Re-notification (M4b):** a kept expert who dismissed their own `question_assigned` notice gets a new one at the next re-check (Task 8). (decided M4b: intended, one message per reopen; Task 10)
 
