@@ -86,6 +86,12 @@ def test_linking_clears_claims_and_refuses_a_second_link() -> None:
         ("a@b@c.test", True, None),
         ("no-at-sign", True, None),
         ("a" * 250 + "@x.test", True, None),
+        # NOTIFY_EMAIL_MAX characters exactly is kept.
+        ("a" * 247 + "@x.test", True, "a" * 247 + "@x.test"),
+        # An invisible character makes another mailbox than the one it would print as: the
+        # address is kept only exactly as the issuer verified it.
+        ("alice\u200b@example.test", True, None),
+        ("alice@example.test\u202e", True, None),
     ],
 )
 def test_a_notice_address_is_a_verified_plain_address(

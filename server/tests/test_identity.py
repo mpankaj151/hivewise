@@ -189,3 +189,28 @@ def test_a_verified_address_is_one_persons(store: Store, clock: FakeClock) -> No
     assert stale is not None and stale.identities.notify_email is None
     rows = [(e.action, e.related_id) for e in store.query_audit()[seen:]]
     assert ("unlink_email", old.person_id) in rows
+
+    # A person already stored who signs in with an address another holds takes it too.
+    seen = len(store.query_audit())
+    back = sign_in(store, shared, admin_emails=[], now=clock())
+    assert back.person_id == old.person_id
+    fresh, stale = store.get_person(old.person_id), store.get_person(new.person_id)
+    assert fresh is not None and fresh.identities.notify_email == "shared@example.test"
+    assert stale is not None and stale.identities.notify_email is None
+    unlinked = [e.related_id for e in store.query_audit()[seen:] if e.action == "unlink_email"]
+    assert unlinked == [new.person_id]
+
+
+def test_an_admin_grant_and_a_new_address_are_one_write(store: Store, clock: FakeClock) -> None:
+    dev = Claims(sub="s1", email="dev@example.test", email_verified=True)
+    person = sign_in(store, dev, admin_emails=[], now=clock())
+    assert not person.admin
+    seen = len(store.query_audit())
+    moved = dev.model_copy(update={"email": "dev@new.example.test"})
+    both = sign_in(store, moved, admin_emails=["dev@new.example.test"], now=clock())
+    assert both.admin and both.identities.notify_email == "dev@new.example.test"
+    assert store.get_person(person.person_id) == both
+    assert _actions(store, seen) == [
+        ("put_person", person.person_id),
+        ("sign_in", person.person_id),
+    ]
