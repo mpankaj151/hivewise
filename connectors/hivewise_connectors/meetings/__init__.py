@@ -9,16 +9,25 @@ own tools export or sync their meeting files. The folder is never trusted:
   and opens the file ``O_NOFOLLOW | O_NONBLOCK``, so a path swapped for a link or a FIFO since
   the walk is never read.
 - A file is read up to ``MAX_FILE_BYTES``; a hidden name, a name that is not strict UTF-8
-  (ruling R9-1), or a suffix other than ``SUFFIXES`` is left out.
+  (ruling R9-1), or a suffix other than ``SUFFIXES`` is left out. A file with more than one
+  link (``st_nlink``) is never read: a hard link can bring in a file from outside the folder
+  (ruling T6-3, fail closed; a hard-linked export is skipped).
+- The walk goes at most ``MAX_DEPTH`` directories below the folder (ruling T6-1): ``fwalk``
+  holds one descriptor per ancestor, so a deeper chain would run the worker out of them and
+  stop the source on every fetch. Each directory pruned there is counted and logged.
 - One guard per file (ruling R9-2): whatever one file raises makes it ignored, counted and
   logged by a reason word or an exception type alone, never its path, name or text. Only the
-  folder itself failing stops the source.
+  folder itself failing stops the source. ``fwalk``'s ``onerror`` covers only its opens of
+  subdirectories: its root open and any ``scandir`` failure raise, and are left to raise, since
+  a partial walk could let the cursor pass files it never saw. A folder gone or replaced by a
+  file between the check and the walk is ``ConnectorError("meetings:folder")``.
 - No file name reaches a stored link: ``meeting_link`` holds a hash of the path.
 """
 
 from __future__ import annotations
 
 import hashlib
+import itertools
 import logging
 import os
 import stat
@@ -32,6 +41,7 @@ from hivewise_core.connectors import Document, FetchResult
 from hivewise_core.errors import ConnectorError
 
 __all__ = [
+    "MAX_DEPTH",
     "MAX_FILE_BYTES",
     "SUFFIXES",
     "MeetingsConnector",
@@ -44,6 +54,7 @@ logger = logging.getLogger(__name__)
 
 SUFFIXES = frozenset({".md", ".vtt", ".docx"})
 MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_DEPTH = 32  # directories below the folder (ruling T6-1)
 _READ_CHUNK = 1024 * 1024
 _FOLDER = "."  # the folder's own key among the walked directories
 
@@ -121,10 +132,20 @@ class MeetingsConnector:
     def _walk(self, now: datetime) -> _Walk:
         """Every counted file under the folder, keyed by its POSIX path relative to it.
 
-        ``fwalk``'s own errors are ignored, so an unreadable subdirectory is skipped.
+        A subdirectory ``fwalk`` cannot open is skipped (its ``onerror``). Its root open and its
+        ``scandir`` raise: a root gone or no longer a directory (which ``fwalk`` answers with no
+        entry at all) is the folder's own failure, and anything else propagates, so no partial
+        walk moves the cursor.
         """
         walk = _Walk()
-        for dirpath, dirnames, filenames, dirfd in os.fwalk(self.folder, follow_symlinks=False):
+        entries = os.fwalk(self.folder, follow_symlinks=False)
+        try:
+            first = next(entries, None)
+        except (FileNotFoundError, NotADirectoryError):
+            raise ConnectorError("meetings:folder") from None
+        if first is None:  # fwalk yields its root unless the root is no longer a directory
+            raise ConnectorError("meetings:folder")
+        for dirpath, dirnames, filenames, dirfd in itertools.chain([first], entries):
             directory = os.path.relpath(dirpath, self.folder)
             try:
                 info = os.fstat(dirfd)
@@ -133,6 +154,12 @@ class MeetingsConnector:
                 continue
             walk.directories[directory] = (info.st_dev, info.st_ino)
             dirnames[:] = [name for name in dirnames if not name.startswith(".") and _utf8(name)]
+            depth = 0 if directory == _FOLDER else directory.count("/") + 1
+            if dirnames and depth + 1 > MAX_DEPTH:
+                for _ in dirnames:
+                    walk.ignored += 1
+                    self._ignored("too_deep")
+                dirnames[:] = []
             for name in filenames:
                 try:
                     self._count(walk, directory, name, dirfd, now)
@@ -178,6 +205,8 @@ class MeetingsConnector:
                 raise FileNotFoundError(relative)
             if not stat.S_ISREG(info.st_mode):
                 raise _Ignored("not_regular")
+            if info.st_nlink != 1:  # a hard link can name a file from outside the folder
+                raise _Ignored("linked")
             data = _read(fd, MAX_FILE_BYTES + 1)
             if len(data) > MAX_FILE_BYTES:
                 raise _Ignored("too_large")

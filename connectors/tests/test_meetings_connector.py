@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import re
@@ -205,6 +206,24 @@ def test_a_path_swapped_after_the_walk_is_never_read(
     assert result.ignored == 0
     read = vault_read(result)
     assert not read
+
+    # The directory swapped for another real one holding the very same file: a hard link moved
+    # across, then the old name removed, so the file's inode matches and st_nlink is 1 again.
+    # The directory is checked before the file is opened; only its inode check sees this swap.
+    folder, _ = scene("directory-swapped")
+
+    def swap_directory() -> None:
+        other = folder / "other"
+        other.mkdir()
+        os.link(folder / "sub" / "real.md", other / "real.md")
+        (folder / "sub").rename(folder.parent / "moved")
+        other.rename(folder / "sub")
+        (folder.parent / "moved" / "real.md").unlink()
+
+    swapping_after(folder, swap_directory, "sub")
+    result = fetch(folder, 10)
+    assert result.documents == []
+    assert result.ignored == 0
     monkeypatch.undo()
 
     # No swap: every open is recorded, fwalk's own among them.
@@ -235,7 +254,10 @@ def test_a_path_swapped_after_the_walk_is_never_read(
 
 
 def test_a_file_that_is_no_meeting_is_passed_not_retried(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:  # Review Focus 2
     caplog.set_level(logging.WARNING)
     monkeypatch.setattr(meetings, "MAX_FILE_BYTES", 32)
@@ -257,6 +279,22 @@ def test_a_file_that_is_no_meeting_is_passed_not_retried(
     assert again.ignored == 0
     assert again.documents == []
     assert not any("a file was ignored" in r.getMessage() for r in caplog.records)
+
+    # Ruling T6-2: at most MAX_FILE_BYTES + 1 bytes are read, whatever fstat says.
+    real_read = os.read
+    total = 0
+
+    def counting(fd: int, n: int) -> bytes:
+        nonlocal total
+        data = real_read(fd, n)
+        total += len(data)
+        return data
+
+    monkeypatch.setattr(meetings.os, "read", counting)
+    big_only = tmp_path_factory.mktemp("big-only")  # a folder of its own
+    put(big_only / "big.md", b"x" * 64, minutes(3))
+    assert fetch(big_only).ignored == 1
+    assert total <= meetings.MAX_FILE_BYTES + 1
 
     monkeypatch.undo()  # the cap back, so the one-cue file is not too large
     put(empty, vtt("Hello."), minutes(4), after=big)
@@ -541,3 +579,84 @@ def test_a_long_turn_reaches_the_extract_role(tmp_path: Path) -> None:  # RF3-2
     assert any("step 79" in p for p in extract.prompts)
     omitted = any(c.core.claim == OMITTED for c in result.candidates)
     assert not omitted
+
+
+def test_a_chain_too_deep_is_left_out_and_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:  # ruling T6-1: fwalk holds one descriptor per ancestor
+    caplog.set_level(logging.WARNING)
+    assert meetings.MAX_DEPTH == 32
+    monkeypatch.setattr(meetings, "MAX_DEPTH", 3)
+    top = put(tmp_path / "top.md", "Carol C.: Top.", minutes(1))
+    mid = put(tmp_path / "d" / "d" / "d" / "mid.md", "Carol C.: Middle.", minutes(2), after=top)
+    # Depth 3 is the last walked; a file one directory deeper is already left out.
+    four = put(tmp_path.joinpath(*["d"] * 4, "four.md"), "Carol C.: Four.", minutes(3), after=mid)
+    put(tmp_path.joinpath(*["d"] * 6, "deep.md"), "Carol C.: Deep.", minutes(4), after=four)
+    result = fetch(tmp_path)
+    assert files(result) == ["top.md", "d/d/d/mid.md"]
+    assert result.ignored == 1  # the one directory pruned, d/d/d/d
+    assert ignored_reasons(caplog) == ["too_deep"]
+    named = "d/d" in caplog.text
+    assert not named
+
+
+def test_a_hard_link_is_never_read(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:  # ruling T6-3, fail closed
+    caplog.set_level(logging.WARNING)
+    folder = tmp_path / "folder"
+    secret = put(tmp_path / "outside" / "secret.md", VAULT, minutes(1))
+    put(folder / "real.md", "Carol C.: Agreed.", minutes(2), after=secret)
+    os.link(secret, folder / "linked.md")
+    result = fetch(folder)
+    assert files(result) == ["real.md"]
+    assert result.ignored == 1
+    assert ignored_reasons(caplog) == ["linked"]
+    read = vault_read(result) or "vault" in caplog.text
+    assert not read
+
+
+def test_an_unstattable_file_is_retried(tmp_path: Path) -> None:  # M-2
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root stats a file in a directory it cannot search")
+    a = put(tmp_path / "ro" / "a.md", "Carol C.: Locked.", minutes(1))
+    put(tmp_path / "b.md", "Carol C.: Open.", minutes(2), after=a)
+    connector = MeetingsConnector("standup", str(tmp_path))
+    (tmp_path / "ro").chmod(0o444)  # listable, not searchable: its files cannot be stat'ed
+    try:
+        first = connector.fetch_since(None, now=NOW, limit=10)
+    finally:
+        (tmp_path / "ro").chmod(0o755)
+    assert files(first) == ["b.md"]
+    assert first.next_cursor is not None
+    assert json.loads(first.next_cursor)["retry"] == ["ro/a.md"]
+    second = connector.fetch_since(first.next_cursor, now=NOW, limit=10)
+    assert files(second) == ["ro/a.md"]
+
+
+def test_only_documents_count_against_the_limit(tmp_path: Path) -> None:  # M-2
+    bad = put(tmp_path / "bad.docx", b"nope", minutes(1))
+    put(tmp_path / "good.md", "Carol C.: Agreed.", minutes(2), after=bad)
+    result = fetch(tmp_path, 1)
+    assert files(result) == ["good.md"]
+    assert result.ignored == 1
+
+
+def test_a_folder_gone_during_the_walk_is_the_sources_own_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:  # M-5
+    real_fwalk = os.fwalk
+    for then in ("gone", "a-file"):
+        folder = tmp_path / then
+        folder.mkdir()
+
+        def walk(top: str, *args: Any, then: str = then, **kwargs: Any) -> Iterator[Any]:
+            os.rmdir(top)  # after the pre-open, before fwalk's own root open
+            if then == "a-file":
+                Path(top).write_text("x")
+            yield from real_fwalk(top, *args, **kwargs)
+
+        monkeypatch.setattr(meetings.os, "fwalk", walk)
+        with pytest.raises(ConnectorError) as raised:
+            fetch(folder)
+        assert str(raised.value) == "meetings:folder"
