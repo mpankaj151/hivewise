@@ -337,3 +337,33 @@ def test_status_lists_a_reviewers_sources_and_an_admins_outbox(
     admin = _status(client, person_bearer(issuer, "p0"))
     assert admin.outbox == OutboxCounts(pending=1, failed=1, undeletable=0)
     assert admin.sources[0].documents_waiting == 0  # p0 reads no scope
+
+
+def test_status_counts_the_outbox_without_listing_it(
+    client: TestClient,
+    ctx: ServerContext,
+    issuer: FakeIssuer,
+    seeded: Seeded,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for state in (MessageState.PENDING, MessageState.PENDING, MessageState.FAILED):
+        message = OutboxMessage.build(
+            id=new_item_id(),
+            kind=MessageKind.REVIEW_QUEUE,
+            recipients=["p1"],
+            source="standup",
+            state=state,
+            created_at=clock(),
+            not_before=clock(),
+        )
+        ctx.store.put_message(message, actor="test")
+
+    def no_listing(**filters: object) -> list[OutboxMessage]:
+        raise AssertionError("the outbox is counted, never listed")
+
+    monkeypatch.setattr(ctx.store, "list_messages", no_listing)
+    admin = _status(client, person_bearer(issuer, "p0"))
+    assert admin.outbox.model_dump() == {"pending": 2, "failed": 1, "undeletable": 0}
+    member = _status(client, person_bearer(issuer, "p1"))
+    assert member.outbox.model_dump() == {"pending": 0, "failed": 0, "undeletable": 0}

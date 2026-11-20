@@ -186,3 +186,10 @@ def test_every_postgres_test_skips_cleanly_without_a_dsn(monkeypatch: pytest.Mon
     monkeypatch.setenv("HIVEWISE_PG_DSN", "")
     with pytest.raises(pytest.skip.Exception):
         require_dsn()
+
+
+def test_the_postgres_outbox_is_filtered_by_the_query() -> None:
+    import hivewise_postgres.store
+
+    # The query is list_messages' only filter: no message is parsed to be filtered in Python.
+    assert not hasattr(hivewise_postgres.store, "message_matches")

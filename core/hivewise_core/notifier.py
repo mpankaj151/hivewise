@@ -389,8 +389,10 @@ def enqueue_dispute_threads(
             created.append(made)
     sent_threads = [
         message
-        for message in store.list_messages(states={MessageState.SENT})
-        if message.kind is MessageKind.DISPUTE_THREAD and message.event == "opened"
+        for message in store.list_messages(
+            states={MessageState.SENT}, kind=MessageKind.DISPUTE_THREAD
+        )
+        if message.event == "opened"
     ]
     for opened in sent_threads:
         if _close_action(store, opened, graph=graph) is None:
