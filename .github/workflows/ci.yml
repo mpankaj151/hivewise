@@ -35,6 +35,8 @@ jobs:
         run: uv run python -m hivewise_evals --suite corpus
       - name: team pipeline privacy gates (redaction recall, names in prompts, planted injections)
         run: uv run python -m hivewise_evals --suite team
+      - name: sources corpus gates (meetings and Slack through harvest, review and ingest)
+        run: uv run python -m hivewise_evals --suite sources
   compose-e2e:
     runs-on: ubuntu-latest
     # Compose interpolates the whole file for every subcommand, logs and down included, and
