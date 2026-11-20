@@ -1,6 +1,7 @@
 import io
 import lzma
 import struct
+import tracemalloc
 import zipfile
 import zlib
 from collections.abc import Callable, Sequence
@@ -82,6 +83,9 @@ def test_markdown_lines_name_their_speakers() -> None:
     assert seg(parse_markdown("one\r\n\r\ntwo")) == [(None, "one\n\ntwo")]
     # Ruling RF4-1: a name enters bounded; a longer mark is no name, and its line is text.
     assert seg(parse_markdown("A" * 81 + ": x")) == [(None, "A" * 81 + ": x")]
+    # Ruling T5-3: a line of any Unicode whitespace is blank, so no segment is ever empty.
+    assert parse_markdown("\u3000") == []
+    assert seg(parse_markdown("Aa: x\n\n\xa0\n\nBb: y")) == [("Aa", "x"), ("Bb", "y")]
 
 
 @pytest.mark.parametrize(
@@ -132,6 +136,8 @@ def test_webvtt_cues_name_their_speakers() -> None:
     assert parse_vtt(cue("<b> </b>")) == []  # a cue with an empty body is skipped
     # Ruling RF4-1: a voice tag's name is cut to SPEAKER_NAME_MAX where it enters.
     assert seg(parse_vtt(cue("<v " + "A" * 100 + ">x"))) == [("A" * 80, "x")]
+    # Ruling T5-2: a name cut at a space keeps no trailing space, so one name is one mask term.
+    assert seg(parse_vtt(cue("<v " + "A" * 79 + " B>x"))) == [("A" * 79, "x")]
     titled = "WEBVTT - a title\r\n\r\n00:01.000 --> 00:02.000\r\nHello."
     assert seg(parse_vtt(titled)) == [(None, "Hello.")]
     for text in ["", "WEBVTTX\n", "1\n00:00:01.000 --> 00:00:02.000\nhi"]:
@@ -165,6 +171,9 @@ def test_docx_paragraphs_are_read_as_blocks() -> None:
     ]
     assert seg(parse_docx(make_docx(["A < B & C"]))) == [(None, "A < B & C")]
     assert parse_docx(make_docx([])) == []
+    # Ruling T5-3: a paragraph of Unicode whitespace adds no segment.
+    blank_between = make_docx(["Aa: x", "\u3000", "Bb: y"])
+    assert seg(parse_docx(blank_between)) == [("Aa", "x"), ("Bb", "y")]
 
 
 def test_a_hostile_docx_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:  # Review Focus 2
@@ -190,6 +199,15 @@ def test_a_hostile_docx_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:  # 
     with pytest.raises(lzma.LZMAError), zipfile.ZipFile(io.BytesIO(lzma_zip)) as archive:
         archive.read("word/document.xml")  # the premise: the read raises lzma.LZMAError (R7-2)
 
+    bzip2_zip = bytearray(
+        member(xml(f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"), zipfile.ZIP_BZIP2)
+    )
+    start = member_stream(bzip2_zip)
+    for i in range(start + 20, start + 60):
+        bzip2_zip[i] ^= 0xFF
+    with pytest.raises(OSError), zipfile.ZipFile(io.BytesIO(bzip2_zip)) as archive:
+        archive.read("word/document.xml")  # the premise: the read raises OSError (M4)
+
     not_docx = [
         b"nope",
         make_docx(["x"])[:30],
@@ -197,12 +215,19 @@ def test_a_hostile_docx_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:  # 
         member("<w:document"),
         bytes(deflated),
         bytes(lzma_zip),
+        bytes(bzip2_zip),
     ]
     for data in not_docx:
         assert refused_as(data) == "not a docx file"
 
     entity = '<!DOCTYPE x [<!ENTITY a "b">]><x/>'
-    for data in [member(entity), member(entity.encode("utf-16-le")), member(b"\xff\xfe<x/>")]:
+    refused = [
+        member(entity),
+        member(entity.encode("utf-16-le")),
+        member(b"\xff\xfe<x/>"),
+        member("<!DOCTYPE x><x/>"),  # a DTD with no entity (M3)
+    ]
+    for data in refused:
         assert refused_as(data) == "docx refused"
 
     # Ruling RF4-1: the tags and attributes a document may hold, with the real constants.
@@ -227,6 +252,35 @@ def test_a_hostile_docx_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:  # 
 
     monkeypatch.setattr(parse, "MAX_XML_BYTES", 1000)
     assert refused_as(make_docx(["word " * 400])) == "docx refused"
+
+
+def test_a_docx_compressed_but_not_deflated_is_refused_unread() -> None:  # ruling T5-1
+    """A bzip2 or LZMA member is decompressed whole before zipfile cuts it to the bytes asked
+    for, so a few KB can allocate gigabytes. OOXML allows only stored and deflated parts."""
+    chunk = b"a" * (1 << 20)
+    for compression in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+        buffer = io.BytesIO()
+        with (
+            zipfile.ZipFile(buffer, "w", compression) as archive,
+            archive.open("word/document.xml", "w") as stream,
+        ):
+            for _ in range(64):  # 64 MB of "a", a few KB compressed
+                stream.write(chunk)
+        data = buffer.getvalue()
+        tracemalloc.start()
+        try:
+            with pytest.raises(MeetingParseError) as raised:
+                parse_docx(data)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 16 * 1024 * 1024, (compression, peak)
+        assert str(raised.value) == "not a docx file"
+
+
+def test_extending_no_open_segment_is_an_internal_error() -> None:  # M5
+    with pytest.raises(RuntimeError):
+        parse._Assembly().extend("\n", "x")
 
 
 def test_every_pattern_meets_its_hostile_input() -> None:  # R7-1, Review Focus 2; no timing

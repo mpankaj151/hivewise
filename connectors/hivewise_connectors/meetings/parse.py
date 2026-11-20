@@ -104,7 +104,8 @@ class _Assembly:
         self._pieces = [text]
 
     def extend(self, separator: str, text: str) -> None:
-        assert self._pieces is not None
+        if self._pieces is None:  # every caller extends only an open segment
+            raise RuntimeError("no open segment to extend")
         self._pieces.append(separator)
         self._pieces.append(text)
 
@@ -131,7 +132,9 @@ def _turn(line: str) -> tuple[str, str] | None:
 
 
 def _is_blank(line: str) -> bool:
-    return not line.strip(" \t")
+    """A line of whitespace only, any Unicode whitespace (ruling T5-3), so that no segment is
+    ever empty."""
+    return not line.strip()
 
 
 class _Blocks:
@@ -210,7 +213,8 @@ def _cue(block: list[str]) -> tuple[str | None, str] | None:
     speaker: str | None = None
     voice = VOICE_TAG.match(payload)
     if voice is not None:
-        name = " ".join(_unescape(voice[1]).split())[:SPEAKER_NAME_MAX]
+        # Cut, then stripped again, so that a name cut at a space is one mask term (T5-2).
+        name = " ".join(_unescape(voice[1]).split())[:SPEAKER_NAME_MAX].rstrip()
         if name:
             speaker = name
     text = VTT_TAG.sub("", payload)
@@ -260,12 +264,19 @@ def parse_vtt(text: str) -> list[Segment]:
     return assembly.segments
 
 
+# OOXML (ECMA-376 Part 2) allows a part only stored or deflated. zipfile gives an inflater the
+# most it may return, but decompresses a bzip2 or LZMA member whole before cutting it to the
+# bytes asked for, so a member of a few KB could allocate gigabytes (ruling T5-1).
+_DOCX_COMPRESSION = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+
+
 def _read_document_xml(data: bytes) -> bytes:
-    with (
-        zipfile.ZipFile(io.BytesIO(data)) as archive,
-        archive.open("word/document.xml") as member,
-    ):
-        return member.read(MAX_XML_BYTES + 1)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        info = archive.getinfo("word/document.xml")
+        if info.compress_type not in _DOCX_COMPRESSION:
+            raise MeetingParseError("not a docx file")
+        with archive.open(info) as member:
+            return member.read(MAX_XML_BYTES + 1)
 
 
 def _refused(text: str) -> bool:
@@ -320,6 +331,8 @@ def parse_docx(data: bytes) -> list[Segment]:
     """A Word document's paragraphs, each a block, read by `parse_markdown`'s rules."""
     try:
         raw = _read_document_xml(data)
+    except MeetingParseError:
+        raise
     except Exception:  # whatever the zip or its compression raises (ruling R7-2)
         raise MeetingParseError("not a docx file") from None
     if len(raw) > MAX_XML_BYTES:
