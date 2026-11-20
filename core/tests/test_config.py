@@ -644,7 +644,9 @@ def test_the_slack_section_names_only_a_variable(tmp_path: Path) -> None:
     assert slack is not None and slack.bot_token_env == "TEAM_SLACK_TOKEN"
     # A token written here by mistake is refused, and the refusal never quotes it.
     (tmp_path / CONFIG_FILENAME).write_text('[slack]\nbot_token = "xoxb-test-0000"\n')
-    with pytest.raises(ConfigError, match=r"slack\.bot_token: ") as info:
+    with pytest.raises(ConfigError) as info:
         load_config(tmp_path)
     told = "xoxb" in str(info.value)
     assert not told
+    message = str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+    assert message.startswith(": slack.bot_token: ")

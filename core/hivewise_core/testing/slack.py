@@ -25,6 +25,11 @@ _API = httpx.URL(SLACK_API)
 _DEFAULT_LIMIT = 100
 _MAX_LIMIT = 1000
 _MAX_CONVERSATION_USERS = 8
+# The most digits the fake reads as a number, as R7-3 caps Retry-After: int() raises
+# past 4,300 digits, and a fake that raised would not answer as Slack does.
+_MAX_DIGITS = 20
+# The fields `say` computes; an `extra` of the same name never overwrites one.
+_COMPUTED = frozenset({"type", "user", "text", "ts", "thread_ts"})
 
 
 class Posted(BaseModel):
@@ -46,11 +51,14 @@ class _Refused(Exception):
 def _ts_key(ts: str, word: str = "invalid_ts") -> tuple[int, int]:
     """A ts as the pair of its two integers: "1700000000.000002" is (1700000000, 2)."""
     seconds, _, fraction = ts.partition(".")
-    if not seconds.isascii() or not seconds.isdigit():
-        raise _Refused(word)
-    if fraction and not (fraction.isascii() and fraction.isdigit()):
+    if not _digits(seconds) or (fraction and not _digits(fraction)):
         raise _Refused(word)
     return int(seconds), int(fraction or "0")
+
+
+def _digits(text: str) -> bool:
+    """1 to `_MAX_DIGITS` ASCII digits, checked before any `int()`."""
+    return 1 <= len(text) <= _MAX_DIGITS and text.isascii() and text.isdigit()
 
 
 def _never_sleep(seconds: float) -> None:
@@ -114,7 +122,8 @@ class FakeSlack:
         message: dict[str, Any] = {"type": "message"}
         if user is not None:
             message["user"] = user
-        message |= {"text": text, "ts": ts, **extra}
+        message |= {"text": text, "ts": ts}
+        message |= {key: value for key, value in extra.items() if key not in _COMPUTED}
         messages = self.channels.setdefault(channel, [])
         if thread is not None:
             message["thread_ts"] = thread
@@ -210,6 +219,10 @@ class FakeSlack:
         return _page("messages", thread, form)
 
     def _open(self, form: dict[str, str]) -> dict[str, Any]:
+        """The conversation of the listed users: "D" (one user) or "G" (several), then the
+        first 8 hex characters of the SHA-256 of the `users` string, upper-cased so the id
+        has Slack's own shape (`[A-Z0-9]`, as every Slack id pattern in Hivewise expects;
+        approved in review, Minor 5). The same `users` string opens the same id again."""
         users = form.get("users", "")
         ids = users.split(",")
         for user_id in ids:
@@ -257,9 +270,9 @@ def _page(key: str, items: list[dict[str, Any]], form: dict[str, str]) -> dict[s
     """`limit` of `items` (default 100) from the offset `cursor` names (none is 0), with
     `has_more` and the next offset as `response_metadata.next_cursor` ("" at the end)."""
     limit_text, cursor = form.get("limit", str(_DEFAULT_LIMIT)), form.get("cursor", "0")
-    if not (limit_text.isascii() and limit_text.isdigit()):
+    if not _digits(limit_text):
         raise _Refused("invalid_limit")
-    if not (cursor.isascii() and cursor.isdigit()):
+    if not _digits(cursor):
         raise _Refused("invalid_cursor")
     limit = max(1, min(int(limit_text), _MAX_LIMIT))
     start = int(cursor)

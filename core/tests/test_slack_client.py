@@ -45,13 +45,22 @@ def test_a_call_is_a_form_post_with_the_token_only_in_its_header() -> None:
     error = _raises(
         client, "chat.postMessage", channel="C1", text="a & b", unfurl_links=False, thread_ts=None
     )
-    assert error.error == "channel_not_found"
     [request] = seen
+    # Every check of the token is a boolean, asserted before any equality over the same text.
+    told = fake.token in str(error) or fake.token in error.error
+    carried = fake.token in str(request.url) or fake.token.encode() in request.content
+    shown = fake.token in repr(client) or fake.token in str(vars(client))
+    left_on_caller = "authorization" in http.headers
+    is_bearer = request.headers["authorization"] == "Bearer xoxb-test-0000"
+    assert not told
+    assert not carried
+    assert not shown
+    assert not left_on_caller
+    assert is_bearer
+    assert error.error == "channel_not_found"
     assert str(request.url) == "https://slack.com/api/chat.postMessage"
     assert request.method == "POST"
     assert request.headers["content-type"] == "application/x-www-form-urlencoded"
-    is_bearer = request.headers["authorization"] == "Bearer xoxb-test-0000"
-    assert is_bearer
     assert dict(parse_qsl(request.content.decode())) == {
         "channel": "C1",
         "text": "a & b",
@@ -60,11 +69,65 @@ def test_a_call_is_a_form_post_with_the_token_only_in_its_header() -> None:
     assert fake.calls == [
         ("chat.postMessage", {"channel": "C1", "text": "a & b", "unfurl_links": "false"})
     ]
-    carried = fake.token in str(request.url) or fake.token.encode() in request.content
-    assert not carried
-    shown = fake.token in repr(client) or fake.token in str(vars(client))
-    assert not shown
     assert repr(client) == "SlackClient()"
+
+
+def test_two_clients_on_one_http_client_each_send_their_own_token() -> None:  # Minor 2
+    fake = FakeSlack()
+    seen: list[httpx.Request] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return fake.handler(request)
+
+    http = httpx.Client(transport=httpx.MockTransport(record))
+    ours = SlackClient(fake.token, client=http)
+    other = SlackClient("xoxb-other-0000", client=http)
+    assert ours.call("auth.test")["user_id"] == "U0BOT"
+    error = _raises(other, "auth.test")
+    assert ours.call("auth.test")["user_id"] == "U0BOT"
+    auth = vars(ours)["_auth"]
+    shown = any(
+        token in text
+        for token in (fake.token, "xoxb-other-0000")
+        for text in (repr(ours), repr(other), repr(auth), str(vars(ours)), str(vars(other)))
+    )
+    left_on_caller = "authorization" in http.headers
+    sent = [request.headers["authorization"] for request in seen]
+    in_order = sent == [f"Bearer {fake.token}", "Bearer xoxb-other-0000", f"Bearer {fake.token}"]
+    assert not shown
+    assert not left_on_caller
+    assert in_order
+    assert error.error == "invalid_auth"
+
+
+def test_a_client_closes_only_the_http_client_it_made(  # Minor 3
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeSlack()
+    given = fake.http()
+    with SlackClient(fake.token, client=given) as client:
+        assert client.identity().team_id == "T0TEST"
+    assert given.is_closed is False
+    given.close()
+    # A client SlackClient makes itself is closed with it; made here over the fake, so no
+    # test builds a real transport.
+    made: list[httpx.Client] = []
+    real_client = httpx.Client
+
+    def make(**kwargs: Any) -> httpx.Client:
+        made.append(real_client(transport=httpx.MockTransport(fake.handler), **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(httpx, "Client", make)
+    with SlackClient(fake.token) as client:
+        assert client.identity().user_id == "U0BOT"
+        [own] = made
+        assert own.is_closed is False
+    assert own.is_closed is True
+    plain = SlackClient(fake.token)
+    plain.close()
+    assert made[-1].is_closed is True
 
 
 def test_a_call_sends_ints_and_true_as_slack_reads_them() -> None:
@@ -92,6 +155,8 @@ def test_a_slack_failure_is_a_method_and_one_word() -> None:
         httpx.Response(200, json=["ok"]),
     ]
     errors = [_raises(client, "chat.postMessage", channel="C1", text="x") for _ in range(9)]
+    told = any(fake.token in str(e) or "boom-detail" in str(e) or "<b>" in str(e) for e in errors)
+    assert not told
     assert [(e.error, e.status, e.retry_after) for e in errors] == [
         ("channel_not_found", None, None),
         ("unknown_error", None, None),
@@ -105,8 +170,6 @@ def test_a_slack_failure_is_a_method_and_one_word() -> None:
     ]
     assert all(e.method == "chat.postMessage" for e in errors)
     assert str(errors[0]) == "slack chat.postMessage: channel_not_found"
-    told = any(fake.token in str(e) or "boom-detail" in str(e) or "<b>" in str(e) for e in errors)
-    assert not told
     # No cause is chained: a logged traceback prints the cause, and httpx's can quote.
     assert all(e.__cause__ is None and e.__suppress_context__ for e in errors[6:8])
     assert fake.fail["chat.postMessage"] == []
@@ -238,6 +301,70 @@ def test_pages_raise_when_an_answer_has_no_list_or_the_last_reports_more() -> No
         list(client.pages("conversations.history", "messages", max_pages=0, channel="C1"))
 
 
+def test_pages_fail_closed_when_more_is_reported_without_a_cursor() -> None:  # ruling T4-1
+    fake = FakeSlack()
+    client = fake.client()
+    fake.say("C1", "U1", "x", T0)
+    second = httpx.Response(200, json={"ok": True, "messages": [{"ts": "2.000001"}]})
+    for first in [
+        {"ok": True, "messages": [{"ts": "1.000001"}], "has_more": True},
+        {
+            "ok": True,
+            "messages": [{"ts": "1.000001"}],
+            "has_more": True,
+            "response_metadata": {"next_cursor": ""},
+        },
+    ]:
+        fake.fail["conversations.history"] = [httpx.Response(200, json=first), second]
+        read: list[dict[str, Any]] = []
+        with pytest.raises(SlackError) as info:
+            read.extend(client.pages("conversations.history", "messages", channel="C1"))
+        assert (info.value.method, info.value.error) == ("conversations.history", "bad_response")
+        fake.fail["conversations.history"] = []
+    # has_more false with no cursor is the end, as before.
+    fake.fail["conversations.history"] = [
+        httpx.Response(200, json={"ok": True, "messages": [{"ts": "1.000001"}], "has_more": False})
+    ]
+    assert [m["ts"] for m in client.pages("conversations.history", "messages")] == ["1.000001"]
+
+
+def test_a_lone_surrogate_in_a_form_is_refused_before_any_request() -> None:  # ruling T4-2
+    fake = FakeSlack()
+    client = fake.client()
+    fake.add_user("U1", "Priya Shah")
+    channel = client.call("conversations.open", users="U1")["channel"]["id"]
+    fake.calls.clear()
+    for params in [
+        {"channel": channel, "text": "secret body \ud83d"},
+        {"channel": "C\udc00", "text": "x"},
+    ]:
+        error = _raises(client, "chat.postMessage", **params)
+        told = any(
+            part in str(error) or part in error.error
+            for part in ("secret body", "\ud83d", "\udc00", "C\udc00")
+        )
+        assert not told
+        assert error.__cause__ is None and error.__suppress_context__
+        assert (error.method, error.error) == ("chat.postMessage", "UnicodeEncodeError")
+    assert fake.calls == []
+    assert fake.posted == []
+
+
+def test_slack_escape_makes_every_text_sendable() -> None:  # ruling T4-3
+    assert slack_escape("a\ud83db") == "a\ufffdb"
+    assert slack_escape("\udc00<\ud800\udfff") == "\ufffd&lt;\ufffd\ufffd"
+    assert slack_escape("ok \U0001f600 ok") == "ok \U0001f600 ok"
+    assert slack_escape("\ud83d" * 10, limit=5) == "\ufffd" * 4 + "…"
+    for text in ["\ud800", "\udfff", "x\ud83d<y>" * 2000]:
+        slack_escape(text).encode("utf-8")
+    fake = FakeSlack()
+    client = fake.client()
+    fake.add_user("U1", "Priya Shah")
+    channel = client.call("conversations.open", users="U1")["channel"]["id"]
+    client.call("chat.postMessage", channel=channel, text=slack_escape("on Tuesday\ud83d <!here>"))
+    assert fake.posted[-1].params["text"] == "on Tuesday\ufffd &lt;!here&gt;"
+
+
 def test_the_identity_is_asked_once() -> None:
     fake = FakeSlack()
     client = fake.client()
@@ -325,12 +452,12 @@ def test_open_slack_reads_the_token_from_the_named_variable(
     monkeypatch.delenv("HIVEWISE_SLACK_BOT_TOKEN", raising=False)
     monkeypatch.delenv("OTHER_TOKEN", raising=False)
     with pytest.raises(ConfigError) as info:
-        open_slack(SlackConfig())
+        open_slack(SlackConfig(), client=fake.http())
     assert str(info.value) == "HIVEWISE_SLACK_BOT_TOKEN is not set"
     for empty in ["", "  \n"]:
         monkeypatch.setenv("HIVEWISE_SLACK_BOT_TOKEN", empty)
         with pytest.raises(ConfigError) as info:
-            open_slack(SlackConfig())
+            open_slack(SlackConfig(), client=fake.http())
         assert str(info.value) == "HIVEWISE_SLACK_BOT_TOKEN is not set"
     monkeypatch.setenv("HIVEWISE_SLACK_BOT_TOKEN", "xoxb-test-0000\n")
     client = open_slack(SlackConfig(), client=fake.http())
@@ -345,10 +472,11 @@ def test_open_slack_reads_the_token_from_the_named_variable(
     monkeypatch.setenv("OTHER_TOKEN", "xoxb-test-0000")
     client = open_slack(SlackConfig(), client=fake.http(), token_env="OTHER_TOKEN")
     assert client.identity().user_id == "U0BOT"
-    assert isinstance(open_slack(SlackConfig(bot_token_env="OTHER_TOKEN")), SlackClient)
+    made = open_slack(SlackConfig(bot_token_env="OTHER_TOKEN"), client=fake.http())
+    assert made.identity().team_id == "T0TEST"
     monkeypatch.delenv("OTHER_TOKEN")
     with pytest.raises(ConfigError) as info:
-        open_slack(SlackConfig(), token_env="OTHER_TOKEN")
+        open_slack(SlackConfig(), client=fake.http(), token_env="OTHER_TOKEN")
     assert str(info.value) == "OTHER_TOKEN is not set"
 
 
@@ -484,3 +612,51 @@ def test_a_thread_broadcast_is_in_the_history_and_the_newest_comes_first() -> No
     history = client.call("conversations.history", channel="C1")["messages"]
     assert [m["ts"] for m in history] == [later, shared, parent]
     assert history[2]["reply_count"] == 2
+
+
+def test_the_fake_reads_numbers_as_slack_does_never_raising() -> None:  # review Minor 6
+    fake = FakeSlack()
+    client = fake.client()
+    parent = fake.say("C1", "U1", "x", T0)
+    huge = "9" * 5000
+    for method, params, word in [
+        ("conversations.history", {"channel": "C1", "oldest": huge}, "invalid_ts_oldest"),
+        ("conversations.history", {"channel": "C1", "latest": f"1.{huge}"}, "invalid_ts_latest"),
+        ("conversations.history", {"channel": "C1", "limit": huge}, "invalid_limit"),
+        ("conversations.history", {"channel": "C1", "cursor": huge}, "invalid_cursor"),
+        (
+            "conversations.replies",
+            {"channel": "C1", "ts": parent, "cursor": huge},
+            "invalid_cursor",
+        ),
+        ("conversations.history", {"channel": "C1", "oldest": "1.x"}, "invalid_ts_oldest"),
+    ]:
+        error = _raises(client, method, **params)
+        assert error.error == word, (method, params)
+    assert client.call("conversations.history", channel="C1", oldest="1", limit=999_999)["ok"]
+
+
+def test_say_keeps_the_fields_it_computes() -> None:  # review Minor 7
+    fake = FakeSlack()
+    client = fake.client()
+    parent = fake.say("C1", "U1", "parent", T0)
+    ts = fake.say(
+        "C1",
+        "U2",
+        "reply",
+        T0 + timedelta(minutes=1),
+        thread=parent,
+        ts="9.000009",
+        thread_ts="8.000008",
+        type="other",
+        subtype="thread_broadcast",
+    )
+    [_, reply] = client.call("conversations.replies", channel="C1", ts=parent)["messages"]
+    assert reply == {
+        "type": "message",
+        "user": "U2",
+        "text": "reply",
+        "ts": ts,
+        "thread_ts": parent,
+        "subtype": "thread_broadcast",
+    }

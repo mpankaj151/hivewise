@@ -10,8 +10,9 @@ from __future__ import annotations
 import os
 import re
 import time
-from collections.abc import Callable, Iterator
-from typing import Any
+from collections.abc import Callable, Generator, Iterator
+from types import TracebackType
+from typing import Any, Self
 
 import httpx
 from pydantic import BaseModel, ConfigDict
@@ -37,7 +38,14 @@ MAX_WAIT_SECONDS = 30
 DEFAULT_WAIT_SECONDS = 1
 _RETRY_AFTER_DIGITS = 6
 
-_ESCAPES = str.maketrans({"&": "&amp;", "<": "&lt;", ">": "&gt;"})
+# `&`, `<` and `>` as entities, and every lone surrogate as U+FFFD, so escaped text is
+# literal in Slack and always encodes as UTF-8 (ruling T4-3). A table, no pattern.
+_ESCAPES: dict[int, str] = {
+    **{code: "\ufffd" for code in range(0xD800, 0xE000)},
+    ord("&"): "&amp;",
+    ord("<"): "&lt;",
+    ord(">"): "&gt;",
+}
 _ELLIPSIS = "…"
 
 type Param = str | int | bool | None
@@ -45,8 +53,9 @@ type Param = str | int | bool | None
 
 class SlackError(HivewiseError):
     """A Slack call failed. `error` is Slack's own word, `ratelimited`, `http_<status>`,
-    `bad_response`, `too_many_pages`, `unknown_error` or an httpx exception's type name:
-    never other server text."""
+    `bad_response`, `too_many_pages`, `unknown_error`, an httpx exception's type name, or
+    `UnicodeEncodeError` for a form value that is not UTF-8: never other server text, and
+    never a value sent."""
 
     def __init__(
         self,
@@ -73,17 +82,22 @@ class SlackIdentity(BaseModel):
     url: str
 
 
-def _form(params: dict[str, Param]) -> dict[str, str]:
+def _form(method: str, params: dict[str, Param]) -> dict[str, str]:
     """The form Slack reads: a None left out, a bool as "true" or "false", an int as its
-    decimal."""
+    decimal. A name or value that is not UTF-8 (a lone surrogate) is refused here, before
+    any request, as `UnicodeEncodeError` with no cause: the error's own `.object` holds
+    the whole text (ruling T4-2)."""
     form: dict[str, str] = {}
     for name, value in params.items():
         if value is None:
             continue
-        if isinstance(value, bool):
-            form[name] = "true" if value else "false"
-        else:
-            form[name] = str(value)
+        text = ("true" if value else "false") if isinstance(value, bool) else str(value)
+        try:
+            name.encode("utf-8")
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise SlackError(method, "UnicodeEncodeError") from None
+        form[name] = text
     return form
 
 
@@ -103,6 +117,22 @@ def _next_cursor(answer: dict[str, Any]) -> str | None:
     return cursor if isinstance(cursor, str) and cursor else None
 
 
+class _BearerAuth(httpx.Auth):
+    """The token as one request's `Authorization` header. It is set per request, never
+    on the caller's client, so it reaches only the requests this client sends to Slack;
+    its repr holds no token."""
+
+    def __init__(self, token: str) -> None:
+        self._header = f"Bearer {token}"
+
+    def __repr__(self) -> str:
+        return "_BearerAuth()"
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response]:
+        request.headers["Authorization"] = self._header
+        yield request
+
+
 def _no_space_or_control(token: str) -> bool:
     return not any(c.isspace() or not c.isprintable() for c in token)
 
@@ -110,7 +140,11 @@ def _no_space_or_control(token: str) -> bool:
 class SlackClient:
     """The Web API for one bot token. `waits_left` is how many HTTP 429 answers it may wait
     out before one raises; 0, the default, raises at once. Only the Slack connector sets
-    it; a transport never waits."""
+    it; a transport never waits.
+
+    `close()`, or leaving a `with` block, closes the httpx client only when this client
+    made it; a client passed in is its caller's to close.
+    """
 
     def __init__(
         self,
@@ -126,10 +160,11 @@ class SlackClient:
         if not token.isascii():
             # An HTTP header is ASCII; httpx's encoding error would carry the token.
             raise ConfigError("the Slack token is not ASCII")
-        # The token is kept only as this header: never an attribute, a URL or a form field.
-        # httpx shows an Authorization header as [secure] in a repr.
+        # The token is kept only inside the auth that sets each request's header: never a
+        # plain attribute, a URL, a form field, or a header on the caller's client.
+        self._auth = _BearerAuth(token)
+        self._owns_client = client is None
         self._client = client if client is not None else httpx.Client()
-        self._client.headers["Authorization"] = f"Bearer {token}"
         self._timeout = timeout
         self._sleep = sleep
         self._identity: SlackIdentity | None = None
@@ -137,6 +172,22 @@ class SlackClient:
 
     def __repr__(self) -> str:
         return "SlackClient()"
+
+    def close(self) -> None:
+        """Close the httpx client when this client made it."""
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
 
     def call(self, method: str, **params: Param) -> dict[str, Any]:
         """One POST of `params` to `method`, and its answer when Slack says `ok`.
@@ -146,10 +197,12 @@ class SlackClient:
         """
         if SLACK_METHOD.fullmatch(method) is None:
             raise ValueError("not a Slack method")
-        form = _form(params)
+        form = _form(method, params)
         while True:
             try:
-                response = self._client.post(SLACK_API + method, data=form, timeout=self._timeout)
+                response = self._client.post(
+                    SLACK_API + method, data=form, auth=self._auth, timeout=self._timeout
+                )
             except httpx.HTTPError as exc:
                 # Only the type, and no chained cause: httpx messages can quote the request.
                 raise SlackError(method, type(exc).__name__) from None
@@ -171,8 +224,9 @@ class SlackClient:
     ) -> Iterator[dict[str, Any]]:
         """Each element of each answer's `key` list, following `response_metadata`'s
         `next_cursor` for at most `max_pages` calls. When the last allowed answer still
-        reports more, `too_many_pages` is raised: a capped read never ends silently with
-        data left (ruling RF6-1)."""
+        reports more, `too_many_pages` is raised; an earlier answer that reports more
+        (`has_more`) with no cursor to follow is `bad_response`. A read never ends
+        silently with data left (rulings RF6-1 and T4-1)."""
         if max_pages < 1:
             raise ValueError("max_pages must be at least 1")
         cursor: str | None = None
@@ -183,10 +237,12 @@ class SlackClient:
                 raise SlackError(method, "bad_response")
             yield from items
             cursor = _next_cursor(answer)
-            more = cursor is not None or answer.get("has_more") is True
-            if page == max_pages and more:
+            has_more = answer.get("has_more") is True
+            if page == max_pages and (cursor is not None or has_more):
                 raise SlackError(method, "too_many_pages")
             if cursor is None:
+                if has_more:
+                    raise SlackError(method, "bad_response")
                 return
 
     def identity(self) -> SlackIdentity:
@@ -237,8 +293,9 @@ def open_slack(
 
 def slack_escape(text: str, *, limit: int = 3000) -> str:
     """`text` with `&`, `<` and `>` escaped, so it is literal in Slack: no ping, mention or
-    link. Past `limit` characters, the longest prefix of whole escaped characters that fits
-    in `limit - 1`, then `…`: never longer than `limit`, never an entity cut in two."""
+    link; and every lone surrogate replaced with U+FFFD, so it is always sendable. Past
+    `limit` characters, the longest prefix of whole escaped characters that fits in
+    `limit - 1`, then `…`: never longer than `limit`, never an entity cut in two."""
     if limit < 1:
         raise ValueError("limit must be at least 1")
     escaped = text.translate(_ESCAPES)
