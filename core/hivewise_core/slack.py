@@ -1,0 +1,256 @@
+"""The Slack Web API, spoken over raw httpx: one form-encoded POST per call.
+
+The bot token goes to Slack's API host and nowhere else. The host is a constant no config
+changes, the token travels only in the `Authorization` header, and no failure quotes the
+token or the server's text: a `SlackError` is a method and one word.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import time
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import httpx
+from pydantic import BaseModel, ConfigDict
+
+from hivewise_core.config import SlackConfig
+from hivewise_core.errors import ConfigError, HivewiseError
+
+SLACK_API = "https://slack.com/api/"
+
+# A Web API method: "chat.postMessage", "conversations.history". Matched in full, so no
+# name can add a path, a query or another host to the request. Linear: each group starts
+# with the dot the class before it excludes.
+SLACK_METHOD = re.compile(r"[a-z]+(\.[a-zA-Z]+)+")
+
+# The one pattern applied to Slack's answers: its error word, else "unknown_error".
+# Verified 2026-11-20: linear.
+SLACK_ERROR_WORD = re.compile(r"[a-z0-9_]{1,64}")
+
+# While a client's `waits_left` is above 0, an HTTP 429 is waited out, at most this long.
+MAX_WAITS = 5
+MAX_WAIT_SECONDS = 30
+# The wait when Slack names none, or names one that is not 1 to 6 ASCII digits.
+DEFAULT_WAIT_SECONDS = 1
+_RETRY_AFTER_DIGITS = 6
+
+_ESCAPES = str.maketrans({"&": "&amp;", "<": "&lt;", ">": "&gt;"})
+_ELLIPSIS = "…"
+
+type Param = str | int | bool | None
+
+
+class SlackError(HivewiseError):
+    """A Slack call failed. `error` is Slack's own word, `ratelimited`, `http_<status>`,
+    `bad_response`, `too_many_pages`, `unknown_error` or an httpx exception's type name:
+    never other server text."""
+
+    def __init__(
+        self,
+        method: str,
+        error: str,
+        *,
+        status: int | None = None,
+        retry_after: int | None = None,
+    ) -> None:
+        super().__init__(f"slack {method}: {error}")
+        self.method = method
+        self.error = error
+        self.status = status
+        self.retry_after = retry_after
+
+
+class SlackIdentity(BaseModel):
+    """Who the token is: its workspace, its bot user, and the workspace's URL (ends in /)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    team_id: str
+    user_id: str
+    url: str
+
+
+def _form(params: dict[str, Param]) -> dict[str, str]:
+    """The form Slack reads: a None left out, a bool as "true" or "false", an int as its
+    decimal."""
+    form: dict[str, str] = {}
+    for name, value in params.items():
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            form[name] = "true" if value else "false"
+        else:
+            form[name] = str(value)
+    return form
+
+
+def _retry_after(header: str | None) -> int | None:
+    """`Retry-After` as an int when it is 1 to 6 ASCII digits, else None (ruling R7-3). The
+    length and the characters are checked before `int()`, which raises past 4,300 digits."""
+    if header is None or not 1 <= len(header) <= _RETRY_AFTER_DIGITS:
+        return None
+    if not (header.isascii() and header.isdigit()):
+        return None
+    return int(header)
+
+
+def _next_cursor(answer: dict[str, Any]) -> str | None:
+    meta = answer.get("response_metadata")
+    cursor = meta.get("next_cursor") if isinstance(meta, dict) else None
+    return cursor if isinstance(cursor, str) and cursor else None
+
+
+def _no_space_or_control(token: str) -> bool:
+    return not any(c.isspace() or not c.isprintable() for c in token)
+
+
+class SlackClient:
+    """The Web API for one bot token. `waits_left` is how many HTTP 429 answers it may wait
+    out before one raises; 0, the default, raises at once. Only the Slack connector sets
+    it; a transport never waits."""
+
+    def __init__(
+        self,
+        token: str,
+        *,
+        client: httpx.Client | None = None,
+        timeout: float = 10.0,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        token = token.strip()
+        if not _no_space_or_control(token):
+            raise ConfigError("the Slack token holds whitespace or control characters")
+        if not token.isascii():
+            # An HTTP header is ASCII; httpx's encoding error would carry the token.
+            raise ConfigError("the Slack token is not ASCII")
+        # The token is kept only as this header: never an attribute, a URL or a form field.
+        # httpx shows an Authorization header as [secure] in a repr.
+        self._client = client if client is not None else httpx.Client()
+        self._client.headers["Authorization"] = f"Bearer {token}"
+        self._timeout = timeout
+        self._sleep = sleep
+        self._identity: SlackIdentity | None = None
+        self.waits_left = 0
+
+    def __repr__(self) -> str:
+        return "SlackClient()"
+
+    def call(self, method: str, **params: Param) -> dict[str, Any]:
+        """One POST of `params` to `method`, and its answer when Slack says `ok`.
+
+        An HTTP 429 is waited out while `waits_left` is above 0, and the same request sent
+        again; any other failure raises `SlackError`.
+        """
+        if SLACK_METHOD.fullmatch(method) is None:
+            raise ValueError("not a Slack method")
+        form = _form(params)
+        while True:
+            try:
+                response = self._client.post(SLACK_API + method, data=form, timeout=self._timeout)
+            except httpx.HTTPError as exc:
+                # Only the type, and no chained cause: httpx messages can quote the request.
+                raise SlackError(method, type(exc).__name__) from None
+            status = response.status_code
+            if status == 429:
+                retry_after = _retry_after(response.headers.get("Retry-After"))
+                if self.waits_left > 0:
+                    self.waits_left -= 1
+                    wait = DEFAULT_WAIT_SECONDS if retry_after is None else retry_after
+                    self._sleep(min(wait, MAX_WAIT_SECONDS))
+                    continue
+                raise SlackError(method, "ratelimited", status=429, retry_after=retry_after)
+            if not 200 <= status <= 299:
+                raise SlackError(method, f"http_{status}", status=status)
+            return _answer(method, response)
+
+    def pages(
+        self, method: str, key: str, *, max_pages: int = 50, **params: Param
+    ) -> Iterator[dict[str, Any]]:
+        """Each element of each answer's `key` list, following `response_metadata`'s
+        `next_cursor` for at most `max_pages` calls. When the last allowed answer still
+        reports more, `too_many_pages` is raised: a capped read never ends silently with
+        data left (ruling RF6-1)."""
+        if max_pages < 1:
+            raise ValueError("max_pages must be at least 1")
+        cursor: str | None = None
+        for page in range(1, max_pages + 1):
+            answer = self.call(method, **{**params, "cursor": cursor})
+            items = answer.get(key)
+            if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+                raise SlackError(method, "bad_response")
+            yield from items
+            cursor = _next_cursor(answer)
+            more = cursor is not None or answer.get("has_more") is True
+            if page == max_pages and more:
+                raise SlackError(method, "too_many_pages")
+            if cursor is None:
+                return
+
+    def identity(self) -> SlackIdentity:
+        """`auth.test`, asked once per client and kept."""
+        if self._identity is None:
+            answer = self.call("auth.test")
+            team_id, user_id, url = (answer.get(k) for k in ("team_id", "user_id", "url"))
+            if not (
+                isinstance(team_id, str)
+                and isinstance(user_id, str)
+                and isinstance(url, str)
+                and url.startswith("https://")
+            ):
+                raise SlackError("auth.test", "bad_response")
+            if not url.endswith("/"):
+                url += "/"
+            self._identity = SlackIdentity(team_id=team_id, user_id=user_id, url=url)
+        return self._identity
+
+
+def _answer(method: str, response: httpx.Response) -> dict[str, Any]:
+    """A 2xx answer's JSON object when its `ok` is true; else Slack's error word."""
+    try:
+        body = response.json()
+    except (ValueError, RecursionError):
+        # No cause chained: a decode error can quote the body.
+        raise SlackError(method, "bad_response") from None
+    if not isinstance(body, dict):
+        raise SlackError(method, "bad_response")
+    if body.get("ok") is not True:
+        error = body.get("error")
+        word = error if isinstance(error, str) and SLACK_ERROR_WORD.fullmatch(error) else None
+        raise SlackError(method, word or "unknown_error")
+    return body
+
+
+def open_slack(
+    config: SlackConfig, *, client: httpx.Client | None = None, token_env: str | None = None
+) -> SlackClient:
+    """The client for the token in `token_env`, or in `config.bot_token_env` when that is
+    None. An unset or empty variable is a ConfigError naming the variable, never a value."""
+    name = config.bot_token_env if token_env is None else token_env
+    token = os.environ.get(name)
+    if not token or not token.strip():
+        raise ConfigError(f"{name} is not set")
+    return SlackClient(token, client=client)
+
+
+def slack_escape(text: str, *, limit: int = 3000) -> str:
+    """`text` with `&`, `<` and `>` escaped, so it is literal in Slack: no ping, mention or
+    link. Past `limit` characters, the longest prefix of whole escaped characters that fits
+    in `limit - 1`, then `…`: never longer than `limit`, never an entity cut in two."""
+    if limit < 1:
+        raise ValueError("limit must be at least 1")
+    escaped = text.translate(_ESCAPES)
+    if len(escaped) <= limit:
+        return escaped
+    budget = limit - 1
+    used = 0
+    end = 0
+    for char in text:
+        size = len(char.translate(_ESCAPES))
+        if used + size > budget:
+            break
+        used += size
+        end += 1
+    return text[:end].translate(_ESCAPES) + _ELLIPSIS

@@ -376,7 +376,8 @@ def test_default_config_toml_parses_to_defaults() -> None:
         defaults.pop(section)
     for section in ("server", "oidc", "sources", "worker", "notifier"):
         assert section not in written
-    for section in ("server", "oidc"):
+    for section in ("server", "oidc", "slack"):
+        assert section not in written
         assert section not in defaults
     assert written == defaults
 
@@ -630,3 +631,20 @@ def test_build_roles_lives_in_core_and_the_harvester_still_exports_it() -> None:
     assert set(roles.budgets) == {"extract", "redact", "screen"}
     # A fake role is uncapped.
     assert roles.budgets["extract"].limit is None
+
+
+def test_the_slack_section_names_only_a_variable(tmp_path: Path) -> None:
+    (tmp_path / CONFIG_FILENAME).write_text("")
+    assert load_config(tmp_path).slack is None
+    (tmp_path / CONFIG_FILENAME).write_text("[slack]\n")
+    slack = load_config(tmp_path).slack
+    assert slack is not None and slack.bot_token_env == "HIVEWISE_SLACK_BOT_TOKEN"
+    (tmp_path / CONFIG_FILENAME).write_text('[slack]\nbot_token_env = "TEAM_SLACK_TOKEN"\n')
+    slack = load_config(tmp_path).slack
+    assert slack is not None and slack.bot_token_env == "TEAM_SLACK_TOKEN"
+    # A token written here by mistake is refused, and the refusal never quotes it.
+    (tmp_path / CONFIG_FILENAME).write_text('[slack]\nbot_token = "xoxb-test-0000"\n')
+    with pytest.raises(ConfigError, match=r"slack\.bot_token: ") as info:
+        load_config(tmp_path)
+    told = "xoxb" in str(info.value)
+    assert not told

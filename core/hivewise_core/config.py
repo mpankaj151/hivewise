@@ -305,6 +305,14 @@ class NotifierConfig(_Section):
     max_attempts: int = Field(default=8, ge=1)
 
 
+class SlackConfig(_Section):
+    """The Slack workspace's bot token: never written here, `bot_token_env` names the
+    environment variable holding it. Slack's API host is a constant, never config, so no
+    kb.toml can send the token elsewhere."""
+
+    bot_token_env: str = "HIVEWISE_SLACK_BOT_TOKEN"
+
+
 class Config(_Section):
     store: StoreConfig = Field(default_factory=StoreConfig)
     models: ModelsConfig = Field(default_factory=ModelsConfig)
@@ -321,6 +329,7 @@ class Config(_Section):
     sources: list[SourceConfig] = Field(default_factory=list)
     worker: WorkerConfig = Field(default_factory=WorkerConfig)
     notifier: NotifierConfig = Field(default_factory=NotifierConfig)
+    slack: SlackConfig | None = None
 
     @model_validator(mode="after")
     def _source_names_unique(self) -> Config:
