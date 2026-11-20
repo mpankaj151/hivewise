@@ -1,7 +1,12 @@
 # The compose-e2e override: a test-only fake OIDC issuer, and the server's kb.toml pointed
 # at it. Test-only: never deploy it, since the fake issuer signs anyone in.
 #
-#   docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml up -d --build --wait
+#   docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml \
+#     --profile worker up -d --build --wait
+#
+# The server and the worker take no secret from the host or a .env: each model, Slack,
+# SMTP and OIDC secret is blanked below. Only the synthetic POSTGRES_PASSWORD and
+# HIVEWISE_SESSION_SECRET come from the environment.
 services:
   fake-issuer:
     build:
@@ -23,6 +28,12 @@ services:
       retries: 20
 
   server:
+    environment:
+      HIVEWISE_MODEL_API_KEY: ""
+      HIVEWISE_EMBED_API_KEY: ""
+      HIVEWISE_SLACK_BOT_TOKEN: ""
+      HIVEWISE_SMTP_PASSWORD: ""
+      HIVEWISE_OIDC_CLIENT_SECRET: ""
     volumes:
       - ./e2e/kb.toml:/config/kb.toml:ro
     depends_on:
@@ -30,4 +41,10 @@ services:
         condition: service_healthy
 
   worker:
+    environment:
+      HIVEWISE_MODEL_API_KEY: ""
+      HIVEWISE_EMBED_API_KEY: ""
+      HIVEWISE_SLACK_BOT_TOKEN: ""
+      HIVEWISE_SMTP_PASSWORD: ""
+      HIVEWISE_OIDC_CLIENT_SECRET: ""
     volumes: ["./e2e/kb.toml:/config/kb.toml:ro"]

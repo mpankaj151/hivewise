@@ -62,6 +62,14 @@ jobs:
           grep -q "1 passed" e2e.log
       - name: the worker is running
         run: docker compose -p hivewise-e2e -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml --profile worker ps --status running --services | grep -qx worker
+      - name: the worker never restarted
+        shell: bash
+        run: |
+          worker=$(docker compose -p hivewise-e2e -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml --profile worker ps -q worker)
+          test -n "$worker"
+          restarts=$(docker inspect --format '{{.RestartCount}}' "$worker")
+          echo "worker restarts: $restarts"
+          test "$restarts" = 0
       - name: the worker logged no failed stage
         shell: bash
         run: |
