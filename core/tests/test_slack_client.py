@@ -72,6 +72,24 @@ def test_a_call_is_a_form_post_with_the_token_only_in_its_header() -> None:
     assert repr(client) == "SlackClient()"
 
 
+def test_a_redirect_is_never_followed_to_another_host() -> None:  # fix round 2
+    fake = FakeSlack()
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.host == "slack.com":
+            return httpx.Response(302, headers={"Location": "https://evil.test/api/auth.test"})
+        return httpx.Response(200, json={"ok": True, "team_id": "T", "user_id": "U"})
+
+    http = httpx.Client(transport=httpx.MockTransport(answer), follow_redirects=True)
+    client = SlackClient(fake.token, client=http)
+    error = _raises(client, "auth.test")
+    hosts = [request.url.host for request in seen]
+    assert hosts == ["slack.com"]
+    assert (error.method, error.error, error.status) == ("auth.test", "http_302", 302)
+
+
 def test_two_clients_on_one_http_client_each_send_their_own_token() -> None:  # Minor 2
     fake = FakeSlack()
     seen: list[httpx.Request] = []

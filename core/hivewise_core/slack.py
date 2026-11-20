@@ -200,8 +200,14 @@ class SlackClient:
         form = _form(method, params)
         while True:
             try:
+                # Never a redirect, whatever the client was built with: a 3xx is a failure
+                # below, so no other host's answer is ever taken as Slack's.
                 response = self._client.post(
-                    SLACK_API + method, data=form, auth=self._auth, timeout=self._timeout
+                    SLACK_API + method,
+                    data=form,
+                    auth=self._auth,
+                    timeout=self._timeout,
+                    follow_redirects=False,
                 )
             except httpx.HTTPError as exc:
                 # Only the type, and no chained cause: httpx messages can quote the request.
