@@ -401,6 +401,28 @@ def test_a_nul_in_a_segment_reaches_no_model_and_no_candidate() -> None:  # ruli
     for c in result.candidates:
         c.model_dump_json()
 
+    # The link is stored as the candidate's source: a NUL or a lone surrogate in it (a Slack
+    # link is built from `auth.test`'s url, server text) is cleaned like every other string.
+    linked = Recorders()
+    doc = meeting(
+        ("Priya Shah", "Rollbacks need two approvals before the release branch is cut."),
+        link="meeting://standup/a\x00b\ud83dc",
+    )
+    result = _storable_run(doc, linked)
+    links = [result.link, *(s.link for c in result.candidates for s in c.core.sources)]
+    assert result.candidates
+
+    def storable(text: str) -> bool:
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return "\x00" not in text
+
+    clean = all(storable(link) for link in links)
+    assert clean
+    assert links[0] == "meeting://standup/ab�c"
+
 
 def test_a_control_character_inside_a_name_is_masked() -> None:  # rulings RF1-1, R8-1, RF2-2
     # A NUL or a lone surrogate inside a word of a participant's or a stored person's name,
