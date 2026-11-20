@@ -1,6 +1,7 @@
 # The team server's kb.toml, mounted read-only at /config/kb.toml. No secret is written
-# here: the Postgres DSN, the session secret and the OIDC client secret come only from the
-# environment variables each *_env line names, which docker-compose.yml sets from .env.
+# here: the Postgres DSN, the session secret, the OIDC client secret, the model keys, the
+# Slack bot token and the SMTP password come only from the environment variables each *_env
+# line names, which docker-compose.yml sets from .env.
 
 [store]
 adapter = "postgres"  # kb server refuses SQLite, which serves a single user
@@ -71,18 +72,43 @@ model = "offline-rules-v1"
 base_url = "http://localhost:11434/v1"
 api_key_env = "HIVEWISE_MODEL_API_KEY"
 
+# >>> example: team sources, the worker and the notifier
+# # Nothing is fetched until a source's owner opts it in on /review.
 # [[sources]]
 # name = "standup"            # lower-case letters, digits and hyphens
-# connector = "meetings"      # a connector type; none ships before M4c
+# connector = "meetings"      # transcripts in a folder the worker service mounts read-only
 # scope = "team:platform"     # the one scope its items are written in
 # owner = "<person id>"       # opts the source in on /review, and reviews it
 # delegate = "<person id>"    # may review it too; optional
 # every_minutes = 60
 # excerpts = true
+# options = { folder = "/data/meetings/standup" }  # under HIVEWISE_MEETINGS_DIR on the host
+#
+# [[sources]]
+# name = "platform-chat"
+# connector = "slack"         # one channel, read with [slack]'s bot token
+# scope = "team:platform"
+# owner = "<person id>"
+# every_minutes = 60
+# # backfill_days: the days the first run reads before the latest closed day.
+# options = { channel = "C0123456789", backfill_days = "0" }
 #
 # [worker]
-# enabled = true              # then run exactly one `kb worker` beside the server
+# enabled = true              # then run exactly one worker: docker compose --profile worker
+#
+# [slack]
+# bot_token_env = "HIVEWISE_SLACK_BOT_TOKEN"  # the token is read only from this variable
 #
 # [notifier]
+# transports = ["slack", "email"]  # tried in this order, each at most once
 # max_per_recipient = 5       # messages to one person in window_hours
 # window_hours = 24
+#
+# [notifier.email]
+# host = "smtp.example.com"
+# port = 587
+# security = "starttls"       # or "tls"; "none" only for a relay on this machine
+# username = "hivewise@example.com"
+# password_env = "HIVEWISE_SMTP_PASSWORD"  # the password is read only from this variable
+# sender = "hivewise@example.com"  # the From of every email
+# <<< example

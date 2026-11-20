@@ -10,7 +10,8 @@ services:
     entrypoint: ["python", "-m", "hivewise_server.testing_issuer"]
     command: ["--issuer", "http://fake-issuer:9000", "--client-id", "hivewise-e2e", "--host", "0.0.0.0", "--port", "9000"]
     ports:
-      - "9000:9000"
+      # Loopback only: the fake issuer signs anyone in.
+      - "127.0.0.1:9000:9000"
     healthcheck:
       # The slim image has no curl.
       test:
@@ -27,3 +28,6 @@ services:
     depends_on:
       fake-issuer:
         condition: service_healthy
+
+  worker:
+    volumes: ["./e2e/kb.toml:/config/kb.toml:ro"]
