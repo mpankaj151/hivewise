@@ -10,9 +10,10 @@ from hivewise_core.models import FakeEmbedder
 from hivewise_core.testing.factories import SOLO, FakeClock, make_item
 from hivewise_postgres.connection import apply_migrations, open_connection
 from hivewise_postgres.store import PgStore
-from hivewise_postgres.testing import owner_with_schema, plain_connection
+from hivewise_postgres.testing import fresh_schema, owner_with_schema, plain_connection
+from hivewise_postgres.worker_lock import WorkerLock, worker_lock_key
 
-# Every table 0001_init.sql creates, and the ones a restricted setting may read rows of.
+# Every table the migrations create, and the ones a restricted setting may read rows of.
 TABLES = {
     "meta",
     "items",
@@ -29,6 +30,9 @@ TABLES = {
     "votes",
     "notices",
     "tokens",
+    "source_states",
+    "outbox",
+    "needs_review",
 }
 READABLE = {
     "items",
@@ -39,6 +43,7 @@ READABLE = {
     "disputes",
     "dispute_items",
     "votes",
+    "needs_review",
 }
 
 
@@ -72,8 +77,8 @@ def test_migrations_create_the_tables_the_role_and_the_policies_and_are_idempote
 ) -> None:
     conn = open_connection(pg_schema_dsn)
     try:
-        assert apply_migrations(conn) == 1
-        assert apply_migrations(conn) == 1
+        assert apply_migrations(conn) == 2
+        assert apply_migrations(conn) == 2
         rows = conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")
         assert {str(r["tablename"]) for r in rows} >= TABLES
         assert (
@@ -87,7 +92,7 @@ def test_migrations_create_the_tables_the_role_and_the_policies_and_are_idempote
             assert _row_security(conn, table) == (True, True), table
             expected = {f"{table}_write"} | ({f"{table}_read"} if table in READABLE else set())
             assert _policies(conn, table) == expected, table
-        assert _stored_version(conn) == "1"
+        assert _stored_version(conn) == "2"
     finally:
         conn.close()
 
@@ -95,12 +100,12 @@ def test_migrations_create_the_tables_the_role_and_the_policies_and_are_idempote
 def test_a_database_newer_than_the_migrations_is_refused(pg_schema_dsn: str) -> None:
     conn = open_connection(pg_schema_dsn)
     try:
-        assert apply_migrations(conn) == 1
+        assert apply_migrations(conn) == 2
         with conn.transaction():
             conn.execute("SELECT set_config('hivewise.scopes', '*', true)")
             conn.execute("UPDATE meta SET value = '999' WHERE key = 'db_version'")
         with pytest.raises(
-            StoreError, match=r"^db_version 999 is newer than the newest migration, 1$"
+            StoreError, match=r"^db_version 999 is newer than the newest migration, 2$"
         ):
             apply_migrations(conn)
         # Refused, never written to: the stored version stands, and no store opens on it.
@@ -211,7 +216,7 @@ def test_a_non_superuser_owner_migrates_and_reopens(pg_dsn: str) -> None:
             first.close()
         second = PgStore(dsn, FakeEmbedder(16))
         try:
-            assert _stored_version(second._conn) == "1"
+            assert _stored_version(second._conn) == "2"
             assert second.get_meta().secret == meta.secret
             assert second.get(item.core.id, SOLO) is not None
         finally:
@@ -260,3 +265,50 @@ def test_a_malformed_dsn_names_no_part_of_it(dsn: str) -> None:
     assert str(e.value) == "postgres: ProgrammingError"
     assert not any(part in str(e.value) for part in ("p%zz", "secret", "u:"))
     assert e.value.__cause__ is None and e.value.__suppress_context__
+
+
+# --- the kb worker lock ---------------------------------------------------------------------
+
+
+def _worker_lock_key(dsn: str) -> int:
+    """The worker lock key of the store `dsn` opens: pg_locks' two halves, joined as a
+    bigint, wrap to the same signed value."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        row = conn.execute("SELECT current_schema()").fetchone()
+    assert row is not None
+    return worker_lock_key(row[0])
+
+
+def test_one_worker_lock_per_store_retaken_after_a_lost_connection(
+    pg_dsn: str, pg_schema_dsn: str
+) -> None:
+    first, second = WorkerLock(pg_schema_dsn), WorkerLock(pg_schema_dsn)
+    try:
+        assert first.acquire() and first.held()
+        assert not second.acquire() and not second.held()
+        assert not second.ensure()
+        # Another store in the same database has a worker lock of its own.
+        with fresh_schema(pg_dsn) as other_dsn:
+            other = WorkerLock(other_dsn)
+            assert other.acquire()
+            other.release()
+
+        # The first worker's connection is lost: it no longer holds the lock, the second
+        # takes it, and the first cannot take it back.
+        with psycopg.connect(pg_dsn, autocommit=True) as admin:
+            admin.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory'"
+                " AND objsubid = 1 AND (classid::bigint << 32 | objid::bigint) = %s",
+                (_worker_lock_key(pg_schema_dsn),),
+            )
+        assert not first.held()
+        assert second.ensure()
+        assert not first.ensure()
+
+        # Released, it is free again: the first takes it on a new connection.
+        second.release()
+        assert first.ensure() and first.held()
+        assert "postgres" not in repr(first)  # no DSN in a repr
+    finally:
+        first.release()
+        second.release()

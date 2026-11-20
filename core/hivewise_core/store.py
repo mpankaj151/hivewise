@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 from enum import StrEnum
@@ -17,9 +17,13 @@ from hivewise_core.records import (
     Dispute,
     KBMeta,
     KeyRecord,
+    MessageState,
+    NeedsReviewChunk,
     Notice,
+    OutboxMessage,
     Person,
     Principal,
+    SourceState,
     TokenRecord,
     Tombstone,
     TombstoneKind,
@@ -175,7 +179,21 @@ class Store(Protocol):
         and every candidate whose author's harvester id is in `harvester_ids`. A restricted
         `reader` keeps only the harvester_ids branch's rows in scopes it reads, in the query
         itself; the reviewer branch is unchanged by it. `reader=None` applies no scope clause,
-        and is for the server's expiry sweep alone.
+        and is for core checks that serve nothing: the server's expiry sweep, a source's
+        opt-out discard and its harvest's known-claim check.
+        """
+        ...
+
+    def list_expired(
+        self, harvester_ids: Sequence[str], *, reader: Reader | None = None
+    ) -> list[Item]:
+        """Every expired item whose author's harvester id is in `harvester_ids`, by id, with
+        no cap; none for an empty `harvester_ids`.
+
+        A restricted `reader` keeps only rows in scopes it reads, in the query itself, as
+        list_candidates' harvester_ids branch does. `reader=None` applies no scope clause, and
+        is for a source's opt-out discard alone; every reviewer-facing caller passes its
+        caller's reader.
         """
         ...
 
@@ -392,6 +410,55 @@ class Store(Protocol):
 
         A notice with item_id None (a co-contributor notice) is never touched.
         """
+        ...
+
+    # Team sources. put_source_state upserts by name and audits with item_id None. These take
+    # no reader: they are for core's source checks and the worker.
+    def put_source_state(self, state: SourceState, *, actor: str) -> None: ...
+    def get_source_state(self, name: str) -> SourceState | None: ...
+    def list_source_states(self) -> list[SourceState]:
+        """Every source's state, by name."""
+        ...
+
+    # The outbox. put_message upserts by id and audits with the message's item_id and its id as
+    # related_id. These take no reader: they are for core's notifier, as notices_for is.
+    def put_message(self, message: OutboxMessage, *, actor: str) -> None: ...
+    def get_message(self, message_id: str) -> OutboxMessage | None: ...
+    def list_messages(
+        self,
+        *,
+        states: Collection[MessageState] | None = None,
+        recipient: str | None = None,
+        names_item: str | None = None,
+        notice_id: str | None = None,
+        dispute_id: str | None = None,
+        source: str | None = None,
+        sent_since: datetime | None = None,
+    ) -> list[OutboxMessage]:
+        """The messages every given filter holds for, by created_at and then id, with no cap.
+
+        `states=None` is every state, and an empty `states` lists none. `recipient` matches a
+        message whose recipients hold it; `names_item` one whose item_id is the id or whose
+        `included` holds it; `sent_since` one sent at or after the time.
+        """
+        ...
+
+    # A team source's needs-review bucket. put_needs_review upserts by id; it and
+    # delete_needs_review audit with item_id None and the chunk's id as related_id.
+    def put_needs_review(self, chunk: NeedsReviewChunk, *, actor: str) -> None: ...
+    def list_needs_review(
+        self, source: str, *, reader: Reader | None = None
+    ) -> list[NeedsReviewChunk]:
+        """The source's chunks, of every scope, by created_at and then id.
+
+        A restricted `reader` keeps only chunks whose scope it reads, in the query itself.
+        `reader=None` is for core checks that show nothing: a source's opt-in and opt-out and
+        its harvest's refetch check; every list a reviewer sees passes the reviewer's reader.
+        """
+        ...
+
+    def delete_needs_review(self, chunk_id: str, *, actor: str) -> bool:
+        """Remove the chunk; whether a row was removed. Audited only when one was."""
         ...
 
     # Withdrawal. Ingest-internal and unfiltered: none of these takes a reader.
@@ -657,3 +724,37 @@ def closed_dispute(dispute: Dispute, *, closed_at: datetime, ruling_id: str | No
     if dispute.closed_at is not None:
         raise StoreError(f"dispute {dispute.id} is already closed")
     return dispute.replace(closed_at=closed_at, ruling_id=ruling_id)
+
+
+def message_matches(
+    message: OutboxMessage,
+    *,
+    states: Collection[MessageState] | None = None,
+    recipient: str | None = None,
+    names_item: str | None = None,
+    notice_id: str | None = None,
+    dispute_id: str | None = None,
+    source: str | None = None,
+    sent_since: datetime | None = None,
+) -> bool:
+    """Whether every given filter of list_messages holds for the message, for every adapter."""
+    sent = message.sent_at
+    return (
+        (states is None or message.state in states)
+        and (recipient is None or recipient in message.recipients)
+        and (names_item is None or message.item_id == names_item or names_item in message.included)
+        and (notice_id is None or message.notice_id == notice_id)
+        and (dispute_id is None or message.dispute_id == dispute_id)
+        and (source is None or message.source == source)
+        and (sent_since is None or (sent is not None and sent >= sent_since))
+    )
+
+
+def in_message_order(messages: Iterable[OutboxMessage]) -> list[OutboxMessage]:
+    """By created_at, then id: the order list_messages returns."""
+    return sorted(messages, key=lambda m: (m.created_at, m.id))
+
+
+def in_chunk_order(chunks: Iterable[NeedsReviewChunk]) -> list[NeedsReviewChunk]:
+    """By created_at, then id: the order list_needs_review returns."""
+    return sorted(chunks, key=lambda c: (c.created_at, c.id))

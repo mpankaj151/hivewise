@@ -69,7 +69,9 @@ from hivewise_server.routes import (
     push,
     questions,
     review,
+    review_page,
     serving,
+    sources,
     status,
     tokens,
     tombstones,
@@ -400,6 +402,8 @@ def build_app(ctx: ServerContext, *, host: str | None = None, port: int | None =
         *keys.ROUTES,
         *push.ROUTES,
         *persons.ROUTES,
+        *sources.ROUTES,
+        *review_page.ROUTES,
     ]
     for path, methods, handler in routes:
         mcp.custom_route(path, methods=methods)(_answering_errors(handler))

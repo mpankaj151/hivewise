@@ -15,6 +15,7 @@ leak: it is fixed in the module that owns the rule, never here.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -24,8 +25,15 @@ from typing import Any
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from hivewise_core import review
 from hivewise_core.classify import ClassifyLabel, ClassifyRole
-from hivewise_core.disputes import RulingOutcome, dispute_participants, rule, sides_for
+from hivewise_core.disputes import (
+    RulingOutcome,
+    dispute_participants,
+    open_or_join,
+    rule,
+    sides_for,
+)
 from hivewise_core.errors import NotAuthorised, NotFound
 from hivewise_core.feedback import kb_feedback
 from hivewise_core.ingest import WIDER_CONFLICT, WriteOutcome, WriteResult, ingest
@@ -46,7 +54,13 @@ from hivewise_core.models import (
     Usage,
     data_payload,
 )
+from hivewise_core.notifier import (
+    PROPOSAL_RESEND_AFTER,
+    enqueue_dispute_threads,
+    enqueue_notices,
+)
 from hivewise_core.owners import OwnersEntry, OwnersFile
+from hivewise_core.privacy.pipeline import PipelineConfig
 from hivewise_core.questions import (
     AskResult,
     confirm_answer,
@@ -56,7 +70,15 @@ from hivewise_core.questions import (
     questions_without_expert,
     reject_answer,
 )
-from hivewise_core.records import Dispute, KeyRecord, Notice, NoticeKind, Principal
+from hivewise_core.records import (
+    Dispute,
+    KeyRecord,
+    MessageState,
+    Notice,
+    NoticeKind,
+    OutboxMessage,
+    Principal,
+)
 from hivewise_core.schema import (
     Approval,
     Author,
@@ -78,6 +100,7 @@ from hivewise_core.serving import (
     kb_brief,
     kb_search,
 )
+from hivewise_core.sources import harvest_source
 from hivewise_core.store import SEARCH_MAX, Reader, SearchHit, SearchQuery, Store
 from hivewise_core.testing.factories import (
     ALICE,
@@ -92,6 +115,17 @@ from hivewise_core.testing.factories import (
     team_graph,
 )
 from hivewise_core.testing.questions import Scripted, make_question, propose, question_context
+from hivewise_core.testing.sources import (
+    MODELS,
+    FakeConnector,
+    graph_of,
+    meeting,
+    notify,
+    opted_in,
+    source_config,
+    team_roles,
+)
+from hivewise_core.testing.transport import FakeTransport, Sent, deliver
 from hivewise_core.withdrawal import compromise_key, retract
 
 CAROL = Author(person_id="p3", display_name="Carol", harvester_id="h3")
@@ -1245,3 +1279,161 @@ class ScopeLeakContract:
         stored = {notice.id for notice in store.list_notices("p2")}
         assert {notice.id for notice in itemless} <= stored
         assert visible_notices(store, "p2", reader=bob) == [co_contributor]
+
+    # --- team sources and the notifier ---------------------------------------------------
+
+    def test_team_source_candidates_reach_only_their_reviewers(
+        self, store: Store, clock: FakeClock, seeded: Seeded
+    ) -> None:
+        """In `seed_team` only the source's reviewers read its scope, so at the store this
+        pins scope reading; that a reader of the scope who is no reviewer sees nothing is a
+        server rule, pinned by the server's leak suite."""
+        config = source_config()
+        opted_in(store, config)
+        document = meeting(("Priya Shah", "Rollbacks need two approvals."))
+        run = harvest_source(
+            store,
+            config,
+            FakeConnector([document]),
+            models=MODELS,
+            roles=team_roles(),
+            pipeline=PipelineConfig(),
+            graph=graph_of(store),
+            now=clock(),
+        )
+        assert run.stopped is None
+
+        def reader(person_id: str) -> Reader:
+            return graph_of(store).reader(person_id)
+
+        def ids(person_id: str) -> list[str]:
+            queued = store.list_candidates(
+                None, harvester_ids=["source:standup"], reader=reader(person_id)
+            )
+            return _ids(queued)
+
+        # The positive control: the owner and the delegate, who read the source's scope,
+        # list the candidate; a reader of another team and a reader of no team do not.
+        [item_id] = ids("p1")
+        assert ids("p3") == [item_id]
+        assert ids("p2") == [] and ids("p4") == []
+        # A candidate is served to no one, not even the source's readers. Never "== []":
+        # p1 reads the seed's active decisions, which FakeEmbedder may rank for any query.
+        query = "rollbacks approvals"
+        for person_id in ("p1", "p2", "p3", "p4"):
+            assert item_id not in _served(store, reader(person_id), query, now=clock.now)
+
+        # Accepted by the delegate, as the server calls it.
+        context = dataclasses.replace(_context(clock), sources=[config], models=MODELS)
+        report = review.accept(
+            store,
+            [item_id],
+            reviewer="p3",
+            approver="p3",
+            actor="p3",
+            include_flagged=False,
+            context=context,
+            harvester_ids=["source:standup"],
+            reader=reader("p3"),
+        )
+        assert [(r.id, r.outcome) for r in report.written] == [(item_id, WriteOutcome.WRITTEN)]
+        # The positive control: the source's readers are now served it.
+        for person_id in ("p1", "p3"):
+            searched = kb_search(store, reader=reader(person_id), query=query, k=SEARCH_MAX)
+            assert item_id in {citation.id for citation in searched}
+        # Bob reads another team and dave none: neither is served it, by any serving call.
+        for person_id in ("p2", "p4"):
+            assert item_id not in _served(store, reader(person_id), query, now=clock.now)
+            assert store.get(item_id, reader(person_id)) is None
+            brief = kb_brief(store, reader=reader(person_id), now=clock.now)
+            assert item_id not in brief.model_dump_json()
+
+    def test_messages_and_dispute_threads_go_only_to_current_readers(  # Review Focus 1
+        self, store: Store, clock: FakeClock, seeded: Seeded
+    ) -> None:
+        """The spec's note on dispute threads: a thread is its dispute's current readers, and
+        a message about an item goes only to someone who reads the item when it is sent."""
+        approval = Approval(approver="p1", approved_at=clock.now)
+        a = make_item(
+            Status.ACTIVE,
+            claim="Platform rollbacks need one approval.",
+            scope=PLATFORM,
+            author=ALICE,
+            approval=approval,
+        )
+        # Bob is the linked author of a team-source item in a scope he does not read.
+        linked_bob = Author(person_id="p2", display_name="Bob", harvester_id="source:standup")
+        b = make_item(
+            Status.ACTIVE,
+            claim="Platform rollbacks need two approvals.",
+            scope=PLATFORM,
+            author=linked_bob,
+            approval=approval,
+        )
+        store.insert([a, b], actor="seed")
+        a, b = _stored(store, a.core.id), _stored(store, b.core.id)
+        ab = open_or_join(store, a, b, context=_context(clock), actor="t")
+        notice = notify(store, a, NoticeKind.CONTESTED, "p3")
+        enqueue_notices(store, now=clock(), actor="t")
+        # Carol leaves team:platform after her notice's message is queued, before delivery.
+        carol = store.get_person("p3")
+        assert carol is not None
+        store.put_person(carol.replace(teams=[]), actor="test")
+        enqueue_dispute_threads(store, graph=graph_of(store), now=clock(), actor="t")
+        transport = FakeTransport()
+        deliver(store, transport, clock())
+
+        def message(sent: Sent) -> OutboxMessage:
+            stored = store.get_message(sent.key)
+            assert stored is not None
+            return stored
+
+        # The positive control: the dispute's thread is alice alone, and bob still gets what
+        # the seed entitles him to: his co-contributor notice and the finance thread.
+        [thread] = [s for s in transport.sent if message(s).dispute_id == ab.id]
+        assert thread.recipients == ["p1"]
+        bobs = [s for s in transport.sent if s.recipients == ["p2"]]
+        assert [s for s in bobs if message(s).notice_id == seeded.notices["p2"].id]
+        assert [s for s in bobs if message(s).dispute_id == seeded.disputes["finance"].id]
+        # Neither bob, a linked author who cannot read the scope, nor carol, who left it,
+        # nor dave is sent the thread or carol's notice.
+        about_a = [
+            s
+            for s in transport.sent
+            if message(s).dispute_id == ab.id or message(s).notice_id == notice.id
+        ]
+        assert about_a == [thread]
+        assert all({"p2", "p3", "p4"}.isdisjoint(sent.recipients) for sent in about_a)
+        for sent in transport.sent:
+            if "p2" in sent.recipients:
+                assert message(sent).item_id != a.core.id
+                assert a.core.id not in message(sent).included
+        # Every message reaches only readers of every item it names.
+        graph = graph_of(store)
+        for sent in transport.sent:
+            stored = message(sent)
+            named = [*stored.included, *([stored.item_id] if stored.item_id else [])]
+            for recipient in sent.recipients:
+                for item_id in named:
+                    assert store.get(item_id, graph.reader(recipient)) is not None
+        [cancelled] = store.list_messages(notice_id=notice.id)
+        assert cancelled.state is MessageState.CANCELLED
+
+        # A notice whose recipient lost the scope before the enqueue gets no message (ruling
+        # T13-1); post_notice would refuse it now, so it is put straight into the store.
+        late = notice_for_item(a, kind=NoticeKind.HELD, recipient="p3", now=clock())
+        store.put_notice(late, actor="test")
+        enqueue_notices(store, now=clock(), actor="t")
+        assert store.list_messages(notice_id=late.id) == []
+
+        # The positive control for both: once carol reads the scope again, the late notice
+        # gets its message, and the cancelled one is announced again, to her alone, only a
+        # day after its last message was created (ruling T10-1).
+        store.put_person(carol, actor="test")
+        enqueue_notices(store, now=clock(), actor="t")
+        assert [m.recipients for m in store.list_messages(notice_id=late.id)] == [["p3"]]
+        assert store.list_messages(notice_id=notice.id) == [cancelled]
+        clock.tick(seconds=int(PROPOSAL_RESEND_AFTER.total_seconds()))
+        enqueue_notices(store, now=clock(), actor="t")
+        again = [m for m in store.list_messages(notice_id=notice.id) if m.id != cancelled.id]
+        assert [(m.recipients, m.state) for m in again] == [(["p3"], MessageState.PENDING)]

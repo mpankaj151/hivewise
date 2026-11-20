@@ -50,6 +50,8 @@ from hivewise_core.testing.factories import (
     team_graph,
 )
 from hivewise_core.testing.questions import QUESTION_LINK, TEAM_PLATFORM, make_question
+from hivewise_harvester import team
+from hivewise_harvester.cli import review_cmd
 from hivewise_harvester.review import (
     QueueDocument,
     accept,
@@ -63,6 +65,7 @@ from hivewise_harvester.review import (
     reject,
     requeue,
 )
+from hivewise_harvester.solo import open_solo
 from hivewise_sqlite.store import SqliteStore
 
 NOW = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
@@ -954,3 +957,49 @@ def test_a_reviewer_cannot_edit_another_persons_flagged_question(
     assert (edited.core.claim, edited.core.topics) == ("CI runs on every merge.", ["ci"])
     edits_audited = [e.item_id for e in store.query_audit() if e.action == "edit_candidate"]
     assert edits_audited == [own]
+
+
+@pytest.mark.parametrize("adapter_dir", ["postgres"], indirect=True)
+def test_team_source_candidates_are_in_no_operators_local_queue(adapter_dir: Path) -> None:
+    # A team-source candidate whose linked speaker is the operator waits for the source's
+    # reviewer on the server: no local queue, expiry or expired list of theirs holds it.
+    solo = open_solo(adapter_dir)
+    try:
+        days = solo.config.harvest.review_expiry_days
+        made = datetime.now(UTC) - timedelta(days=days + 1)
+
+        def aged(author: Author, claim: str, source_type: str) -> Item:
+            source = Source(
+                type=source_type, link=f"{source_type}://1", excerpt="x", captured_at=made
+            )
+            return make_item(
+                Status.CANDIDATE,
+                id=str(ULID.from_datetime(made)),
+                claim=claim,
+                author=author,
+                scope=SCOPE,
+                sources=[source],
+            )
+
+        speaker = Author(person_id="solo", display_name="Me", harvester_id="source:standup")
+        source_candidate = aged(speaker, "Deploys happen on Tuesday.", "meeting")
+        own = aged(ME, "Builds run nightly.", "session")
+        mine, here = team.mine_here(solo), team.reviewable_here(solo)
+        assert mine is not None and here is not None
+        assert mine(source_candidate) is False and here(source_candidate) is False
+        assert mine(own) is True and here(own) is True
+
+        solo.store.put_candidate(source_candidate)
+        solo.store.put_candidate(own)
+        review_cmd._expire(solo)
+        expired_own = solo.store.get(own.core.id, solo.reader)
+        assert expired_own is not None and expired_own.status is Status.EXPIRED
+        kept = solo.store.get(source_candidate.core.id, solo.reader)
+        assert kept is not None and kept.status is Status.CANDIDATE
+
+        solo.store.update_state(source_candidate.core.id, status=Status.EXPIRED, actor="sweep")
+        documents = expired_documents(solo.store, reader=solo.reader, only=team.mine_here(solo))
+        named = [[item.core.id for item in document.items] for document in documents]
+        assert named == [[own.core.id]]
+    finally:
+        solo.store.close()

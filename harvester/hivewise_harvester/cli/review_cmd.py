@@ -1,11 +1,11 @@
 """The kb review sub-app: list, show, accept, reject, edit, requeue and dismiss; and held,
-reapprove and decline for the items a compromised key signed. The local queue is the
-`[solo]` person's candidates and the flagged kb_ask questions they review
-(`team.reviewable_here` on the team store); an accepted question is written where it is
-stored, never pushed. In remote mode held,
-reapprove, decline and dismiss, the server sections of list (the server's kb_add queue, its
-expired documents, the notes and the notices), and show, accept, reject and requeue with
---server go to the team server."""
+reapprove and decline for the items a compromised key signed; and web, the local review page
+(`review_web`), over the same local queue, accept and reject (`local_queue`, `local_accept`,
+`local_reject`). The local queue is the `[solo]` person's candidates and the flagged kb_ask
+questions they review (`team.reviewable_here` on the team store); an accepted question is
+written where it is stored, never pushed. In remote mode held, reapprove, decline and dismiss,
+the server sections of list (the server's kb_add queue, its expired documents, the notes and
+the notices), and show, accept, reject and requeue with --server go to the team server."""
 
 from __future__ import annotations
 
@@ -76,7 +76,8 @@ _QUESTIONS = [KB_ASK_HARVESTER_ID]
 def _expire(solo: Solo) -> None:
     """Expire the stale candidates in the local queue. Off the team store that includes the
     solo person's flagged questions; on it the server's sweep expires flagged questions, so
-    only the operator's own candidates are expired here, as before."""
+    only the operator's own candidates are expired here, as before, and never a team
+    source's candidate naming them as its linked speaker (`team.mine_here`)."""
     window = timedelta(days=solo.config.harvest.review_expiry_days)
     questions = not solo.on_team_store
     expired = review.expire_candidates(
@@ -85,11 +86,79 @@ def _expire(solo: Solo) -> None:
         now=datetime.now(UTC),
         window=window,
         actor="review",
+        only=team.mine_here(solo),
         harvester_ids=_QUESTIONS if questions else (),
         reader=solo.reader if questions else None,
     )
     if expired:
         typer.echo(f"expired {len(expired)} candidates", err=True)
+
+
+def local_queue(solo: Solo) -> list[review.QueueDocument]:
+    """Expire the stale candidates, then the local queue `kb review list` lists: the `[solo]`
+    person's candidates and the flagged questions they review (`team.reviewable_here`)."""
+    _expire(solo)
+    return review.queue(
+        solo.store,
+        reviewer=solo.reader.person_id,
+        only=team.reviewable_here(solo),
+        harvester_ids=_QUESTIONS,
+        reader=solo.reader,
+    )
+
+
+def local_accept(
+    solo: Solo,
+    targets: Sequence[str],
+    *,
+    include_flagged: bool,
+    notify: Callable[[str], None],
+    on_report: Callable[[review.AcceptReport], None] = lambda _: None,
+) -> review.AcceptReport | None:
+    """Approve, sign with this device's key and write `targets`' candidates in the local
+    queue, as `kb review accept` does; in team mode queue them instead and push the queue.
+    The device key's notices go to `notify`. None when team mode's enrolment check fails,
+    before anything is approved, signed, queued or discarded. `on_report` gets the report
+    right after the accept and before the push, so a caller prints it in that order."""
+    signer = ensure_device_key(solo, notify=notify)
+    in_team = team_mode(solo)
+    if in_team and _not_enrolled(solo, signer[1].key_id):
+        return None
+    with _classifier(solo) as classifier:
+        report = review.accept(
+            solo.store,
+            targets,
+            reviewer=solo.reader.person_id,
+            approver=solo.person_id,  # the person the device key is enrolled for
+            actor=solo.config.solo.person_id,
+            include_flagged=include_flagged,
+            # graph_for upserts the [solo] person: the first accept after an upgrade
+            # writes it.
+            context=team.ingest_context(solo, classifier),
+            signer=signer,
+            sink=queue_sink(solo, signer[1].key_id) if in_team else None,
+            only=team.reviewable_here(solo),
+            harvester_ids=_QUESTIONS,
+            reader=solo.reader,
+        )
+    on_report(report)
+    if any(result.outcome is WriteOutcome.QUEUED for result in report.written):
+        _push_after_accept(solo, signer)
+    return report
+
+
+def local_reject(solo: Solo, item_ids: Sequence[str]) -> list[str]:
+    """Discard `item_ids` from the local queue, as `kb review reject` does; the ids
+    discarded."""
+    return review.reject(
+        solo.store,
+        item_ids,
+        reviewer=solo.reader.person_id,  # the id the queue is listed under
+        actor=solo.config.solo.person_id,
+        only=team.reviewable_here(solo),
+        harvester_ids=_QUESTIONS,
+        reader=solo.reader,
+    )
 
 
 def _header(doc: review.QueueDocument) -> str:
@@ -237,14 +306,7 @@ def review_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -
     this machine's sections are listed. --json lists this machine's documents alone."""
 
     def body(solo: Solo) -> int:
-        _expire(solo)
-        documents = review.queue(
-            solo.store,
-            reviewer=solo.reader.person_id,
-            only=team.reviewable_here(solo),
-            harvester_ids=_QUESTIONS,
-            reader=solo.reader,
-        )
+        documents = local_queue(solo)
         if as_json:
             typer.echo(json.dumps([doc.model_dump(mode="json") for doc in documents], indent=2))
             return 0
@@ -541,8 +603,9 @@ def review_show(
 def _accept_lines(report: review.AcceptReport) -> tuple[list[str], list[str], int]:
     """What `kb review accept` prints for `report`, locally and with --server: the stdout
     lines (each write, the injection-suspect candidates skipped, a stop), the stderr lines
-    (each target not found, as one safe line), and the exit code, 1 when targets were not
-    found and nothing else happened."""
+    (each target not found, then each candidate whose source's opt-in no longer stands, as
+    one safe line), and the exit code, 1 when targets were not found or not current and
+    nothing else happened."""
     out = [write_line(result) for result in report.written]
     skipped = report.skipped_flagged
     if skipped:
@@ -556,7 +619,9 @@ def _accept_lines(report: review.AcceptReport) -> tuple[list[str], list[str], in
     if report.stopped is not None:
         out.append(f"stopped: {one_line_safe(report.stopped)}")
     err = [f"not found: {one_line_safe(missing)}" for missing in report.not_found]
-    code = 1 if report.not_found and not (report.written or skipped or report.stopped) else 0
+    err += [f"opt-in no longer current: {one_line_safe(stale)}" for stale in report.not_current]
+    refused = report.not_found or report.not_current
+    code = 1 if refused and not (report.written or skipped or report.stopped) else 0
     return out, err, code
 
 
@@ -597,32 +662,22 @@ def review_accept(
         return
 
     def body(solo: Solo) -> int:
-        signer = ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))
-        in_team = team_mode(solo)
-        if in_team and _not_enrolled(solo, signer[1].key_id):
-            return 1  # before anything is approved, signed, queued or discarded
-        with _classifier(solo) as classifier:
-            report = review.accept(
-                solo.store,
-                targets,
-                reviewer=solo.reader.person_id,
-                approver=solo.person_id,  # the person the device key is enrolled for
-                actor=solo.config.solo.person_id,
-                include_flagged=include_flagged,
-                # graph_for upserts the [solo] person: the first accept after an upgrade
-                # writes it.
-                context=team.ingest_context(solo, classifier),
-                signer=signer,
-                sink=queue_sink(solo, signer[1].key_id) if in_team else None,
-                only=team.reviewable_here(solo),
-                harvester_ids=_QUESTIONS,
-                reader=solo.reader,
-            )
-        out, err, code = _accept_lines(report)
-        _echo_lines(out, err)
-        if any(result.outcome is WriteOutcome.QUEUED for result in report.written):
-            _push_after_accept(solo, signer)
-        return code
+        code = 0
+
+        def echo_report(report: review.AcceptReport) -> None:
+            # Before the push line, so `queued <id>` prints first.
+            nonlocal code
+            out, err, code = _accept_lines(report)
+            _echo_lines(out, err)
+
+        report = local_accept(
+            solo,
+            targets,
+            include_flagged=include_flagged,
+            notify=lambda line: typer.echo(line, err=True),
+            on_report=echo_report,
+        )
+        return 1 if report is None else code
 
     _with_solo(directory, body)
 
@@ -658,18 +713,35 @@ def review_reject(
         return
 
     def body(solo: Solo) -> int:
-        rejected = review.reject(
-            solo.store,
-            item_ids,
-            reviewer=solo.reader.person_id,  # the id the queue is listed under
-            actor=solo.config.solo.person_id,
-            only=team.reviewable_here(solo),
-            harvester_ids=_QUESTIONS,
-            reader=solo.reader,
-        )
+        rejected = local_reject(solo, item_ids)
         out, err, code = _reject_lines(item_ids, rejected)
         _echo_lines(out, err)
         return code
+
+    _with_solo(directory, body)
+
+
+@review_app.command(name="web")
+def review_web_command(
+    port: Annotated[
+        int,
+        typer.Option(
+            "--port", min=0, max=65535, help="The port to listen on; 0 lets the system pick one"
+        ),
+    ] = 0,
+    directory: DirOption = Path("."),
+) -> None:
+    """Serve the local queue as a web page on 127.0.0.1, at a URL holding a one-time token
+    that this command prints; accept and reject there as kb review accept and reject do.
+    Press Ctrl-C to stop. Device-key notices and the type of any error go to stderr, as kb
+    review accept prints them; a port already in use exits 1 with one line."""
+    from hivewise_harvester import review_web
+
+    def body(solo: Solo) -> int:
+        review_web.serve(
+            solo, port=port, echo=typer.echo, notify=lambda line: typer.echo(line, err=True)
+        )
+        return 0
 
     _with_solo(directory, body)
 

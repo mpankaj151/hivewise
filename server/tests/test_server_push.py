@@ -56,11 +56,13 @@ from hivewise_core.schema import (
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import T0, FakeClock, make_item, make_key
 from hivewise_core.testing.oidc import FakeIssuer
+from hivewise_core.testing.sources import source_config
 from hivewise_harvester.cli import app as cli_app
 from hivewise_harvester.keys import ensure_device_key, record_enrolment
 from hivewise_harvester.push import PushBatch, payload
 from hivewise_harvester.solo import open_solo
 from hivewise_server import context as server_context
+from hivewise_server.context import ServerContext
 from hivewise_server.testing import audit_rows, bearer, persons
 
 PLATFORM = Scope(kind="team", id="platform")
@@ -433,6 +435,38 @@ def test_push_refuses_the_kb_add_marker(  # Review Focus 3
             assert text not in response.text, (field, text)
         assert audit_rows(store, since) == []
         assert _absent(store, ahead, broken)
+    assert store.counts_by_status() == {"active": 1}
+
+
+def test_a_push_refuses_the_source_marker_and_a_sources_name(
+    client: TestClient, ctx: ServerContext, store: Store, clock: FakeClock
+) -> None:
+    persons(store)
+    alice = _Member(store, clock, "p1", "Alice")
+    now = clock.now
+
+    def by(name: str, harvester_id: str = "laptop") -> Author:
+        return Author(person_id="p1", display_name=name, harvester_id=harvester_id)
+
+    since = len(store.query_audit())
+    marked = alice.signed("Deploys happen on Monday.", author=by("Alice", "source:standup"))
+    assert _results(alice.push(client, [marked], sent_at=now)) == [
+        (marked.core.id, "rejected", "source_marker")
+    ]
+
+    # Every unattributed team-source item carries its source's name as its author's name.
+    ctx.config = ctx.config.model_copy(update={"sources": [source_config()]})
+    as_source = alice.signed("Deploys happen at noon.", author=by("Standup"))
+    own = alice.signed("Deploys happen at noon.", author=by("Alice"))
+    assert _results(alice.push(client, [as_source, own], sent_at=now)) == [
+        (as_source.core.id, "rejected", "author_name_not_key_person"),
+        (own.core.id, "written", None),
+    ]
+    assert audit_rows(store, since)[:1] == [("reject_source_marker", "p1", marked.core.id, None)]
+    assert ("reject_author_name_not_key_person", "p1", as_source.core.id, None) in audit_rows(
+        store, since
+    )
+    assert _absent(store, marked, as_source)
     assert store.counts_by_status() == {"active": 1}
 
 

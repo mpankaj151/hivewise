@@ -69,3 +69,18 @@ class CompletionInvalid(HivewiseError):
 
 class RedactionError(HivewiseError):
     """Deterministic redaction failed; the chunk is dropped and never reaches a model."""
+
+
+class ConnectorError(HivewiseError):
+    """A connector could not read its source. The message names a type or a status code."""
+
+
+class TransportError(HivewiseError):
+    """A transport could not send or delete a message, which may be tried again.
+
+    The message names a type or a status code only.
+    """
+
+
+class RecipientUnreachable(TransportError):
+    """The transport has no address for the recipient."""

@@ -1077,6 +1077,23 @@ def test_a_pending_flagged_question_never_holds_a_kb_add_claim(store: Store) -> 
     assert again.outcome == "queued" and again.id != live.core.id
 
 
+def test_a_pending_team_source_candidate_never_holds_a_kb_add_claim(store: Store) -> None:
+    # A team-source candidate naming Alice as its linked speaker waits for the source's
+    # reviewer, in no queue of hers: the same claim added by her is queued, never present.
+    speaker = ALICE.model_copy(update={"harvester_id": "source:standup"})
+    pending = make_item(
+        Status.CANDIDATE,
+        claim="Deploys happen on Tuesday.",
+        scope=Scope(kind="person", id="p1"),
+        author=speaker,
+        sources=[Source(type="meeting", link="meeting://standup/1", excerpt="x", captured_at=T0)],
+    )
+    store.put_candidate(pending)
+    added = _add_as_alice(store, "Deploys happen on Tuesday.")
+    assert added.outcome == "queued" and added.id != pending.core.id
+    assert {c.core.id for c in store.list_candidates("p1")} == {pending.core.id, added.id}
+
+
 def test_kb_add_marks_its_candidate(store: Store) -> None:
     added = _add_as_alice(store, "Billing exports run nightly.")
     [candidate] = store.list_candidates("p1")

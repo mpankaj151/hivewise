@@ -17,15 +17,16 @@ import pytest
 from starlette.testclient import TestClient
 
 from hivewise_core.models import FakeCompleter
-from hivewise_core.records import Person
-from hivewise_core.schema import Scope, Status
+from hivewise_core.records import MessageKind, MessageState, OutboxMessage, Person
+from hivewise_core.schema import Scope, Status, new_item_id
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import ALICE, FakeClock, make_item, team_graph
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.questions import propose
 from hivewise_core.testing.scope_leaks import Seeded
-from hivewise_core.wire import QuestionCounts, QueueCounts, TeamStatus
+from hivewise_core.testing.sources import meeting
+from hivewise_core.wire import OutboxCounts, QuestionCounts, QueueCounts, TeamStatus
 from hivewise_harvester.cli import _server_lines
 from hivewise_harvester.remote import load_session, save_session
 from hivewise_server.context import ServerContext
@@ -43,6 +44,8 @@ from hivewise_server.testing import (
     held_by,
     member_directory,
     person_bearer,
+    seed_source_queue,
+    with_source,
     write_owners,
 )
 
@@ -50,6 +53,7 @@ STATUS = "/v1/status"
 HUMANS_ONLY = {"error": "humans_only"}
 PLATFORM = Scope(kind="team", id="platform")
 EMPTY_QUEUE = QueueCounts(documents=0, candidates=0, flagged=0, expired=0)
+DOC = meeting(("Priya Shah", "Rollbacks need two approvals."), link="meeting://standup/1")
 
 
 def _status(client: TestClient, headers: dict[str, str]) -> TeamStatus:
@@ -303,3 +307,33 @@ def test_the_server_block_prints_server_text_as_one_safe_line() -> None:
         f"contested without a listed expert: {safe}",
         f"held without a reader to re-approve: {safe}",
     ]
+
+
+def test_status_lists_a_reviewers_sources_and_an_admins_outbox(
+    client: TestClient, ctx: ServerContext, issuer: FakeIssuer, seeded: Seeded, clock: FakeClock
+) -> None:
+    config = with_source(ctx)
+    seed_source_queue(ctx, config, DOC)
+    for state in (MessageState.FAILED, MessageState.PENDING):
+        message = OutboxMessage.build(
+            id=new_item_id(),
+            kind=MessageKind.REVIEW_QUEUE,
+            recipients=["p1"],
+            source="standup",
+            state=state,
+            created_at=clock(),
+            not_before=clock(),
+        )
+        ctx.store.put_message(message, actor="test")
+
+    owner = _status(client, person_bearer(issuer, "p1"))
+    [source] = owner.sources
+    assert (source.name, source.opted_in) == ("standup", True)
+    assert (source.documents_waiting, source.candidates_waiting) == (1, 1)
+    assert owner.outbox.model_dump() == {"pending": 0, "failed": 0, "undeletable": 0}
+
+    assert _status(client, person_bearer(issuer, "p2")).sources == []
+
+    admin = _status(client, person_bearer(issuer, "p0"))
+    assert admin.outbox == OutboxCounts(pending=1, failed=1, undeletable=0)
+    assert admin.sources[0].documents_waiting == 0  # p0 reads no scope

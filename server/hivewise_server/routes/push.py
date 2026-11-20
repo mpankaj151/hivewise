@@ -7,12 +7,13 @@ pydantic would write a UTC time as `...Z` where the member wrote `+00:00`, and a
 adds `content_hash`. Then every item is an Item, or the request is a bad body, before any is
 handled. Each item is then bound to the key's person and refused, audited
 `reject_<reason>` and never ingested, when it carries U+0000, an id not of the item-id shape
-(`ITEM_ID_PATTERN`), the kb-add marker, the kb-ask harvester id (of any kind), the kb-rule
-marker, a ruling source or a source type no member path writes (`MEMBER_SOURCE_TYPES`), the
-open_question kind or a server-managed field other than as the member's accept path leaves
-it, or no approval, or names another approver, author or author name than the key's person,
-or an id the server holds as a candidate. Every other item goes through ingest, whose step 1
-verifies its own signature.
+(`ITEM_ID_PATTERN`), the kb-add marker, the kb-ask harvester id (of any kind), a team
+source's marker (`source:<name>`), the kb-rule marker, a ruling source or a source type no
+member path writes (`MEMBER_SOURCE_TYPES`), the open_question kind or a server-managed field
+other than as the member's accept path leaves it, or no approval, or names another
+approver, author or author name than the key's person (a configured source's name
+included), or an id the server holds as a candidate. Every other item goes through ingest,
+whose step 1 verifies its own signature.
 
 Every field outside the signed core is the server's (spec Item schema), so a pushed item
 carries the core, its signature and signer key id, and only the flags the member's own
@@ -27,7 +28,7 @@ batch file is the member's only copy, and a rejection would make the member drop
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -40,6 +41,7 @@ from hivewise_core.ingest import WriteOutcome, WriteResult, ingest
 from hivewise_core.ingest_context import (
     INGEST_READER,
     KB_ASK_HARVESTER_ID,
+    SOURCE_PREFIX,
     IngestContext,
     audit,
     is_kb_add,
@@ -151,9 +153,12 @@ def _strings(value: object) -> Iterator[str]:
 
 class _Binding:
     """What binds a batch's items to its key's person: the person's own normalised display
-    name, and every name another stored person holds as a display or speaker name."""
+    name, and every name another stored person holds as a display or speaker name, and every
+    configured team source's name, the name each unattributed item of that source carries."""
 
-    def __init__(self, key: KeyRecord, persons: list[Person]) -> None:
+    def __init__(
+        self, key: KeyRecord, persons: list[Person], source_names: Collection[str] = ()
+    ) -> None:
         self.person_id = key.person_id
         own = next((p for p in persons if p.person_id == key.person_id), None)
         self.own_name = None if own is None else normalise_claim(own.display_name)
@@ -163,6 +168,7 @@ class _Binding:
             if person.person_id != key.person_id
             for name in (person.display_name, *person.identities.speaker_names)
         }
+        self.others |= {normalise_claim(name) for name in source_names}
 
     def refusal(self, item: Item, received: dict[str, Any]) -> str | None:
         """Why the item is refused before ingest, or None; see the module docstring."""
@@ -178,6 +184,8 @@ class _Binding:
         if core.author.harvester_id == KB_ASK_HARVESTER_ID:
             # Of any kind: only the server's kb_ask writes this id, and the queues trust it.
             return "kb_ask_marker"
+        if core.author.harvester_id.startswith(SOURCE_PREFIX):
+            return "source_marker"  # only a team source's harvest writes it, on the server
         if is_kb_rule(item):
             return "kb_rule_marker"
         if any(source.type == "ruling" for source in core.sources):
@@ -250,7 +258,8 @@ async def push(request: Request) -> Response:
         if abs(ctx.clock() - sent_at) > PUSH_WINDOW:
             return _refused(ctx, body.key_id, "stale_push")
         items = _items(body.items)
-        binding = _Binding(key, store.list_persons())
+        sources = [source.name for source in ctx.config.sources]
+        binding = _Binding(key, store.list_persons(), sources)
         context = ctx.ingest_context(server_side=False)
         results = [
             _handle(

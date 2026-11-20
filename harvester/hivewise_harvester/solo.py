@@ -16,6 +16,7 @@ from hivewise_core.ingest_context import (
     KB_ADD_HARVESTER_ID,
     KB_ASK_HARVESTER_ID,
     KB_RULE_HARVESTER_ID,
+    SOURCE_PREFIX,
 )
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import ITEM_ID_PATTERN, Author, Scope
@@ -24,7 +25,7 @@ from hivewise_core.store import Reader, Store
 from hivewise_sqlite.store import SqliteStore
 
 # Marker harvester ids: a device using one would pass its items off as kb_add candidates,
-# questions or rulings.
+# questions or rulings; and any id under SOURCE_PREFIX, as a team source's candidates.
 _RESERVED_HARVESTER_IDS = frozenset(
     {KB_ADD_HARVESTER_ID, KB_ASK_HARVESTER_ID, KB_RULE_HARVESTER_ID}
 )
@@ -128,7 +129,8 @@ def open_solo(directory: Path) -> Solo:
             for error in exc.errors(include_input=False)
         )
         raise ConfigError(f"{path}: {problems}") from exc
-    if author.harvester_id in _RESERVED_HARVESTER_IDS:
+    reserved = author.harvester_id in _RESERVED_HARVESTER_IDS
+    if reserved or author.harvester_id.startswith(SOURCE_PREFIX):
         raise ConfigError(f"{path}: [solo].harvester_id is reserved")
     store = _open_store(config, directory)
     from hivewise_harvester import team  # team imports this module

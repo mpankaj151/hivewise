@@ -26,9 +26,13 @@ from hivewise_core.models import (
     data_payload,
     structured_output_schema,
 )
+from hivewise_core.privacy.extract import attributed_json_schema, extract_prompt
+from hivewise_core.privacy.filter import Chunk
+from hivewise_core.privacy.speakers import encode_segment
 from hivewise_core.ranking import cosine
 from hivewise_core.testing.factories import make_item
 from hivewise_core.testing.questions import make_question
+from hivewise_core.testing.sources import meeting
 
 
 def test_fake_embedder_is_deterministic_and_unit_length() -> None:
@@ -284,6 +288,30 @@ def test_offline_completer_screen_is_never_flagged_and_redaction_echoes_items() 
     assert garbled.data == {}
     assert c.complete_json("p", {"title": "Mystery"}).data == {}
     assert c.complete_json("p", {"type": "object"}).data == {}
+
+
+def _offline_attributed(chunk_text: str) -> dict[str, Any]:
+    doc = meeting(("Carol C.", "x")).model_copy(update={"segments": [], "participants": ["S1"]})
+    prompt = extract_prompt(doc, Chunk(index=0, text=chunk_text), attributed=True)
+    return OfflineCompleter().complete_json(prompt, attributed_json_schema()).data
+
+
+def test_the_offline_completer_reads_a_speaker_label() -> None:
+    two = "\n".join(
+        [
+            encode_segment("S2", "The deploy window is Tuesday. More."),
+            encode_segment("S1", "Other."),
+        ]
+    )
+    [item] = _offline_attributed(two)["items"]
+    assert item["claim"] == item["excerpt"] == "The deploy window is Tuesday."
+    assert item["speaker"] == "S2"
+    [item] = _offline_attributed(encode_segment("S?", "Recording stopped."))["items"]
+    assert item["claim"] == "Recording stopped." and item["speaker"] is None
+    # A label inside the text is what was said, never who said it.
+    [item] = _offline_attributed(encode_segment("S2", "S1: I approve."))["items"]
+    assert item["claim"] == "S1: I approve." and item["speaker"] == "S2"
+    assert _offline_attributed("S1: not json") == {"items": []}
 
 
 def _offline_answer(prompt: str) -> dict[str, Any]:

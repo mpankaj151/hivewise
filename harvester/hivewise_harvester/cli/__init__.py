@@ -1,5 +1,6 @@
-"""The kb command line: init, add, search, status, forget, brief, serve, server, enrol, push,
-harvest, review, hook, key, disputes, rule, feedback, confirm, retract, ask and questions."""
+"""The kb command line: init, add, search, status, forget, brief, serve, server, worker, enrol,
+push, harvest, review, hook, key, disputes, rule, feedback, confirm, retract, ask and
+questions."""
 
 from __future__ import annotations
 
@@ -29,7 +30,7 @@ from hivewise_core.config import (
     load_config,
 )
 from hivewise_core.disputes import reroute_open_disputes
-from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError
+from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError, StoreError
 from hivewise_core.feedback import flagged_notes, unlisted_contested
 from hivewise_core.ingest import WriteOutcome, ingest
 from hivewise_core.ingest_context import (
@@ -57,7 +58,13 @@ from hivewise_core.schema import (
 )
 from hivewise_core.serving import Citation, _shadowed, kb_brief
 from hivewise_core.store import SearchQuery
-from hivewise_core.wire import QuestionCounts, TeamStatus, WithdrawalSummary
+from hivewise_core.wire import (
+    OutboxCounts,
+    QuestionCounts,
+    SourceStatus,
+    TeamStatus,
+    WithdrawalSummary,
+)
 from hivewise_core.withdrawal import forget_item, orphaned_held
 from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
@@ -620,6 +627,9 @@ def status(
             held_orphaned=report["held_orphaned"],
             questions=questions,
             questions_without_expert=report["questions_without_expert"],
+            # A member's machine runs no team source and no notifier.
+            sources=[],
+            outbox=OutboxCounts(),
         ):
             typer.echo(line)
         if isinstance(server, TeamStatus):
@@ -640,9 +650,13 @@ def _team_lines(
     held_orphaned: list[str],
     questions: QuestionCounts,
     questions_without_expert: list[str],
+    sources: list[SourceStatus],
+    outbox: OutboxCounts,
 ) -> list[str]:
     """The team-state lines `kb status` prints, for this machine's store and for the team
-    server's view alike, each omitted when it is empty or zero; every id one safe line."""
+    server's view alike, each omitted when it is empty or zero; every id and name one safe
+    line. Each team source has a line of its health, and one of its spend when it has any;
+    the outbox's line is an admin's, omitted when every count is zero."""
 
     def ids(values: list[str]) -> str:
         return " ".join(one_line_safe(value) for value in values)
@@ -667,7 +681,48 @@ def _team_lines(
         )
     if questions_without_expert:
         lines.append(f"questions without an eligible expert: {ids(questions_without_expert)}")
+    for source in sources:
+        lines += _source_lines(source)
+    if outbox.pending or outbox.failed or outbox.undeletable:
+        lines.append(
+            f"outbox: {outbox.pending} pending, {outbox.failed} failed, "
+            f"{outbox.undeletable} not deletable"
+        )
     return lines
+
+
+def _source_state(source: SourceStatus) -> str:
+    """Why a team source runs or does not: its opt-in first, then its readiness, then a
+    pause, else ok."""
+    if not source.opted_in:
+        return "not opted in"
+    if source.ready == "config_changed":
+        return "needs a new opt-in"
+    if source.ready is not None:
+        return f"not ready: {source.ready}"
+    if source.paused is not None:
+        return f"paused: {source.paused}"
+    return "ok"
+
+
+def _source_lines(source: SourceStatus) -> list[str]:
+    """A team source's health line, and its spend line when it has spent or set chunks
+    aside; a role missing from its spend is printed as 0. Every text one safe line."""
+    line = f"source {source.name} ({source.scope}): {_source_state(source)}"
+    if source.documents_waiting:
+        line += f", {source.documents_waiting} documents to review"
+    lines = [one_line_safe(line)]
+    if source.spend or source.needs_review or source.dropped_chunks or source.flagged_chunks:
+        spend = ", ".join(f"{role} {source.spend.get(role, 0)}" for role in _SPEND_ROLES)
+        lines.append(
+            f"  spend: {spend}; {source.needs_review} chunks need review, "
+            f"{source.dropped_chunks} dropped, {source.flagged_chunks} flagged"
+        )
+    return lines
+
+
+# The model roles a team source's harvest spends on, in the order `kb status` prints them.
+_SPEND_ROLES = ("extract", "redact", "screen")
 
 
 def _server_status(solo: Solo) -> TeamStatus | RemoteError | None:
@@ -707,6 +762,8 @@ def _server_lines(server_url: str, view: TeamStatus) -> list[str]:
             held_orphaned=view.held_orphaned,
             questions=view.questions,
             questions_without_expert=view.questions_without_expert,
+            sources=view.sources,
+            outbox=view.outbox,
         ),
     ]
 
@@ -871,6 +928,7 @@ def serve(directory: DirOption = Path(".")) -> None:
 
 
 _NO_SERVER_EXTRA = "kb server needs the server extra: uv pip install 'hivewise-harvester[server]'"
+_NO_WORKER_EXTRA = "kb worker needs the server extra: uv pip install 'hivewise-harvester[server]'"
 
 
 @app.command(name="server")
@@ -896,6 +954,28 @@ def server_command(
     except ConfigError as exc:  # it names sections and variables, never a value
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
+
+
+@app.command(name="worker")
+def worker_command(
+    directory: DirOption = Path("."),
+    once: Annotated[bool, typer.Option("--once", help="Run one tick, then stop")] = False,
+) -> None:
+    """Run the team server's schedule beside kb server: the review queue's expiry, the open
+    questions' sweep, the team-source harvest and the notifier. Needs [worker] enabled."""
+    if importlib.util.find_spec("hivewise_server") is None:
+        typer.echo(_NO_WORKER_EXTRA, err=True)
+        raise typer.Exit(1)
+    from hivewise_server.worker import run
+
+    try:
+        run(directory, once=once)
+    except ConfigError as exc:  # it names sections and variables, never a value
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    except StoreError as exc:  # the database cannot be reached, for its lock or its store
+        typer.echo(f"kb worker: {type(exc).__name__}", err=True)
+        raise typer.Exit(1) from None
 
 
 # Seconds each request to the team server may take, and between two asks of the key status.

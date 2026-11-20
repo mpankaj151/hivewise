@@ -119,14 +119,24 @@ class FlaggedNote(BaseModel):
 
 class QueueCounts(BaseModel):
     """The caller's own review queue on the server, as GET /v1/status counts it: the
-    documents and candidates in their reviewable queue (their kb_add candidates and the
-    flagged questions they review), the flagged ones among those, and their expired
-    documents, counted as the local `kb status` counts them."""
+    documents and candidates in their reviewable queue (their kb_add candidates, the flagged
+    questions they review and the candidates of the team sources they review), the flagged
+    ones among those, and their expired documents, counted as the local `kb status` counts
+    them."""
 
     documents: int
     candidates: int
     flagged: int
     expired: int
+
+
+class OutboxCounts(BaseModel):
+    """The notifier's outbox as an admin's GET /v1/status counts it: the messages waiting to
+    be sent, those that failed for good, and those sent that could not be deleted."""
+
+    pending: int = 0
+    failed: int = 0
+    undeletable: int = 0
 
 
 class TeamStatus(BaseModel):
@@ -138,7 +148,9 @@ class TeamStatus(BaseModel):
     what the caller's own review, notices and held lists hold. `questions` counts what
     `kb questions` shows the caller. `contested_unlisted`, `held_orphaned` and
     `questions_without_expert` (the readable open questions no eligible expert holds) are an
-    admin's lists, empty for anyone else."""
+    admin's lists, empty for anyone else. `sources` is each team source the caller owns,
+    is the delegate of, or as an admin sees (GET /v1/sources); `outbox` is an admin's
+    counts, all zero for anyone else."""
 
     person_id: str
     counts: dict[str, int]
@@ -151,6 +163,8 @@ class TeamStatus(BaseModel):
     held_orphaned: list[str]
     questions: QuestionCounts = Field(default_factory=QuestionCounts)
     questions_without_expert: list[str] = Field(default_factory=list)
+    sources: list[SourceStatus] = Field(default_factory=list)
+    outbox: OutboxCounts = Field(default_factory=OutboxCounts)
 
 
 class TombstoneEntry(BaseModel):
@@ -169,3 +183,45 @@ class TombstonePage(BaseModel):
 
     tombstones: list[TombstoneEntry]
     until: AwareDatetime
+
+
+# `SourceStatus.connector` of a source no config names, and of one whose config names another
+# owner, as its stored owner sees it.
+REMOVED_CONNECTOR = "(removed)"
+REPLACED_CONNECTOR = "(owner replaced)"
+
+
+class SourceStatus(BaseModel):
+    """A team source as GET /v1/sources shows it to its owner, its delegate or an admin.
+
+    `options` and `excerpts` are the config's, so the owner sees what the digest covers;
+    `digest` is that of the config now, the one an opt-in must name. `ready` is why the
+    source may not send its text to a model now (`source_ready`), None when it may.
+    `documents_waiting` and `candidates_waiting` count its candidates of the stored opt-in's
+    scope that the caller reads (not tied to who reviews them: an admin counts them too), and
+    `needs_review` the chunks of its current scope the caller reads. `spend`,
+    `dropped_chunks` and `flagged_chunks` are its runs' totals, for `kb status`'s spend and
+    health. A source no config names any more has `connector` "(removed)", no digest, and
+    nothing waiting: its owner's only act is the opt-out. So has one whose config names
+    another owner, as the owner its stored state names sees it, with `connector`
+    "(owner replaced)" and `ready` "owner_replaced"."""
+
+    name: str
+    scope: str
+    connector: str
+    owner: str
+    delegate: str | None
+    options: dict[str, str] = Field(default_factory=dict)
+    excerpts: bool = True
+    digest: str
+    opted_in: bool
+    ready: str | None
+    paused: str | None
+    last_ok: AwareDatetime | None
+    next_run: AwareDatetime | None
+    documents_waiting: int
+    candidates_waiting: int
+    spend: dict[str, int] = Field(default_factory=dict)
+    needs_review: int = 0
+    dropped_chunks: int = 0
+    flagged_chunks: int = 0

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
@@ -404,6 +405,22 @@ def _blocklist_rule(entries: Sequence[str]) -> Rule | None:
     return Rule("blocklist", re.compile(rf"(?<!\w)(?:{alternation})(?!\w)", re.I), False)
 
 
+# A name typed with any of these apostrophes matches the others: O'Brien, O’Brien, OʼBrien.
+_APOSTROPHES = {ord(ch): "['’ʼ]" for ch in "'’ʼ"}
+
+
+def _name_rule(names: Sequence[str]) -> Rule | None:
+    """Speaker names, whole word and case-insensitive, built as the blocklist rule is."""
+    words = sorted(
+        {unicodedata.normalize("NFC", name.strip()) for name in names if name.strip()},
+        key=lambda w: (-len(w), w),
+    )
+    if not words:
+        return None
+    alternation = "|".join(re.escape(word).translate(_APOSTROPHES) for word in words)
+    return Rule("name", re.compile(rf"(?<!\w)(?:{alternation})(?!\w)", re.IGNORECASE), False)
+
+
 def _apply(rule: Rule, text: str, counts: dict[str, int]) -> str:
     masks = [m.span() for m in MASK_PATTERN.finditer(text)]
     group = 2 if rule.keep_prefix else 0
@@ -438,8 +455,16 @@ def _apply(rule: Rule, text: str, counts: dict[str, int]) -> str:
     return out
 
 
-def redact_text(text: str, *, blocklist: Sequence[str] = ()) -> Redaction:
-    """Apply every rule in order, then the blocklist (whole word, case-insensitive).
+def redact_text(
+    text: str, *, blocklist: Sequence[str] = (), names: Sequence[str] = ()
+) -> Redaction:
+    """Apply every rule in order, then `names`, then the blocklist (both whole word,
+    case-insensitive).
+
+    `names` are the speaker names a team document's text may hold (`speakers.name_terms`),
+    masked as `[REDACTED:name]`. When one is not blank, the text is put in NFC first (never
+    NFKC) and every rule runs over the NFC text, so a name typed with a combining accent is
+    masked as surely as a composed one. With no names the text keeps its normal form.
 
     Raises `RedactionError` on any internal failure. Its message names only the exception
     type, never the text, and it carries no cause or context that could quote the text.
@@ -447,9 +472,10 @@ def redact_text(text: str, *, blocklist: Sequence[str] = ()) -> Redaction:
     failure = ""
     try:
         counts: dict[str, int] = {}
-        out = text
+        named = _name_rule(names)
+        out = text if named is None else unicodedata.normalize("NFC", text)
         block = _blocklist_rule(blocklist)
-        for rule in RULES if block is None else (*RULES, block):
+        for rule in (*RULES, *(extra for extra in (named, block) if extra is not None)):
             out = _apply(rule, out, counts)
         return Redaction(text=out, counts=counts)
     except Exception as exc:

@@ -4,26 +4,55 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import Literal, Protocol, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+
+# The kinds a team source hands over: a speaker's words arrive only as segments.
+TEAM_KINDS = frozenset({"meeting", "slack"})
+
+
+class Segment(BaseModel):
+    """One turn of a team document: what one speaker or author said, as the source names them.
+
+    `speaker` is a structured field, exempt from name redaction because attribution depends on
+    it; it never reaches a model as text (the pipeline replaces it with a label).
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    speaker: str | None = None
+    text: str
 
 
 class Document(BaseModel):
-    """One unit of source text, such as a session or a memory file, with where it came from."""
+    """One unit of source text, such as a session or a memory file, with where it came from.
+
+    A member's document carries `text`. A team document (`TEAM_KINDS`) carries `segments` and
+    an empty `text`, so a speaker's words reach the pipeline only as segments.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     connector: str
     link: str
-    kind: Literal["session_facets", "session_native", "memory"]
+    kind: Literal["session_facets", "session_native", "memory", "meeting", "slack"]
     text: str
+    segments: list[Segment] = []
     participants: list[str] = []
     captured_at: AwareDatetime
     started_at: AwareDatetime | None = None
     project: str | None = None
     scope_hint: str | None = None
     metadata: dict[str, str] = {}
+
+    @model_validator(mode="after")
+    def _segments_or_text(self) -> Self:
+        if self.segments and self.text != "":
+            raise ValueError("a document with segments carries no text")
+        if self.kind in TEAM_KINDS and not self.segments:
+            raise ValueError("a team document needs segments")
+        return self
 
 
 class FetchResult(BaseModel):

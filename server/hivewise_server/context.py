@@ -24,7 +24,14 @@ from hivewise_core.config import (
 )
 from hivewise_core.disputes import reroute_open_disputes
 from hivewise_core.errors import ConfigError, HivewiseError, NotFound
-from hivewise_core.ingest_context import KB_ASK_HARVESTER_ID, IngestContext, is_kb_add, is_kb_ask
+from hivewise_core.ingest_context import (
+    KB_ASK_HARVESTER_ID,
+    IngestContext,
+    is_kb_add,
+    is_kb_ask,
+    is_team_source,
+    source_harvester_id,
+)
 from hivewise_core.models import Completer, TokenBudget
 from hivewise_core.owners import OwnersFile
 from hivewise_core.questions import escalate_due, reroute_open_questions
@@ -195,16 +202,18 @@ class ServerContext:
         self._owners_mtime = mtime
 
     def expire_review_queue(self) -> list[str]:
-        """Expire every person's unapproved kb_add candidates, and every flagged kb_ask
-        question, that have waited past `[harvest] review_expiry_days` (spec Architecture >
-        Review); the ids moved.
+        """Expire every person's unapproved kb_add candidates, every flagged kb_ask
+        question, and every unapproved team-source candidate, that have waited past
+        `[harvest] review_expiry_days` (spec Architecture > Review); the ids moved.
 
         It sweeps at most once per EXPIRY_SWEEP_EVERY of the server's clock, answering []
-        between sweeps. Only kb_add candidates and flagged questions are swept: one the
-        operator's CLI harvested onto the team store is that CLI's to expire. The flagged
-        questions are swept after the per-person loop, in one call over the kb_ask harvester
-        id with no reviewer and no reader: a core sweep that serves nothing, so a flagged
-        question expires unapproved whoever its reviewer is. A HivewiseError (a StoreError
+        between sweeps. Only kb_add candidates, flagged questions and team-source candidates
+        are swept: one the operator's CLI harvested onto the team store is that CLI's to
+        expire. The flagged questions are swept after the per-person loop, in one call over
+        the kb_ask harvester id with no reviewer and no reader: a core sweep that serves
+        nothing, so a flagged question expires unapproved whoever its reviewer is. The
+        team-source candidates are swept the same way, in one more call over the harvester id
+        of every stored source state, made only when one is stored. A HivewiseError (a StoreError
         among them) is logged by type once and leaves the last sweep's time, so the next
         request sweeps again. `resolve_caller` runs this right after `refresh_owners`, before any
         acting block and never inside a batch, so its audit rows carry the actor "server"
@@ -234,6 +243,17 @@ class ServerContext:
                 actor="server",
                 only=is_kb_ask,
             )
+            states = self.store.list_source_states()
+            if states:
+                expired += expire_candidates(
+                    self.store,
+                    reviewer=None,
+                    harvester_ids=[source_harvester_id(state.name) for state in states],
+                    now=now,
+                    window=window,
+                    actor="server",
+                    only=is_team_source,
+                )
         except HivewiseError as exc:
             logger.warning("review queue not swept: %s", type(exc).__name__)
             return expired
@@ -272,7 +292,9 @@ class ServerContext:
 
     def ingest_context(self, *, server_side: bool = False) -> IngestContext:
         """What ingest needs: a classify role with a fresh budget, the graph read now, the
-        owners file as last loaded, `[ingest]`, `[questions]`, and the server's clock."""
+        owners file as last loaded, `[ingest]`, `[questions]`, the server's clock, and the
+        `[[sources]]` and `[models]` it runs with, against which a team source's item is
+        checked for its opt-in."""
         settings, questions = self.config.ingest, self.config.questions
         return IngestContext(
             classifier=build_classifier(self.config),
@@ -285,6 +307,8 @@ class ServerContext:
             now=self.clock,
             escalate_after=timedelta(days=questions.escalate_days),
             auto_close_confidence=questions.auto_close_confidence,
+            sources=self.config.sources,
+            models=self.config.models,
         )
 
     def person(self, person_id: str) -> Person:

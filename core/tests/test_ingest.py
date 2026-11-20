@@ -28,9 +28,12 @@ from hivewise_core.ingest_context import (
     KB_ASK_HARVESTER_ID,
     IngestContext,
     is_kb_ask,
+    is_team_source,
     knowledge_holders,
     notice_for_item,
     post_notice,
+    source_harvester_id,
+    source_name,
     tombstoned,
 )
 from hivewise_core.keys import (
@@ -1624,3 +1627,17 @@ def test_recheck_runs_its_classify_calls_outside_any_batch(store: Store, clock: 
     role = ClassifyRole(_OutsideBatch(store), TokenBudget("classify", None))
     recheck(store, item, context=_context(store, clock, classifier=role), actor="t")
     assert len(store.list_disputes()) == 1
+
+
+def test_the_source_marker_names_its_source() -> None:
+    assert source_harvester_id("standup") == "source:standup"
+    item = make_item(
+        author=Author(
+            person_id=None, display_name="standup", harvester_id=source_harvester_id("standup")
+        )
+    )
+    assert source_name(item) == "standup" and is_team_source(item)
+    assert source_name(make_item()) is None and not is_team_source(make_item())
+    # A bare prefix still marks a team source (fail closed); callers compare with None.
+    bare = make_item(author=Author(person_id=None, display_name="x", harvester_id="source:"))
+    assert source_name(bare) == "" and is_team_source(bare) is True

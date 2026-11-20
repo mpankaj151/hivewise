@@ -29,6 +29,7 @@ from hivewise_core.models import (
     OpenAICompatibleEmbedder,
     TokenBudget,
 )
+from hivewise_core.privacy.pipeline import Roles
 from hivewise_core.schema import Scope
 from hivewise_core.trust import DEFAULT_SOURCE_AUTHORITY
 
@@ -250,6 +251,58 @@ class ServerConfig(_Section):
     admin_emails: list[str] = []
 
 
+class SourceConfig(_Section):
+    """A team source (`[[sources]]`): what a connector of type `connector` reads, the one
+    scope its candidates are written in, and who owns it and may review it.
+
+    Nothing is fetched until `owner` opts it in on the server. `options` is what the
+    connector type needs to find the source (a channel id, a folder), never a secret: a
+    connector reads a credential only from an environment variable an option names.
+    """
+
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,39}$")
+    connector: str = Field(min_length=1, max_length=40)
+    scope: str
+    owner: str = Field(min_length=1)
+    delegate: str | None = None
+    every_minutes: int = Field(default=60, ge=5)
+    excerpts: bool = True
+    options: dict[str, str] = Field(default_factory=dict, max_length=16)
+
+    @field_validator("scope")
+    @classmethod
+    def _a_team_or_org_scope(cls, value: str) -> str:
+        """One team or org scope. The message names no value."""
+        try:
+            scope = Scope.parse(value)
+        except ValueError:
+            scope = None
+        if scope is None or scope.kind not in ("team", "org"):
+            raise ValueError("a source's scope is a team or an org scope")
+        return value
+
+
+class WorkerConfig(_Section):
+    """`kb worker`: whether it runs the server's sweeps, harvests and deliveries instead of
+    the requests, how often it ticks, and how many documents a source's run takes."""
+
+    enabled: bool = False
+    tick_seconds: int = Field(default=30, ge=1)
+    batch_documents: int = Field(default=5, ge=1, le=50)
+
+
+class NotifierConfig(_Section):
+    """The notifier: at most `max_per_recipient` direct messages to one person in any
+    `window_hours`, and a failed send retried from `retry_minutes`, doubling, at most
+    `max_attempts` times. The window is at most a week and the first retry at most a
+    day, so no delay the notifier computes from them overflows."""
+
+    max_per_recipient: int = Field(default=5, ge=1)
+    window_hours: int = Field(default=24, ge=1, le=168)
+    retry_minutes: int = Field(default=5, ge=1, le=1440)
+    max_attempts: int = Field(default=8, ge=1)
+
+
 class Config(_Section):
     store: StoreConfig = Field(default_factory=StoreConfig)
     models: ModelsConfig = Field(default_factory=ModelsConfig)
@@ -263,6 +316,17 @@ class Config(_Section):
     # Only a server's kb.toml, written by hand, has these.
     server: ServerConfig | None = None
     oidc: OidcConfig | None = None
+    sources: list[SourceConfig] = Field(default_factory=list)
+    worker: WorkerConfig = Field(default_factory=WorkerConfig)
+    notifier: NotifierConfig = Field(default_factory=NotifierConfig)
+
+    @model_validator(mode="after")
+    def _source_names_unique(self) -> Config:
+        """Each source has its own name. The message names no value."""
+        names = [source.name for source in self.sources]
+        if len(names) != len(set(names)):
+            raise ValueError("two sources share a name")
+        return self
 
 
 def default_config_toml() -> str:
@@ -438,6 +502,26 @@ def build_classifier(config: Config) -> ClassifyRole:
     role = config.models.classify
     limit = None if role.provider == "fake" else config.harvest.budget_tokens.classify
     return ClassifyRole(build_completer(role), TokenBudget("classify", limit))
+
+
+def build_roles(config: Config) -> Roles:
+    """A completer for each model role, each with a fresh budget from [harvest.budget_tokens].
+
+    A role whose provider is "fake" runs the offline rules, which cost nothing, so its
+    budget is unlimited; its spend is still counted and reported (R40).
+    """
+    models, limits = config.models, config.harvest.budget_tokens
+    settings = {"extract": models.extract, "redact": models.redact, "screen": models.screen}
+    allowed = {"extract": limits.extract, "redact": limits.redact, "screen": limits.screen}
+    return Roles(
+        extract=build_completer(models.extract),
+        redact=build_completer(models.redact),
+        screen=build_completer(models.screen),
+        budgets={
+            role: TokenBudget(role, None if role_config.provider == "fake" else allowed[role])
+            for role, role_config in settings.items()
+        },
+    )
 
 
 def build_answerer(config: Config) -> Completer:

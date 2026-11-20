@@ -178,9 +178,9 @@ def test_pipeline_runs_redact_screen_extract_in_order_and_builds_candidates(
     )
     real = pipeline.redact_text
 
-    def spy(text: str, *, blocklist: Sequence[str] = ()) -> Redaction:
+    def spy(text: str, *, blocklist: Sequence[str] = (), names: Sequence[str] = ()) -> Redaction:
         h.calls.append(("redact_text", ""))
-        return real(text, blocklist=blocklist)
+        return real(text, blocklist=blocklist, names=names)
 
     monkeypatch.setattr(pipeline, "redact_text", spy)
     doc = _doc(P0, P1)
@@ -290,11 +290,13 @@ def test_redaction_failure_drops_the_chunk_and_the_rest_continues(
 ) -> None:
     real = pipeline.redact_text
 
-    def failing(text: str, *, blocklist: Sequence[str] = ()) -> Redaction:
+    def failing(
+        text: str, *, blocklist: Sequence[str] = (), names: Sequence[str] = ()
+    ) -> Redaction:
         if "ops@example.org" in text:
             # Even an error that quoted the text must not carry it into the log.
             raise RedactionError(f"redaction failed on {text}")
-        return real(text, blocklist=blocklist)
+        return real(text, blocklist=blocklist, names=names)
 
     monkeypatch.setattr(pipeline, "redact_text", failing)
     h = _harness(
@@ -670,10 +672,12 @@ def test_a_metadata_value_whose_redaction_fails_is_dropped(
 ) -> None:
     real = pipeline.redact_text
 
-    def failing(text: str, *, blocklist: Sequence[str] = ()) -> Redaction:
+    def failing(
+        text: str, *, blocklist: Sequence[str] = (), names: Sequence[str] = ()
+    ) -> Redaction:
         if text in ("acme/zephyr", "Dana Zephyr"):
             raise RedactionError("redaction failed: ValueError")
-        return real(text, blocklist=blocklist)
+        return real(text, blocklist=blocklist, names=names)
 
     monkeypatch.setattr(pipeline, "redact_text", failing)
     doc = _doc(P0, project="acme/zephyr", participants=["Dana Zephyr", "assistant"])

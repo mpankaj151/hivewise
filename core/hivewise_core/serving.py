@@ -60,6 +60,7 @@ from hivewise_core.ingest_context import (
     KB_ADD_HARVESTER_ID,
     in_scope,
     is_kb_ask,
+    is_team_source,
     knowledge_holders,
     servable,
     tombstoned,
@@ -773,6 +774,8 @@ def _holding(store: Store, content_hash: str, *, scope: Scope, author: Author) -
     queue, whose content hash is `content_hash`; None when there is neither.
 
     A question holds no claim: neither a live one nor a pending flagged one in the queue.
+    Nor does a pending team-source candidate naming the author as its linked speaker: it
+    waits for its source's reviewer, in no queue of the author's.
     """
     live = knowledge_holders(store, content_hash, str(scope))
     if live:
@@ -780,7 +783,12 @@ def _holding(store: Store, content_hash: str, *, scope: Scope, author: Author) -
     # A kb_add candidate waits in its author's queue, so only that queue can hold a retry.
     queued = [] if author.person_id is None else store.list_candidates(author.person_id)
     return next(
-        (c.core.id for c in queued if c.content_hash == content_hash and not is_kb_ask(c)), None
+        (
+            c.core.id
+            for c in queued
+            if c.content_hash == content_hash and not is_kb_ask(c) and not is_team_source(c)
+        ),
+        None,
     )
 
 

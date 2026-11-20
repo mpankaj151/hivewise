@@ -20,8 +20,12 @@ whose scope the reviewer reads. `expired_documents`, `find_document`'s expired l
 `team.mine_here`, as the server passes `mine`, so an operator sees and revives only their
 own expired items and the expired flagged questions they review, not the other members'
 in the scopes they read, nor their own question someone else reviews. Off the team store
-the CLI passes none.
-`expire_candidates` takes it as well: the server's sweep passes `is_kb_add`, the CLI none.
+the CLI passes none. The server also passes `expired_documents` and `requeue` the
+harvester ids of its queue (the flagged questions' and each team source's the reviewer
+reviews), so every expired item of those is found through `Store.list_expired`, not only
+those a capped search page holds.
+`expire_candidates` takes it as well: the server's sweep passes `is_kb_add` (and, over
+their harvester ids, `is_kb_ask` and `is_team_source`), the CLI none.
 
 `accept` approves every unapproved candidate a target names, except an injection-suspect
 one unless `include_flagged`, then writes the document's approved candidates through
@@ -39,6 +43,11 @@ the MCP `kb_add` tool queued (its author's harvester id is `KB_ADD_HARVESTER_ID`
 question (`is_kb_ask`), is written unsigned whatever the signer: ingest verifies it by its
 approval. Ingest's step 1 rejects anything else unsigned, unless the context is
 server-side.
+
+A team source's candidate, approved or not, is first checked against its source's opt-in
+(`source_consent`, with the context's `sources` and `models`): while the opt-in does not
+stand its id is reported in `not_current`, and it is neither approved nor written, so it
+stays queued for an accept after a fresh opt-in.
 
 When the classify budget runs out, `accept` stops writing and says so in `stopped`. It
 still approves what later targets name, so the candidate in flight and every one after it
@@ -65,13 +74,14 @@ from ulid import ULID
 from hivewise_core.connectors import document_key
 from hivewise_core.errors import BudgetExhausted, CandidateError, NotFound
 from hivewise_core.ingest import WriteResult, check_person_input, ingest
-from hivewise_core.ingest_context import IngestContext, is_kb_add, is_kb_ask
+from hivewise_core.ingest_context import IngestContext, is_kb_add, is_kb_ask, source_name
 from hivewise_core.keys import sign_items
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.records import KeyRecord
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Item, Kind, SignedCore, Status
+from hivewise_core.sources import source_consent
 from hivewise_core.store import SEARCH_MAX, Reader, SearchQuery, Store
 
 # Why `edit` refuses a question (ruling F-1), whichever field it names.
@@ -92,6 +102,8 @@ class AcceptReport(BaseModel):
     written: list[WriteResult] = Field(default_factory=list)
     skipped_flagged: list[str] = Field(default_factory=list)
     not_found: list[str] = Field(default_factory=list)
+    # Team-source candidates whose source's opt-in no longer stands: kept, unapproved
+    not_current: list[str] = Field(default_factory=list)
     stopped: str | None = None  # "budget:classify" when writing stopped on the classify budget
 
 
@@ -196,11 +208,24 @@ def expire_candidates(
 
 
 def expired_documents(
-    store: Store, *, reader: Reader, only: Callable[[Item], bool] | None = None
+    store: Store,
+    *,
+    reader: Reader,
+    only: Callable[[Item], bool] | None = None,
+    harvester_ids: Sequence[str] = (),
 ) -> list[QueueDocument]:
-    """The expired items `reader` can read that pass `only`, grouped like the queue."""
+    """The expired items `reader` can read that pass `only`, grouped like the queue.
+
+    With `harvester_ids`, every expired item of those harvester ids in a scope `reader`
+    reads (`Store.list_expired`, the scope filter in its query) joins the search hits,
+    merged by id, so no capped search page leaves one out.
+    """
     hits = store.search(SearchQuery(statuses={Status.EXPIRED}, k=SEARCH_MAX), reader)
-    return _documents(hit.item for hit in hits if only is None or only(hit.item))
+    found = {hit.item.core.id: hit.item for hit in hits}
+    if harvester_ids:
+        for item in store.list_expired(harvester_ids, reader=reader):
+            found.setdefault(item.core.id, item)
+    return _documents(item for item in found.values() if only is None or only(item))
 
 
 def held(store: Store, *, person_id: str, reader: Reader) -> list[Item]:
@@ -246,14 +271,16 @@ def requeue(
     reader: Reader,
     actor: str,
     only: Callable[[Item], bool] | None = None,
+    harvester_ids: Sequence[str] = (),
 ) -> list[str]:
     """Move every expired item `target` names among those `only` passes back to CANDIDATE;
-    the ids moved.
+    the ids moved. The expired items are `expired_documents`' with `harvester_ids`.
 
     Raises `NotFound` when no such expired item matches: an item `only` refuses is answered
     as an absent one is.
     """
-    document = resolve(expired_documents(store, reader=reader, only=only), target)
+    expired = expired_documents(store, reader=reader, only=only, harvester_ids=harvester_ids)
+    document = resolve(expired, target)
     if document is None:
         raise NotFound(target)
     ids = [item.core.id for item in document.items]
@@ -280,7 +307,8 @@ def accept(
     """Approve and write what each target names in the queue `only` keeps through `ingest`
     with `context`; see the module docstring.
 
-    A target that names nothing in that queue is listed in `not_found`. An item named twice,
+    A target that names nothing in that queue is listed in `not_found`, and a team source's
+    candidate whose opt-in no longer stands in `not_current`. An item named twice,
     by a document and by its id, is handled once. A spent classify budget
     (`context.classifier.budget`) sets `stopped`; any other failure while writing raises.
     Either way the approved candidates not yet written stay pending write, to be retried by
@@ -311,7 +339,9 @@ def accept(
             if item.core.id in seen:
                 continue
             seen.add(item.core.id)
-            if item.core.approval is not None:
+            if not _consented(store, item, context):
+                report.not_current.append(item.core.id)
+            elif item.core.approval is not None:
                 approved.append(item)
             elif INJECTION_SUSPECT in item.flags and not include_flagged:
                 report.skipped_flagged.append(item.core.id)
@@ -328,6 +358,18 @@ def accept(
         elif report.stopped is None:
             _write(store, _signed(approved, signer), report, actor=actor, context=context)
     return report
+
+
+def _consented(store: Store, item: Item, context: IngestContext) -> bool:
+    """Whether the item may be approved and written: any item that is not a team source's,
+    and a team source's only while its opt-in stands (`source_consent`)."""
+    name = source_name(item)
+    if name is None:
+        return True
+    reason = source_consent(
+        store, name, configs=context.sources, models=context.models, graph=context.graph
+    )
+    return reason is None
 
 
 def _signed(
