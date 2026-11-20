@@ -336,3 +336,30 @@ def test_no_matching_files_returns_the_cursor_unchanged(tmp_path: Path) -> None:
     assert connector.fetch_since(None, now=NOW, limit=10) == FetchResult(
         documents=[], next_cursor=None
     )
+
+
+def test_a_path_that_is_not_utf8_is_skipped_and_the_cursor_loads(tmp_path: Path) -> None:
+    """Ruling R9-3: the cursor rule's one change of agent memory's behaviour. A glob can list a
+    Latin-1 name (a lone surrogate, PEP 383); it is skipped instead of stored in a cursor that no
+    later fetch could load."""
+    from hivewise_connectors.filewalk import _Cursor
+
+    good = write(tmp_path / "good.md", "kept", mtime=past(60))
+    latin1 = os.fsencode(tmp_path) + b"/caf\xe9.md"
+    try:
+        with open(latin1, "wb") as handle:
+            handle.write(b"dropped")
+    except OSError:
+        pytest.skip("this filesystem refuses a name that is not UTF-8 (APFS); Linux accepts it")
+    ns = int(past(120).timestamp()) * 10**9
+    os.utime(latin1, ns=(ns, ns))
+    while datetime.fromtimestamp(os.stat(latin1).st_ctime, UTC) <= changed_at(good):
+        os.utime(latin1, ns=(ns, ns))
+
+    connector = AgentMemoryConnector([str(tmp_path / "*.md")])
+    first = connector.fetch_since(None, now=NOW, limit=10)
+    assert paths(first) == [str(good)]
+    assert first.next_cursor is not None
+    _Cursor.model_validate_json(first.next_cursor)
+    again = connector.fetch_since(first.next_cursor, now=NOW, limit=10)
+    assert again.documents == []
