@@ -4,8 +4,9 @@ privacy; the corpus runs only on its own, as two lines, the corpus run's and its
 run's, and `--classify DIR` measures its conflict accuracy and question-match accuracy with
 the classify role DIR's kb.toml names. `--suite team` and `--suite sources` also run only on
 their own, as one line each. `--suite screen --screen DIR` measures the screen role DIR's
-kb.toml names on the rows the prescreen misses, as one line; it needs a key, is recorded and
-never gated, and `--suite all` never runs it."""
+kb.toml names on the rows the prescreen misses, as one line; it needs a key, its catch rates
+are recorded and never gated, it fails only a run that measured nothing trustworthy, and
+`--suite all` never runs it."""
 
 from __future__ import annotations
 
@@ -236,6 +237,25 @@ def _questions_suite(args: argparse.Namespace) -> bool:
     return ok
 
 
+def _screen_suite(result: dict[str, object]) -> bool:
+    """Print the screen run's line, then whether it measured the model: no row settled before
+    it, no screen error, no answer that was no verdict. The catch rates themselves are
+    recorded, not gated: the spec sets no number for a model's own catch rate."""
+    print(json.dumps(result))
+    unscreened = len(result["unscreened"])  # type: ignore[arg-type]
+    errors = sum(result["screen_errors"].values())  # type: ignore[attr-defined]
+    unparseable = sum(result["unparseable_verdicts"].values())  # type: ignore[attr-defined]
+    if unscreened or errors or unparseable:
+        # Counts only: never a row, a label or an exception's text.
+        print(
+            f"unscreened {unscreened}, screen_errors {errors}, "
+            f"unparseable_verdicts {unparseable} on the screen run",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="hivewise_evals")
     parser.add_argument(
@@ -261,9 +281,7 @@ def main(argv: list[str] | None = None) -> int:
             result = screen_live.run_screen_dir(args.screen)
         except ValueError as exc:
             parser.error(str(exc))
-        # The live screen's catch rate is recorded, not gated: the spec sets no number for it.
-        print(json.dumps(result))
-        return 0
+        return 0 if _screen_suite(result) else 1
     ok = True
     if args.suite in ("recall", "all"):
         ok = _recall_suite(args) and ok
