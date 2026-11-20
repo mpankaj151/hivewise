@@ -660,3 +660,48 @@ def test_a_folder_gone_during_the_walk_is_the_sources_own_failure(
         with pytest.raises(ConnectorError) as raised:
             fetch(folder)
         assert str(raised.value) == "meetings:folder"
+
+
+def test_a_nul_in_a_meeting_file_is_removed_and_the_source_moves_on(
+    tmp_path: Path,
+) -> None:  # ruling R8-1
+    md = put(
+        tmp_path / "nul.md",
+        b"Priya Shah: The deploy\x00 window opens on Tuesday at nine for the platform team"
+        b" every week.\n",
+        minutes(1),
+    )
+    put(
+        tmp_path / "nul.vtt",
+        vtt(
+            "<v Carol C.>Rollbacks\x00 need two approvals before the release branch is cut"
+            " on Monday."
+        ),
+        minutes(2),
+        after=md,
+    )
+    store = team_store(FakeClock())
+    config = source_config()
+    opted_in(store, config)
+
+    def harvested(now: datetime) -> Any:
+        return harvest_source(
+            store,
+            config,
+            MeetingsConnector("standup", str(tmp_path)),
+            models=MODELS,
+            roles=team_roles(),
+            pipeline=PipelineConfig(),
+            graph=graph_of(store),
+            now=now,
+        )
+
+    run = harvested(NOW)
+    assert run.stopped is None and run.queued == 2
+    assert store.get_cursor("source:standup", "team:platform") is not None
+    queued = store.list_candidates(None, harvester_ids=["source:standup"])
+    nul = any("\x00" in c.core.claim or "\\u0000" in c.model_dump_json() for c in queued)
+    assert not nul
+
+    again = harvested(NOW + timedelta(hours=1))
+    assert again.documents == 0 and again.stopped is None  # the cursor moved past both files

@@ -8,10 +8,11 @@ from typing import Any, cast
 import pytest
 
 from hivewise_core.config import SourceConfig
-from hivewise_core.connectors import Document
+from hivewise_core.connectors import Document, FetchResult
 from hivewise_core.errors import ConnectorError, HivewiseError, StoreError
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Completion, FakeCompleter, OfflineCompleter
+from hivewise_core.privacy import bounds
 from hivewise_core.privacy.pipeline import PipelineConfig
 from hivewise_core.schema import Status
 from hivewise_core.scopes import ScopeGraph
@@ -605,3 +606,45 @@ def test_the_fake_connector_reads_its_cursor_as_an_index() -> None:
     with pytest.raises(HivewiseError):
         connector.fetch_since(None, now=NOW, limit=1)
     assert connector.calls == [None, "1", "2", "abc", None]
+
+
+def test_a_document_core_refuses_is_passed_not_stopped(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:  # ruling RF3-1, Review Focus 2
+    monkeypatch.setattr(bounds, "MAX_SEGMENTS", 2)
+    said = "Rollbacks need two approvals before the release branch is cut."
+    big = meeting(
+        ("Priya Shah", said), ("Carol C.", said), ("Priya Shah", said), link="meeting://standup/big"
+    )
+    following = meeting(
+        ("Carol C.", "Hotfixes are cut from the release branch, never from main."),
+        link="meeting://standup/next",
+    )
+    connector = FakeConnector([big, following])
+    config = source_config()
+    opted_in(store, config)
+    logged: list[str] = []
+    run = harvest(store, config, connector, log=logged.append)
+    assert run.stopped is None and run.documents == 1 and run.ignored == 1
+    assert cursor_of(store) == "2"
+    assert "standup: passed a document, DocumentTooLarge" in logged
+    told = any(w in line for line in logged for w in ("Rollbacks", "big", "Priya"))
+    assert not told  # ruling RF3-5: the type alone
+    named = any(big.link in event.model_dump_json() for event in store.query_audit())
+    assert not named
+
+    again = harvest(store, config, connector)
+    assert again.documents == 0 and again.ignored == 0
+    assert connector.calls[-1] == "2"  # not served again: the cursor is past it
+
+
+def test_a_connectors_ignored_items_are_counted_in_the_run(store: MemoryStore) -> None:  # RF5-2
+    class Ignoring(FakeConnector):
+        def fetch_since(self, cursor: str | None, *, now: Any, limit: int) -> FetchResult:
+            result = super().fetch_since(cursor, now=now, limit=limit)
+            return result.model_copy(update={"ignored": 2 if result.documents else 0})
+
+    config = source_config()
+    opted_in(store, config)
+    run = harvest(store, config, Ignoring([A, B]))
+    assert run.stopped is None and run.documents == 2 and run.ignored == 2

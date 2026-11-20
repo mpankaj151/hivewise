@@ -212,3 +212,19 @@ def test_a_speaker_is_resolved_only_by_a_confirmed_speaker_name() -> None:
     # A name whose key is empty resolves to no one, even beside a confirmed name of the same.
     dots = carol.model_copy(update={"identities": Identities(speaker_names=["..."])})
     assert resolve_speaker("!!!", [dots]) is None
+
+
+def test_a_slack_author_is_labelled_by_id_not_by_name() -> None:  # ruling R2-1
+    labelled = label_segments(
+        [
+            Segment(speaker="Carol C.", text="a", slack_user="U2"),
+            Segment(speaker="Carol C.", text="b", slack_user="U7"),
+            Segment(speaker="Carol", text="c", slack_user="U2"),
+            Segment(speaker="Carol C.", text="d"),
+            Segment(speaker=None, text="e", slack_user="U9"),
+        ]
+    )
+    assert [s.speaker for s in labelled.segments] == ["S1", "S2", "S1", "S3", "S?"]
+    assert labelled.slack_users == {"S1": "U2", "S2": "U7"}
+    assert labelled.speakers == {"S1": "Carol C.", "S2": "Carol C.", "S3": "Carol C."}
+    assert all(s.slack_user is None for s in labelled.segments)

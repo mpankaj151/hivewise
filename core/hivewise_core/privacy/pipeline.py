@@ -47,7 +47,10 @@ from pydantic import BaseModel, Field
 
 from hivewise_core.connectors import Document, Segment, document_key
 from hivewise_core.errors import BudgetExhausted, RedactionError
+from hivewise_core.identities import person_for_slack_user
 from hivewise_core.models import Completer, TokenBudget
+from hivewise_core.privacy import bounds
+from hivewise_core.privacy.bounds import DocumentTooLarge
 from hivewise_core.privacy.extract import ExtractedItem, ExtractionFailure, extract_chunk
 from hivewise_core.privacy.filter import Chunk, chunk_text, clean_text, cut_point
 from hivewise_core.privacy.redact import only_masks, redact_text
@@ -87,6 +90,11 @@ TEAM_SOURCE_TYPES = frozenset({MEETING_SOURCE, SLACK_SOURCE})
 KEY_COMPROMISED = "key_compromised"
 
 _ROLES = frozenset({"extract", "redact", "screen"})
+# Storable text (rulings R8-1 and RF2-1): U+0000 removed and every lone surrogate replaced by
+# U+FFFD, so a value always encodes as strict UTF-8. Postgres refuses U+0000 in `text` and
+# `jsonb`, and neither pydantic's JSON nor psycopg encodes a lone surrogate, which `json.loads`
+# makes of a `"\ud83d"` escape. A table for `str.translate`: linear, and no pattern (R7-1).
+_STORABLE: dict[int, str | None] = {0: None, **dict.fromkeys(range(0xD800, 0xE000), "\ufffd")}
 # The roles whose spent budget stops a run, in the order a chunk meets them. A spent
 # redact budget only leaves candidates unverified.
 _STOPPING_ROLES = ("screen", "extract")
@@ -201,6 +209,58 @@ def build_candidate(
         approval=None,
     )
     return Item(core=core, status=Status.CANDIDATE, flags=sorted(set(flags)))
+
+
+def _storable(value: str) -> str:
+    return value.translate(_STORABLE)
+
+
+def _storable_document(doc: Document) -> Document:
+    """`doc` with every segment's text and speaker, and every other string that is stored or
+    reaches a prompt (its connector, link, project, scope hint, every metadata key and value,
+    every participant), made storable text (rulings R8-1, RF2-1 and RF2-2). A speaker of None
+    stays None; a segment's `slack_user` is unchanged."""
+    segments = [
+        segment.model_copy(
+            update={
+                "text": _storable(segment.text),
+                "speaker": None if segment.speaker is None else _storable(segment.speaker),
+            }
+        )
+        for segment in doc.segments
+    ]
+    return doc.model_copy(
+        update={
+            "segments": segments,
+            "connector": _storable(doc.connector),
+            "link": _storable(doc.link),
+            "project": None if doc.project is None else _storable(doc.project),
+            "scope_hint": None if doc.scope_hint is None else _storable(doc.scope_hint),
+            "metadata": {_storable(k): _storable(v) for k, v in doc.metadata.items()},
+            "participants": [_storable(name) for name in doc.participants],
+        }
+    )
+
+
+def _check_bounds(doc: Document) -> None:
+    """Refuse a team document past a bound (ruling RF3-1), before any name mask is built.
+
+    Linear: the segments are counted with `len`, the distinct speakers (exact strings; None
+    is not counted) in a set, stopping at the first past the bound, and the name terms are
+    those of the document's own names, every speaker and participant (ruling RF3-4: the stored
+    persons' names are masked too, but not counted). Every name a connector hands over is at
+    most `SPEAKER_NAME_MAX` characters (ruling RF4-1), so `name_terms` costs little here.
+    """
+    if len(doc.segments) > bounds.MAX_SEGMENTS:
+        raise DocumentTooLarge("too many segments")
+    speakers: set[str] = set()
+    for segment in doc.segments:
+        if segment.speaker is not None and segment.speaker not in speakers:
+            speakers.add(segment.speaker)
+            if len(speakers) > bounds.MAX_SPEAKERS:
+                raise DocumentTooLarge("too many speakers")
+    if len(name_terms([*speakers, *doc.participants])) > bounds.MAX_NAME_TERMS:
+        raise DocumentTooLarge("too many name terms")
 
 
 def _check_budgets(roles: Roles) -> None:
@@ -386,6 +446,22 @@ def run_team_document(
 
     Refuses a document without segments (`ValueError`), then raises `BudgetExhausted`
     before any work when the screen or extract budget is spent, as `run_document` does.
+
+    Then, before anything reads the document's text or names, the document is made storable
+    text (rulings R8-1 and RF2-1): in every segment's text and speaker, and in every other
+    string that is stored or reaches a prompt (RF2-2), U+0000 is removed and every lone
+    surrogate replaced by U+FFFD, and every term the name mask is given is cleaned the same
+    way, so the mask compares cleaned text with cleaned terms. This one point covers every
+    connector; no connector strips either itself. A segment left blank is dropped when it is
+    labelled, as a blank one is.
+
+    Then the bounds (ruling RF3-1), on the cleaned document and before any name mask is built
+    or any `redact_text` call: `DocumentTooLarge("too many segments")` past
+    `bounds.MAX_SEGMENTS` segments, `"too many speakers"` past `bounds.MAX_SPEAKERS` distinct
+    speakers (None not counted), and `"too many name terms"` when the name terms of the
+    document's own names (its speakers and participants) pass `bounds.MAX_NAME_TERMS`. The
+    stored persons' names are masked but not counted (RF3-4). The counts are linear.
+
     Each speaker is labelled; the name terms are every raw speaker name as given (a speaker
     whose every segment is blank included), the labelled speakers, the document's
     participants, and every stored person's display name and confirmed speaker names,
@@ -393,23 +469,36 @@ def run_team_document(
     segment left out), and redacted with those names before it is encoded; a segment whose
     redaction fails is dropped and reaches no model. The prompts name participants by label.
 
-    A candidate's author is the person its item's speaker label is linked to through a
-    confirmed speaker name (`resolve_speaker`), else that speaker's name as given, unlinked;
-    an item with no label, or a label the document does not hold, is unattributed and named
-    `fallback_name`. Every author carries `harvester_id`. `now` is not used yet.
+    A candidate's author is the person its item's speaker label is linked to, else that
+    speaker's name as given, unlinked. A Slack author's label (one in `labelled.slack_users`)
+    is linked only through a linked Slack id (`person_for_slack_user`), never by its name,
+    which its owner can edit (ruling R2-1); every other label through a confirmed speaker name
+    (`resolve_speaker`). A Slack author's name is still masked in the text, as every speaker's
+    is. An item with no label, or a label the document does not hold, is unattributed and
+    named `fallback_name`. Every author carries `harvester_id`. `now` is not used yet.
     """
     if not doc.segments:
         raise ValueError("a team document needs segments")
     _check_budgets(roles)
+    # Nothing after this reads the document as given: only its storable copy.
+    doc = _storable_document(doc)
+    _check_bounds(doc)
     labelled = label_segments(doc.segments)
-    linked = {label: resolve_speaker(name, persons) for label, name in labelled.speakers.items()}
+    linked = {
+        label: (
+            person_for_slack_user(persons, labelled.slack_users[label])
+            if label in labelled.slack_users
+            else resolve_speaker(name, persons)
+        )
+        for label, name in labelled.speakers.items()
+    }
     names = name_terms(
         [
             *(segment.speaker for segment in doc.segments if segment.speaker is not None),
             *labelled.speakers.values(),
             *doc.participants,
             *(
-                term
+                _storable(term)
                 for person in persons
                 for term in (person.display_name, *person.identities.speaker_names)
             ),

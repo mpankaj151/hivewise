@@ -39,34 +39,47 @@ _LABEL = re.compile(rf"S(?:[0-9]+|{re.escape(UNKNOWN_LABEL[1:])})")
 
 
 class Labelled(BaseModel):
-    """Segments with each speaker replaced by a label, and each label's name as first given."""
+    """Segments with each speaker replaced by a label, each label's name as first given, and
+    each Slack author's label's Slack user id."""
 
     segments: list[Segment]
     speakers: dict[str, str]
+    slack_users: dict[str, str] = {}
 
 
 def label_segments(segments: Sequence[Segment]) -> Labelled:
-    """Label each speaker `S1`, `S2`, ... in order of first appearance, keyed by
-    `normalise_claim(name)`; a speaker that is None, or whose key is empty (blank, or only
-    punctuation), is no speaker and is `UNKNOWN_LABEL`. Segments whose text is blank are
-    dropped; every other text is kept exactly as given."""
-    labels: dict[str, str] = {}
+    """Label each speaker `S1`, `S2`, ... in order of first appearance. A segment with a
+    speaker and a `slack_user` is keyed by `("slack", slack_user)`, so two Slack authors who
+    share a name are two labels and one author is one label whatever names they give (ruling
+    R2-1); every other named segment by `("name", normalise_claim(name))`. A speaker that is
+    None, whatever its `slack_user`, or whose name key is empty (blank, or only punctuation),
+    is no speaker and is `UNKNOWN_LABEL`. Segments whose text is blank are dropped; every
+    other text is kept exactly as given, and no labelled segment carries a `slack_user`."""
+    labels: dict[tuple[str, str], str] = {}
     speakers: dict[str, str] = {}
+    slack_users: dict[str, str] = {}
     out: list[Segment] = []
     for segment in segments:
         if not segment.text.strip():
             continue
         name = segment.speaker
-        key = "" if name is None else normalise_claim(name)
-        if name is None or not key:
+        key: tuple[str, str] | None = None
+        if name is not None:
+            if segment.slack_user is not None:
+                key = ("slack", segment.slack_user)
+            elif normalised := normalise_claim(name):
+                key = ("name", normalised)
+        if name is None or key is None:
             label = UNKNOWN_LABEL
         else:
             if key not in labels:
                 labels[key] = f"S{len(labels) + 1}"
                 speakers[labels[key]] = name
+                if segment.slack_user is not None:
+                    slack_users[labels[key]] = segment.slack_user
             label = labels[key]
         out.append(Segment(speaker=label, text=segment.text))
-    return Labelled(segments=out, speakers=speakers)
+    return Labelled(segments=out, speakers=speakers, slack_users=slack_users)
 
 
 def encode_segment(label: str, text: str) -> str:

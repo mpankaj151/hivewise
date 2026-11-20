@@ -44,6 +44,7 @@ from hivewise_core.ingest_context import (
     source_name,
     tombstoned,
 )
+from hivewise_core.privacy.bounds import DocumentTooLarge
 from hivewise_core.privacy.pipeline import DocumentResult, PipelineConfig, Roles, run_team_document
 from hivewise_core.records import NeedsReviewChunk, Person, SourceState
 from hivewise_core.schema import Item, Scope, new_item_id
@@ -333,6 +334,8 @@ class SourceRun(BaseModel):
     queued: int = 0
     skipped_known: int = 0
     needs_review: int = 0
+    # Items the connector skipped and documents core refused (DocumentTooLarge): seen, passed.
+    ignored: int = 0
     stopped: str | None = None
 
 
@@ -483,6 +486,8 @@ class _SourceHarvest:
             except Exception as exc:
                 self.stop_with(_Stop(f"source:{type(exc).__name__}"))
                 return
+            # What the connector skipped (ruling RF5-2); `_advance_past`'s refetch adds nothing.
+            self.run.ignored += batch.ignored
             for k, doc in enumerate(batch.documents):
                 stop = self._document(doc)
                 if stop is not None:
@@ -513,7 +518,12 @@ class _SourceHarvest:
 
     def _document(self, doc: Document) -> _Stop | None:
         """Run one document through the pipeline and queue what it gives; why to stop, or
-        None."""
+        None.
+
+        A document core refuses as too large (`DocumentTooLarge`, ruling RF3-5) is no stop:
+        it is passed, counted in `SourceRun.ignored` and logged by the type alone, with no
+        audit row, so the batch goes on and its cursor is stored past it. It is not served
+        again until its source item changes."""
         persons = self.store.list_persons()
         reason = self._ready(persons)
         if reason is not None:
@@ -533,6 +543,10 @@ class _SourceHarvest:
                 excerpts=self.config.excerpts,
                 log=self.log,
             )
+        except DocumentTooLarge:
+            self.log(f"{self.config.name}: passed a document, DocumentTooLarge")
+            self.run.ignored += 1
+            return None
         except BudgetExhausted as exc:
             return _Stop(f"budget:{exc.role}", kind="budget", resumable=True)
         except HivewiseError as exc:

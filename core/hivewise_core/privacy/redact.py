@@ -28,6 +28,7 @@ The secret-shape rules and their ordering are adapted from session-browser's `re
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 import unicodedata
@@ -409,8 +410,12 @@ def _blocklist_rule(entries: Sequence[str]) -> Rule | None:
 _APOSTROPHES = {ord(ch): "['’ʼ]" for ch in "'’ʼ"}
 
 
-def _name_rule(names: Sequence[str]) -> Rule | None:
-    """Speaker names, whole word and case-insensitive, built as the blocklist rule is."""
+@functools.lru_cache(maxsize=64)
+def _name_rule(names: tuple[str, ...]) -> Rule | None:
+    """Speaker names, whole word and case-insensitive, built as the blocklist rule is.
+
+    Cached on the tuple of names (ruling RF3-3), so a team document's segments and labels,
+    which all pass the one list of terms, share one compiled rule."""
     words = sorted(
         {unicodedata.normalize("NFC", name.strip()) for name in names if name.strip()},
         key=lambda w: (-len(w), w),
@@ -472,7 +477,7 @@ def redact_text(
     failure = ""
     try:
         counts: dict[str, int] = {}
-        named = _name_rule(names)
+        named = _name_rule(tuple(names))
         out = text if named is None else unicodedata.normalize("NFC", text)
         block = _blocklist_rule(blocklist)
         for rule in (*RULES, *(extra for extra in (named, block) if extra is not None)):
