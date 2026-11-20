@@ -111,7 +111,7 @@ def _retry_after(header: str | None) -> int | None:
     return int(header)
 
 
-def _next_cursor(answer: dict[str, Any]) -> str | None:
+def next_cursor(answer: dict[str, Any]) -> str | None:
     meta = answer.get("response_metadata")
     cursor = meta.get("next_cursor") if isinstance(meta, dict) else None
     return cursor if isinstance(cursor, str) and cursor else None
@@ -242,7 +242,7 @@ class SlackClient:
             if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
                 raise SlackError(method, "bad_response")
             yield from items
-            cursor = _next_cursor(answer)
+            cursor = next_cursor(answer)
             has_more = answer.get("has_more") is True
             if page == max_pages and (cursor is not None or has_more):
                 raise SlackError(method, "too_many_pages")

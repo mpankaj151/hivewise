@@ -56,7 +56,14 @@ from hivewise_core.privacy import bounds
 from hivewise_core.privacy.bounds import DocumentTooLarge
 from hivewise_core.privacy.redact import mask
 from hivewise_core.privacy.speakers import SPEAKER_NAME_MAX
-from hivewise_core.slack import MAX_WAITS, SlackClient, SlackError, SlackIdentity, open_slack
+from hivewise_core.slack import (
+    MAX_WAITS,
+    SlackClient,
+    SlackError,
+    SlackIdentity,
+    next_cursor,
+    open_slack,
+)
 
 __all__ = [
     "BACKFILL_MAX",
@@ -194,12 +201,6 @@ def _ts_key(ts: object) -> _TsKey:
     return int(seconds), int(fraction)
 
 
-def _next_cursor(answer: dict[str, Any]) -> str | None:
-    meta = answer.get("response_metadata")
-    cursor = meta.get("next_cursor") if isinstance(meta, dict) else None
-    return cursor if isinstance(cursor, str) and cursor else None
-
-
 def _day_cursor(day: date) -> str:
     return json.dumps({"day": day.isoformat()})
 
@@ -301,7 +302,7 @@ class _DayRead:
             items = answer.get("messages")
             if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
                 raise SlackError(method, "bad_response")
-            cursor = _next_cursor(answer)
+            cursor = next_cursor(answer)
             more = cursor is not None or answer.get("has_more") is True
             if page == max_pages and more:
                 raise DocumentTooLarge("too many messages")
@@ -365,7 +366,7 @@ class _DayRead:
         ):
             return
         self._count_user(user)
-        author = self.connector.user(user)
+        author = self.connector._user(user)
         if author.is_bot:
             return
         plain = slack_plain(text)
@@ -379,7 +380,7 @@ class _DayRead:
             self.speakers.add(author.name)
         for mention in mentioned:
             self._count_user(mention)
-        looked_up = [self.connector.user(mention) for mention in mentioned]
+        looked_up = [self.connector._user(mention) for mention in mentioned]
         segment = Segment(speaker=author.name, text=plain, slack_user=user)
         self.kept.append(_Kept(group=group, key=key, ts=ts, at=at, segment=segment))
         for found in (author, *looked_up):
@@ -405,7 +406,7 @@ class SlackChannelConnector:
         # A Slack failure met after a day was built: (the error, the cursor, the run's now).
         self._failed: tuple[str, str, datetime] | None = None
 
-    def user(self, user_id: str) -> _User:
+    def _user(self, user_id: str) -> _User:
         """`users.info` of one user, asked once per run; `user_not_found` and
         `user_not_visible` give no name, and that answer is kept the same way."""
         found = self._users.get(user_id)
@@ -465,9 +466,9 @@ class SlackChannelConnector:
             if not documents or last is None:
                 raise ConnectorError(error) from None
             # The days built are kept; the run's next fetch from their cursor stops it.
-            next_cursor = _day_cursor(last)
-            self._failed = (error, next_cursor, now)
-            return FetchResult(documents=documents, next_cursor=next_cursor, ignored=ignored)
+            built_cursor = _day_cursor(last)
+            self._failed = (error, built_cursor, now)
+            return FetchResult(documents=documents, next_cursor=built_cursor, ignored=ignored)
         return FetchResult(
             documents=documents,
             next_cursor=cursor if last is None else _day_cursor(last),
