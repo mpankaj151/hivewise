@@ -18,6 +18,7 @@ from pydantic import (
 
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.errors import ConfigError
+from hivewise_core.identities import verified_email
 from hivewise_core.models import (
     ANTHROPIC_BASE_URL,
     AnthropicCompleter,
@@ -293,16 +294,60 @@ class WorkerConfig(_Section):
     batch_documents: int = Field(default=5, ge=1, le=50)
 
 
+# The hosts a plain SMTP channel may reach: this machine only.
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+class EmailConfig(_Section):
+    """The mail server the email transport sends through (`[notifier.email]`).
+
+    The password is never written here: `password_env` names the environment variable
+    holding it, read only when `username` is set. `security` is how the channel is
+    encrypted: `starttls` upgrades a plain connection, `tls` opens an encrypted one, and
+    `none` is for a relay on this machine only, with no login. `sender` is one plain
+    address, the `From` of every email.
+    """
+
+    host: str = Field(min_length=1)
+    port: int = Field(default=587, ge=1, le=65535)
+    security: Literal["starttls", "tls", "none"] = "starttls"
+    username: str | None = None
+    password_env: str = "HIVEWISE_SMTP_PASSWORD"
+    sender: str
+    timeout_seconds: int = Field(default=10, ge=1, le=60)
+
+    @field_validator("sender")
+    @classmethod
+    def _one_plain_address(cls, value: str) -> str:
+        """One plain address, as a verified notice address is. The message names no value."""
+        if verified_email(value, True) != value:
+            raise ValueError("sender is not an address")
+        return value
+
+    @model_validator(mode="after")
+    def _credentials_only_over_tls(self) -> EmailConfig:
+        """No plain channel off this machine, and no login over a plain channel. The
+        messages name no value."""
+        if self.security == "none":
+            if self.host not in _LOOPBACK_HOSTS:
+                raise ValueError("security none is for a loopback host only")
+            if self.username is not None:
+                raise ValueError("no login without TLS")
+        return self
+
+
 class NotifierConfig(_Section):
     """The notifier: at most `max_per_recipient` direct messages to one person in any
     `window_hours`, and a failed send retried from `retry_minutes`, doubling, at most
     `max_attempts` times. The window is at most a week and the first retry at most a
-    day, so no delay the notifier computes from them overflows."""
+    day, so no delay the notifier computes from them overflows. `email` is the mail server
+    the email transport sends through; unset, no email is sent."""
 
     max_per_recipient: int = Field(default=5, ge=1)
     window_hours: int = Field(default=24, ge=1, le=168)
     retry_minutes: int = Field(default=5, ge=1, le=1440)
     max_attempts: int = Field(default=8, ge=1)
+    email: EmailConfig | None = None
 
 
 class SlackConfig(_Section):

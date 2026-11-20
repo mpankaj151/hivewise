@@ -650,3 +650,57 @@ def test_the_slack_section_names_only_a_variable(tmp_path: Path) -> None:
     assert not told
     message = str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
     assert message.startswith(": slack.bot_token: ")
+
+
+EMAIL_TOML = '[notifier.email]\nhost = "smtp.example.test"\nsender = "kb@example.test"\n'
+
+
+def test_the_email_section_validates(tmp_path: Path) -> None:
+    (tmp_path / CONFIG_FILENAME).write_text(EMAIL_TOML)
+    email = load_config(tmp_path).notifier.email
+    assert email is not None
+    assert (email.host, email.port, email.security) == ("smtp.example.test", 587, "starttls")
+    assert (email.username, email.sender) == (None, "kb@example.test")
+    assert (email.password_env, email.timeout_seconds) == ("HIVEWISE_SMTP_PASSWORD", 10)
+    (tmp_path / CONFIG_FILENAME).write_text("[notifier]\n")
+    assert load_config(tmp_path).notifier.email is None
+    (tmp_path / CONFIG_FILENAME).write_text("")
+    assert load_config(tmp_path).notifier.email is None
+
+    def refused(toml: str) -> str:
+        (tmp_path / CONFIG_FILENAME).write_text(toml)
+        with pytest.raises(ConfigError, match=r"notifier\.email") as info:
+            load_config(tmp_path)
+        return str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+
+    # No plain channel to a remote host, and no login over a plain one.
+    message = refused(EMAIL_TOML + 'security = "none"\n')
+    assert "security none is for a loopback host only" in message
+    assert "smtp.example.test" not in message
+    for host in ("localhost", "127.0.0.1", "::1"):
+        local = EMAIL_TOML.replace("smtp.example.test", host) + 'security = "none"\nport = 25\n'
+        (tmp_path / CONFIG_FILENAME).write_text(local)
+        email = load_config(tmp_path).notifier.email
+        assert email is not None and (email.host, email.security) == (host, "none")
+        message = refused(local + 'username = "kb-user"\n')
+        assert "no login without TLS" in message and "kb-user" not in message
+
+    # The sender is one plain address, never a display name or a list.
+    for sender in ("Hivewise <kb@example.test>", "kb@example.test, x@example.test", "kb"):
+        message = refused(EMAIL_TOML.replace('"kb@example.test"', f'"{sender}"'))
+        assert "sender is not an address" in message and sender not in message
+
+    for line, value in (
+        ("port = 65536\n", "65536"),
+        ("timeout_seconds = 61\n", "61"),
+        ('security = "ssl"\n', "ssl"),
+    ):
+        message = refused(EMAIL_TOML + line)
+        assert value not in message
+    assert "host" in refused(EMAIL_TOML.replace('"smtp.example.test"', '""'))
+
+    # A password written here by mistake is refused, and the refusal never quotes it.
+    message = refused(EMAIL_TOML + 'password = "pw-synthetic"\n')
+    told = "pw-synthetic" in message
+    assert not told
+    assert message.startswith(": notifier.email.password: ")
