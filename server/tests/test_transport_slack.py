@@ -189,9 +189,7 @@ def test_a_ruling_never_reaches_a_relinked_id(
     assert fake.calls[-1] == ("conversations.open", {"users": "U1,U7"})
 
 
-def test_slack_refusals_map_to_the_two_errors(
-    transport: SlackTransport, client: SlackClient, fake: FakeSlack
-) -> None:
+def test_slack_refusals_map_to_the_two_errors(transport: SlackTransport, fake: FakeSlack) -> None:
     # Review Focus 5: unreachable only when Slack said nothing was posted.
     for error in [
         "user_not_found",
@@ -226,7 +224,6 @@ def test_slack_refusals_map_to_the_two_errors(
         with pytest.raises(TransportError) as raised:
             transport.send(["p1"], NOTE, key=KEY)
         assert type(raised.value) is not RecipientUnreachable
-        assert client.waits_left == 0
         errors.append(raised.value)
 
     told = any(fake.token in str(e) or "boom-detail" in str(e) for e in errors)
@@ -240,6 +237,21 @@ def test_slack_refusals_map_to_the_two_errors(
         "slack:ratelimited",
         "slack:internal_error",
     ]
+    assert fake.posted == []
+
+
+def test_a_rate_limit_is_a_retry_and_never_waited_out(store: MemoryStore, fake: FakeSlack) -> None:
+    # Review Focus 5: no transport waits. The outbox's backoff retries a rate limit.
+    slept: list[float] = []
+    transport = SlackTransport(fake.client(sleep=slept.append), store)
+    for method in ["chat.postMessage", "conversations.open"]:
+        fake.fail[method] = [httpx.Response(429, headers={"Retry-After": "5"})]
+        with pytest.raises(TransportError) as raised:
+            transport.send(["p1"], NOTE, key=KEY)
+        assert type(raised.value) is not RecipientUnreachable
+        assert str(raised.value) == "slack:ratelimited"
+    assert slept == []
+    assert [m for m, _ in fake.calls].count("chat.postMessage") == 1
     assert fake.posted == []
 
 
@@ -269,9 +281,19 @@ def test_delete_says_whether_the_message_is_gone(
     assert fake.calls[-1] == ("chat.delete", {"channel": posted.channel, "ts": posted.ts})
     assert transport.delete(delivery.ref) is True  # message_not_found: it is gone
 
-    for error in ["cant_delete_message", "channel_not_found", "invalid_channel_id"]:
+    # A refusal that never passes is undeletable at once, for the erasure report: one call,
+    # never retried.
+    for error in [
+        "cant_delete_message",
+        "channel_not_found",
+        "invalid_channel_id",
+        "compliance_exports_prevent_deletion",
+        "is_archived",
+    ]:
         fake.fail["chat.delete"] = [refused(error)]
+        before = len(fake.calls)
         assert transport.delete(delivery.ref) is False
+        assert [m for m, _ in fake.calls[before:]] == ["chat.delete"]
 
     for failure in [httpx.Response(429), refused("internal_error")]:
         fake.fail["chat.delete"] = [failure]

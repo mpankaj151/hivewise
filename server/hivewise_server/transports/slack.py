@@ -45,9 +45,23 @@ _UNREACHABLE_OPEN = frozenset(
 )
 _UNREACHABLE_POST = frozenset({"channel_not_found", "is_archived", "not_in_channel"})
 
-# chat.delete's answers: the message is gone, or it can never be deleted.
+# chat.delete's answers: the message is gone, or it can never be deleted. A refusal that
+# never passes is undeletable at once, for the erasure report, never retried. Checked
+# 2026-11-21. The docs.slack.dev chat.delete reference lists `cant_delete_message`,
+# `channel_not_found` and `invalid_channel_id`. Only Slack's OpenAPI spec
+# (slackapi/slack-api-specs, web-api/slack_web_openapi_v2.json) lists
+# `compliance_exports_prevent_deletion`, a workspace policy. Neither source lists
+# `is_archived` for chat.delete; it is kept here so an archived conversation fails closed.
 _GONE = frozenset({"message_not_found"})
-_UNDELETABLE = frozenset({"cant_delete_message", "channel_not_found", "invalid_channel_id"})
+_UNDELETABLE = frozenset(
+    {
+        "cant_delete_message",
+        "channel_not_found",
+        "invalid_channel_id",
+        "compliance_exports_prevent_deletion",
+        "is_archived",
+    }
+)
 
 _LABELS: dict[str, str] = {"confirm_answer": "Confirm", "reject_answer": "Not an answer"}
 _VALUE_KEYS = frozenset({"k", "q", "a"})
