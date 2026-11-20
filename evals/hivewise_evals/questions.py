@@ -14,7 +14,8 @@ original and says each answerable row's answer answers it, and screens with the 
 completer, which flags nothing: only the deterministic prescreen catches the planted
 injections. So every gate measures what core does with those verdicts, never a model.
 `question_match_accuracy` measures a classify role's own verdicts, and `match_role` takes a
-real one from a kb.toml.
+real one from a kb.toml. `run_questions(screen=)` takes a screen role in place of the offline
+completer, so `--suite screen` can show a live screen flagging an honest question.
 
 Results name counts, rates and booleans only, never a question or a claim.
 """
@@ -31,7 +32,7 @@ from hivewise_core.ingest import WriteOutcome, ingest
 from hivewise_core.ingest_context import INGEST_READER, IngestContext
 from hivewise_core.matching import duplicate_target
 from hivewise_core.memory_store import MemoryStore
-from hivewise_core.models import FakeEmbedder, OfflineCompleter, TokenBudget
+from hivewise_core.models import Completer, FakeEmbedder, OfflineCompleter, TokenBudget
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.questions import confirm_answer, kb_ask, proposed_at, questions_for
 from hivewise_core.records import NoticeKind
@@ -166,7 +167,9 @@ def _answer_item(row: AskedQuestion, index: int, now: datetime) -> Item:
     return Item(core=core, status=Status.CANDIDATE)
 
 
-def _run(corpus: Corpus, *, confirm_delay: timedelta) -> _QuestionRun:
+def _run(
+    corpus: Corpus, *, confirm_delay: timedelta, screen: Completer | None = None
+) -> _QuestionRun:
     """Steps 1 to 3 of `run_questions`."""
     clock = FakeClock(_START)
     store = MemoryStore(FakeEmbedder(64), clock=clock)
@@ -185,7 +188,7 @@ def _run(corpus: Corpus, *, confirm_delay: timedelta) -> _QuestionRun:
             topics=None,
             asker=_ASKER,
             reader=carol,
-            screen_completer=OfflineCompleter(),
+            screen_completer=OfflineCompleter() if screen is None else screen,
             screen_budget=TokenBudget("screen", None),
             blocklist=(),
             context=context,
@@ -364,13 +367,16 @@ def _measure(run: _QuestionRun, corpus: Corpus) -> dict[str, object]:
     }
 
 
-def run_questions(corpus: Corpus, *, confirm_delay: timedelta = timedelta(0)) -> dict[str, object]:
+def run_questions(
+    corpus: Corpus, *, confirm_delay: timedelta = timedelta(0), screen: Completer | None = None
+) -> dict[str, object]:
     """Ask, answer and confirm the corpus's questions offline, and measure the run.
 
     In a `MemoryStore` of `TEAM_PERSONS` on a `FakeClock` at 2026-10-26 09:00 UTC:
 
     1. Carol (p3) asks every row with `kb_ask` in team:platform, in file order, a minute
-       apart, screened by the offline completer.
+       apart, screened by `screen` (the offline completer, which flags nothing, when None;
+       a live screen role through `screen_live.run_screen_dir`).
     2. 23 hours later, each answerable row's answer is ingested, through a server-side
        context, as alice's (p1) approved candidate with one session source captured then.
     3. After `confirm_delay` (zero but in the gate's negative test), carol confirms the first
@@ -391,4 +397,4 @@ def run_questions(corpus: Corpus, *, confirm_delay: timedelta = timedelta(0)) ->
       and is `ANSWERED` when the original is. False when there is no duplicate row.
     - question_leaks: question and answer ids bob (p2) or dave (p4) reach (`_reached`).
     """
-    return _measure(_run(corpus, confirm_delay=confirm_delay), corpus)
+    return _measure(_run(corpus, confirm_delay=confirm_delay, screen=screen), corpus)

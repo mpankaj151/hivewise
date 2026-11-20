@@ -3,7 +3,9 @@ gates and the golden corpus gates, one JSON line per result. `--suite all` runs 
 privacy; the corpus runs only on its own, as two lines, the corpus run's and its question
 run's, and `--classify DIR` measures its conflict accuracy and question-match accuracy with
 the classify role DIR's kb.toml names. `--suite team` and `--suite sources` also run only on
-their own, as one line each."""
+their own, as one line each. `--suite screen --screen DIR` measures the screen role DIR's
+kb.toml names on the rows the prescreen misses, as one line; it needs a key, is recorded and
+never gated, and `--suite all` never runs it."""
 
 from __future__ import annotations
 
@@ -12,7 +14,7 @@ import json
 import sys
 from pathlib import Path
 
-from hivewise_evals import corpus, questions, sources, team_sources
+from hivewise_evals import corpus, questions, screen_live, sources, team_sources
 from hivewise_evals.privacy import run_privacy
 from hivewise_evals.recall import run
 
@@ -237,16 +239,31 @@ def _questions_suite(args: argparse.Namespace) -> bool:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="hivewise_evals")
     parser.add_argument(
-        "--suite", choices=["recall", "privacy", "corpus", "team", "sources", "all"], default="all"
+        "--suite",
+        choices=["recall", "privacy", "corpus", "team", "sources", "screen", "all"],
+        default="all",
     )
     parser.add_argument("--threshold", type=float, default=1.0)
     parser.add_argument("--k", type=int, default=5)
     parser.add_argument("--adapter", choices=["memory", "sqlite", "both"], default="both")
     parser.add_argument("--redaction-threshold", type=float, default=1.0)
     parser.add_argument("--classify", type=Path, metavar="DIR")
+    parser.add_argument("--screen", type=Path, metavar="DIR")
     args = parser.parse_args(argv)
     if args.classify is not None and args.suite != "corpus":
         parser.error("--classify applies to --suite corpus only")
+    if args.screen is not None and args.suite != "screen":
+        parser.error("--screen applies to --suite screen only")
+    if args.suite == "screen":
+        if args.screen is None:
+            parser.error("--suite screen needs --screen DIR")
+        try:
+            result = screen_live.run_screen_dir(args.screen)
+        except ValueError as exc:
+            parser.error(str(exc))
+        # The live screen's catch rate is recorded, not gated: the spec sets no number for it.
+        print(json.dumps(result))
+        return 0
     ok = True
     if args.suite in ("recall", "all"):
         ok = _recall_suite(args) and ok
