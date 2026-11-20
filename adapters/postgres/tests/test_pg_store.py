@@ -151,7 +151,7 @@ def test_a_lost_connection_fails_its_call_and_the_next_call_reopens_it(
             # The server ends the store's backend, as a restart, a failover or an idle TCP
             # connection a load balancer drops would.
             pid = store._conn.info.backend_pid
-            admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+            admin.execute("SELECT pg_terminate_backend(%s, 5000)", (pid,))
             # The call that meets the lost connection answers its StoreError, naming only a
             # type, and a write is never retried: nothing of it was written.
             lost = make_item(claim=f"Backups run nightly, {lost_by}.")
