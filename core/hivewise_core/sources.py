@@ -25,7 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Literal, NoReturn
@@ -301,18 +301,24 @@ def reviews_candidate(item: Item, states: Sequence[SourceState]) -> bool:
     return any(state.name == name and state.scope == scope for state in states)
 
 
-# How the server builds a connector of each type from its `[[sources]]` table. M4b registers
-# none; M4c registers its two. A source whose type no builder knows is paused (Task 14).
+# How core builds a connector of each type from its `[[sources]]` table: none. Core cannot
+# import the connectors package, so the worker passes its own `builders`, adding the team
+# connectors (`hivewise_connectors.team`). A source whose type no builder knows is paused.
 CONNECTOR_BUILDERS: dict[str, Callable[[SourceConfig], Connector]] = {}
 
 
-def build_connectors(sources: Sequence[SourceConfig]) -> dict[str, Connector]:
-    """A connector for each source whose type `CONNECTOR_BUILDERS` knows, by source name. A
-    builder that raises `HivewiseError` (a missing option or credential, say) leaves its
-    source out, logged by its name and the error's type; the worker then pauses it."""
+def build_connectors(
+    sources: Sequence[SourceConfig],
+    builders: Mapping[str, Callable[[SourceConfig], Connector]] | None = None,
+) -> dict[str, Connector]:
+    """A connector for each source whose type `builders` (`CONNECTOR_BUILDERS` when None)
+    knows, by source name. A builder that raises `HivewiseError` (a missing option or
+    credential, say) leaves its source out, logged by its name and the error's type; the
+    worker then pauses it."""
+    known = CONNECTOR_BUILDERS if builders is None else builders
     built: dict[str, Connector] = {}
     for config in sources:
-        builder = CONNECTOR_BUILDERS.get(config.connector)
+        builder = known.get(config.connector)
         if builder is None:
             continue
         try:

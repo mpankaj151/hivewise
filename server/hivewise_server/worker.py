@@ -32,17 +32,30 @@ closed.
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import logging
+import os
 import signal
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import FrameType
 from typing import Protocol
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
-from hivewise_core.config import Config, build_roles
+from hivewise_connectors.slack_channel import SlackChannelConnector, build_slack
+from hivewise_connectors.team import TEAM_CONNECTORS
+from hivewise_core import sources as core_sources
+from hivewise_core.config import (
+    EmailConfig,
+    SlackConfig,
+    SourceConfig,
+    build_roles,
+    missing_transport_section,
+)
 from hivewise_core.connectors import Connector
 from hivewise_core.errors import ConfigError
 from hivewise_core.notifier import (
@@ -55,15 +68,19 @@ from hivewise_core.notifier import (
     recall_due,
 )
 from hivewise_core.privacy.pipeline import PipelineConfig
+from hivewise_core.slack import SlackClient, open_slack
 from hivewise_core.sources import (
+    CONNECTOR_BUILDERS,
     SourceRun,
-    build_connectors,
     harvest_source,
     pause_source,
     stop_unready,
 )
 from hivewise_postgres import open_worker_lock
 from hivewise_server.context import ServerContext
+from hivewise_server.transports.chain import ChainTransport
+from hivewise_server.transports.email import EmailTransport
+from hivewise_server.transports.slack import SlackTransport
 
 logger = logging.getLogger(__name__)
 
@@ -86,10 +103,87 @@ class TickReport(BaseModel):
     errors: list[str] = []
 
 
-def build_transport(config: Config) -> Transport | None:
-    """The notifier's transport for `config`. None: no transport type exists until M4c, so
-    nothing is enqueued or delivered."""
-    return None
+def build_connectors(
+    sources: Sequence[SourceConfig], *, slack: SlackConfig | None = None
+) -> dict[str, Connector]:
+    """Core's `build_connectors` with the team connectors: a Slack source reads the token
+    `slack` (the server's `[slack]`) names unless its own `token_env` names another. Each
+    Slack source gets a `SlackClient` of its own, never shared with another source or with
+    the transport, since a run resets and spends its client's waits."""
+    builders: dict[str, Callable[[SourceConfig], Connector]] = {
+        **CONNECTOR_BUILDERS,
+        **TEAM_CONNECTORS,
+        "slack": functools.partial(build_slack, slack=slack),
+    }
+    return core_sources.build_connectors(sources, builders)
+
+
+def _public_host(ctx: ServerContext) -> str:
+    """The host of `[server] public_url` alone, no port or user info (ruling C5): the right
+    side of every email's Message-ID."""
+    try:
+        host = urlsplit(ctx.public_url).hostname
+    except ValueError:
+        host = None
+    if not host:
+        raise ConfigError("[server] public_url has no host")
+    return host
+
+
+def _email_transport(ctx: ServerContext, email: EmailConfig) -> EmailTransport:
+    """The email transport. The password variable is read only when there is a login to
+    send it with; a login without one is a ConfigError naming the variable, never a value,
+    so no message burns its attempts on a missing password."""
+    password: str | None = None
+    if email.username is not None:
+        password = os.environ.get(email.password_env)
+        if not password:
+            raise ConfigError(f"{email.password_env} is not set")
+    return EmailTransport(
+        email, ctx.store, domain=_public_host(ctx), password=password, clock=ctx.clock
+    )
+
+
+def build_transport(ctx: ServerContext) -> Transport | None:
+    """The notifier's transport: None when `[notifier] transports` is empty, so nothing is
+    enqueued or delivered; else a `ChainTransport` of the named transports, in that order.
+    Opens no connection. A ConfigError names a section or a variable, never a value.
+
+    The Slack transport gets a `SlackClient` of its own, whose `waits_left` stays 0, so no
+    send ever waits out a rate limit. It is opened last, after every check that can fail,
+    so a failing build leaves no client open."""
+    config = ctx.config
+    names = config.notifier.transports
+    if not names:
+        return None
+    if len(names) != len(set(names)):
+        raise ConfigError("[notifier] transports names a transport twice")
+    missing = missing_transport_section(config)
+    if missing is not None:
+        raise ConfigError(missing)
+    built: dict[str, Transport] = {}
+    if "email" in names and config.notifier.email is not None:
+        built["email"] = _email_transport(ctx, config.notifier.email)
+    if "slack" in names and config.slack is not None:
+        built["slack"] = SlackTransport(open_slack(config.slack), ctx.store, buttons=False)
+    return ChainTransport([built[name] for name in names])
+
+
+def _slack_clients(
+    connectors: Mapping[str, Connector], transport: Transport | None
+) -> list[SlackClient]:
+    clients = [c.client for c in connectors.values() if isinstance(c, SlackChannelConnector)]
+    chained = transport.transports if isinstance(transport, ChainTransport) else (transport,)
+    clients += [t.client for t in chained if isinstance(t, SlackTransport)]
+    return clients
+
+
+def close_built(connectors: Mapping[str, Connector], transport: Transport | None) -> None:
+    """Close every `SlackClient` the connectors and the transport hold, each one even when
+    another's close raises."""
+    with contextlib.ExitStack() as stack:
+        for client in _slack_clients(connectors, transport):
+            stack.callback(client.close)
 
 
 def _failed(report: TickReport, stage: str, exc: Exception, source: str | None = None) -> None:
@@ -276,7 +370,8 @@ def _interrupt(signum: int, frame: FrameType | None) -> None:
 
 def run(directory: Path, *, once: bool = False) -> None:
     """Run the schedule of the server whose kb.toml is in `directory` under the worker lock,
-    then release the lock and close the store, on SIGTERM too.
+    then release the lock, close every Slack client its connectors and transport hold, and
+    close the store, on SIGTERM too, and when building the transport fails.
 
     The root logger stays at WARNING, and only Hivewise's server and core loggers are raised
     to INFO, so the INFO lines of `tick` and `harvest_source` (both written to this module's
@@ -292,14 +387,19 @@ def run(directory: Path, *, once: bool = False) -> None:
     logging.getLogger("hivewise_core").setLevel(logging.INFO)
     ctx = ServerContext.open(directory)
     previous = signal.signal(signal.SIGTERM, _interrupt)
+    connectors: dict[str, Connector] = {}
+    transport: Transport | None = None
     try:
+        connectors = build_connectors(ctx.config.sources, slack=ctx.config.slack)
+        transport = build_transport(ctx)
         run_loop(
             ctx,
-            connectors=build_connectors(ctx.config.sources),
-            transport=build_transport(ctx.config),
+            connectors=connectors,
+            transport=transport,
             once=once,
             lock=open_worker_lock(ctx.config),
         )
     finally:
+        close_built(connectors, transport)
         signal.signal(signal.SIGTERM, previous)
         ctx.close()

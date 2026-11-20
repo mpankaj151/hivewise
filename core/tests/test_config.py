@@ -717,3 +717,31 @@ def test_the_email_section_validates(tmp_path: Path) -> None:
     told = "pw-synthetic" in message
     assert not told
     assert message.startswith(": notifier.email.password: ")
+
+
+def test_transports_need_their_sections(tmp_path: Path) -> None:
+    def loaded(toml: str) -> Config:
+        (tmp_path / CONFIG_FILENAME).write_text(toml)
+        return load_config(tmp_path)
+
+    def refused(toml: str) -> str:
+        with pytest.raises(ConfigError) as info:
+            loaded(toml)
+        return str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+
+    assert loaded("").notifier.transports == []
+    assert loaded("[slack]\n" + EMAIL_TOML).notifier.transports == []
+
+    assert "[notifier] transports names slack without [slack]" in refused(
+        '[notifier]\ntransports = ["slack"]\n'
+    )
+    assert loaded('[slack]\n[notifier]\ntransports = ["slack"]\n').notifier.transports == ["slack"]
+    assert "[notifier] transports names email without [notifier.email]" in refused(
+        '[slack]\n[notifier]\ntransports = ["email"]\n'
+    )
+    both = loaded('[slack]\n[notifier]\ntransports = ["email", "slack"]\n' + EMAIL_TOML)
+    assert both.notifier.transports == ["email", "slack"]
+
+    message = refused('[slack]\n[notifier]\ntransports = ["slack", "slack"]\n')
+    assert message.startswith(": notifier.transports: ") and "a transport is named twice" in message
+    assert refused('[notifier]\ntransports = ["sms"]\n').startswith(": notifier.transports.0: ")

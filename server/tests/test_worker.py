@@ -10,31 +10,49 @@ and message here is synthetic; no connector, model API or transport is called.
 from __future__ import annotations
 
 import logging
+import re
 import signal
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from starlette.testclient import TestClient
 
+from hivewise_connectors.meetings import MeetingsConnector
+from hivewise_connectors.slack_channel import SlackChannelConnector
 from hivewise_core import sources
-from hivewise_core.config import SourceConfig
-from hivewise_core.errors import ConfigError, ConnectorError
-from hivewise_core.notifier import enqueue_review_queues
-from hivewise_core.records import MessageState, SourceState
+from hivewise_core.config import EmailConfig, SlackConfig, SourceConfig
+from hivewise_core.connectors import Connector
+from hivewise_core.errors import ConfigError, ConnectorError, RecipientUnreachable, TransportError
+from hivewise_core.ingest_context import source_harvester_id
+from hivewise_core.notifier import Rendered, enqueue_review_queues
+from hivewise_core.records import MessageKind, MessageState, OutboxMessage, SourceState
+from hivewise_core.schema import new_item_id
+from hivewise_core.slack import MAX_WAITS
 from hivewise_core.sources import build_connectors, opt_out
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import FakeClock
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import Seeded
-from hivewise_core.testing.sources import FakeConnector, meeting, source_config, team_roles
+from hivewise_core.testing.slack import FakeSlack
+from hivewise_core.testing.sources import (
+    FakeConnector,
+    addressed,
+    meeting,
+    source_config,
+    team_roles,
+)
 from hivewise_core.testing.transport import FakeTransport
 from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_postgres.worker_lock import WorkerLock
 from hivewise_server import worker
 from hivewise_server.context import ServerContext
 from hivewise_server.testing import person_bearer, seed_source_queue, wall_clock, with_source
+from hivewise_server.transports.chain import ChainTransport
+from hivewise_server.transports.email import EmailTransport
+from hivewise_server.transports.slack import SlackTransport
 from hivewise_server.worker import build_transport, run, run_loop, tick
 
 DOC = meeting(("Priya Shah", "Rollbacks need two approvals."), link="meeting://standup/1")
@@ -272,8 +290,8 @@ def test_a_source_without_a_connector_or_a_transport_is_idle(
     assert _state(ctx.store, "standup").paused == "config:unknown_connector"
     assert ctx.store.list_messages() == []
     assert report.delivered is None
-    assert build_transport(ctx.config) is None
-    assert build_connectors(ctx.config.sources) == {}
+    assert build_transport(ctx) is None
+    assert worker.build_connectors(ctx.config.sources) == {}
 
 
 def test_build_connectors_leaves_out_a_source_whose_builder_fails(
@@ -546,3 +564,362 @@ def test_a_second_worker_cannot_start_while_the_first_holds_the_lock(
         finally:
             first.release()
             second.release()
+
+
+# --- M4c: the team connectors and the notifier's transports --------------------------------
+
+VTT = "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\n<v Priya Shah>Rollbacks need two approvals.</v>\n"
+
+
+def _meetings_folder(tmp_path: Path) -> Path:
+    """A folder of one meeting file, beside (never above) the server's own directory."""
+    folder = tmp_path / "meetings"
+    folder.mkdir()
+    (folder / "a.vtt").write_text(VTT)
+    return folder
+
+
+def _review_queue(store: Store, person_id: str, source: str = "standup") -> OutboxMessage:
+    [message] = store.list_messages(
+        kind=MessageKind.REVIEW_QUEUE, recipient=person_id, source=source
+    )
+    return message
+
+
+def _fake_slack_http(monkeypatch: pytest.MonkeyPatch, fake: FakeSlack) -> list[httpx.Client]:
+    """Every `httpx.Client()` made from here on answers as `fake`, and is recorded, so the
+    clients `open_slack` builds for the worker can be checked without a socket."""
+    real_client = httpx.Client
+    made: list[httpx.Client] = []
+
+    def client(*args: Any, **kwargs: Any) -> httpx.Client:
+        made.append(real_client(transport=httpx.MockTransport(fake.handler)))
+        return made[-1]
+
+    monkeypatch.setattr(httpx, "Client", client)
+    return made
+
+
+def test_build_transport_follows_the_config(
+    ctx: ServerContext, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HIVEWISE_SLACK_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("HIVEWISE_SMTP_PASSWORD", raising=False)
+    ctx.config.slack = SlackConfig()
+    ctx.config.notifier.transports = ["slack"]
+    with pytest.raises(ConfigError, match="^HIVEWISE_SLACK_BOT_TOKEN is not set$"):
+        build_transport(ctx)
+
+    monkeypatch.setenv("HIVEWISE_SLACK_BOT_TOKEN", FakeSlack.token)
+    transport = build_transport(ctx)
+    assert isinstance(transport, ChainTransport)
+    assert transport.name == "chain"
+    assert [t.name for t in transport.transports] == ["slack"]
+    [slack] = transport.transports
+    assert isinstance(slack, SlackTransport) and slack.buttons is False
+    assert slack.client.waits_left == 0
+    worker.close_built({}, transport)
+
+    ctx.config.notifier.email = EmailConfig(
+        host="smtp.example.test", sender="kb@example.test", username="kb"
+    )
+    ctx.config.notifier.transports = ["slack", "email"]
+    for unset in (None, ""):
+        if unset is None:
+            monkeypatch.delenv("HIVEWISE_SMTP_PASSWORD", raising=False)
+        else:
+            monkeypatch.setenv("HIVEWISE_SMTP_PASSWORD", unset)
+        with pytest.raises(ConfigError, match="^HIVEWISE_SMTP_PASSWORD is not set$"):
+            build_transport(ctx)
+
+    password = "pw-synthetic-7c1d"
+    monkeypatch.setenv("HIVEWISE_SMTP_PASSWORD", password)
+    transport = build_transport(ctx)
+    assert isinstance(transport, ChainTransport)
+    assert [t.name for t in transport.transports] == ["slack", "email"]
+    told = password in repr(transport.transports[1])
+    assert not told
+    worker.close_built({}, transport)
+
+    # The configured order is kept.
+    ctx.config.notifier.transports = ["email", "slack"]
+    transport = build_transport(ctx)
+    assert isinstance(transport, ChainTransport)
+    assert [t.name for t in transport.transports] == ["email", "slack"]
+    worker.close_built({}, transport)
+
+    ctx.config.notifier.transports = []
+    assert build_transport(ctx) is None
+
+
+def test_the_smtp_password_is_read_only_for_a_login(
+    ctx: ServerContext, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a username the password variable is never read, so no message burns its
+    attempts on a missing password; with one, a missing password stops the worker first."""
+    monkeypatch.delenv("HIVEWISE_SMTP_PASSWORD", raising=False)
+    ctx.config.notifier.email = EmailConfig(host="smtp.example.test", sender="kb@example.test")
+    ctx.config.notifier.transports = ["email"]
+    read: list[str] = []
+    real_get = worker.os.environ.get
+
+    def recorded_get(name: str, default: Any = None) -> Any:
+        read.append(name)
+        return real_get(name, default)
+
+    monkeypatch.setattr(worker.os.environ, "get", recorded_get)
+    transport = build_transport(ctx)
+    assert isinstance(transport, ChainTransport)
+    [email] = transport.transports
+    assert isinstance(email, EmailTransport)
+    assert "HIVEWISE_SMTP_PASSWORD" not in read
+
+    ctx.config.notifier.email = EmailConfig(
+        host="smtp.example.test",
+        sender="kb@example.test",
+        username="kb",
+        password_env="TEAM_SMTP_SECRET",
+    )
+    with pytest.raises(ConfigError) as info:
+        build_transport(ctx)
+    assert str(info.value) == "TEAM_SMTP_SECRET is not set"
+    assert read[-1] == "TEAM_SMTP_SECRET"
+
+
+def test_the_email_domain_is_the_public_urls_host_alone(  # ruling C5
+    ctx: ServerContext, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx.config.notifier.email = EmailConfig(host="smtp.example.test", sender="kb@example.test")
+    ctx.config.notifier.transports = ["email"]
+    for public_url, domain in (
+        ("http://localhost:8787", "localhost"),
+        ("https://ops:pw-synthetic@KB.Example.Test:8443/base/", "kb.example.test"),
+        ("http://testserver", "testserver"),
+    ):
+        monkeypatch.setattr(ctx.server, "public_url", public_url)
+        transport = build_transport(ctx)
+        assert isinstance(transport, ChainTransport)
+        [email] = transport.transports
+        assert isinstance(email, EmailTransport) and email.domain == domain
+
+    for no_host in ("file:///srv/kb", "http://:8787"):
+        monkeypatch.setattr(ctx.server, "public_url", no_host)
+        with pytest.raises(ConfigError) as info:
+            build_transport(ctx)
+        assert str(info.value) == "[server] public_url has no host"
+
+
+def test_a_transport_named_without_its_section_is_a_config_error(
+    ctx: ServerContext, seeded: Seeded
+) -> None:
+    """A config changed after it was loaded is checked again, naming sections only."""
+    ctx.config.slack = None
+    ctx.config.notifier.transports = ["slack"]
+    with pytest.raises(
+        ConfigError, match=r"^\[notifier\] transports names slack without \[slack\]$"
+    ):
+        build_transport(ctx)
+    ctx.config.notifier.email = None
+    ctx.config.notifier.transports = ["email"]
+    with pytest.raises(
+        ConfigError, match=r"^\[notifier\] transports names email without \[notifier\.email\]$"
+    ):
+        build_transport(ctx)
+
+
+def test_the_worker_builds_the_team_connectors(
+    ctx: ServerContext, seeded: Seeded, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HIVEWISE_SLACK_BOT_TOKEN", FakeSlack.token)
+    configs = [
+        source_config(connector="meetings", options={"folder": str(tmp_path)}),
+        source_config("chat", connector="slack", options={"channel": "C0PLATFORM"}),
+        source_config("retro", connector="unknown"),
+        source_config("notes", connector="meetings", options={}),
+    ]
+
+    built = worker.build_connectors(configs)
+    assert set(built) == {"standup", "chat"}
+    assert (built["standup"].name, built["chat"].name) == ("meetings", "slack")
+    assert isinstance(built["standup"], MeetingsConnector)
+    assert isinstance(built["chat"], SlackChannelConnector)
+    worker.close_built(built, None)
+
+    monkeypatch.delenv("HIVEWISE_SLACK_BOT_TOKEN")
+    monkeypatch.setenv("OTHER", FakeSlack.token)
+    other = worker.build_connectors(configs, slack=SlackConfig(bot_token_env="OTHER"))
+    assert set(other) == {"standup", "chat"}
+    worker.close_built(other, None)
+    assert set(worker.build_connectors(configs)) == {"standup"}
+
+
+def test_the_transport_has_its_own_slack_client_and_never_waits(
+    ctx: ServerContext, seeded: Seeded, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Slack connector resets and spends its client's `waits_left` on every run; the
+    transport's client is never one of the connectors', so a send on a rate limit never
+    sleeps (it is the outbox's retry), however the harvest went."""
+    fake = FakeSlack()
+    fake.add_user("U1", "Alice Example")
+    fake.channels["C0PLATFORM"] = []
+    addressed(ctx.store, "p1", slack="U1")
+    made = _fake_slack_http(monkeypatch, fake)
+    monkeypatch.setenv("HIVEWISE_SLACK_BOT_TOKEN", FakeSlack.token)
+    ctx.config.slack = SlackConfig()
+    ctx.config.notifier.transports = ["slack"]
+    configs = [
+        source_config("chat", connector="slack", options={"channel": "C0PLATFORM"}),
+        source_config("chat2", connector="slack", options={"channel": "C0PLATFORM"}),
+    ]
+
+    connectors = worker.build_connectors(configs, slack=ctx.config.slack)
+    transport = build_transport(ctx)
+    assert isinstance(transport, ChainTransport)
+    [slack] = transport.transports
+    assert isinstance(slack, SlackTransport)
+    clients = [c.client for c in connectors.values() if isinstance(c, SlackChannelConnector)]
+    assert len(clients) == 2
+    assert all(slack.client is not client for client in clients)
+    assert len({id(client) for client in [*clients, slack.client]}) == 3
+    assert len(made) == 3
+
+    # A harvest run grants its client waits; the transport's client is left with none.
+    connectors["chat"].fetch_since(None, now=clock(), limit=1)
+    assert clients[0].waits_left == MAX_WAITS
+    assert slack.client.waits_left == 0
+
+    fake.fail["conversations.open"] = [httpx.Response(429, headers={"Retry-After": "0"})]
+    before = len(fake.calls)
+    with pytest.raises(TransportError, match="slack:ratelimited") as info:
+        transport.send(["p1"], Rendered(title="t", lines=["x"]), key=new_item_id())
+    assert not isinstance(info.value, RecipientUnreachable)
+    # One call: never a wait and a second try.
+    assert [method for method, _ in fake.calls[before:]] == ["conversations.open"]
+
+    worker.close_built(connectors, transport)
+    assert all(client.is_closed for client in made)
+
+
+def test_run_closes_every_slack_client_it_built(
+    ctx: ServerContext, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The connectors' and the transport's clients are closed when the run ends, and the
+    connectors' are when building the transport fails."""
+    fake = FakeSlack()
+    made = _fake_slack_http(monkeypatch, fake)
+    monkeypatch.setenv("HIVEWISE_SLACK_BOT_TOKEN", FakeSlack.token)
+    monkeypatch.delenv("HIVEWISE_SMTP_PASSWORD", raising=False)
+    ctx.config.worker.enabled = True
+    ctx.config.slack = SlackConfig()
+    ctx.config.notifier.transports = ["slack"]
+    ctx.config.sources.append(
+        source_config("chat", connector="slack", options={"channel": "C0PLATFORM"})
+    )
+    handed: list[dict[str, Any]] = []
+    monkeypatch.setattr(worker.logging, "basicConfig", lambda **kw: None)
+    for name in ("hivewise_server", "hivewise_core"):
+        monkeypatch.setattr(logging.getLogger(name), "level", logging.getLogger(name).level)
+    monkeypatch.setattr(worker.ServerContext, "open", lambda directory: ctx)
+    monkeypatch.setattr(worker, "open_worker_lock", lambda config: FakeLock())
+    monkeypatch.setattr(worker, "tick", lambda ctx, **kw: handed.append(kw))
+    monkeypatch.setattr(ctx, "close", lambda: None)
+
+    run(Path("unused"), once=True)
+
+    [kw] = handed
+    assert set(kw["connectors"]) == {"chat"}
+    assert isinstance(kw["transport"], ChainTransport)
+    assert len(made) == 2
+    assert all(client.is_closed for client in made)
+
+    # The transport cannot be built: the connector's client, built first, is closed too,
+    # and the transport's Slack client is never opened.
+    ctx.config.notifier.email = EmailConfig(
+        host="smtp.example.test", sender="kb@example.test", username="kb"
+    )
+    ctx.config.notifier.transports = ["slack", "email"]
+    with pytest.raises(ConfigError, match="^HIVEWISE_SMTP_PASSWORD is not set$"):
+        run(Path("unused"), once=True)
+    assert len(handed) == 1
+    assert len(made) == 3
+    assert all(client.is_closed for client in made)
+
+
+def test_a_tick_harvests_a_meetings_folder_and_announces_its_queue_in_slack(
+    ctx: ServerContext, clock: FakeClock, seeded: Seeded, tmp_path: Path
+) -> None:
+    folder = _meetings_folder(tmp_path)
+    with_source(ctx, source_config(connector="meetings", options={"folder": str(folder)}))
+    fake = FakeSlack()
+    fake.add_user("U1", "Alice Example")
+    addressed(ctx.store, "p1", slack="U1")
+    _settle_seed(ctx, seeded, clock)
+
+    report = tick(
+        ctx,
+        connectors=worker.build_connectors(ctx.config.sources),
+        transport=ChainTransport([SlackTransport(fake.client(), ctx.store)]),
+    )
+
+    assert report.errors == []
+    assert [(run.name, run.queued) for run in report.harvested] == [("standup", 1)]
+    [candidate] = ctx.store.list_candidates(None, harvester_ids=[source_harvester_id("standup")])
+    assert candidate.core.claim == "Rollbacks need two approvals."
+    assert candidate.core.author.display_name == "Priya Shah"
+    assert candidate.core.author.person_id is None
+    assert candidate.core.sources[0].type == "meeting"
+    assert re.fullmatch(r"meeting://standup/[0-9a-f]{16}\.vtt", candidate.core.sources[0].link)
+    [posted] = fake.posted
+    assert posted.params["text"].startswith("Review is waiting for standup")
+    to_p1 = _review_queue(ctx.store, "p1")
+    assert to_p1.state is MessageState.SENT
+    assert to_p1.transport_ref is not None and to_p1.transport_ref.startswith("slack:D")
+    to_p3 = _review_queue(ctx.store, "p3")  # the delegate, unlinked
+    assert (to_p3.state, to_p3.error) == (MessageState.FAILED, "RecipientUnreachable")
+
+
+def test_a_transport_outage_leaves_the_message_pending_and_the_harvest_running(  # Review Focus 5
+    ctx: ServerContext,
+    clock: FakeClock,
+    seeded: Seeded,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    folder = _meetings_folder(tmp_path)
+    with_source(ctx, source_config(connector="meetings", options={"folder": str(folder)}))
+    with_source(ctx, source_config("chat", connector="slack", options={"channel": "C0PLATFORM"}))
+    fake = FakeSlack()
+    fake.add_user("U1", "Alice Example")
+    addressed(ctx.store, "p1", slack="U1")
+    _settle_seed(ctx, seeded, clock)
+    fake.fail["conversations.history"] = [httpx.ConnectError("boom-detail")]
+    fake.fail["conversations.open"] = [httpx.ConnectTimeout("boom-detail")]
+    connectors: dict[str, Connector] = {
+        "standup": MeetingsConnector("standup", str(folder)),
+        "chat": SlackChannelConnector(fake.client(), "C0PLATFORM"),
+    }
+    transport = ChainTransport([SlackTransport(fake.client(), ctx.store)])
+
+    report = tick(ctx, connectors=connectors, transport=transport)
+
+    assert report.errors == []
+    runs = {run.name: run for run in report.harvested}
+    assert runs["standup"].queued == 1
+    assert runs["chat"].stopped == "source:ConnectorError"
+    chat = _state(ctx.store, "chat")
+    assert (chat.paused, chat.failures) == ("source:ConnectorError", 1)
+    pending = _review_queue(ctx.store, "p1")
+    assert (pending.state, pending.attempts, pending.error) == (
+        MessageState.PENDING,
+        1,
+        "TransportError",
+    )
+    assert pending.not_before > clock()
+
+    clock.tick(minutes=5)
+    tick(ctx, connectors=connectors, transport=transport)
+    assert _review_queue(ctx.store, "p1").state is MessageState.SENT
+
+    told = fake.token in caplog.text or "boom-detail" in caplog.text
+    assert not told

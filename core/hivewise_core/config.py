@@ -349,13 +349,23 @@ class NotifierConfig(_Section):
     `window_hours`, and a failed send retried from `retry_minutes`, doubling, at most
     `max_attempts` times. The window is at most a week and the first retry at most a
     day, so no delay the notifier computes from them overflows. `email` is the mail server
-    the email transport sends through; unset, no email is sent."""
+    the email transport sends through; unset, no email is sent. `transports` names the
+    transports the notifier sends through, tried in that order, each at most once; empty,
+    the default, nothing is enqueued or sent."""
 
     max_per_recipient: int = Field(default=5, ge=1)
     window_hours: int = Field(default=24, ge=1, le=168)
     retry_minutes: int = Field(default=5, ge=1, le=1440)
     max_attempts: int = Field(default=8, ge=1)
     email: EmailConfig | None = None
+    transports: list[Literal["slack", "email"]] = Field(default_factory=list)
+
+    @field_validator("transports")
+    @classmethod
+    def _each_transport_once(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)):
+            raise ValueError("a transport is named twice")
+        return value
 
 
 class SlackConfig(_Section):
@@ -391,6 +401,26 @@ class Config(_Section):
         if len(names) != len(set(names)):
             raise ValueError("two sources share a name")
         return self
+
+    @model_validator(mode="after")
+    def _transports_have_their_sections(self) -> Config:
+        """Each transport `[notifier] transports` names has its section. The message names
+        sections only."""
+        missing = missing_transport_section(self)
+        if missing is not None:
+            raise ValueError(missing)
+        return self
+
+
+def missing_transport_section(config: Config) -> str | None:
+    """Why a transport `[notifier] transports` names cannot be built from `config`, naming
+    sections only: the first named without its section. None when each has its own."""
+    for name in config.notifier.transports:
+        if name == "slack" and config.slack is None:
+            return "[notifier] transports names slack without [slack]"
+        if name == "email" and config.notifier.email is None:
+            return "[notifier] transports names email without [notifier.email]"
+    return None
 
 
 def default_config_toml() -> str:
