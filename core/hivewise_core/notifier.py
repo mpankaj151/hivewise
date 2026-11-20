@@ -1071,7 +1071,9 @@ def recall_due(store: Store, transport: Transport, *, now: datetime, actor: str)
 
     One with no `transport_ref` holds nothing to delete by and makes no transport call: it
     is written UNDELETABLE when it has a `sent_at`, since it was delivered, failing closed
-    (ruling T13-2), and DELETED when it was never delivered. Else `transport.delete(ref)`:
+    (ruling T13-2), and DELETED when it was never delivered, unless it was attempted more
+    than once: an earlier attempt may have delivered a copy, so it is written UNDELETABLE
+    with `error` `RESENT_COPY_ERROR`, never DELETED. Else `transport.delete(ref)`:
     True writes DELETED, audited `message_deleted`; False writes UNDELETABLE, audited
     `message_undeletable`, for the erasure report; a `TransportError` leaves it RECALL with
     `error` its type name, for the next run. A settled row's `error` is cleared, but for one
@@ -1090,6 +1092,9 @@ def recall_due(store: Store, transport: Transport, *, now: datetime, actor: str)
         if ref is None:
             delivered = message.sent_at is not None
             outcome = MessageState.UNDELETABLE if delivered else MessageState.DELETED
+            if not delivered and message.attempts > 1:
+                # An earlier attempt may have delivered a copy with no ref.
+                outcome, error = MessageState.UNDELETABLE, RESENT_COPY_ERROR
         else:
             try:
                 gone = transport.delete(ref)

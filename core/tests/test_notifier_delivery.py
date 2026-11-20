@@ -1200,6 +1200,37 @@ class SettledElsewhere:
         return True
 
 
+def test_a_resent_recall_with_no_ref_is_undeletable(store: MemoryStore) -> None:
+    # Attempted twice, never confirmed sent and holding no ref: an earlier attempt may have
+    # delivered a copy, so it is listed for the erasure report, never DELETED.
+    transport = FakeTransport()
+    unconfirmed = by_hand(item_id=new_item_id(), state=MessageState.RECALL, attempts=2)
+    store.put_message(unconfirmed, actor="t")
+
+    assert recall_due(store, transport, now=T0, actor="t") == [unconfirmed.id]
+
+    after = stored(store, unconfirmed.id)
+    assert after.state is MessageState.UNDELETABLE
+    assert after.error == "ResentCopy"
+    assert last_audit(store) == ("message_undeletable", unconfirmed.id)
+    assert audited(store, "message_deleted") == []
+    assert transport.deleted == []
+
+    # One confirmed sent with no ref keeps its delivered copy: UNDELETABLE, held, no error.
+    delivered = by_hand(item_id=new_item_id(), state=MessageState.RECALL, attempts=2, sent_at=T0)
+    store.put_message(delivered, actor="t")
+    assert recall_due(store, transport, now=T0, actor="t") == [delivered.id]
+    kept = stored(store, delivered.id)
+    assert (kept.state, kept.error) == (MessageState.UNDELETABLE, None)
+
+    # Attempted once and never delivered: nothing to delete or report, as before.
+    never = by_hand(item_id=new_item_id(), state=MessageState.RECALL, attempts=1)
+    store.put_message(never, actor="t")
+    assert recall_due(store, transport, now=T0, actor="t") == [never.id]
+    assert stored(store, never.id).state is MessageState.DELETED
+    assert transport.deleted == []
+
+
 def test_a_recall_settled_by_an_overlapping_run_is_not_overwritten(
     store: MemoryStore, clock: FakeClock
 ) -> None:
