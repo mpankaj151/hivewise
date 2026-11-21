@@ -209,3 +209,23 @@ def test_a_lock_wait_that_runs_out_is_a_store_error(tmp_path: Path) -> None:
     # The refused call left no transaction open, so the next write goes through.
     waiter.put_candidate(item)
     assert waiter.get(item.core.id, SOLO) is not None
+
+
+def test_a_message_the_query_filters_out_is_never_parsed() -> None:
+    import hivewise_sqlite.store
+    from hivewise_core.records import MessageState
+    from hivewise_core.schema import new_item_id
+
+    assert not hasattr(hivewise_sqlite.store, "message_matches")
+    store = SqliteStore(":memory:", FakeEmbedder(16))
+    # A row no OutboxMessage validates: it names no notice, and has no id or times inside.
+    store._conn.execute(
+        "INSERT INTO outbox(id, state, created_at, sent_at, record_json) "
+        "VALUES (?, 'sent', ?, NULL, ?)",
+        (new_item_id(), "2026-10-01T09:00:00+00:00", '{"recipients": ["p9"], "kind": "notice"}'),
+    )
+    # The query filters it out, so none of these parses it, and none raises.
+    assert store.list_messages(recipient="p1") == []
+    assert store.list_messages(states={MessageState.PENDING}) == []
+    assert store.list_messages(notice_id=new_item_id()) == []
+    assert store.count_messages() == {MessageState.SENT: 1}

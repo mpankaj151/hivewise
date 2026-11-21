@@ -1,7 +1,7 @@
 """Test helpers every team-source test module shares: a team document, a completer that
 records its prompts, the three model roles, the stored persons with a confirmed speaker name,
 a check for a secret that reached a prompt JSON-escaped, the standing source's config and its
-owner's opt-in.
+owner's opt-in, and a stored person given proven addresses.
 """
 
 from __future__ import annotations
@@ -13,6 +13,8 @@ from typing import Any, Literal
 
 from hivewise_core.config import ModelsConfig, SourceConfig
 from hivewise_core.connectors import Document, FetchResult, Segment
+from hivewise_core.errors import NotFound
+from hivewise_core.identities import link_slack
 from hivewise_core.ingest_context import notice_for_item, post_notice
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Completer, Completion, FakeEmbedder, OfflineCompleter, TokenBudget
@@ -173,6 +175,31 @@ class FakeConnector:
         return FetchResult(
             documents=served, next_cursor=str(index + len(served)) if moved else cursor
         )
+
+
+def addressed(
+    store: Store,
+    person_id: str,
+    *,
+    slack: str | None = None,
+    email: str | None = None,
+    now: datetime = T0,
+) -> Person:
+    """The stored person with `slack` linked at `now` (through `link_slack`, each other
+    person it clears stored too) and `notify_email` set to `email`, each only when given;
+    stored by actor "seed" and returned."""
+    person = store.get_person(person_id)
+    if person is None:
+        raise NotFound("person")
+    if slack is not None:
+        others = [p for p in store.list_persons() if p.person_id != person_id]
+        person, cleared = link_slack(person, others, slack, now=now)
+        for other in cleared:
+            store.put_person(other, actor="seed")
+    if email is not None:
+        person = person.replace(identities=person.identities.replace(notify_email=email))
+    store.put_person(person, actor="seed")
+    return person
 
 
 def notify(

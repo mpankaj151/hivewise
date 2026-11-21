@@ -6,10 +6,12 @@ from typing import Any
 
 import pytest
 
-from hivewise_core.connectors import Document
+from hivewise_core.connectors import Document, Segment
 from hivewise_core.errors import BudgetExhausted, RedactionError
+from hivewise_core.identities import link_slack
 from hivewise_core.models import FakeCompleter, OfflineCompleter, data_payload
-from hivewise_core.privacy import pipeline
+from hivewise_core.privacy import bounds, pipeline, redact
+from hivewise_core.privacy.bounds import DocumentTooLarge
 from hivewise_core.privacy.pipeline import (
     INJECTION_SUSPECT,
     REDACTION_UNVERIFIED,
@@ -20,8 +22,10 @@ from hivewise_core.privacy.pipeline import (
     run_team_document,
 )
 from hivewise_core.privacy.redact import Redaction
+from hivewise_core.privacy.speakers import name_terms
+from hivewise_core.records import Person
 from hivewise_core.schema import Author, Scope, Status
-from hivewise_core.testing.factories import ALICE, T0
+from hivewise_core.testing.factories import ALICE, T0, TEAM_PERSONS
 from hivewise_core.testing.sources import (
     RecordingCompleter,
     leaks,
@@ -300,3 +304,262 @@ def test_a_spent_budget_stops_before_the_document() -> None:
     with pytest.raises(BudgetExhausted):
         run(meeting(("Carol C.", "The deploy window is Tuesday.")), roles=roles)
     assert extract.prompts == []
+
+
+def _slack_doc(slack_user: str | None, speaker: str | None = "Carol C.") -> Document:
+    return Document(
+        connector="slack",
+        link="https://acme-test.slack.com/archives/C0PLATFORM/p1790845200000001",
+        kind="slack",
+        text="",
+        segments=[
+            Segment(speaker=speaker, text="Rollbacks need two approvals.", slack_user=slack_user)
+        ],
+        captured_at=T0,
+    )
+
+
+def _author(result: DocumentResult) -> Author:
+    [candidate] = result.candidates
+    return candidate.core.author
+
+
+def test_a_slack_author_is_linked_only_through_a_linked_slack_id() -> None:  # ruling R2-1
+    unlinked = _author(run(_slack_doc("U2")))
+    assert unlinked.person_id is None
+    assert unlinked.display_name == "Carol C."
+
+    [p3] = [p for p in PERSONS if p.person_id == "p3"]
+    p3_linked, _ = link_slack(p3, [], "U2", now=T0)
+    persons = [p3_linked if p.person_id == "p3" else p for p in PERSONS]
+    assert _author(run(_slack_doc("U2"), persons=persons)).person_id == "p3"
+    assert _author(run(_slack_doc("U7"), persons=persons)).person_id is None
+    # The same words as a meeting segment, with no Slack id, still link by the confirmed name.
+    assert _author(run(_slack_doc(None))).person_id == "p3"
+    # Final review M-5: attribution never depends on the editable name. A linked author whose
+    # users.info gave no name is still p3; an unlinked one is the source's.
+    nameless = _author(run(_slack_doc("U2", speaker=None), persons=persons))
+    assert (nameless.person_id, nameless.display_name) == ("p3", p3_linked.display_name)
+    unlinked = _author(run(_slack_doc("U7", speaker=None), persons=persons))
+    assert (unlinked.person_id, unlinked.display_name) == (None, "standup")
+
+
+def _storable_run(
+    doc: Document, rec: Recorders, persons: Sequence[Person] | None = None
+) -> DocumentResult:
+    return run_team_document(
+        doc,
+        roles=team_roles(extract=rec.extract, screen=rec.screen),
+        config=PipelineConfig(),
+        scope=Scope.parse("team:platform"),
+        harvester_id="source:standup",
+        fallback_name="standup",
+        persons=speaker_persons() if persons is None else persons,
+        now=T0,
+    )
+
+
+def test_a_nul_in_a_segment_reaches_no_model_and_no_candidate() -> None:  # rulings R8-1, RF2-1
+    rec = Recorders()
+    said = "The deploy\x00 window opens on Tuesday at nine for the platform team every week."
+    result = _storable_run(meeting(("Priya\x00 Shah", said)), rec)
+    assert [c.core.claim for c in result.candidates] == [
+        "The deploy window opens on Tuesday at nine for the platform team every week."
+    ]
+    assert result.candidates[0].core.author.display_name == "Priya Shah"
+    nul = any("\x00" in p or "\\u0000" in p for p in [*rec.extract.prompts, *rec.screen.prompts])
+    nul = nul or any("\\u0000" in c.model_dump_json() for c in result.candidates)
+    assert not nul
+
+    empty = Recorders()
+    assert _storable_run(meeting(("Priya Shah", "\x00\x00")), empty).candidates == []
+    assert empty.extract.prompts == [] and empty.screen.prompts == []
+
+    # Ruling RF2-1: a lone surrogate is replaced, so the candidate always encodes.
+    lone_rec = Recorders()
+    said = "The deploy\ud83d window opens on Tuesday at nine for the platform team every week."
+    [candidate] = _storable_run(meeting(("Priya\ud83d Shah", said)), lone_rec).candidates
+    candidate.model_dump_json()
+    assert candidate.core.author.display_name == "Priya� Shah"
+    lone = any(
+        "\ud800" <= ch <= "\udfff"
+        for p in [*lone_rec.extract.prompts, *lone_rec.screen.prompts]
+        for ch in p
+    )
+    assert not lone
+
+    # Ruling RF2-2: the brief's case, a lone surrogate beside a space in a participant. A
+    # cleaned name still masks. (Metadata reaches no stored or prompted value, so its
+    # cleaning is not pinned by any output here; the next test pins the participants'.)
+    named = Recorders()
+    doc = meeting(
+        (
+            "Priya Shah",
+            "Rollbacks need Dana\ud83d Lee to approve before the release branch is cut on Monday.",
+        )
+    ).model_copy(update={"participants": ["Dana\ud83d Lee"], "metadata": {"day\ud83d": "x\ud83d"}})
+    result = _storable_run(doc, named)
+    prompts = [*named.extract.prompts, *named.screen.prompts]
+    told = any(leaks("dana", p.casefold()) for p in prompts)
+    told = told or any("dana" in c.core.claim.casefold() for c in result.candidates)
+    assert not told
+    assert any("[REDACTED:name]" in p for p in named.extract.prompts)
+    for c in result.candidates:
+        c.model_dump_json()
+
+    # The link is stored as the candidate's source: a NUL or a lone surrogate in it (a Slack
+    # link is built from `auth.test`'s url, server text) is cleaned like every other string.
+    linked = Recorders()
+    doc = meeting(
+        ("Priya Shah", "Rollbacks need two approvals before the release branch is cut."),
+        link="meeting://standup/a\x00b\ud83dc",
+    )
+    result = _storable_run(doc, linked)
+    links = [result.link, *(s.link for c in result.candidates for s in c.core.sources)]
+    assert result.candidates
+
+    def storable(text: str) -> bool:
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return "\x00" not in text
+
+    clean = all(storable(link) for link in links)
+    assert clean
+    assert links[0] == "meeting://standup/ab�c"
+
+
+def test_a_control_character_inside_a_name_is_masked() -> None:  # rulings RF1-1, R8-1, RF2-2
+    # A NUL or a lone surrogate inside a word of a participant's or a stored person's name,
+    # typed the same way in the text: masked only because the name and the text are cleaned
+    # alike (a mentioned Slack user reaches the pipeline only as a participant).
+    rec = Recorders()
+    names = {
+        "Quil\x00lon": "quil",  # a participant, a NUL inside the word
+        "Mar\ud83dgolis": "golis",  # a participant, a lone surrogate inside the word
+        "Thad\x00deus": "thad",  # a stored person, a NUL inside the word
+        "Ros\ud83dalind": "alind",  # a stored person, a lone surrogate inside the word
+    }
+    doc = meeting(
+        *[
+            ("Priya Shah", f"Rollbacks need {name} to approve before release {i} is cut.")
+            for i, name in enumerate(names)
+        ]
+    ).model_copy(update={"participants": ["Quil\x00lon", "Mar\ud83dgolis"]})
+    [p4] = [p for p in TEAM_PERSONS if p.person_id == "p4"]
+    stored = [
+        p4.model_copy(update={"person_id": "p8", "display_name": "Thad\x00deus"}),
+        p4.model_copy(update={"person_id": "p9", "display_name": "Ros\ud83dalind"}),
+    ]
+    result = _storable_run(doc, rec, [*speaker_persons(), *stored])
+    prompts = [*rec.extract.prompts, *rec.screen.prompts]
+    told = any(leaks(word, p.casefold()) for word in names.values() for p in prompts)
+    told = told or any(
+        word in c.core.claim.casefold() for word in names.values() for c in result.candidates
+    )
+    assert not told
+    assert result.candidates and result.redactions.get("name") == 4  # each name, once
+
+
+SAID = "Rollbacks need two approvals before the release branch is cut."
+
+
+def _bounded_run(
+    doc: Document, persons: Sequence[Person] | None = None
+) -> tuple[DocumentResult | DocumentTooLarge, Recorders]:
+    rec = Recorders()
+    try:
+        return _storable_run(doc, rec, persons), rec
+    except DocumentTooLarge as exc:
+        return exc, rec
+
+
+def _refused(doc: Document, reason: str) -> bool:
+    result, rec = _bounded_run(doc)
+    return (
+        isinstance(result, DocumentTooLarge)
+        and str(result) == reason
+        and rec.extract.prompts == []
+        and rec.screen.prompts == []
+    )
+
+
+def test_a_document_of_too_many_segments_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # ruling RF3-1, Review Focus 2
+    assert (bounds.MAX_SPEAKERS, bounds.MAX_SEGMENTS, bounds.MAX_NAME_TERMS) == (300, 5_000, 1_000)
+    monkeypatch.setattr(bounds, "MAX_SEGMENTS", 3)
+
+    def said(n: int) -> Document:
+        return meeting(
+            *[
+                ("Priya Shah", f"Rollbacks need two approvals before release {i} is cut.")
+                for i in range(n)
+            ]
+        )
+
+    assert _refused(said(4), "too many segments")
+    result, _ = _bounded_run(said(3))
+    assert isinstance(result, DocumentResult) and result.candidates
+
+
+def test_a_document_of_too_many_speakers_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # ruling RF3-1, Review Focus 2
+    monkeypatch.setattr(bounds, "MAX_SPEAKERS", 2)
+    crowd = meeting(("Priya Shah", SAID), ("Carol C.", SAID), (None, SAID), ("Dana Lee", SAID))
+    assert _refused(crowd, "too many speakers")
+    # None and a speaker met again are not counted.
+    two = meeting(("Priya Shah", SAID), ("Carol C.", SAID), (None, SAID), ("Priya Shah", SAID))
+    result, _ = _bounded_run(two)
+    assert isinstance(result, DocumentResult) and result.candidates
+
+
+def test_a_document_of_too_many_name_terms_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # ruling RF3-1, Review Focus 2
+    doc = meeting(("Priya Shah", SAID))
+    n = len(name_terms(["Priya Shah"]))
+    assert n == 3  # the document's own terms
+    monkeypatch.setattr(bounds, "MAX_NAME_TERMS", n)
+    result, _ = _bounded_run(doc)
+    assert isinstance(result, DocumentResult)
+    assert _refused(doc.model_copy(update={"participants": ["Quillon"]}), "too many name terms")
+
+    # Ruling RF3-4: a stored person's name is masked but not counted.
+    doc2 = meeting(
+        ("Priya Shah", "Rollbacks need Quillon to approve before the release branch is cut.")
+    )
+    [p4] = [p for p in TEAM_PERSONS if p.person_id == "p4"]
+    quillon = p4.model_copy(update={"person_id": "p9", "display_name": "Quillon"})
+    result, rec = _bounded_run(doc2, [*speaker_persons(), quillon])
+    assert isinstance(result, DocumentResult)
+    prompts = [*rec.extract.prompts, *rec.screen.prompts]
+    told = any(leaks("quillon", p.casefold()) for p in prompts)
+    told = told or any("quillon" in c.core.claim.casefold() for c in result.candidates)
+    assert not told
+    assert any("[REDACTED:name]" in p for p in rec.extract.prompts)
+
+
+def test_the_name_rule_is_built_once_per_document(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # rulings RF3-1 and RF3-3
+    redact._name_rule.cache_clear()
+    _bounded_run(meeting(("Priya Shah", SAID), ("Carol C.", SAID), ("Priya Shah", SAID)))
+    assert redact._name_rule.cache_info().misses == 1  # its segments and labels share one rule
+
+    sample = tuple(name_terms(["Priya Shah", "Sean O'Brien", "José Díaz", "Carol C."]))
+    text = "Sean O’Brien told josé díaz and Priya."
+    cached, plain = redact._name_rule(sample), redact._name_rule.__wrapped__(sample)
+    assert cached is not None and plain is not None
+    assert (cached.label, cached.pattern.pattern, cached.pattern.flags, cached.keep_prefix) == (
+        plain.label,
+        plain.pattern.pattern,
+        plain.pattern.flags,
+        plain.keep_prefix,
+    )
+    expected = redact.redact_text(text, names=sample)
+    monkeypatch.setattr(redact, "_name_rule", redact._name_rule.__wrapped__)
+    assert redact.redact_text(text, names=sample) == expected
+    assert expected.text == "[REDACTED:name] told [REDACTED:name] and [REDACTED:name]."

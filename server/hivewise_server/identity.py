@@ -1,10 +1,13 @@
 """Sign-in: a verified OIDC assertion becomes the person's Person record.
 
-Sign-in creates, never edits. A subject with no person gets one; a later sign-in changes
-nothing but `admin`, set when the claims name a verified email `[server] admin_emails` has
-newly listed, unless an admin demoted the person (`admin_demoted`): a demotion sticks while
-the email stays listed. Teams, org, display name and other identities change only through
-the admin API.
+Sign-in creates, and later changes only `admin` and `notify_email`. A subject with no person
+gets one; a later sign-in sets `admin` when the claims name a verified email `[server]
+admin_emails` has newly listed, unless an admin demoted the person (`admin_demoted`): a
+demotion sticks while the email stays listed. It stores the email the issuer verified as the
+notice address (`notify_email`, see `verified_email`) when it differs from the stored one;
+claims with no verified email change no address. A sign-in that stores an address clears it
+from every other person holding the same mailbox (`email_key`), so an address is one
+person's. Teams, org, display name and other identities change only through the admin API.
 
 A display name is unique at creation: one another stored person holds, as a display name or
 a confirmed speaker name, is disambiguated by the new person's id. A name tombstone is keyed
@@ -17,6 +20,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime
 
+from hivewise_core.identities import email_key, verified_email
 from hivewise_core.ingest_context import audit
 from hivewise_core.records import Identities, Person
 from hivewise_core.sanitize import one_line_safe
@@ -72,13 +76,18 @@ def sign_in(store: Store, claims: Claims, *, admin_emails: Sequence[str], now: d
 
     Only a listed email the issuer says is verified makes an admin, at creation or later;
     later, never a person an admin demoted. A new person's display name is made unique
-    among the stored persons (`unique_display_name`). One batch holds the lookups and the
-    writes, so on Postgres the writer lock keeps two servers from creating two persons for one
-    subject, or two namesakes under one display name.
+    among the stored persons (`unique_display_name`). The verified email becomes the notice
+    address at creation, and later when it changed, in one write with an `admin` grant; each
+    other person holding it in any letter case loses it, audited `unlink_email`. One batch
+    holds the lookups and the writes, so on Postgres the writer lock keeps two servers from
+    creating two persons for one subject, two namesakes under one display name, or two
+    holders of one address.
     """
     listed = claims.email_verified is True and claims.email in admin_emails
+    email = verified_email(claims.email, claims.email_verified)
     with store.batch():
         person = person_for_subject(store, claims.sub)
+        stored_email = False
         if person is None:
             person_id = new_item_id()
             person = Person.build(
@@ -86,13 +95,23 @@ def sign_in(store: Store, claims: Claims, *, admin_emails: Sequence[str], now: d
                 display_name=unique_display_name(
                     display_name_from(claims), person_id, store.list_persons()
                 ),
-                identities=Identities(oidc_subject=claims.sub),
+                identities=Identities(oidc_subject=claims.sub, notify_email=email),
                 admin=listed,
             )
             store.put_person(person, actor=person_id)
-        elif listed and not person.admin and not person.admin_demoted:
-            person = person.replace(admin=True)
-            store.put_person(person, actor=person.person_id)
+            stored_email = email is not None
+        else:
+            changes: dict[str, object] = {}
+            if listed and not person.admin and not person.admin_demoted:
+                changes["admin"] = True
+            if email is not None and email != person.identities.notify_email:
+                changes["identities"] = person.identities.replace(notify_email=email)
+                stored_email = True
+            if changes:
+                person = person.replace(**changes)
+                store.put_person(person, actor=person.person_id)
+        if stored_email and email is not None:
+            _unlink_email(store, person, email, now=now)
         audit(
             store,
             action="sign_in",
@@ -102,3 +121,23 @@ def sign_in(store: Store, claims: Claims, *, admin_emails: Sequence[str], now: d
             now=now,
         )
     return person
+
+
+def _unlink_email(store: Store, holder: Person, email: str, *, now: datetime) -> None:
+    """Clear `email`, in any letter case, from every stored person but `holder`, each
+    audited `unlink_email` on that person; inside sign-in's batch."""
+    key = email_key(email)
+    for other in store.list_persons():
+        held = other.identities.notify_email
+        if other.person_id == holder.person_id or held is None or email_key(held) != key:
+            continue
+        cleared = other.replace(identities=other.identities.replace(notify_email=None))
+        store.put_person(cleared, actor=holder.person_id)
+        audit(
+            store,
+            action="unlink_email",
+            item_id=None,
+            related_id=other.person_id,
+            actor=holder.person_id,
+            now=now,
+        )

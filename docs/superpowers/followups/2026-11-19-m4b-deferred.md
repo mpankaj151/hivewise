@@ -71,26 +71,26 @@ M4b, team sources and the notifier (offline), was built from `docs/superpowers/p
 
 ## Carried to M4c and later
 
-- **Outbox filtering (final review I-2):** `list_messages` filters notice, dispute, source, recipient and item in Python over the whole table, and rows are never pruned. Push these filters into SQL before M4c's first transport ships. The `kb status` outbox counts load every row too.
+- **Outbox filtering (final review I-2):** `list_messages` filters notice, dispute, source, recipient and item in Python over the whole table, and rows are never pruned. Push these filters into SQL before M4c's first transport ships. The `kb status` outbox counts load every row too. (done M4c-1: Task 1)
 - **Transports (M4c):**
-  - whether the Slack and email transports dedupe on the idempotency key;
-  - what `delete` returns for a message already gone;
-  - that `RecipientUnreachable` is raised only when no recipient received anything.
-- **`max_attempts` after crashes:** it is counted only when a send raises TransportError, so a worker that crashes after every send would re-send past it.
-- **The worker lock:**
+  - whether the Slack and email transports dedupe on the idempotency key; (decided M4c-1: no dedupe; Tasks 8 and 9)
+  - what `delete` returns for a message already gone; (decided M4c-1: true for Slack's message_not_found, false for email)
+  - that `RecipientUnreachable` is raised only when no recipient received anything. (done M4c-1: Tasks 8 and 9)
+- **`max_attempts` after crashes:** it is counted only when a send raises TransportError, so a worker that crashes after every send would re-send past it. (done M4c-1: Task 2)
+- **The worker lock:** (documented M4c-1: Task 14)
   - a session advisory lock does not survive pgbouncer in transaction mode, so the worker connects directly;
   - a lock lost mid-tick can overlap at most one tick, and delivery is protected by T14-1's attempts check;
   - two narrow SIGTERM windows at start-up.
-- **An approved team candidate whose approver lost review rights** before it was written is discarded at ingest step 1, not kept for the current reviewer. This fails closed, and the review work is lost (final review M-1).
-- **The queue batch embeds candidates while holding the writer lock,** as ingest already does. The plan's "no model call inside a batch" wording needs refining (final review M-4).
-- **A delete that keeps failing** retries forever. M5's erasure report must list RECALL rows as pending.
-- **A FAILED answer_proposed message** to an unreachable recipient is retried once a day (T10 Minor 2, kept as the brief has it).
-- **Core `opt_out` checks the owner outside its batch and not again inside it** (fix-wave re-review N-3). A replaced owner racing the new owner's first opt-in could clear that fresh opt-in. It can only withdraw consent, and the new owner opts in again. Fix: re-check the owner inside the batch.
+- **An approved team candidate whose approver lost review rights** before it was written is discarded at ingest step 1, not kept for the current reviewer. This fails closed, and the review work is lost (final review M-1). (decided M4c-1: deferred to M5)
+- **The queue batch embeds candidates while holding the writer lock,** as ingest already does. The plan's "no model call inside a batch" wording needs refining (final review M-4). (refined M4c-1: Global Constraints)
+- **A delete that keeps failing** retries forever. M5's erasure report must list RECALL rows as pending. (decided M4c-1: deferred to M5)
+- **A FAILED answer_proposed message** to an unreachable recipient is retried once a day (T10 Minor 2, kept as the brief has it). (kept)
+- **Core `opt_out` checks the owner outside its batch and not again inside it** (fix-wave re-review N-3). A replaced owner racing the new owner's first opt-in could clear that fresh opt-in. It can only withdraw consent, and the new owner opts in again. Fix: re-check the owner inside the batch. (done M4c-1: Task 2)
 - **The pages:**
-  - the opt-out-only view is chosen by the `connector` string `(removed)` or `(owner replaced)`, which a configured connector could also hold. That is operator-controlled and fails closed. Fix: key on `ready` (N-2).
-  - an expired session on a POST gets a JSON 401, not a sign-in redirect (the same as `/enrol`);
-  - a removed source whose owner left can be withdrawn only by an admin through `POST /v1/sources/opt-out`;
-  - a replaced owner who is now the delegate gets no opt-out button;
-  - `kb review web --port 80` or `443` can never serve, because browsers omit the default port from Host.
-- **Live screen on team chunks (follow-up):** add injection rows the deterministic prescreen misses and measure the live screen's own catch rate. This is the same open measurement as M4a's for questions.
-- **The Compose worker service, the connectors and transports, and the pilot** are M4c's, by the plan's scope.
+  - the opt-out-only view is chosen by the `connector` string `(removed)` or `(owner replaced)`, which a configured connector could also hold. That is operator-controlled and fails closed. Fix: key on `ready` (N-2). (closed M4c-1: Task 2)
+  - an expired session on a POST gets a JSON 401, not a sign-in redirect (the same as `/enrol`); (decided M4c-1: deferred to M5)
+  - a removed source whose owner left can be withdrawn only by an admin through `POST /v1/sources/opt-out`; (decided M4c-1: deferred to M5)
+  - a replaced owner who is now the delegate gets no opt-out button; (decided M4c-1: deferred to M5)
+  - `kb review web --port 80` or `443` can never serve, because browsers omit the default port from Host. (decided M4c-1: deferred to M5)
+- **Live screen on team chunks (follow-up):** add injection rows the deterministic prescreen misses and measure the live screen's own catch rate. This is the same open measurement as M4a's for questions. (done M4c-1: Task 12; the run is in the M4c-1 record)
+- **The Compose worker service, the connectors and transports, and the pilot** are M4c's, by the plan's scope. (M4c-1: connectors, transports and the Compose worker; M4c-2: the Slack app and the pilot)

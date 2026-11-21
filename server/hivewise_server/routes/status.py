@@ -47,15 +47,14 @@ def _queue(ctx: ServerContext, caller: Caller, person: str) -> QueueCounts:
 
 
 def _outbox(ctx: ServerContext) -> OutboxCounts:
-    """How many outbox messages are pending, failed and undeletable."""
-
-    def count(state: MessageState) -> int:
-        return len(ctx.store.list_messages(states={state}))
-
+    """How many outbox messages are pending, failed and undeletable, and how many hold each
+    error: counted by the store's queries, so no message is read."""
+    counts = ctx.store.count_messages()
     return OutboxCounts(
-        pending=count(MessageState.PENDING),
-        failed=count(MessageState.FAILED),
-        undeletable=count(MessageState.UNDELETABLE),
+        pending=counts.get(MessageState.PENDING, 0),
+        failed=counts.get(MessageState.FAILED, 0),
+        undeletable=counts.get(MessageState.UNDELETABLE, 0),
+        errors=ctx.store.count_message_errors(),
     )
 
 

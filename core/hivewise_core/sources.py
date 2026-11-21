@@ -25,17 +25,25 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Literal, NoReturn
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
 from hivewise_core.config import ModelsConfig, SourceConfig
 from hivewise_core.connectors import TEAM_KINDS, Connector, Document, document_key
-from hivewise_core.errors import BudgetExhausted, HivewiseError, NotAuthorised, NotFound, StoreError
+from hivewise_core.errors import (
+    BudgetExhausted,
+    HivewiseError,
+    NotAuthorised,
+    NotFound,
+    StoreError,
+    failure_reason,
+    fixed_message,
+)
 from hivewise_core.ingest_context import (
     audit,
     knowledge_holders,
@@ -44,6 +52,7 @@ from hivewise_core.ingest_context import (
     source_name,
     tombstoned,
 )
+from hivewise_core.privacy.bounds import DocumentTooLarge
 from hivewise_core.privacy.pipeline import DocumentResult, PipelineConfig, Roles, run_team_document
 from hivewise_core.records import NeedsReviewChunk, Person, SourceState
 from hivewise_core.schema import Item, Scope, new_item_id
@@ -174,37 +183,61 @@ def opt_out(
     """Withdraw the source's opt-in as its stored owner or an admin; the state as stored.
 
     No stored state is `NotFound`. Anyone else is audited `refused_opt_out`, outside any
-    batch, then refused (`NotAuthorised`). One batch then clears the opt-in and the next
-    run, discards every candidate of the source not yet written, approved or not, deletes
-    every expired item of it and every needs-review chunk of it in any scope, recalls every
-    message naming a candidate or item it removes (`recall_for_item`, ruling J-1), and audits
-    `source_opted_out`, both audit rows naming the source as their related_id. Items already
-    accepted stay served.
+    batch, then refused (`NotAuthorised`). One batch then reads the state again and checks
+    the owner again: a new owner's opt-in committed since the first read makes it write
+    nothing, and the refusal is audited and raised after it, exactly as the first. Else
+    that batch clears the opt-in and the next run, discards every candidate of the source
+    not yet written, approved or not, deletes every expired item of it and every
+    needs-review chunk of it in any scope, recalls every message naming a candidate or item
+    it removes (`recall_for_item`, ruling J-1), and audits `source_opted_out`, both audit
+    rows naming the source as their related_id. Items already accepted stay served.
     """
     state = store.get_source_state(name)
     if state is None:
         raise NotFound(name)
-    if person_id != state.owner and not graph.is_admin(person_id):
-        audit(store, action="refused_opt_out", item_id=None, related_id=name, actor=actor, now=now)
-        raise NotAuthorised(NOT_THE_OWNER)
+    if not _may_opt_out(state, person_id, graph):
+        _refuse_opt_out(store, name, now=now, actor=actor)
     harvester_ids = [source_harvester_id(name)]
+    withdrawn: SourceState | None = None  # None: refused on the second read
     with store.batch():
         current = store.get_source_state(name)
         if current is None:
             raise NotFound(name)
-        withdrawn = current.replace(opted_in_at=None, next_run=None)
-        store.put_source_state(withdrawn, actor=actor)
-        # Core checks that serve nothing list with reader=None: these rows are discarded.
-        for candidate in store.list_candidates(None, harvester_ids=harvester_ids):
-            store.discard_candidate(candidate.core.id, actor=actor)
-            recall_for_item(store, candidate.core.id, now=now, actor=actor)
-        for item in store.list_expired(harvester_ids, reader=None):
-            store.delete_item(item.core.id, actor=actor)
-            recall_for_item(store, item.core.id, now=now, actor=actor)
-        for chunk in store.list_needs_review(name):
-            store.delete_needs_review(chunk.id, actor=actor)
-        audit(store, action="source_opted_out", item_id=None, related_id=name, actor=actor, now=now)
+        if _may_opt_out(current, person_id, graph):
+            withdrawn = current.replace(opted_in_at=None, next_run=None)
+            store.put_source_state(withdrawn, actor=actor)
+            # Core checks that serve nothing list with reader=None: these rows are discarded.
+            for candidate in store.list_candidates(None, harvester_ids=harvester_ids):
+                store.discard_candidate(candidate.core.id, actor=actor)
+                recall_for_item(store, candidate.core.id, now=now, actor=actor)
+            for item in store.list_expired(harvester_ids, reader=None):
+                store.delete_item(item.core.id, actor=actor)
+                recall_for_item(store, item.core.id, now=now, actor=actor)
+            for chunk in store.list_needs_review(name):
+                store.delete_needs_review(chunk.id, actor=actor)
+            audit(
+                store,
+                action="source_opted_out",
+                item_id=None,
+                related_id=name,
+                actor=actor,
+                now=now,
+            )
+    if withdrawn is None:
+        _refuse_opt_out(store, name, now=now, actor=actor)
     return withdrawn
+
+
+def _may_opt_out(state: SourceState, person_id: str, graph: ScopeGraph) -> bool:
+    """Whether `person_id` is the state's stored owner or an admin."""
+    return person_id == state.owner or graph.is_admin(person_id)
+
+
+def _refuse_opt_out(store: Store, name: str, *, now: datetime, actor: str) -> NoReturn:
+    """Audit `refused_opt_out`, outside any batch, and refuse as `opt_out` refuses anyone
+    but the owner or an admin."""
+    audit(store, action="refused_opt_out", item_id=None, related_id=name, actor=actor, now=now)
+    raise NotAuthorised(NOT_THE_OWNER)
 
 
 def source_ready(
@@ -276,24 +309,37 @@ def reviews_candidate(item: Item, states: Sequence[SourceState]) -> bool:
     return any(state.name == name and state.scope == scope for state in states)
 
 
-# How the server builds a connector of each type from its `[[sources]]` table. M4b registers
-# none; M4c registers its two. A source whose type no builder knows is paused (Task 14).
+# How core builds a connector of each type from its `[[sources]]` table: none. Core cannot
+# import the connectors package, so the worker passes its own `builders`, adding the team
+# connectors (`hivewise_connectors.team`). A source whose type no builder knows is paused.
 CONNECTOR_BUILDERS: dict[str, Callable[[SourceConfig], Connector]] = {}
 
 
-def build_connectors(sources: Sequence[SourceConfig]) -> dict[str, Connector]:
-    """A connector for each source whose type `CONNECTOR_BUILDERS` knows, by source name. A
-    builder that raises `HivewiseError` (a missing option or credential, say) leaves its
-    source out, logged by its name and the error's type; the worker then pauses it."""
+def build_connectors(
+    sources: Sequence[SourceConfig],
+    builders: Mapping[str, Callable[[SourceConfig], Connector]] | None = None,
+    *,
+    failures: dict[str, str] | None = None,
+) -> dict[str, Connector]:
+    """A connector for each source whose type `builders` (`CONNECTOR_BUILDERS` when None)
+    knows, by source name. A builder that raises `HivewiseError` (a missing option or
+    credential, say) leaves its source out; the worker then pauses it. Its reason,
+    `config:<the builder's fixed message>` (`config:slack:channel`), or `config:<Type>` for a
+    message outside the vocabulary (final review I-2), is logged with the source's name and
+    put in `failures` when given."""
+    known = CONNECTOR_BUILDERS if builders is None else builders
     built: dict[str, Connector] = {}
     for config in sources:
-        builder = CONNECTOR_BUILDERS.get(config.connector)
+        builder = known.get(config.connector)
         if builder is None:
             continue
         try:
             built[config.name] = builder(config)
         except HivewiseError as exc:
-            logger.warning("%s: connector not built: %s", config.name, type(exc).__name__)
+            reason = f"config:{fixed_message(exc) or type(exc).__name__}"
+            logger.warning("%s: connector not built: %s", config.name, reason)
+            if failures is not None:
+                failures[config.name] = reason
     return built
 
 
@@ -309,6 +355,10 @@ class SourceRun(BaseModel):
     queued: int = 0
     skipped_known: int = 0
     needs_review: int = 0
+    # Items the connector skipped and documents core refused (DocumentTooLarge): seen, passed.
+    ignored: int = 0
+    # The most files one fetch of the run could not read, each tried again next run.
+    retrying: int = 0
     stopped: str | None = None
 
 
@@ -457,8 +507,13 @@ class _SourceHarvest:
             try:
                 batch = self.connector.fetch_since(cursor, now=self.now, limit=self.limit)
             except Exception as exc:
-                self.stop_with(_Stop(f"source:{type(exc).__name__}"))
+                # A ConnectorError keeps its fixed word (final review I-2); else the type.
+                self.stop_with(_Stop(f"source:{failure_reason(exc)}"))
                 return
+            # What the connector skipped (ruling RF5-2); `_advance_past`'s refetch adds nothing.
+            self.run.ignored += batch.ignored
+            # Each fetch meets the same unreadable files again, so the run keeps the most.
+            self.run.retrying = max(self.run.retrying, batch.retrying)
             for k, doc in enumerate(batch.documents):
                 stop = self._document(doc)
                 if stop is not None:
@@ -489,7 +544,12 @@ class _SourceHarvest:
 
     def _document(self, doc: Document) -> _Stop | None:
         """Run one document through the pipeline and queue what it gives; why to stop, or
-        None."""
+        None.
+
+        A document core refuses as too large (`DocumentTooLarge`, ruling RF3-5) is no stop:
+        it is passed, counted in `SourceRun.ignored` and logged by the type alone, with no
+        audit row, so the batch goes on and its cursor is stored past it. It is not served
+        again until its source item changes."""
         persons = self.store.list_persons()
         reason = self._ready(persons)
         if reason is not None:
@@ -509,6 +569,10 @@ class _SourceHarvest:
                 excerpts=self.config.excerpts,
                 log=self.log,
             )
+        except DocumentTooLarge:
+            self.log(f"{self.config.name}: passed a document, DocumentTooLarge")
+            self.run.ignored += 1
+            return None
         except BudgetExhausted as exc:
             return _Stop(f"budget:{exc.role}", kind="budget", resumable=True)
         except HivewiseError as exc:
@@ -635,6 +699,8 @@ class _SourceHarvest:
                 "dropped_chunks": stored.dropped_chunks + self.dropped_chunks,
                 "flagged_chunks": stored.flagged_chunks + self.flagged_chunks,
                 "spend": spend,
+                "last_ignored": self.run.ignored,
+                "last_retrying": self.run.retrying,
             }
             stop = self.stop
             if stop is None:

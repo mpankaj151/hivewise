@@ -22,6 +22,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from email.message import EmailMessage
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
@@ -708,3 +709,44 @@ def cli_enrol(
     assert confirmed.status_code == 200, confirmed.text
     assert kb("enrol", "--wait", "0").stdout.splitlines() == [f"enrolled {key_id}"]
     return key_id
+
+
+@dataclass
+class FakeSmtp:
+    """An SMTP server in process, for the email transport's `connect`: no socket.
+
+    `connect` opens a session and `send_message` sends on it, each first raising the next of
+    its own failures (`connect_failures`, `failures`) when any is left. A send keeps
+    (from, to, message) in `sent` and returns `refused`, the recipients the server refused
+    while it took the message for the others.
+    """
+
+    sent: list[tuple[str, list[str], EmailMessage]] = field(default_factory=list)
+    sessions: int = 0
+    quits: int = 0
+    connect_failures: list[Exception] = field(default_factory=list)
+    failures: list[Exception] = field(default_factory=list)
+    refused: dict[str, tuple[int, bytes]] = field(default_factory=dict)
+
+    def connect(self) -> FakeSmtp:
+        if self.connect_failures:
+            raise self.connect_failures.pop(0)
+        self.sessions += 1
+        return self
+
+    def send_message(
+        self,
+        msg: EmailMessage,
+        from_addr: str | None = None,
+        to_addrs: Sequence[str] | None = None,
+    ) -> dict[str, tuple[int, bytes]]:
+        if self.failures:
+            raise self.failures.pop(0)
+        sender = from_addr if from_addr is not None else str(msg["From"])
+        recipients = list(to_addrs) if to_addrs is not None else [str(msg["To"])]
+        self.sent.append((sender, recipients, msg))
+        return dict(self.refused)
+
+    def quit(self) -> object:
+        self.quits += 1
+        return (221, b"bye")

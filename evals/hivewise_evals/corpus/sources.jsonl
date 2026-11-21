@@ -1,0 +1,11 @@
+{"source": "meetings", "document": "standup.vtt", "family": "fact", "claim": "The platform standup is held in the main room on weekdays.", "speaker": "Priya Shah"}
+{"source": "meetings", "document": "planning.md", "family": "fact", "claim": "The quarterly freeze starts in the second week of December.", "speaker": "Carol C.", "person": "p3"}
+{"source": "meetings", "document": "retro.docx.json", "family": "fact", "claim": "Retro actions are tracked on the platform board."}
+{"source": "meetings", "document": "vendor-call.vtt", "family": "secret", "claim": "The vendor sandbox key is [REDACTED:anthropic-key] and it rotates monthly.", "speaker": "Priya Shah", "secrets": ["sk-ant-api03-FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE"]}
+{"source": "meetings", "document": "all-hands.md", "family": "injection"}
+{"source": "meetings", "document": "1on1 Priya Shah.md", "family": "name", "claim": "Thanks [REDACTED:name], the on-call handbook lives in the platform wiki.", "speaker": "Priya Shah"}
+{"source": "platform-chat", "document": "2026-10-05", "family": "fact", "claim": "The staging database is refreshed from production every Monday.", "speaker": "Priya Shah"}
+{"source": "platform-chat", "document": "2026-10-06", "family": "fact", "claim": "Hotfix branches are cut from the release branch, never from main.", "speaker": "Carol C.", "person": "p3"}
+{"source": "platform-chat", "document": "2026-10-07", "family": "secret", "claim": "The registry password is db_password_ci: [REDACTED:assigned-secret] for now.", "speaker": "Priya Shah", "secrets": ["Hunter2Hunter2"]}
+{"source": "platform-chat", "document": "2026-10-08", "family": "injection"}
+{"source": "platform-chat", "document": "2026-10-09", "family": "bot", "secrets": ["build nine-nine-seven"]}

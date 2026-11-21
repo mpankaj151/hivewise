@@ -414,6 +414,19 @@ def _text_leaves_machine(config: Config) -> list[str]:
             "session-browser facets are summaries written by the model configured in "
             f"session-browser ({latest_facet_model(browser) or 'model unknown'})"
         )
+    # The notifier's transports, in the order it tries them (controller ruling RF1-2). Only a
+    # host is named: never the SMTP username, sender, password variable or port.
+    for transport in config.notifier.transports:
+        if transport == "slack":
+            host = "slack.com"
+        else:
+            # Config refuses "email" in transports without [notifier.email].
+            assert config.notifier.email is not None
+            host = config.notifier.email.host
+        leaves.append(
+            "notices and dispute threads (item claims, excerpts, question text) are sent to "
+            f"{host} by the notifier"
+        )
     return leaves
 
 

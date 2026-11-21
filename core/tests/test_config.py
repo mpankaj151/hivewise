@@ -376,7 +376,8 @@ def test_default_config_toml_parses_to_defaults() -> None:
         defaults.pop(section)
     for section in ("server", "oidc", "sources", "worker", "notifier"):
         assert section not in written
-    for section in ("server", "oidc"):
+    for section in ("server", "oidc", "slack"):
+        assert section not in written
         assert section not in defaults
     assert written == defaults
 
@@ -589,6 +590,25 @@ def test_sources_worker_and_notifier_settings_load_and_validate(tmp_path: Path) 
     assert "standup" not in str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
 
 
+def test_a_source_connector_is_a_plain_type_name(tmp_path: Path) -> None:
+    # The opt-out-only view marks a source by the connector "(removed)" or "(owner
+    # replaced)", which no configured connector may hold.
+    for connector in ["meetings", "slack", "fake", "my-connector_2"]:
+        toml = SOURCE_TOML.replace('connector = "fake"', f'connector = "{connector}"')
+        (tmp_path / CONFIG_FILENAME).write_text(toml)
+        [source] = load_config(tmp_path).sources
+        assert source.connector == connector
+    for connector in ["(removed)", "(owner replaced)", "Meetings", "2fast", "", "a" * 41]:
+        toml = SOURCE_TOML.replace('connector = "fake"', f'connector = "{connector}"')
+        (tmp_path / CONFIG_FILENAME).write_text(toml)
+        with pytest.raises(ConfigError, match=r"sources\.0\.connector: ") as info:
+            load_config(tmp_path)
+        message = str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+        if connector:
+            told = connector in message
+            assert not told, connector
+
+
 def test_the_notifier_window_and_first_retry_are_bounded(tmp_path: Path) -> None:
     # Bounded so no delay the notifier computes from them overflows a timedelta.
     (tmp_path / CONFIG_FILENAME).write_text(
@@ -611,3 +631,117 @@ def test_build_roles_lives_in_core_and_the_harvester_still_exports_it() -> None:
     assert set(roles.budgets) == {"extract", "redact", "screen"}
     # A fake role is uncapped.
     assert roles.budgets["extract"].limit is None
+
+
+def test_the_slack_section_names_only_a_variable(tmp_path: Path) -> None:
+    (tmp_path / CONFIG_FILENAME).write_text("")
+    assert load_config(tmp_path).slack is None
+    (tmp_path / CONFIG_FILENAME).write_text("[slack]\n")
+    slack = load_config(tmp_path).slack
+    assert slack is not None and slack.bot_token_env == "HIVEWISE_SLACK_BOT_TOKEN"
+    (tmp_path / CONFIG_FILENAME).write_text('[slack]\nbot_token_env = "TEAM_SLACK_TOKEN"\n')
+    slack = load_config(tmp_path).slack
+    assert slack is not None and slack.bot_token_env == "TEAM_SLACK_TOKEN"
+    # A token written here by mistake is refused, and the refusal never quotes it.
+    (tmp_path / CONFIG_FILENAME).write_text('[slack]\nbot_token = "xoxb-test-0000"\n')
+    with pytest.raises(ConfigError) as info:
+        load_config(tmp_path)
+    told = "xoxb" in str(info.value)
+    assert not told
+    message = str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+    assert message.startswith(": slack.bot_token: ")
+
+
+EMAIL_TOML = '[notifier.email]\nhost = "smtp.example.test"\nsender = "kb@example.test"\n'
+
+
+def test_the_email_section_validates(tmp_path: Path) -> None:
+    (tmp_path / CONFIG_FILENAME).write_text(EMAIL_TOML)
+    email = load_config(tmp_path).notifier.email
+    assert email is not None
+    assert (email.host, email.port, email.security) == ("smtp.example.test", 587, "starttls")
+    assert (email.username, email.sender) == (None, "kb@example.test")
+    assert (email.password_env, email.timeout_seconds) == ("HIVEWISE_SMTP_PASSWORD", 10)
+    (tmp_path / CONFIG_FILENAME).write_text("[notifier]\n")
+    assert load_config(tmp_path).notifier.email is None
+    (tmp_path / CONFIG_FILENAME).write_text("")
+    assert load_config(tmp_path).notifier.email is None
+
+    def refused(toml: str) -> str:
+        (tmp_path / CONFIG_FILENAME).write_text(toml)
+        with pytest.raises(ConfigError, match=r"notifier\.email") as info:
+            load_config(tmp_path)
+        return str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+
+    # No plain channel to a remote host, and no login over a plain one.
+    message = refused(EMAIL_TOML + 'security = "none"\n')
+    assert "security none is for a loopback host only" in message
+    assert "smtp.example.test" not in message
+    for host in ("localhost", "127.0.0.1", "::1"):
+        local = EMAIL_TOML.replace("smtp.example.test", host) + 'security = "none"\nport = 25\n'
+        (tmp_path / CONFIG_FILENAME).write_text(local)
+        email = load_config(tmp_path).notifier.email
+        assert email is not None and (email.host, email.security) == (host, "none")
+        message = refused(local + 'username = "kb-user"\n')
+        assert "no login without TLS" in message and "kb-user" not in message
+
+    # The sender is one plain address, never a display name or a list.
+    for sender in (
+        "Hivewise <kb@example.test>",
+        "kb@example.test, x@example.test",
+        "kb",
+        "=?utf-8?q?x=0D=0ABcc=3A_m=40evil=2Etest?=@example.test",
+        "=?x?=@example.test",
+        ".kb@example.test",
+    ):
+        message = refused(EMAIL_TOML.replace('"kb@example.test"', f'"{sender}"'))
+        assert "sender is not an address" in message and sender not in message
+
+    for line, value in (
+        ("port = 65536\n", "65536"),
+        ("timeout_seconds = 61\n", "61"),
+        ('security = "ssl"\n', "ssl"),
+    ):
+        message = refused(EMAIL_TOML + line)
+        assert value not in message
+    assert "host" in refused(EMAIL_TOML.replace('"smtp.example.test"', '""'))
+
+    # A username SMTP cannot send as ASCII is refused, and never quoted.
+    message = refused(EMAIL_TOML + 'username = "kb-usér"\n')
+    told = "kb-us" in message
+    assert not told
+    assert "username is not ASCII" in message
+
+    # A password written here by mistake is refused, and the refusal never quotes it.
+    message = refused(EMAIL_TOML + 'password = "pw-synthetic"\n')
+    told = "pw-synthetic" in message
+    assert not told
+    assert message.startswith(": notifier.email.password: ")
+
+
+def test_transports_need_their_sections(tmp_path: Path) -> None:
+    def loaded(toml: str) -> Config:
+        (tmp_path / CONFIG_FILENAME).write_text(toml)
+        return load_config(tmp_path)
+
+    def refused(toml: str) -> str:
+        with pytest.raises(ConfigError) as info:
+            loaded(toml)
+        return str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+
+    assert loaded("").notifier.transports == []
+    assert loaded("[slack]\n" + EMAIL_TOML).notifier.transports == []
+
+    assert "[notifier] transports names slack without [slack]" in refused(
+        '[notifier]\ntransports = ["slack"]\n'
+    )
+    assert loaded('[slack]\n[notifier]\ntransports = ["slack"]\n').notifier.transports == ["slack"]
+    assert "[notifier] transports names email without [notifier.email]" in refused(
+        '[slack]\n[notifier]\ntransports = ["email"]\n'
+    )
+    both = loaded('[slack]\n[notifier]\ntransports = ["email", "slack"]\n' + EMAIL_TOML)
+    assert both.notifier.transports == ["email", "slack"]
+
+    message = refused('[slack]\n[notifier]\ntransports = ["slack", "slack"]\n')
+    assert message.startswith(": notifier.transports: ") and "a transport is named twice" in message
+    assert refused('[notifier]\ntransports = ["sms"]\n').startswith(": notifier.transports.0: ")

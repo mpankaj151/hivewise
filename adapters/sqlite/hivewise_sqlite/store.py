@@ -59,6 +59,7 @@ from hivewise_core.records import (
     Dispute,
     KBMeta,
     KeyRecord,
+    MessageKind,
     MessageState,
     NeedsReviewChunk,
     Notice,
@@ -107,7 +108,6 @@ from hivewise_core.store import (
     in_chunk_order,
     in_message_order,
     insert_outcome,
-    message_matches,
     refuse_managed_collections,
     revoked_key,
     revoked_token,
@@ -1446,6 +1446,7 @@ class SqliteStore(ActingFor):
         self,
         *,
         states: Collection[MessageState] | None = None,
+        kind: MessageKind | None = None,
         recipient: str | None = None,
         names_item: str | None = None,
         notice_id: str | None = None,
@@ -1453,6 +1454,8 @@ class SqliteStore(ActingFor):
         source: str | None = None,
         sent_since: datetime | None = None,
     ) -> list[OutboxMessage]:
+        # Every filter is a clause of the query, each an equality over a whole value, so a
+        # row that no filter keeps is never parsed.
         where: list[str] = []
         params: list[Any] = []
         if states is not None:
@@ -1461,30 +1464,47 @@ class SqliteStore(ActingFor):
             values = sorted(MessageState(s).value for s in states)
             where.append(f"state IN ({_marks(len(values))})")
             params.extend(values)
+        if kind is not None:
+            where.append("json_extract(record_json, '$.kind') = ?")
+            params.append(MessageKind(kind).value)
+        if recipient is not None:
+            where.append(
+                "EXISTS (SELECT 1 FROM json_each(outbox.record_json, '$.recipients') "
+                "WHERE value = ?)"
+            )
+            params.append(recipient)
+        if names_item is not None:
+            where.append(
+                "(json_extract(record_json, '$.item_id') = ? OR EXISTS (SELECT 1 FROM "
+                "json_each(outbox.record_json, '$.included') WHERE value = ?))"
+            )
+            params.extend([names_item, names_item])
+        keyed = {"notice_id": notice_id, "dispute_id": dispute_id, "source": source}
+        for key, value in keyed.items():
+            if value is not None:
+                where.append(f"json_extract(record_json, '$.{key}') = ?")
+                params.append(value)
         if sent_since is not None:
             where.append("sent_at >= ?")
             params.append(dt_to_s(sent_since))
         sql = "SELECT record_json FROM outbox"
         if where:
             sql += " WHERE " + " AND ".join(where)
-        messages = (
+        return in_message_order(
             OutboxMessage.model_validate_json(r["record_json"])
             for r in self._conn.execute(sql, params)
         )
-        return in_message_order(
-            m
-            for m in messages
-            if message_matches(
-                m,
-                states=states,
-                recipient=recipient,
-                names_item=names_item,
-                notice_id=notice_id,
-                dispute_id=dispute_id,
-                source=source,
-                sent_since=sent_since,
-            )
+
+    def count_messages(self) -> dict[MessageState, int]:
+        rows = self._conn.execute("SELECT state, count(*) AS n FROM outbox GROUP BY state")
+        return {MessageState(r["state"]): r["n"] for r in rows}
+
+    def count_message_errors(self) -> dict[str, int]:
+        rows = self._conn.execute(
+            "SELECT json_extract(record_json, '$.error') AS error, count(*) AS n FROM outbox "
+            "WHERE json_extract(record_json, '$.error') IS NOT NULL GROUP BY error"
         )
+        return {r["error"]: r["n"] for r in rows}
 
     def put_needs_review(self, chunk: NeedsReviewChunk, *, actor: str) -> None:
         with self._tx():

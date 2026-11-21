@@ -330,10 +330,75 @@ def test_status_lists_a_reviewers_sources_and_an_admins_outbox(
     [source] = owner.sources
     assert (source.name, source.opted_in) == ("standup", True)
     assert (source.documents_waiting, source.candidates_waiting) == (1, 1)
-    assert owner.outbox.model_dump() == {"pending": 0, "failed": 0, "undeletable": 0}
+    assert owner.outbox.model_dump() == {"pending": 0, "failed": 0, "undeletable": 0, "errors": {}}
 
     assert _status(client, person_bearer(issuer, "p2")).sources == []
 
     admin = _status(client, person_bearer(issuer, "p0"))
     assert admin.outbox == OutboxCounts(pending=1, failed=1, undeletable=0)
     assert admin.sources[0].documents_waiting == 0  # p0 reads no scope
+
+
+def test_status_shows_why_messages_fail_and_what_a_source_last_passed(
+    client: TestClient, ctx: ServerContext, issuer: FakeIssuer, seeded: Seeded, clock: FakeClock
+) -> None:  # final review I-2
+    with_source(ctx)
+    state = ctx.store.get_source_state("standup")
+    assert state is not None
+    ctx.store.put_source_state(state.replace(last_ignored=2, last_retrying=3), actor="test")
+    for error in (
+        "RecipientUnreachable:slack:no_address",
+        "TransportError:smtp:SMTPAuthenticationError",
+    ):
+        message = OutboxMessage.build(
+            id=new_item_id(),
+            kind=MessageKind.REVIEW_QUEUE,
+            recipients=["p1"],
+            source="standup",
+            state=MessageState.FAILED,
+            attempts=1,
+            error=error,
+            created_at=clock(),
+            not_before=clock(),
+        )
+        ctx.store.put_message(message, actor="test")
+
+    admin = _status(client, person_bearer(issuer, "p0"))
+    assert admin.outbox.errors == {
+        "RecipientUnreachable:slack:no_address": 1,
+        "TransportError:smtp:SMTPAuthenticationError": 1,
+    }
+    owner = _status(client, person_bearer(issuer, "p1"))
+    assert owner.outbox.errors == {}
+    [source] = owner.sources
+    assert (source.last_ignored, source.last_retrying) == (2, 3)
+
+
+def test_status_counts_the_outbox_without_listing_it(
+    client: TestClient,
+    ctx: ServerContext,
+    issuer: FakeIssuer,
+    seeded: Seeded,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for state in (MessageState.PENDING, MessageState.PENDING, MessageState.FAILED):
+        message = OutboxMessage.build(
+            id=new_item_id(),
+            kind=MessageKind.REVIEW_QUEUE,
+            recipients=["p1"],
+            source="standup",
+            state=state,
+            created_at=clock(),
+            not_before=clock(),
+        )
+        ctx.store.put_message(message, actor="test")
+
+    def no_listing(**filters: object) -> list[OutboxMessage]:
+        raise AssertionError("the outbox is counted, never listed")
+
+    monkeypatch.setattr(ctx.store, "list_messages", no_listing)
+    admin = _status(client, person_bearer(issuer, "p0"))
+    assert admin.outbox.model_dump() == {"pending": 2, "failed": 1, "undeletable": 0, "errors": {}}
+    member = _status(client, person_bearer(issuer, "p1"))
+    assert member.outbox.model_dump() == {"pending": 0, "failed": 0, "undeletable": 0, "errors": {}}

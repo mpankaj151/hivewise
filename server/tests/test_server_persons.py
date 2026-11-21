@@ -9,13 +9,17 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
+from hivewise_core.identities import slack_address
 from hivewise_core.ingest_context import INGEST_READER
 from hivewise_core.records import Person
 from hivewise_core.schema import Author, Item, Kind, Scope
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Store
-from hivewise_core.testing.factories import make_dispute, make_item
+from hivewise_core.testing.factories import FakeClock, make_dispute, make_item
 from hivewise_core.testing.oidc import FakeIssuer
+from hivewise_core.testing.scope_leaks import Seeded
+from hivewise_core.testing.sources import addressed
+from hivewise_server.context import ServerContext
 from hivewise_server.principals import OBO_HEADER
 from hivewise_server.routes.persons import SPEAKER_NAMES_MAX, TEXT_LIMIT
 from hivewise_server.testing import (
@@ -398,17 +402,19 @@ def test_person_identifiers_over_the_limit_are_refused_and_speaker_names_are_cap
     whole = {
         "teams": ["t" * TEXT_LIMIT],
         "org": "o" * TEXT_LIMIT,
-        "slack_user_id": "U" * TEXT_LIMIT,
         "git_email": " " + "e" * TEXT_LIMIT + "\n",
     }
     patched = client.patch("/v1/persons/p4", json=whole, headers=root)
     assert patched.status_code == 200, patched.text
+    # A Slack id of that length is no Slack user id to link, but a person's own claim of it
+    # is stored whole, unlinked.
+    claimed = client.patch("/v1/persons/p4", json={"slack_user_id": "U" * TEXT_LIMIT}, headers=p4)
+    assert claimed.status_code == 200, claimed.text
     dave = _stored(store, "p4")
     assert (dave.teams, dave.org) == (["t" * TEXT_LIMIT], "o" * TEXT_LIMIT)
-    assert (dave.identities.slack_user_id, dave.identities.git_email) == (
-        "U" * TEXT_LIMIT,
-        "e" * TEXT_LIMIT,
-    )
+    assert dave.identities.git_email == "e" * TEXT_LIMIT
+    assert dave.identities.slack_user_id == "U" * TEXT_LIMIT
+    assert dave.identities.slack_linked_at is None
     # One character more is refused, audited on the person, and nothing is written: an
     # identifier is never cut, since two ids cut alike would be one (two teams one scope).
     seen = len(store.query_audit())
@@ -693,3 +699,113 @@ def test_a_member_removed_from_a_team_reads_nothing_of_it_on_their_next_request(
         200,
         {"data": {"decisions": [], "open_questions": [], "disputes": []}},
     )
+
+
+def test_a_self_set_slack_id_is_a_claim_and_an_admins_is_a_link(
+    client: TestClient, seeded: Seeded, issuer: FakeIssuer, ctx: ServerContext, clock: FakeClock
+) -> None:
+    p1, root = person_bearer(issuer, "p1"), person_bearer(issuer, "p0")
+
+    def patch(body: dict[str, Any], headers: dict[str, str]) -> None:
+        response = client.patch("/v1/persons/p1", json=body, headers=headers)
+        assert response.status_code == 200, response.text
+
+    # A person's own id is a claim: stored, but no address.
+    patch({"slack_user_id": "U1"}, p1)
+    assert ctx.person("p1").identities.slack_user_id == "U1"
+    assert slack_address(ctx.person("p1")) is None
+    # An admin's is a link, made now.
+    patch({"slack_user_id": "U1"}, root)
+    assert slack_address(ctx.person("p1")) == "U1"
+    assert ctx.person("p1").identities.slack_linked_at == clock()
+    # The person setting the linked id again keeps the link, and its time.
+    linked_at = clock()
+    clock.tick(hours=1)
+    patch({"slack_user_id": "U1"}, p1)
+    assert slack_address(ctx.person("p1")) == "U1"
+    assert ctx.person("p1").identities.slack_linked_at == linked_at
+    # Another id of their own is a claim again.
+    patch({"slack_user_id": "U2"}, p1)
+    assert slack_address(ctx.person("p1")) is None
+    assert ctx.person("p1").identities.slack_user_id == "U2"
+    # Null clears the id and its link.
+    patch({"slack_user_id": "U2"}, root)
+    assert slack_address(ctx.person("p1")) == "U2"
+    patch({"slack_user_id": None}, p1)
+    identities = ctx.person("p1").identities
+    assert (identities.slack_user_id, identities.slack_linked_at) == (None, None)
+
+    # No body sets the link time or the notice address, from the person or an admin.
+    before = ctx.person("p1")
+    for body in ({"slack_linked_at": "2026-10-01T09:00:00Z"}, {"notify_email": "a@x.test"}):
+        for headers in (p1, root):
+            refused = client.patch("/v1/persons/p1", json=body, headers=headers)
+            assert (refused.status_code, refused.json()) == (400, {"error": "ValidationError"})
+    assert ctx.person("p1") == before
+
+
+def test_a_linked_slack_id_is_one_persons(
+    client: TestClient, seeded: Seeded, issuer: FakeIssuer, ctx: ServerContext
+) -> None:
+    p3, root = person_bearer(issuer, "p3"), person_bearer(issuer, "p0")
+    claimed = client.patch("/v1/persons/p3", json={"slack_user_id": "U1"}, headers=p3)
+    assert claimed.status_code == 200, claimed.text
+    assert slack_address(ctx.person("p3")) is None
+
+    # Carol's claim does not block Alice's link: linking clears it.
+    seen = len(ctx.store.query_audit())
+    linked = client.patch("/v1/persons/p1", json={"slack_user_id": "U1"}, headers=root)
+    assert linked.status_code == 200, linked.text
+    assert slack_address(ctx.person("p1")) == "U1"
+    assert ctx.person("p3").identities.slack_user_id is None
+    assert audit_rows(ctx.store, seen) == [
+        ("put_person", "p0", None, None),
+        ("update_person", "p0", None, "p1"),
+        ("put_person", "p0", None, None),
+        ("unlink_slack", "p0", None, "p3"),
+    ]
+
+    # An id linked to one person is refused to another, and nothing is written.
+    carol = ctx.person("p3")
+    seen = len(ctx.store.query_audit())
+    taken = client.patch("/v1/persons/p3", json={"slack_user_id": "U1"}, headers=root)
+    assert (taken.status_code, taken.json()) == (
+        400,
+        {"error": "ValueError", "detail": "slack_user_id is linked to another person"},
+    )
+    assert ctx.person("p3") == carol and audit_rows(ctx.store, seen) == []
+    # Carol may still claim it on her own record; Alice stays linked.
+    again = client.patch("/v1/persons/p3", json={"slack_user_id": "U1"}, headers=p3)
+    assert again.status_code == 200, again.text
+    stored = ctx.person("p3").identities
+    assert (stored.slack_user_id, stored.slack_linked_at) == ("U1", None)
+    assert slack_address(ctx.person("p1")) == "U1"
+
+    # Two ids, or anything not one Slack user id, are never linked.
+    alice = ctx.person("p1")
+    for bad in ("U1,U9", "U1 U9"):
+        refused = client.patch("/v1/persons/p1", json={"slack_user_id": bad}, headers=root)
+        assert (refused.status_code, refused.json()) == (
+            400,
+            {"error": "ValueError", "detail": "not a Slack user id"},
+        ), bad
+    assert ctx.person("p1") == alice and slack_address(alice) == "U1"
+
+
+def test_a_co_member_never_sees_an_address(
+    client: TestClient, seeded: Seeded, issuer: FakeIssuer, ctx: ServerContext
+) -> None:
+    addressed(ctx.store, "p1", slack="U1", email="alice@example.test")
+    p1, p3 = person_bearer(issuer, "p1"), person_bearer(issuer, "p3")
+    both = [client.get("/v1/persons", headers=p3), client.get("/v1/persons/p1", headers=p3)]
+    assert all(r.status_code == 200 for r in both)
+    shown = any("alice@example.test" in r.text or "U1" in r.text for r in both)
+    assert not shown
+    own = client.get("/v1/persons/p1", headers=p1)
+    assert own.status_code == 200, own.text
+    identities = own.json()["data"]["identities"]
+    assert (identities["slack_user_id"], identities["notify_email"]) == (
+        "U1",
+        "alice@example.test",
+    )
+    assert identities["slack_linked_at"] is not None

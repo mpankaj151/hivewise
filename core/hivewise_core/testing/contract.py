@@ -84,6 +84,48 @@ def _notice(recipient: str, kind: NoticeKind, item_id: str | None, **overrides: 
     return Notice(**base)
 
 
+def _three_messages(
+    item: str, other: str, notice: str, dispute: str
+) -> tuple[OutboxMessage, OutboxMessage, OutboxMessage]:
+    """m1, a PENDING NOTICE to p1 naming `notice` and `item`, created T0; m2, a SENT
+    DISPUTE_THREAD to p1 and p3 naming `dispute`, created T0+1m, sent T0+2m, `included`
+    [`other`]; m3, a PENDING REVIEW_QUEUE to p3 from `standup`, created T0+3m."""
+    m1 = OutboxMessage.build(
+        id=new_item_id(),
+        kind=MessageKind.NOTICE,
+        recipients=["p1"],
+        notice_id=notice,
+        item_id=item,
+        created_at=T0,
+        not_before=T0,
+    )
+    m2 = OutboxMessage.build(
+        id=new_item_id(),
+        kind=MessageKind.DISPUTE_THREAD,
+        recipients=["p1", "p3"],
+        dispute_id=dispute,
+        event="opened",
+        created_at=T0 + timedelta(minutes=1),
+        not_before=T0 + timedelta(minutes=1),
+        state=MessageState.SENT,
+        sent_at=T0 + timedelta(minutes=2),
+        included=[other],
+    )
+    m3 = OutboxMessage.build(
+        id=new_item_id(),
+        kind=MessageKind.REVIEW_QUEUE,
+        recipients=["p3"],
+        source="standup",
+        created_at=T0 + timedelta(minutes=3),
+        not_before=T0 + timedelta(minutes=3),
+    )
+    return m1, m2, m3
+
+
+def _message_ids(messages: Sequence[OutboxMessage]) -> list[str]:
+    return [m.id for m in messages]
+
+
 class StoreContract:
     @pytest.fixture
     def embedder(self) -> FakeEmbedder:
@@ -1775,39 +1817,9 @@ class StoreContract:
         assert store.get_source_state("standup") == ran
 
     def test_messages_upsert_and_list_by_every_filter(self, store: Store, clock: FakeClock) -> None:
-        def ids(messages: Sequence[OutboxMessage]) -> list[str]:
-            return [m.id for m in messages]
-
+        ids = _message_ids
         item, other, notice, dispute = (new_item_id() for _ in range(4))
-        m1 = OutboxMessage.build(
-            id=new_item_id(),
-            kind=MessageKind.NOTICE,
-            recipients=["p1"],
-            notice_id=notice,
-            item_id=item,
-            created_at=T0,
-            not_before=T0,
-        )
-        m2 = OutboxMessage.build(
-            id=new_item_id(),
-            kind=MessageKind.DISPUTE_THREAD,
-            recipients=["p1", "p3"],
-            dispute_id=dispute,
-            event="opened",
-            created_at=T0 + timedelta(minutes=1),
-            not_before=T0 + timedelta(minutes=1),
-            state=MessageState.SENT,
-            sent_at=T0 + timedelta(minutes=2),
-            included=[other],
-        )
-        m3 = OutboxMessage.build(
-            id=new_item_id(),
-            kind=MessageKind.REVIEW_QUEUE,
-            recipients=["p3"],
-            source="standup",
-            created_at=T0 + timedelta(minutes=3),
-            not_before=T0 + timedelta(minutes=3),
-        )
+        m1, m2, m3 = _three_messages(item, other, notice, dispute)
         # Put out of order: the listing orders them, not the puts.
         for message in (m3, m1, m2):
             store.put_message(message, actor="t")
@@ -1835,6 +1847,83 @@ class StoreContract:
         assert ids(store.list_messages(states={MessageState.PENDING})) == [m3.id]
         last = store.query_audit()[-1]
         assert (last.action, last.item_id, last.related_id) == ("put_message", item, m1.id)
+
+    def test_messages_list_by_kind_and_by_filters_together(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        ids = _message_ids
+        item, other, notice, dispute = (new_item_id() for _ in range(4))
+        m1, m2, m3 = _three_messages(item, other, notice, dispute)
+        m4 = OutboxMessage.build(
+            id=new_item_id(),
+            kind=MessageKind.NOTICE,
+            recipients=["p3"],
+            notice_id=new_item_id(),
+            item_id=other,
+            created_at=T0 + timedelta(minutes=4),
+            not_before=T0 + timedelta(minutes=4),
+            state=MessageState.SENT,
+            sent_at=T0 + timedelta(minutes=5),
+        )
+        for message in (m4, m3, m1, m2):
+            store.put_message(message, actor="t")
+
+        assert ids(store.list_messages(kind=MessageKind.DISPUTE_THREAD)) == [m2.id]
+        assert ids(store.list_messages(kind=MessageKind.NOTICE)) == [m1.id, m4.id]
+        assert ids(store.list_messages(kind=MessageKind.NOTICE, recipient="p3")) == [m4.id]
+        # Once in `included`, once as the item_id.
+        assert ids(store.list_messages(names_item=other)) == [m2.id, m4.id]
+        sent_late = store.list_messages(
+            recipient="p3", states={MessageState.SENT}, sent_since=T0 + timedelta(minutes=3)
+        )
+        assert ids(sent_late) == [m4.id]
+        sent_threads = store.list_messages(
+            states={MessageState.SENT}, kind=MessageKind.DISPUTE_THREAD
+        )
+        assert ids(sent_threads) == [m2.id]
+        # Every filter matches a whole value, never a prefix or a pattern.
+        assert store.list_messages(recipient="p") == []
+        assert store.list_messages(recipient="p1%") == []
+        assert store.list_messages(names_item=other[:-1]) == []
+        assert store.list_messages(source="stand%") == []
+
+    def test_messages_are_counted_by_state(self, store: Store, clock: FakeClock) -> None:
+        assert store.count_messages() == {}
+        m1, m2, m3 = _three_messages(*(new_item_id() for _ in range(4)))
+        for message in (m1, m3, m2):
+            store.put_message(message, actor="t")
+        assert store.count_messages() == {MessageState.PENDING: 2, MessageState.SENT: 1}
+
+        before = len(store.query_audit())
+        store.count_messages()
+        assert len(store.query_audit()) == before
+
+        store.put_message(m1.replace(state=MessageState.CANCELLED), actor="t")
+        assert store.count_messages() == {
+            MessageState.PENDING: 1,
+            MessageState.SENT: 1,
+            MessageState.CANCELLED: 1,
+        }
+
+    def test_messages_are_counted_by_error(self, store: Store, clock: FakeClock) -> None:
+        # Final review I-2: what `kb status` shows of why messages fail, counted in the query.
+        assert store.count_message_errors() == {}
+        m1, m2, m3 = _three_messages(*(new_item_id() for _ in range(4)))
+        unreachable = "RecipientUnreachable:slack:no_address"
+        store.put_message(m1.replace(error=unreachable, attempts=1), actor="t")
+        store.put_message(m2, actor="t")
+        store.put_message(m3.replace(state=MessageState.FAILED, error=unreachable), actor="t")
+        assert store.count_message_errors() == {unreachable: 2}
+        before = len(store.query_audit())
+        store.count_message_errors()
+        assert len(store.query_audit()) == before
+        store.put_message(
+            m1.replace(error="TransportError:smtp:SMTPAuthenticationError"), actor="t"
+        )
+        assert store.count_message_errors() == {
+            unreachable: 1,
+            "TransportError:smtp:SMTPAuthenticationError": 1,
+        }
 
     def test_needs_review_chunks_are_kept_by_source(self, store: Store, clock: FakeClock) -> None:
         def chunk(

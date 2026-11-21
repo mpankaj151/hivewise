@@ -17,6 +17,7 @@ from hivewise_core.records import (
     Dispute,
     KBMeta,
     KeyRecord,
+    MessageKind,
     MessageState,
     NeedsReviewChunk,
     Notice,
@@ -428,6 +429,7 @@ class Store(Protocol):
         self,
         *,
         states: Collection[MessageState] | None = None,
+        kind: MessageKind | None = None,
         recipient: str | None = None,
         names_item: str | None = None,
         notice_id: str | None = None,
@@ -437,10 +439,22 @@ class Store(Protocol):
     ) -> list[OutboxMessage]:
         """The messages every given filter holds for, by created_at and then id, with no cap.
 
+        Every filter runs in the query, so a read costs by what it returns: outbox rows are
+        never pruned. Each matches a whole value, never a prefix or a pattern.
         `states=None` is every state, and an empty `states` lists none. `recipient` matches a
         message whose recipients hold it; `names_item` one whose item_id is the id or whose
         `included` holds it; `sent_since` one sent at or after the time.
         """
+        ...
+
+    def count_messages(self) -> dict[MessageState, int]:
+        """How many messages each state holds; a state that holds none is absent. Counted in
+        the query, and audited by no row."""
+        ...
+
+    def count_message_errors(self) -> dict[str, int]:
+        """How many messages hold each `error`, whatever their state; a message with none is
+        not counted. Counted in the query, and audited by no row."""
         ...
 
     # A team source's needs-review bucket. put_needs_review upserts by id; it and
@@ -730,6 +744,7 @@ def message_matches(
     message: OutboxMessage,
     *,
     states: Collection[MessageState] | None = None,
+    kind: MessageKind | None = None,
     recipient: str | None = None,
     names_item: str | None = None,
     notice_id: str | None = None,
@@ -737,10 +752,12 @@ def message_matches(
     source: str | None = None,
     sent_since: datetime | None = None,
 ) -> bool:
-    """Whether every given filter of list_messages holds for the message, for every adapter."""
+    """Whether every given filter of list_messages holds for the message: the memory store's
+    one rule, which each adapter's query states in SQL."""
     sent = message.sent_at
     return (
         (states is None or message.state in states)
+        and (kind is None or message.kind == kind)
         and (recipient is None or recipient in message.recipients)
         and (names_item is None or message.item_id == names_item or names_item in message.included)
         and (notice_id is None or message.notice_id == notice_id)

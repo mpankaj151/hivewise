@@ -8,10 +8,11 @@ from typing import Any, cast
 import pytest
 
 from hivewise_core.config import SourceConfig
-from hivewise_core.connectors import Document
+from hivewise_core.connectors import Document, FetchResult
 from hivewise_core.errors import ConnectorError, HivewiseError, StoreError
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Completion, FakeCompleter, OfflineCompleter
+from hivewise_core.privacy import bounds
 from hivewise_core.privacy.pipeline import PipelineConfig
 from hivewise_core.schema import Status
 from hivewise_core.scopes import ScopeGraph
@@ -149,6 +150,68 @@ def test_a_source_that_is_not_ready_fetches_nothing(store: MemoryStore) -> None:
     store.put_person(alice.replace(teams=[]), actor="seed")
     assert harvest(store, source_config(), connector).stopped == "owner_cannot_read_scope"
     assert connector.calls == []
+
+
+def test_a_connector_failure_keeps_its_fixed_word(store: MemoryStore) -> None:  # I-2
+    lines: list[str] = []
+    for n, (message, reason) in enumerate(
+        [
+            (
+                "slack:conversations.history:not_in_channel",
+                "source:ConnectorError:slack:conversations.history:not_in_channel",
+            ),
+            ("meetings:folder", "source:ConnectorError:meetings:folder"),
+            # Outside the fixed vocabulary, the type alone is kept.
+            ("meetings: cannot read /srv/notes/Priya.md", "source:ConnectorError"),
+            ("slack:" + "x" * 200, "source:ConnectorError"),
+        ]
+    ):
+        config = source_config(f"s{n}")
+        opted_in(store, config)
+        run = harvest(
+            store, config, FakeConnector([A], fail=ConnectorError(message)), log=lines.append
+        )
+        assert run.stopped == reason
+        state = store.get_source_state(f"s{n}")
+        assert state is not None and state.paused == reason
+        assert lines[-1] == f"s{n}: stopped, {reason}"
+    leaked = any("Priya" in line or "/srv" in line for line in lines)
+    assert not leaked
+
+
+class Counting:
+    """A connector serving `documents` once, then nothing, each batch saying it ignored
+    `ignored` items and could not read `retrying` files."""
+
+    name = "fake"
+
+    def __init__(self, documents: list[Document], *, ignored: int, retrying: int) -> None:
+        self.documents = documents
+        self.ignored = ignored
+        self.retrying = retrying
+
+    def fetch_since(self, cursor: str | None, *, now: object, limit: int) -> FetchResult:
+        served = self.documents if cursor is None else []
+        return FetchResult(
+            documents=served,
+            next_cursor="1" if served or cursor else None,
+            ignored=self.ignored if cursor is None else 0,
+            retrying=self.retrying,
+        )
+
+
+def test_a_runs_ignored_and_retrying_counts_are_kept(store: MemoryStore) -> None:  # I-2, M-3
+    config = source_config()
+    opted_in(store, config)
+    run = harvest(store, config, Counting([A], ignored=2, retrying=3))
+    assert (run.documents, run.ignored, run.retrying) == (1, 2, 3)  # the most one fetch met
+    state = store.get_source_state("standup")
+    assert state is not None
+    assert (state.last_ignored, state.last_retrying) == (2, 3)
+    harvest(store, config, Counting([], ignored=0, retrying=0))
+    state = store.get_source_state("standup")
+    assert state is not None
+    assert (state.last_ignored, state.last_retrying) == (0, 0)  # the last run's, not a sum
 
 
 def test_a_failing_source_is_paused_with_backoff_and_blocks_no_other(store: MemoryStore) -> None:
@@ -605,3 +668,45 @@ def test_the_fake_connector_reads_its_cursor_as_an_index() -> None:
     with pytest.raises(HivewiseError):
         connector.fetch_since(None, now=NOW, limit=1)
     assert connector.calls == [None, "1", "2", "abc", None]
+
+
+def test_a_document_core_refuses_is_passed_not_stopped(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:  # ruling RF3-1, Review Focus 2
+    monkeypatch.setattr(bounds, "MAX_SEGMENTS", 2)
+    said = "Rollbacks need two approvals before the release branch is cut."
+    big = meeting(
+        ("Priya Shah", said), ("Carol C.", said), ("Priya Shah", said), link="meeting://standup/big"
+    )
+    following = meeting(
+        ("Carol C.", "Hotfixes are cut from the release branch, never from main."),
+        link="meeting://standup/next",
+    )
+    connector = FakeConnector([big, following])
+    config = source_config()
+    opted_in(store, config)
+    logged: list[str] = []
+    run = harvest(store, config, connector, log=logged.append)
+    assert run.stopped is None and run.documents == 1 and run.ignored == 1
+    assert cursor_of(store) == "2"
+    assert "standup: passed a document, DocumentTooLarge" in logged
+    told = any(w in line for line in logged for w in ("Rollbacks", "big", "Priya"))
+    assert not told  # ruling RF3-5: the type alone
+    named = any(big.link in event.model_dump_json() for event in store.query_audit())
+    assert not named
+
+    again = harvest(store, config, connector)
+    assert again.documents == 0 and again.ignored == 0
+    assert connector.calls[-1] == "2"  # not served again: the cursor is past it
+
+
+def test_a_connectors_ignored_items_are_counted_in_the_run(store: MemoryStore) -> None:  # RF5-2
+    class Ignoring(FakeConnector):
+        def fetch_since(self, cursor: str | None, *, now: Any, limit: int) -> FetchResult:
+            result = super().fetch_since(cursor, now=now, limit=limit)
+            return result.model_copy(update={"ignored": 2 if result.documents else 0})
+
+    config = source_config()
+    opted_in(store, config)
+    run = harvest(store, config, Ignoring([A, B]))
+    assert run.stopped is None and run.documents == 2 and run.ignored == 2

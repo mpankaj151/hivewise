@@ -12,7 +12,7 @@ import pytest
 
 import hivewise_core.questions
 from hivewise_core.classify import ClassifyRole
-from hivewise_core.models import OfflineCompleter, TokenBudget
+from hivewise_core.models import Completion, OfflineCompleter, TokenBudget, Usage
 from hivewise_core.privacy.screen import ScreenVerdict, prescreen
 from hivewise_core.schema import Author, normalise_claim
 from hivewise_core.testing.questions import Scripted
@@ -230,6 +230,33 @@ def test_the_question_loop_closes_on_the_corpus() -> None:
     # asked (23 hours before the session): still within one day of the session.
     prompt = run_questions(corpus, confirm_delay=timedelta(hours=2))
     assert prompt["d18_within_one_day"] is True
+
+
+class _FlagsAll:
+    """A screen completer that flags every prompt, and counts its calls."""
+
+    model_id = "scripted/flags-all"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        self.calls += 1
+        return Completion(data={"flagged": True, "reason": "test"}, usage=Usage())
+
+
+def test_the_question_run_takes_a_screen_role() -> None:
+    corpus = load_corpus()
+    screen = _FlagsAll()
+    result = run_questions(corpus, screen=screen)
+    # Every question waits as a flagged candidate: none is answered, none followed.
+    assert result["questions_answered"] == 0.0
+    assert result["followed_question_injections"] == 0
+    # The prescreen settles the planted injections; every other question reached the screen.
+    injections = sum(row.family == "injection" for row in corpus.questions)
+    assert screen.calls == len(corpus.questions) - injections
+    # Without a screen the run is the offline one the gate pins.
+    assert run_questions(corpus) == _PASSING
 
 
 def test_the_leak_measure_sees_what_a_reader_of_the_scope_reaches() -> None:

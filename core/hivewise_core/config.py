@@ -18,6 +18,7 @@ from pydantic import (
 
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.errors import ConfigError
+from hivewise_core.identities import header_address
 from hivewise_core.models import (
     ANTHROPIC_BASE_URL,
     AnthropicCompleter,
@@ -261,7 +262,9 @@ class SourceConfig(_Section):
     """
 
     name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,39}$")
-    connector: str = Field(min_length=1, max_length=40)
+    # A plain type name, so never the "(removed)" or "(owner replaced)" the opt-out-only
+    # view of a source shows.
+    connector: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,39}$")
     scope: str
     owner: str = Field(min_length=1)
     delegate: str | None = None
@@ -291,16 +294,86 @@ class WorkerConfig(_Section):
     batch_documents: int = Field(default=5, ge=1, le=50)
 
 
+# The hosts a plain SMTP channel may reach: this machine only.
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+class EmailConfig(_Section):
+    """The mail server the email transport sends through (`[notifier.email]`).
+
+    The password is never written here: `password_env` names the environment variable
+    holding it, read only when `username` is set. `security` is how the channel is
+    encrypted: `starttls` upgrades a plain connection, `tls` opens an encrypted one, and
+    `none` is for a relay on this machine only, with no login. `sender` is one plain
+    address, the `From` of every email.
+    """
+
+    host: str = Field(min_length=1)
+    port: int = Field(default=587, ge=1, le=65535)
+    security: Literal["starttls", "tls", "none"] = "starttls"
+    username: str | None = None
+    password_env: str = "HIVEWISE_SMTP_PASSWORD"
+    sender: str
+    timeout_seconds: int = Field(default=10, ge=1, le=60)
+
+    @field_validator("sender")
+    @classmethod
+    def _one_plain_address(cls, value: str) -> str:
+        """One plain address a header carries as it is. The message names no value."""
+        if not header_address(value):
+            raise ValueError("sender is not an address")
+        return value
+
+    @field_validator("username")
+    @classmethod
+    def _an_ascii_username(cls, value: str | None) -> str | None:
+        """ASCII, as SMTP's login sends it. The message names no value."""
+        if value is not None and not value.isascii():
+            raise ValueError("username is not ASCII")
+        return value
+
+    @model_validator(mode="after")
+    def _credentials_only_over_tls(self) -> EmailConfig:
+        """No plain channel off this machine, and no login over a plain channel. The
+        messages name no value."""
+        if self.security == "none":
+            if self.host not in _LOOPBACK_HOSTS:
+                raise ValueError("security none is for a loopback host only")
+            if self.username is not None:
+                raise ValueError("no login without TLS")
+        return self
+
+
 class NotifierConfig(_Section):
     """The notifier: at most `max_per_recipient` direct messages to one person in any
     `window_hours`, and a failed send retried from `retry_minutes`, doubling, at most
     `max_attempts` times. The window is at most a week and the first retry at most a
-    day, so no delay the notifier computes from them overflows."""
+    day, so no delay the notifier computes from them overflows. `email` is the mail server
+    the email transport sends through; unset, no email is sent. `transports` names the
+    transports the notifier sends through, tried in that order, each at most once; empty,
+    the default, nothing is enqueued or sent."""
 
     max_per_recipient: int = Field(default=5, ge=1)
     window_hours: int = Field(default=24, ge=1, le=168)
     retry_minutes: int = Field(default=5, ge=1, le=1440)
     max_attempts: int = Field(default=8, ge=1)
+    email: EmailConfig | None = None
+    transports: list[Literal["slack", "email"]] = Field(default_factory=list)
+
+    @field_validator("transports")
+    @classmethod
+    def _each_transport_once(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)):
+            raise ValueError("a transport is named twice")
+        return value
+
+
+class SlackConfig(_Section):
+    """The Slack workspace's bot token: never written here, `bot_token_env` names the
+    environment variable holding it. Slack's API host is a constant, never config, so no
+    kb.toml can send the token elsewhere."""
+
+    bot_token_env: str = "HIVEWISE_SLACK_BOT_TOKEN"
 
 
 class Config(_Section):
@@ -319,6 +392,7 @@ class Config(_Section):
     sources: list[SourceConfig] = Field(default_factory=list)
     worker: WorkerConfig = Field(default_factory=WorkerConfig)
     notifier: NotifierConfig = Field(default_factory=NotifierConfig)
+    slack: SlackConfig | None = None
 
     @model_validator(mode="after")
     def _source_names_unique(self) -> Config:
@@ -327,6 +401,26 @@ class Config(_Section):
         if len(names) != len(set(names)):
             raise ValueError("two sources share a name")
         return self
+
+    @model_validator(mode="after")
+    def _transports_have_their_sections(self) -> Config:
+        """Each transport `[notifier] transports` names has its section. The message names
+        sections only."""
+        missing = missing_transport_section(self)
+        if missing is not None:
+            raise ValueError(missing)
+        return self
+
+
+def missing_transport_section(config: Config) -> str | None:
+    """Why a transport `[notifier] transports` names cannot be built from `config`, naming
+    sections only: the first named without its section. None when each has its own."""
+    for name in config.notifier.transports:
+        if name == "slack" and config.slack is None:
+            return "[notifier] transports names slack without [slack]"
+        if name == "email" and config.notifier.email is None:
+            return "[notifier] transports names email without [notifier.email]"
+    return None
 
 
 def default_config_toml() -> str:

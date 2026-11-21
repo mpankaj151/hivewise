@@ -3,6 +3,10 @@
 #   cp deploy/compose/.env.example deploy/compose/.env   # then set real values
 #   docker compose -f deploy/compose/docker-compose.yml up -d --build --wait
 #
+# The worker (team sources, the notifier, the sweeps) is the profile "worker": set [worker]
+# enabled in kb.toml, then add --profile worker to every docker compose command. Run exactly
+# one worker per deployment.
+#
 # Set [oidc] in kb.toml first. Every secret comes from the environment (.env), never a file
 # in the image or the repository.
 services:
@@ -29,6 +33,9 @@ services:
       HIVEWISE_PG_DSN: postgresql://hivewise:${POSTGRES_PASSWORD}@postgres:5432/hivewise
       HIVEWISE_SESSION_SECRET: ${HIVEWISE_SESSION_SECRET:?set HIVEWISE_SESSION_SECRET to at least 32 bytes}
       HIVEWISE_OIDC_CLIENT_SECRET: ${HIVEWISE_OIDC_CLIENT_SECRET:-}
+      # The answer, screen, classify and embed roles' keys, when a provider needs one.
+      HIVEWISE_MODEL_API_KEY: ${HIVEWISE_MODEL_API_KEY:-}
+      HIVEWISE_EMBED_API_KEY: ${HIVEWISE_EMBED_API_KEY:-}
     volumes:
       - ./kb.toml:/config/kb.toml:ro
     ports:
@@ -47,6 +54,33 @@ services:
         - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=3).status == 200 else 1)"
       interval: 5s
       retries: 20
+
+  worker:
+    # kb worker exits unless kb.toml sets [worker] enabled, so it runs only when named.
+    profiles: ["worker"]
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile
+    command: ["worker", "--dir", "/config"]
+    environment:
+      # Straight to Postgres, never through a transaction-mode pooler: the worker holds a
+      # session advisory lock, one worker per deployment.
+      HIVEWISE_PG_DSN: postgresql://hivewise:${POSTGRES_PASSWORD}@postgres:5432/hivewise
+      HIVEWISE_SESSION_SECRET: ${HIVEWISE_SESSION_SECRET:?set HIVEWISE_SESSION_SECRET to at least 32 bytes}
+      # No HIVEWISE_OIDC_CLIENT_SECRET: the worker signs no one in.
+      HIVEWISE_SLACK_BOT_TOKEN: ${HIVEWISE_SLACK_BOT_TOKEN:-}
+      HIVEWISE_SMTP_PASSWORD: ${HIVEWISE_SMTP_PASSWORD:-}
+      HIVEWISE_MODEL_API_KEY: ${HIVEWISE_MODEL_API_KEY:-}
+      HIVEWISE_EMBED_API_KEY: ${HIVEWISE_EMBED_API_KEY:-}
+    volumes:
+      - ./kb.toml:/config/kb.toml:ro
+      # Read-only: each meetings source's folder is under /data/meetings.
+      - ${HIVEWISE_MEETINGS_DIR:-./meetings}:/data/meetings:ro
+    # The server runs the migrations before it reports healthy.
+    depends_on:
+      server:
+        condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   pgdata:

@@ -33,7 +33,7 @@ from pydantic import BaseModel, Field
 from hivewise_core import review
 from hivewise_core.config import NotifierConfig, SourceConfig
 from hivewise_core.disputes import dispute_participants
-from hivewise_core.errors import RecipientUnreachable, TransportError
+from hivewise_core.errors import RecipientUnreachable, TransportError, failure_reason
 from hivewise_core.ingest_context import (
     INGEST_READER,
     IngestContext,
@@ -66,6 +66,12 @@ UNSENDABLE_FLAGS = frozenset({INJECTION_SUSPECT, KEY_COMPROMISED})
 
 # A later proposal on an open answer_proposed notice is announced at most this often.
 PROPOSAL_RESEND_AFTER = timedelta(hours=24)
+
+# The `error` of a message failed unsent because its stored attempts reached `max_attempts`.
+MAX_ATTEMPTS_ERROR = "MaxAttempts"
+# The `error` of a recalled message, attempted more than once, whose one ref was deleted: an
+# earlier attempt may have delivered a copy with no ref, so it is listed UNDELETABLE.
+RESENT_COPY_ERROR = "ResentCopy"
 
 _QUESTION_FLAGGED = "flagged; read it with kb questions list."
 _ANSWER_FLAGGED = "flagged; find it with kb search."
@@ -118,9 +124,15 @@ def _listed_proposals(store: Store, question: Item, reader: Reader) -> list[tupl
 
 def _surely_held(message: OutboxMessage) -> bool:
     """Whether the recipient surely still holds what the message carried: it was sent, or
-    kept undeletable after a confirmed send."""
+    kept undeletable after a confirmed send.
+
+    An UNDELETABLE row whose `error` is `RESENT_COPY_ERROR` is not held: its referenced copy
+    was deleted, and the copy an earlier attempt may have delivered only may have arrived.
+    """
     return message.state is MessageState.SENT or (
-        message.state is MessageState.UNDELETABLE and message.sent_at is not None
+        message.state is MessageState.UNDELETABLE
+        and message.sent_at is not None
+        and message.error != RESENT_COPY_ERROR
     )
 
 
@@ -133,7 +145,9 @@ def _notice_due(store: Store, notice: Notice, *, reader: Reader, now: datetime) 
     `answer_proposed` notice does, when none of its messages is pending, a day has passed
     since the latest was sent (or created, when never sent), and its question holds a
     proposal whose claim a message would place and which no message the recipient surely
-    holds included.
+    holds included (`_surely_held`). A resent message whose recall deleted its one ref
+    (`RESENT_COPY_ERROR`) is not surely held, so the proposals that survive its recall are
+    announced again, as after a DELETED one.
     """
     messages = store.list_messages(notice_id=notice.id)
     if not messages:
@@ -389,8 +403,10 @@ def enqueue_dispute_threads(
             created.append(made)
     sent_threads = [
         message
-        for message in store.list_messages(states={MessageState.SENT})
-        if message.kind is MessageKind.DISPUTE_THREAD and message.event == "opened"
+        for message in store.list_messages(
+            states={MessageState.SENT}, kind=MessageKind.DISPUTE_THREAD
+        )
+        if message.event == "opened"
     ]
     for opened in sent_threads:
         if _close_action(store, opened, graph=graph) is None:
@@ -787,21 +803,29 @@ def _rate_limited_until(
     return min(recent) + window
 
 
+def _write_failed(
+    store: Store, current: OutboxMessage, error: str, *, now: datetime, actor: str
+) -> None:
+    """Inside the caller's batch, on the stored copy it has just read: write it FAILED with
+    `error`, audited `message_failed`."""
+    store.put_message(current.replace(state=MessageState.FAILED, error=error), actor=actor)
+    audit(
+        store,
+        action="message_failed",
+        item_id=current.item_id,
+        related_id=current.id,
+        actor=actor,
+        now=now,
+    )
+
+
 def _fail(store: Store, message: OutboxMessage, error: str, *, now: datetime, actor: str) -> bool:
     """Write the message FAILED with `error`, audited `message_failed`, when it is still
     pending; whether it was."""
     with store.batch():
         current = _pending(store, message.id)
         if current is not None:
-            store.put_message(current.replace(state=MessageState.FAILED, error=error), actor=actor)
-            audit(
-                store,
-                action="message_failed",
-                item_id=current.item_id,
-                related_id=current.id,
-                actor=actor,
-                now=now,
-            )
+            _write_failed(store, current, error, now=now, actor=actor)
     return current is not None
 
 
@@ -847,10 +871,17 @@ def _deliver_one(
 
     # 3. Record the attempt, with every item it may carry, before the transport is called.
     # A row whose attempts differ from this run's listing was attempted by another run since
-    # (ruling T14-1): that run sends it, so this one writes and sends nothing.
+    # (ruling T14-1): that run sends it, so this one writes and sends nothing. A row already
+    # at max_attempts (each earlier send followed by a crash before its write) is failed
+    # unsent, so no crash makes it sent for ever.
+    exhausted = False
     with store.batch():
         current = _pending(store, message.id)
         if current is not None and current.attempts != message.attempts:
+            current = None
+        if current is not None and current.attempts >= settings.max_attempts:
+            exhausted = True
+            _write_failed(store, current, MAX_ATTEMPTS_ERROR, now=now, actor=actor)
             current = None
         if current is not None:
             attempts = current.attempts + 1
@@ -864,8 +895,10 @@ def _deliver_one(
                 included=included,
             )
             store.put_message(attempted, actor=actor)
+    if exhausted:
+        report.failed.append(message.id)
     if current is None:
-        return  # recalled or attempted meanwhile: nothing written, nothing sent
+        return  # recalled, attempted meanwhile or exhausted: nothing attempted, nothing sent
 
     # 4. Send, outside any batch.
     try:
@@ -875,19 +908,20 @@ def _deliver_one(
             key=attempted.id,
             conversation=attempted.conversation,
         )
+    # Each error is the failure's type and its fixed word (final review I-2).
     except RecipientUnreachable as exc:
-        if _fail(store, attempted, type(exc).__name__, now=now, actor=actor):
+        if _fail(store, attempted, failure_reason(exc), now=now, actor=actor):
             report.failed.append(message.id)
         return
     except TransportError as exc:
         if attempted.attempts >= settings.max_attempts:
-            if _fail(store, attempted, type(exc).__name__, now=now, actor=actor):
+            if _fail(store, attempted, failure_reason(exc), now=now, actor=actor):
                 report.failed.append(message.id)
             return
         with store.batch():
             current = _pending(store, message.id)
             if current is not None:
-                store.put_message(current.replace(error=type(exc).__name__), actor=actor)
+                store.put_message(current.replace(error=failure_reason(exc)), actor=actor)
         if current is not None:
             report.retried.append(message.id)
         return
@@ -947,10 +981,14 @@ def deliver_due(
     3. The attempt is recorded, with every item it may carry in `included` and the next try
        in `not_before`, before the transport is called. A message whose stored `attempts`
        differ from those listed was attempted by another run meanwhile, and is neither
-       written nor sent (ruling T14-1), so two overlapping runs send it once.
+       written nor sent (ruling T14-1), so two overlapping runs send it once. One whose
+       stored `attempts` already reach `max_attempts` (every earlier send followed by a
+       crash before its outcome was written) is written FAILED with `MAX_ATTEMPTS_ERROR`,
+       audited `message_failed`, and neither attempted nor sent.
     4. The transport is called outside any batch, with the message's id as its key.
        `RecipientUnreachable` fails it at once; another `TransportError` leaves it pending
-       for a retry, until `max_attempts` fails it; any other exception propagates.
+       for a retry, until `max_attempts` fails it, each with `error` its `failure_reason`
+       (its type and fixed word); any other exception propagates.
     5. It is written SENT, unless a recall, forget, retraction or hold was committed while it
        was rendered or sent: then RECALL, so `recall_due` deletes it. A row another run has
        already written SENT, RECALL or DELETED is left as stored (ruling T11-1).
@@ -1006,8 +1044,9 @@ def _settle_recall(
     actor: str,
 ) -> bool:
     """In one batch that reads the message again: while it is still RECALL, write `state`
-    (DELETED or UNDELETABLE, audited `message_deleted` or `message_undeletable`), or, with
-    `state` None, only its `error`. Whether it was written."""
+    (DELETED or UNDELETABLE, audited `message_deleted` or `message_undeletable`) with
+    `error` (None by default), or, with `state` None, only its `error`. Whether it was
+    written."""
     with store.batch():
         current = store.get_message(message_id)
         if current is None or current.state is not MessageState.RECALL:
@@ -1015,7 +1054,7 @@ def _settle_recall(
         if state is None:
             store.put_message(current.replace(error=error), actor=actor)
             return True
-        store.put_message(current.replace(state=state, error=None), actor=actor)
+        store.put_message(current.replace(state=state, error=error), actor=actor)
         action = "message_deleted" if state is MessageState.DELETED else "message_undeletable"
         audit(
             store,
@@ -1034,10 +1073,16 @@ def recall_due(store: Store, transport: Transport, *, now: datetime, actor: str)
 
     One with no `transport_ref` holds nothing to delete by and makes no transport call: it
     is written UNDELETABLE when it has a `sent_at`, since it was delivered, failing closed
-    (ruling T13-2), and DELETED when it was never delivered. Else `transport.delete(ref)`:
+    (ruling T13-2), and DELETED when it was never delivered, unless it was attempted more
+    than once: an earlier attempt may have delivered a copy, so it is written UNDELETABLE
+    with `error` `RESENT_COPY_ERROR`, never DELETED. Else `transport.delete(ref)`:
     True writes DELETED, audited `message_deleted`; False writes UNDELETABLE, audited
     `message_undeletable`, for the erasure report; a `TransportError` leaves it RECALL with
-    `error` its type name, for the next run. A settled row's `error` is cleared. Each write
+    `error` its `failure_reason`, for the next run. A settled row's `error` is cleared, but for one
+    case: a message attempted more than once is never DELETED, since an earlier attempt that
+    raised `TransportError` may have delivered a copy that has no ref. Its ref is still
+    deleted, and it is written UNDELETABLE: with `error` `RESENT_COPY_ERROR` when the delete
+    answers True (`_surely_held` then leaves it out), with none when it answers False. Each write
     reads the message again and changes nothing once it is no longer RECALL, so an
     overlapping run may send a second delete for a row already settled but never writes
     over it.
@@ -1045,18 +1090,24 @@ def recall_due(store: Store, transport: Transport, *, now: datetime, actor: str)
     settled: list[str] = []
     for message in store.list_messages(states={MessageState.RECALL}):
         ref = message.transport_ref
+        error: str | None = None
         if ref is None:
             delivered = message.sent_at is not None
             outcome = MessageState.UNDELETABLE if delivered else MessageState.DELETED
+            if not delivered and message.attempts > 1:
+                # An earlier attempt may have delivered a copy with no ref.
+                outcome, error = MessageState.UNDELETABLE, RESENT_COPY_ERROR
         else:
             try:
                 gone = transport.delete(ref)
             except TransportError as exc:
                 _settle_recall(
-                    store, message.id, None, error=type(exc).__name__, now=now, actor=actor
+                    store, message.id, None, error=failure_reason(exc), now=now, actor=actor
                 )
                 continue
             outcome = MessageState.DELETED if gone else MessageState.UNDELETABLE
-        if _settle_recall(store, message.id, outcome, now=now, actor=actor):
+            if gone and message.attempts > 1:
+                outcome, error = MessageState.UNDELETABLE, RESENT_COPY_ERROR
+        if _settle_recall(store, message.id, outcome, error=error, now=now, actor=actor):
             settled.append(message.id)
     return settled

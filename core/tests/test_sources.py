@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any, cast
 
 import pytest
@@ -378,6 +379,74 @@ def test_opting_out_discards_every_expired_item_of_the_source(
         assert store.get(item.core.id, INGEST_READER) is None
     assert store.get(allhands.core.id, INGEST_READER) is not None
     assert store.get(added.core.id, INGEST_READER) is not None
+
+
+class _NewOwnerMeanwhile:
+    """A store whose first `get_source_state` answers the state as stored, then stores it
+    with `owner` opted in at `at`: a new owner's opt-in committed after that read."""
+
+    def __init__(self, inner: Store, *, owner: str, at: Any) -> None:
+        self._inner = inner
+        self._owner = owner
+        self._at = at
+        self._raced = False
+
+    def get_source_state(self, name: str) -> Any:
+        state = self._inner.get_source_state(name)
+        if state is not None and not self._raced:
+            self._raced = True
+            moved = state.replace(owner=self._owner, opted_in_at=self._at)
+            self._inner.put_source_state(moved, actor=self._owner)
+        return state
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def test_an_opt_out_that_loses_a_race_with_a_new_owner_is_refused(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    opted_in(store)
+    queued = team_item(None)
+    store.put_candidate(queued)
+    replaced_at = T0 + timedelta(hours=1)
+    wrapped = cast(Store, _NewOwnerMeanwhile(store, owner="p3", at=replaced_at))
+
+    with pytest.raises(NotAuthorised):
+        opt_out(
+            wrapped,
+            "standup",
+            person_id="p1",
+            graph=graph_of(store),
+            now=T0 + timedelta(hours=2),
+            actor="p1",
+        )
+
+    state = store.get_source_state("standup")
+    assert state is not None
+    assert state.owner == "p3"
+    assert state.opted_in_at == replaced_at
+    assert [c.core.id for c in store.list_candidates(None, harvester_ids=["source:standup"])] == [
+        queued.core.id
+    ]
+    last = store.query_audit()[-1]
+    assert (last.action, last.related_id) == ("refused_opt_out", "standup")
+    assert actions(store, "source_opted_out") == []
+
+    # An admin's opt-out holds whoever owns the source by then.
+    wrapped = cast(Store, _NewOwnerMeanwhile(store, owner="p3", at=replaced_at))
+    root = opt_out(
+        wrapped,
+        "standup",
+        person_id="p0",
+        graph=graph_of(store),
+        now=T0 + timedelta(hours=2),
+        actor="p0",
+    )
+    assert root.opted_in_at is None
+    assert root.owner == "p3"
+    assert actions(store, "source_opted_out") == [(None, "standup")]
+    assert store.list_candidates(None, harvester_ids=["source:standup"]) == []
 
 
 def _message(**fields: Any) -> OutboxMessage:

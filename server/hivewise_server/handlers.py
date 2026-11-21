@@ -650,6 +650,8 @@ def source_status(ctx: ServerContext, caller: Caller, config: SourceConfig) -> S
         needs_review=needs_review,
         dropped_chunks=0 if state is None else state.dropped_chunks,
         flagged_chunks=0 if state is None else state.flagged_chunks,
+        last_ignored=0 if state is None else state.last_ignored,
+        last_retrying=0 if state is None else state.last_retrying,
     )
 
 
@@ -689,6 +691,8 @@ def removed_source_status(
         needs_review=0,
         dropped_chunks=state.dropped_chunks,
         flagged_chunks=state.flagged_chunks,
+        last_ignored=state.last_ignored,
+        last_retrying=state.last_retrying,
     )
 
 

@@ -226,3 +226,5 @@ __marimo__/
 kb.toml
 # The Compose deployment's kb.toml files hold no secret and are part of the repository.
 !deploy/compose/**/kb.toml
+# The Compose worker's default meetings folder (HIVEWISE_MEETINGS_DIR unset): transcripts.
+deploy/compose/meetings/

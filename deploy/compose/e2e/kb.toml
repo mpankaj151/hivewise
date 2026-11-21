@@ -1,8 +1,9 @@
 # The compose-e2e run's kb.toml, mounted in place of kb.toml by docker-compose.e2e.yml: the
-# production kb.toml with [oidc] naming the test-only fake issuer and one admin email, and
-# nothing else changed. Never deploy it: that issuer signs anyone in. No secret is written
-# here: the Postgres DSN, the session secret and the OIDC client secret come only from the
-# environment variables each *_env line names, which docker-compose.yml sets.
+# production kb.toml with [oidc] naming the test-only fake issuer, one admin email, and
+# [worker] enabled for the worker profile. Never deploy it: that issuer signs anyone in. No
+# secret is written here: the Postgres DSN, the session secret and the OIDC client secret
+# come only from the environment variables each *_env line names, which docker-compose.yml
+# sets.
 
 [store]
 adapter = "postgres"  # kb server refuses SQLite, which serves a single user
@@ -55,3 +56,6 @@ provider = "fake"
 model = "offline-rules-v1"
 base_url = "http://localhost:11434/v1"
 api_key_env = "HIVEWISE_MODEL_API_KEY"
+
+[worker]
+enabled = true  # the compose-e2e job runs the worker profile; no source, no transport

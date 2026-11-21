@@ -71,12 +71,25 @@ class KBMeta(_Record):
 
 
 class Identities(_Record):
-    """A person's linked identities. Speaker names are linked only once confirmed."""
+    """A person's linked identities. Speaker names are linked only once confirmed.
+
+    `slack_user_id` alone is a claim; it is an address only once `slack_linked_at` records
+    an admin's link (`hivewise_core.identities.slack_address`). `notify_email` is the email
+    the OIDC issuer verified at sign-in, which only sign-in sets.
+    """
 
     oidc_subject: str | None = None
     slack_user_id: str | None = None
     git_email: str | None = None
     speaker_names: list[str] = Field(default_factory=list)
+    slack_linked_at: AwareDatetime | None = None
+    notify_email: str | None = None
+
+    @model_validator(mode="after")
+    def _linked_id(self) -> Self:
+        if self.slack_linked_at is not None and self.slack_user_id is None:
+            raise ValueError("a linked Slack id needs an id")
+        return self
 
 
 class Person(_Record):
@@ -214,6 +227,9 @@ class SourceState(_Record):
     run schedule, and the counts and spend of every run, added up across runs.
 
     `failures` counts consecutive failed runs; `paused` is the reason the source is paused.
+    `last_ignored` and `last_retrying` are the last run's alone: what it passed (items its
+    connector skipped, documents core refused) and the most files one of its fetches could
+    not read, which are tried again (final review I-2).
     """
 
     name: str
@@ -234,6 +250,8 @@ class SourceState(_Record):
     dropped_chunks: int = 0
     flagged_chunks: int = 0
     spend: dict[str, int] = Field(default_factory=dict)
+    last_ignored: int = Field(default=0, ge=0)
+    last_retrying: int = Field(default=0, ge=0)
 
 
 class MessageKind(StrEnum):
@@ -257,7 +275,9 @@ class OutboxMessage(_Record):
     rendered from the store, as it then is, when the message is sent.
 
     `included` names the items whose text any attempt to send it may have carried, written
-    before each attempt; `error` is an exception's type name.
+    before each attempt; `error` is `errors.failure_reason` of the last failure, an
+    exception's type name and, for a transport's, its fixed word
+    (`RecipientUnreachable:slack:no_address`), or a word of the notifier's own.
     """
 
     id: str = Field(min_length=26, max_length=26)

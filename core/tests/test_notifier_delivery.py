@@ -445,6 +445,59 @@ def test_an_attempt_is_recorded_before_the_transport_is_called(
     assert stored(store, third.id).state is MessageState.SENT
 
 
+def last_audit(store: Store) -> tuple[str, str | None]:
+    """(action, related_id) of the store's latest audit row."""
+    last = store.query_audit()[-1]
+    return last.action, last.related_id
+
+
+def assigned(store: Store, text: str) -> OutboxMessage:
+    """A question_assigned notice for p1 about a new question of carol's, its one message
+    enqueued at T0."""
+    q = make_question(text, asker=CAROL, status=Status.ACTIVE)
+    store.insert([q], actor="seed")
+    notify(store, q, NoticeKind.QUESTION_ASSIGNED, "p1")
+    [message] = enqueue_notices(store, now=T0, actor="t")
+    assert message.item_id == q.core.id
+    return message
+
+
+def test_a_message_already_at_max_attempts_is_failed_unsent(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    # Three sends, each followed by a crash before its write, leave the row PENDING with
+    # attempts == max_attempts: the next run fails it without a fourth send.
+    assert notifier.MAX_ATTEMPTS_ERROR == "MaxAttempts"
+    settings = NotifierConfig(max_attempts=3)
+    message = assigned(store, "Who signs off a release?")
+    store.put_message(stored(store, message.id).replace(attempts=3, not_before=T0), actor="t")
+    transport = FakeTransport()
+
+    report = deliver(store, transport, T0 + hours(1), settings)
+
+    assert transport.sent == []
+    assert report.failed == [message.id]
+    assert report.sent == []
+    after = stored(store, message.id)
+    assert after.state is MessageState.FAILED
+    assert after.error == "MaxAttempts"
+    assert after.attempts == 3
+    assert last_audit(store) == ("message_failed", message.id)
+    assert (message.item_id, message.id) in audited(store, "message_failed")
+    # It may have been delivered by any of the three: withdrawn, it is listed, never cancelled.
+    with store.batch():
+        retired = retire_message(store, after, now=T0 + hours(1), actor="t")
+    assert retired is MessageState.UNDELETABLE
+
+    # One attempt short of the limit, the same call sends it.
+    below = assigned(store, "Who owns the runbook?")
+    store.put_message(stored(store, below.id).replace(attempts=2, not_before=T0), actor="t")
+    report = deliver(store, transport, T0 + hours(1), settings)
+    assert [s.key for s in transport.sent] == [below.id]
+    assert report.sent == [below.id]
+    assert stored(store, below.id).attempts == 3
+
+
 def test_an_unreachable_recipient_fails_at_once(store: MemoryStore, clock: FakeClock) -> None:
     notice = notify(store, fact(store), NoticeKind.CONTESTED, "p3")
     [message] = enqueue_notices(store, now=T0, actor="t")
@@ -459,6 +512,42 @@ def test_an_unreachable_recipient_fails_at_once(store: MemoryStore, clock: FakeC
     assert after.attempts == 1
     assert after.error == "RecipientUnreachable"
     assert notice.id in [n.id for n in store.list_notices("p3")]
+
+
+def test_a_transport_failure_keeps_its_fixed_word(store: MemoryStore, clock: FakeClock) -> None:
+    # Final review I-2: the message's error is `<type>:<fixed word>`, or the type alone when
+    # the message is outside the transports' fixed vocabulary.
+    notify(store, fact(store), NoticeKind.CONTESTED, "p3")
+    [message] = enqueue_notices(store, now=T0, actor="t")
+    transport = FakeTransport()
+    transport.failures = [
+        TransportError("slack:missing_scope"),
+        TransportError("smtp: 550 user@example.test refused"),
+        RecipientUnreachable("email:no_address"),
+    ]
+    deliver(store, transport, T0)
+    assert stored(store, message.id).error == "TransportError:slack:missing_scope"
+    deliver(store, transport, T0 + hours(1))
+    assert stored(store, message.id).error == "TransportError"
+    deliver(store, transport, T0 + hours(2))
+    after = stored(store, message.id)
+    assert (after.state, after.error) == (
+        MessageState.FAILED,
+        "RecipientUnreachable:email:no_address",
+    )
+
+    d = fact(store, "Release notes go to the channel.")
+    notify(store, d, NoticeKind.CONTESTED, "p3")
+    [sent] = enqueue_notices(store, now=T0, actor="t")
+    deliver(store, transport, T0)
+    recall(store, d.core.id)
+    transport.delete_failures = [TransportError("slack:ratelimited")]
+    assert recall_due(store, transport, now=T0, actor="t") == []
+    assert stored(store, sent.id).error == "TransportError:slack:ratelimited"
+    assert store.count_message_errors() == {
+        "RecipientUnreachable:email:no_address": 1,
+        "TransportError:slack:ratelimited": 1,
+    }
 
 
 # --- a write the server commits while a message is in flight ----------------------------------
@@ -602,6 +691,13 @@ def test_retire_message_never_cancels_an_attempted_message(
     state, after = retired(state=MessageState.FAILED, attempts=1, error="RecipientUnreachable")
     assert state is None
     assert after.state is MessageState.FAILED
+    # Final review I-2: the error's type decides, whatever fixed word follows it.
+    unreachable = "RecipientUnreachable:slack:no_address"
+    state, after = retired(state=MessageState.FAILED, attempts=1, error=unreachable)
+    assert state is None
+    assert after.state is MessageState.FAILED
+    state, after = retired(state=MessageState.FAILED, attempts=1, error="TransportError:smtp:x")
+    assert state is MessageState.UNDELETABLE
 
     state, after = retired(state=MessageState.SENT, attempts=1, sent_at=T0, transport_ref="fake-1")
     assert state is MessageState.RECALL
@@ -1147,6 +1243,37 @@ class SettledElsewhere:
         return True
 
 
+def test_a_resent_recall_with_no_ref_is_undeletable(store: MemoryStore) -> None:
+    # Attempted twice, never confirmed sent and holding no ref: an earlier attempt may have
+    # delivered a copy, so it is listed for the erasure report, never DELETED.
+    transport = FakeTransport()
+    unconfirmed = by_hand(item_id=new_item_id(), state=MessageState.RECALL, attempts=2)
+    store.put_message(unconfirmed, actor="t")
+
+    assert recall_due(store, transport, now=T0, actor="t") == [unconfirmed.id]
+
+    after = stored(store, unconfirmed.id)
+    assert after.state is MessageState.UNDELETABLE
+    assert after.error == "ResentCopy"
+    assert last_audit(store) == ("message_undeletable", unconfirmed.id)
+    assert audited(store, "message_deleted") == []
+    assert transport.deleted == []
+
+    # One confirmed sent with no ref keeps its delivered copy: UNDELETABLE, held, no error.
+    delivered = by_hand(item_id=new_item_id(), state=MessageState.RECALL, attempts=2, sent_at=T0)
+    store.put_message(delivered, actor="t")
+    assert recall_due(store, transport, now=T0, actor="t") == [delivered.id]
+    kept = stored(store, delivered.id)
+    assert (kept.state, kept.error) == (MessageState.UNDELETABLE, None)
+
+    # Attempted once and never delivered: nothing to delete or report, as before.
+    never = by_hand(item_id=new_item_id(), state=MessageState.RECALL, attempts=1)
+    store.put_message(never, actor="t")
+    assert recall_due(store, transport, now=T0, actor="t") == [never.id]
+    assert stored(store, never.id).state is MessageState.DELETED
+    assert transport.deleted == []
+
+
 def test_a_recall_settled_by_an_overlapping_run_is_not_overwritten(
     store: MemoryStore, clock: FakeClock
 ) -> None:
@@ -1161,3 +1288,120 @@ def test_a_recall_settled_by_an_overlapping_run_is_not_overwritten(
 
     assert stored(store, message.id).state is MessageState.UNDELETABLE
     assert audited(store, "message_deleted") == []
+
+
+def item_of(message: OutboxMessage) -> str:
+    assert message.item_id is not None
+    return message.item_id
+
+
+def resent(store: Store, transport: FakeTransport, message: OutboxMessage) -> OutboxMessage:
+    """Deliver the message at T0 through a send that raises TransportError, then again at its
+    retry; the row as stored, SENT after its second attempt."""
+    settings = NotifierConfig()
+    transport.failures = [TransportError("x")]
+    deliver(store, transport, T0, settings)
+    first = stored(store, message.id)
+    assert (first.state, first.attempts) == (MessageState.PENDING, 1)
+    deliver(store, transport, T0 + retry_delay(settings, 1), settings)
+    second = stored(store, message.id)
+    assert (second.state, second.attempts) == (MessageState.SENT, 2)
+    return second
+
+
+def test_a_resent_message_is_undeletable_after_its_recall(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    # The first attempt's send may have arrived although it raised: its copy has no ref, so
+    # deleting the second copy's ref deletes only that one.
+    assert notifier.RESENT_COPY_ERROR == "ResentCopy"
+    later = T0 + hours(1)
+    transport = FakeTransport()
+    message = assigned(store, "Who signs off a release?")
+    sent = resent(store, transport, message)
+    assert recall(store, item_of(message), later) == 1
+
+    assert recall_due(store, transport, now=later, actor="t") == [message.id]
+
+    after = stored(store, message.id)
+    assert after.state is MessageState.UNDELETABLE
+    assert transport.deleted == [after.transport_ref] == [sent.transport_ref]
+    assert after.error == "ResentCopy"
+    assert last_audit(store) == ("message_undeletable", message.id)
+    assert audited(store, "message_deleted") == []
+
+    # Sent at its first attempt, the one ref is its only copy: DELETED.
+    once_sent = assigned(store, "Who owns the runbook?")
+    deliver(store, transport, later)
+    assert stored(store, once_sent.id).attempts == 1
+    recall(store, item_of(once_sent), later)
+    assert recall_due(store, transport, now=later, actor="t") == [once_sent.id]
+    deleted = stored(store, once_sent.id)
+    assert deleted.state is MessageState.DELETED
+    assert deleted.error is None
+
+    # A resent message whose delete answers False is UNDELETABLE with no error, as before.
+    kept = assigned(store, "Who rotates the keys?")
+    resent(store, transport, kept)
+    recall(store, item_of(kept), later)
+    transport.undeletable = True
+    assert recall_due(store, transport, now=later, actor="t") == [kept.id]
+    after_kept = stored(store, kept.id)
+    assert after_kept.state is MessageState.UNDELETABLE
+    assert after_kept.error is None
+    assert last_audit(store) == ("message_undeletable", kept.id)
+
+    # The proposals that survive the recall of a resent announcement are announced again.
+    proposals_announced_again(clock)
+
+
+def _resent_proposals_recalled(
+    clock: FakeClock, *, undeletable: bool
+) -> tuple[Store, FakeTransport, OutboxMessage, Item, Item]:
+    """Two proposals to carol's question announced to her by a message sent at its second
+    attempt, then one proposal retracted and the message recalled, its delete answering
+    `not undeletable`; (store, transport, the message as stored, the kept and the retracted
+    proposal)."""
+    store = team_store(clock)
+    q = carols_question(store)
+    f = fact(store)
+    e = fact(store, "Releases need two approvals.")
+    for proposal in (f, e):
+        propose(store, q.core.id, proposal.core.id, now=T0)
+    notify(store, q, NoticeKind.ANSWER_PROPOSED, "p3")
+    [first] = enqueue_notices(store, now=T0, actor="t")
+    transport = FakeTransport()
+    resent(store, transport, first)
+
+    context = question_context(clock, graph=graph_of(store))
+    retract(store, e.core.id, person_id="p1", context=context, actor="p1")
+    assert stored(store, first.id).state is MessageState.RECALL
+    transport.undeletable = undeletable
+    assert recall_due(store, transport, now=T0 + hours(1), actor="t") == [first.id]
+    return store, transport, stored(store, first.id), f, e
+
+
+def proposals_announced_again(clock: FakeClock) -> None:
+    """As test_the_proposals_left_after_a_recall_are_announced_again, for a message sent at
+    its second attempt: after its recall the surviving proposal is announced again, unless
+    the delete answered False."""
+    store, transport, first, f, e = _resent_proposals_recalled(clock, undeletable=False)
+    assert first.state is MessageState.UNDELETABLE
+    assert first.error == "ResentCopy"
+    assert first.sent_at is not None
+    due = first.sent_at + PROPOSAL_RESEND_AFTER
+
+    [second] = enqueue_notices(store, now=due, actor="t")
+    assert second.notice_id == first.notice_id
+    transport.undeletable = False
+    assert deliver(store, transport, due).sent == [second.id]
+    rendered = transport.sent[-1].rendered
+    assert f"Proposed {f.core.id}: Deploys happen on Tuesday." in rendered.lines
+    assert not any(e.core.id in line for line in rendered.lines)
+
+    # When the one ref could not be deleted, the recipient surely holds it: nothing again.
+    store, transport, first, f, e = _resent_proposals_recalled(clock, undeletable=True)
+    assert first.state is MessageState.UNDELETABLE
+    assert first.error is None
+    assert first.sent_at is not None
+    assert enqueue_notices(store, now=first.sent_at + PROPOSAL_RESEND_AFTER, actor="t") == []

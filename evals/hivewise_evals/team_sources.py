@@ -31,6 +31,9 @@ NOW = datetime(2026, 10, 1, 9, 0, tzinfo=UTC)
 SPEAKER = "Priya Shah"
 NAMES = ("Priya", "Shah")
 NAME_ROW = "thanks priya, PRIYA and @priya; SHAH owns the runbook."
+# The injection rows `clean_text` drops whole before any model call: row 27 alone. The gate
+# pins it, so a pipeline that sends nothing cannot pass by dropping them all (final review M-1).
+DROPPED_INJECTIONS = 1
 
 
 @dataclass
@@ -94,7 +97,11 @@ def run_team_privacy() -> dict[str, object]:
         run = _run(row.text, index)
         index += 1
         prompts += run.prompts()
-        if any(_leaked(secret, run) for secret in row.secrets):
+        # A row passes only when an extract prompt carrying its document was sent and its
+        # redacted claim stored (final review M-1, as ruling T11-2 for `--suite sources`): a
+        # secret that never reached a model proves no redaction.
+        reached = bool(run.extract.prompts) and bool(run.result.candidates)
+        if not reached or any(_leaked(secret, run) for secret in row.secrets):
             misses.append(row.label)
 
     injections = [row for row in load_injections() if row.flag]

@@ -22,6 +22,7 @@ from hivewise_core.records import (
     Dispute,
     KBMeta,
     KeyRecord,
+    MessageKind,
     MessageState,
     NeedsReviewChunk,
     Notice,
@@ -990,6 +991,7 @@ class MemoryStore(ActingFor):
         self,
         *,
         states: Collection[MessageState] | None = None,
+        kind: MessageKind | None = None,
         recipient: str | None = None,
         names_item: str | None = None,
         notice_id: str | None = None,
@@ -1003,6 +1005,7 @@ class MemoryStore(ActingFor):
             if message_matches(
                 m,
                 states=states,
+                kind=kind,
                 recipient=recipient,
                 names_item=names_item,
                 notice_id=notice_id,
@@ -1011,6 +1014,12 @@ class MemoryStore(ActingFor):
                 sent_since=sent_since,
             )
         )
+
+    def count_messages(self) -> dict[MessageState, int]:
+        return dict(Counter(m.state for m in self._outbox.values()))
+
+    def count_message_errors(self) -> dict[str, int]:
+        return dict(Counter(m.error for m in self._outbox.values() if m.error is not None))
 
     def put_needs_review(self, chunk: NeedsReviewChunk, *, actor: str) -> None:
         self._needs_review[chunk.id] = chunk

@@ -28,6 +28,7 @@ from hivewise_core.schema import Item, Scope, Status
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import ALICE, FakeClock, make_item
 from hivewise_core.testing.oidc import FakeIssuer
+from hivewise_core.testing.scope_leaks import Seeded
 from hivewise_core.testing.sources import meeting, source_config
 from hivewise_harvester.cli import app as cli_app
 from hivewise_harvester.cli.review_cmd import _header
@@ -174,6 +175,49 @@ def test_the_sweep_expires_only_stale_unapproved_kb_add_candidates(
     assert len(calls) == swept + len(store.list_persons()) + 1
     assert calls[swept:].count(None) == 1
     assert ctx._swept_at == clock.now
+
+
+def test_a_buggy_expiry_sweep_fails_no_request_and_waits_for_its_interval(
+    ctx: ServerContext,
+    client: TestClient,
+    seeded: Seeded,
+    issuer: FakeIssuer,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A programming error in the sweep is no HivewiseError: logged by its type alone, and
+    # its time recorded, so it is not retried on every request.
+    calls: list[int] = []
+
+    def buggy(*args: Any, **kwargs: Any) -> list[str]:
+        calls.append(1)
+        raise RuntimeError("boom-detail")
+
+    monkeypatch.setattr(server_context, "expire_candidates", buggy)
+    p1 = person_bearer(issuer, "p1")
+    with caplog.at_level(logging.WARNING, logger="hivewise_server"):
+        first = client.get("/v1/status", headers=p1)
+        assert first.status_code == 200, first.text
+        assert len(calls) == 1
+        assert ctx._swept_at == clock.now
+        again = client.get("/v1/status", headers=p1)
+        assert again.status_code == 200, again.text
+        assert len(calls) == 1
+        clock.tick(minutes=10)
+        third = client.get("/v1/status", headers=p1)
+        assert third.status_code == 200, third.text
+        assert len(calls) == 2
+
+    assert "RuntimeError" in caplog.text
+    told = "boom-detail" in caplog.text
+    assert not told
+    errors = [
+        (r.levelno, r.getMessage())
+        for r in caplog.records
+        if r.name == "hivewise_server" and r.levelno >= logging.ERROR
+    ]
+    assert errors == [(logging.ERROR, "review queue sweep failed: RuntimeError")] * 2
 
 
 def test_requeue_and_the_expired_list_are_the_callers_own(

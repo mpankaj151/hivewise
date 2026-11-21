@@ -17,12 +17,17 @@ class Segment(BaseModel):
 
     `speaker` is a structured field, exempt from name redaction because attribution depends on
     it; it never reaches a model as text (the pipeline replaces it with a label).
+
+    `slack_user` is the author's Slack user id, set only by the Slack connector. It labels the
+    author and links it to a person only through a linked Slack id (ruling R2-1); it never
+    reaches a model either, since a labelled segment carries only its label and text.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     speaker: str | None = None
     text: str
+    slack_user: str | None = None
 
 
 class Document(BaseModel):
@@ -69,6 +74,7 @@ class FetchResult(BaseModel):
     next_cursor: str | None
     waiting: int = Field(default=0, ge=0)  # seen but not yet eligible
     ignored: int = Field(default=0, ge=0)  # seen, eligible, but nothing to harvest (R45)
+    retrying: int = Field(default=0, ge=0)  # seen, but could not be read: tried again (I-2)
 
 
 class Connector(Protocol):

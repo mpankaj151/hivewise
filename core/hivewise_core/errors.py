@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -72,15 +73,54 @@ class RedactionError(HivewiseError):
 
 
 class ConnectorError(HivewiseError):
-    """A connector could not read its source. The message names a type or a status code."""
+    """A connector could not read its source. The message is a word of `CONNECTOR_FAILURE`:
+    `slack:<word>`, `slack:<method>:<word>` or `meetings:<word>`, each word fixed, Slack's own
+    error word or an exception's type, never a path, a name or other server text."""
 
 
 class TransportError(HivewiseError):
     """A transport could not send or delete a message, which may be tried again.
 
-    The message names a type or a status code only.
+    The message is a word of `TRANSPORT_FAILURE`: `slack:<word>`, `email:<Type>`,
+    `smtp:<word>` or `chain:unknown_transport`, never an address or other server text.
     """
 
 
 class RecipientUnreachable(TransportError):
     """The transport has no address for the recipient."""
+
+
+# The fixed vocabularies of `ConnectorError` and `TransportError` messages (final review I-2),
+# each `.fullmatch`ed only on a message of at most `FAILURE_MESSAGE_MAX` characters. Linear: a
+# method's groups each start with the dot the class before excludes, and no class holds `:`.
+CONNECTOR_FAILURE = re.compile(r"(?:slack|meetings):(?:[a-z]+(?:\.[a-zA-Z]+)+:)?[A-Za-z0-9_]{1,64}")
+TRANSPORT_FAILURE = re.compile(r"(?:slack|email|smtp|chain):[A-Za-z0-9_]{1,64}")
+FAILURE_MESSAGE_MAX = 160
+
+
+def fixed_message(exc: BaseException) -> str | None:
+    """The message of a `ConnectorError` or a `TransportError` when it is a word of its
+    vocabulary, else None: a message outside it is never kept, whoever raised it."""
+    if isinstance(exc, ConnectorError):
+        pattern = CONNECTOR_FAILURE
+    elif isinstance(exc, TransportError):
+        pattern = TRANSPORT_FAILURE
+    else:
+        return None
+    message = str(exc)
+    if len(message) > FAILURE_MESSAGE_MAX or pattern.fullmatch(message) is None:
+        return None
+    return message
+
+
+def failure_reason(exc: BaseException) -> str:
+    """What a failure is stored and logged as: `<Type>:<fixed message>`
+    (`ConnectorError:slack:conversations.history:not_in_channel`), or the type alone."""
+    message = fixed_message(exc)
+    name = type(exc).__name__
+    return name if message is None else f"{name}:{message}"
+
+
+def failure_type(reason: str | None) -> str | None:
+    """The exception type a stored `failure_reason` names, None for None."""
+    return None if reason is None else reason.partition(":")[0]

@@ -1343,6 +1343,52 @@ def test_status_lists_every_path_text_leaves_the_machine(tmp_path: Path) -> None
         assert hidden not in line
 
 
+def test_text_leaves_machine_names_each_configured_transport(tmp_path: Path) -> None:
+    """Controller ruling RF1-2: each transport `[notifier] transports` names, in its order,
+    naming its host alone: never the username, sender, password variable or port."""
+    d = str(tmp_path)
+    slack_leaves = (
+        "notices and dispute threads (item claims, excerpts, question text) are sent to "
+        "slack.com by the notifier"
+    )
+    email_leaves = (
+        "notices and dispute threads (item claims, excerpts, question text) are sent to "
+        "smtp.example.test by the notifier"
+    )
+    email = (
+        '[notifier.email]\nhost = "smtp.example.test"\nport = 2525\n'
+        'sender = "kb-sender@example.test"\nusername = "kb-login"\n'
+    )
+    hidden = ("kb-login", "kb-sender", "HIVEWISE_SMTP_PASSWORD", "HIVEWISE_SLACK_BOT_TOKEN", "2525")
+
+    def status_with(toml: str) -> tuple[list[str], str]:
+        (tmp_path / "kb.toml").write_text(toml)
+        code, out = run("status", "--json", "--dir", d)
+        assert code == 0, out
+        code, text = run("status", "--dir", d)
+        assert code == 0, text
+        [line] = [each for each in text.splitlines() if each.startswith("text leaves")]
+        return json.loads(out)["text_leaves_machine"], line
+
+    shown: list[str] = []
+    leaves, line = status_with('[slack]\n[notifier]\ntransports = ["slack", "email"]\n' + email)
+    assert leaves == [slack_leaves, email_leaves]
+    assert line == "text leaves this machine: " + "; ".join(leaves)
+    shown += [line, json.dumps(leaves)]
+
+    # Slack configured but not named: only email leaves.
+    leaves, line = status_with('[slack]\n[notifier]\ntransports = ["email"]\n' + email)
+    assert leaves == [email_leaves]
+    shown += [line, json.dumps(leaves)]
+
+    leaves, line = status_with("[slack]\n" + email)
+    assert leaves == []
+    shown += [line, json.dumps(leaves)]
+
+    told = any(word in out for out in shown for word in hidden)
+    assert not told
+
+
 _REMOTE_LEAVES = (
     "kb's remote commands send their arguments (search queries, questions, projects, feedback "
     "notes, ruling claims, revocation reasons) to kb.example.com"
@@ -4096,15 +4142,15 @@ def test_kb_worker_that_cannot_reach_the_database_for_its_lock_names_the_type_on
     dsn = f"postgresql://synthetic:{password}@127.0.0.1:1/none?connect_timeout=2"
     closed: list[str] = []
     ctx = SimpleNamespace(
-        config=SimpleNamespace(worker=SimpleNamespace(enabled=True), sources=[]),
+        config=SimpleNamespace(worker=SimpleNamespace(enabled=True), sources=[], slack=None),
         close=lambda: closed.append("close"),
     )
     monkeypatch.setattr(logging, "basicConfig", lambda **kw: None)
     for name in ("hivewise_server", "hivewise_core"):
         monkeypatch.setattr(logging.getLogger(name), "level", logging.getLogger(name).level)
     monkeypatch.setattr(hivewise_server.worker.ServerContext, "open", lambda directory: ctx)
-    monkeypatch.setattr(hivewise_server.worker, "build_connectors", lambda sources: {})
-    monkeypatch.setattr(hivewise_server.worker, "build_transport", lambda config: None)
+    monkeypatch.setattr(hivewise_server.worker, "build_connectors", lambda sources, **_: {})
+    monkeypatch.setattr(hivewise_server.worker, "build_transport", lambda ctx: None)
     monkeypatch.setattr(hivewise_server.worker, "open_worker_lock", lambda c: WorkerLock(dsn))
     ticked: list[int] = []
     monkeypatch.setattr(hivewise_server.worker, "tick", lambda ctx, **kw: ticked.append(1))
@@ -4177,6 +4223,16 @@ def test_status_prints_source_and_outbox_lines() -> None:
     ]
     assert lines([status()], OutboxCounts()) == [f"{head} ok"]
     assert lines([], OutboxCounts()) == []
+    # Final review I-2: what the last run passed or could not read, and why messages fail.
+    errors = {"TransportError:slack:missing_scope": 2, "RecipientUnreachable:email:x\n": 1}
+    assert lines(
+        [status(last_ignored=2, last_retrying=3)], OutboxCounts(failed=3, errors=errors)
+    ) == [
+        f"{head} ok",
+        "  last run: 2 ignored, 3 unreadable (tried again next run)",
+        "outbox: 0 pending, 3 failed, 0 not deletable",
+        "outbox errors: RecipientUnreachable:email:x 1, TransportError:slack:missing_scope 2",
+    ]
     assert lines(
         [status(spend={"extract": 120, "screen": 30}, needs_review=1, flagged_chunks=2)],
         OutboxCounts(),

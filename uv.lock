@@ -416,6 +416,7 @@ name = "hivewise-server"
 version = "0.1.0"
 source = { editable = "server" }
 dependencies = [
+    { name = "hivewise-connectors" },
     { name = "hivewise-core" },
     { name = "hivewise-postgres" },
     { name = "httpx" },
@@ -428,6 +429,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "hivewise-connectors", editable = "connectors" },
     { name = "hivewise-core", editable = "core" },
     { name = "hivewise-postgres", editable = "adapters/postgres" },
     { name = "httpx", specifier = ">=0.27,<1" },
