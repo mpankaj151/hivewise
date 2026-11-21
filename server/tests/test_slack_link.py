@@ -51,11 +51,13 @@ def linked_text(person_id: str) -> str:
 
 def _command(client: TestClient, clock: FakeClock, text: str, user: str) -> httpx2.Response:
     """`text` typed after the slash command by `user`, signed at the clock's time."""
+    __tracebackhide__ = True  # a failure here must not print the code it was given
     return slack_post(client, "/slack/commands", command_body(text, user=user), at=clock.now)
 
 
 def link(client: TestClient, clock: FakeClock, code: str, user: str) -> str:
     """The text Slack shows `user` after they type `/kb link <code>`."""
+    __tracebackhide__ = True  # a failure here must not print the code it was given
     text: str = _command(client, clock, f"link {code}", user).json()["text"]
     return text
 
@@ -87,6 +89,7 @@ def _patch(
 def _sealed(fields: dict[str, Any], clock: FakeClock) -> str:
     """`fields` sealed for the purpose "slack" under the harness's session secret, as the
     link page seals a code."""
+    __tracebackhide__ = True  # a failure here must not print the code it was given
     return seal(
         fields, secret=SESSION_SECRET.encode(), now=clock.now, ttl=SLACK_CODE_TTL, purpose="slack"
     )
@@ -94,6 +97,7 @@ def _sealed(fields: dict[str, Any], clock: FakeClock) -> str:
 
 def _page_lines(page: str) -> list[str]:
     """The page's lines of text: its tags dropped, its entities read, blank lines left out."""
+    __tracebackhide__ = True  # a failure here must not print the code it was given
     text = html.unescape(re.sub(r"<[^>]*>", "", page))
     return [line.strip() for line in text.splitlines() if line.strip()]
 
@@ -254,6 +258,18 @@ def test_a_code_links_once(
     assert answer == REFUSED_TEXT
     assert _person(store, "p3").identities.slack_user_id is None
     assert not _holds(store, "U9")
+
+    # A link made with no audit row (seeded) at this instant, and a code issued and typed at
+    # the same instant: only the code's link time being now refuses it, since no LINK_CHANGES
+    # row is at or after its issue time.
+    clock.tick(minutes=1)
+    addressed(store, "p3", slack="U3", now=clock.now)
+    code = slack_code(client)
+    answer = link(client, clock, code, "U3")
+    assert answer == REFUSED_TEXT
+    carol = _person(store, "p3")
+    assert (slack_address(carol), carol.identities.slack_linked_at) == ("U3", clock.now)
+    assert _last(store) == ("refused_link_slack", "anonymous", None, None)
     assert slack.calls == []
 
 
@@ -273,6 +289,7 @@ def test_a_code_that_is_not_one_is_refused_alike(
     def refused_alike(text: str, case: str) -> None:
         """`text` typed as U9 is refused, writes no person and audits one anonymous
         `refused_link_slack` row holding no id."""
+        __tracebackhide__ = True  # a failure here must not print the code it was given
         before = store.list_persons()
         seen = len(store.query_audit())
         answer = _command(client, clock, text, "U9").json()["text"]
@@ -456,30 +473,41 @@ def test_the_code_reaches_no_log_audit_row_or_slack_answer(
     persons(store)
     kept: list[httpx2.Response] = []
 
-    def typed(code: str, user: str) -> str:
-        response = _command(client, clock, f"link {code}", user)
+    def typed(text: str, user: str) -> str:
+        """`text` typed as `user`; its response is kept."""
+        __tracebackhide__ = True  # a failure here must not print the code it was given
+        response = _command(client, clock, text, user)
         kept.append(response)
-        text: str = response.json()["text"]
-        return text
+        answer: str = response.json()["text"]
+        return answer
 
     signed_in("sub-p1")
     alice_code = slack_code(client)
-    linking = typed(alice_code, "U1")
-    assert linking == linked_text("p1")
-    refusal = typed(alice_code, "U9")
-    assert refusal == REFUSED_TEXT
+    linking = typed(f"link {alice_code}", "U1")
+    refusal = typed(f"link {alice_code}", "U9")
     clock.tick(minutes=1)
     signed_in("sub-p3")
     carol_code = slack_code(client)
-    taken = typed(carol_code, "U1")
-    assert taken == TAKEN_TEXT
+    taken = typed(f"link {carol_code}", "U1")
+    # A real code with one word too many reaches the route but never `redeem_code`.
+    extra = typed(f"link {carol_code} again", "U3")
     codes = [alice_code, carol_code]
+    # Each whole code, and each half of it (the sealed payload and its MAC), on its own.
+    secrets = [*codes, *(half for code in codes for half in code.split("."))]
     texts = [caplog.text]
     texts += [event.model_dump_json() for event in store.query_audit()]
     texts += [response.content.decode() for response in kept]
     texts += [json.dumps(form) for _, form in slack.calls]
-    leaked = any(code in text for code in codes for text in texts)
+    leaked = any(secret in text for secret in secrets for text in texts)
+    halved = all(len(code.split(".")) == 2 for code in codes)
+    assert halved
     assert not leaked
+    assert linking == linked_text("p1")
+    assert refusal == REFUSED_TEXT
+    assert taken == TAKEN_TEXT
+    assert extra == REFUSED_TEXT
+    assert _last(store) == ("refused_link_slack", "anonymous", None, None)
+    assert slack_address(_person(store, "p3")) is None
 
 
 def test_link_changes_name_every_action_that_moves_a_link() -> None:
