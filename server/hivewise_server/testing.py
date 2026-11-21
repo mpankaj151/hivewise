@@ -468,6 +468,8 @@ def mcp_call(
 # The line `kb login` prints its link after, and the code the sign-in page shows.
 LOGIN_LINE = "open this link signed in, then run kb login --code <the code it shows>:"
 CLI_CODE = re.compile(r'id="cli-code">([^<]+)<')
+# The link code GET /slack/link shows.
+SLACK_CODE = re.compile(r'id="slack-code">([^<]+)<')
 # The line `kb enrol` prints before its link, and the enrol form's hidden fields.
 ENROL_LINE = re.compile(r"open this link signed in to enrol key (\S+) \([^)]*\):")
 HIDDEN = re.compile(r'<input type="hidden" name="(\w+)" value="([^"]*)">')
@@ -774,6 +776,17 @@ def with_slack(
     fake.calls.clear()
     ctx.slack = app
     return app
+
+
+def slack_code(client: TestClient) -> str:
+    """The link code GET /slack/link shows the person whose session `client` holds. Each
+    check is a bare boolean, so no failure prints the page or its code."""
+    page = client.get("/slack/link")
+    shown = page.status_code == 200
+    assert shown
+    found = SLACK_CODE.search(page.text)
+    assert found is not None
+    return html.unescape(found.group(1))
 
 
 def slack_post(

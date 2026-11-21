@@ -7,30 +7,54 @@ nothing is parsed, no other store row is read and no call is made. A verified bo
 by its reader; anything that is not what Slack sends is acknowledged, 200 with an empty body,
 and ignored. A request from another workspace is acknowledged and ignored too.
 
-What each request does after its acknowledgement runs in a `background` task.
+What each request does after its acknowledgement runs in a `background` task. `/kb link
+<code>` is answered in the HTTP response instead: linking is one store batch.
+
+GET `/slack/link` is the signed-in page that shows a member their link code.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from urllib.parse import urlencode
 
 from starlette.background import BackgroundTask
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
+from hivewise_core.identities import slack_address
 from hivewise_core.ingest_context import audit
+from hivewise_core.records import Person
+from hivewise_core.sanitize import one_line_safe
 from hivewise_server.context import ServerContext
 from hivewise_server.errors import BodyTooLarge
-from hivewise_server.routes import RouteSpec, ctx_of, read_body
+from hivewise_server.principals import session_person
+from hivewise_server.routes import PAGE_CSP_HEADERS, RouteSpec, ctx_of, read_body
+from hivewise_server.routes.enrol import _escape
 from hivewise_server.slack.app import SlackApp, same_workspace, verified
-from hivewise_server.slack.payloads import UrlVerification, read_command, read_event
-from hivewise_server.slack.replies import ephemeral, usage
+from hivewise_server.slack.link import issue_code, redeem_code, redeemed_text
+from hivewise_server.slack.payloads import Command, UrlVerification, read_command, read_event
+from hivewise_server.slack.replies import CODE_REFUSED, ephemeral, usage
 
 TIMESTAMP_HEADER = "x-slack-request-timestamp"
 SIGNATURE_HEADER = "x-slack-signature"
 
 logger = logging.getLogger("hivewise_server")
+
+_LINK_PAGE = """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Link your Slack account</title></head>
+<body>
+<h1>Link your Slack account</h1>
+<p>signed in as {name} ({person_id})</p>
+<p>{linked}</p>
+<p>Your link code, valid for 10 minutes: <code id="slack-code">{code}</code></p>
+<p>in Slack, type: {command} link {code}</p>
+<p>if you did not open this page to link Slack, close it</p>
+</body>
+</html>
+"""
 
 
 def background(job: Callable[[], None]) -> BackgroundTask:
@@ -97,8 +121,26 @@ async def events(request: Request) -> Response:
     return _acknowledged()
 
 
+def _link(ctx: ServerContext, command: Command, words: list[str]) -> Response:
+    """`link <code>`: the code redeemed for the Slack user who typed it, and what that did,
+    in the response. Any other number of words is refused without redeeming anything,
+    audited `refused_link_slack` as `anonymous` with no ids, outside any batch."""
+    if len(words) == 2:
+        return ephemeral(redeemed_text(ctx, redeem_code(ctx, words[1], command.user_id)))
+    audit(
+        ctx.store,
+        action="refused_link_slack",
+        item_id=None,
+        actor="anonymous",
+        now=ctx.clock(),
+    )
+    return ephemeral(CODE_REFUSED.format(url=ctx.public_url))
+
+
 async def commands(request: Request) -> Response:
-    """POST /slack/commands: a command from this workspace is shown how to use the app."""
+    """POST /slack/commands: from this workspace, `link <code>` links the typist (the first
+    word of the cleaned text, compared casefolded); anything else is shown how to use the
+    app."""
     got = await _slack_body(request)
     if isinstance(got, Response):
         return got
@@ -106,6 +148,9 @@ async def commands(request: Request) -> Response:
     command = read_command(body)
     if command is None or not same_workspace(app, command.team_id):
         return _acknowledged()
+    words = one_line_safe(command.text).split(" ")
+    if words[0].casefold() == "link":
+        return _link(ctx, command, words)
     return ephemeral(usage(ctx, app))
 
 
@@ -117,8 +162,59 @@ async def interactions(request: Request) -> Response:
     return _acknowledged()
 
 
+def _link_page(ctx: ServerContext, app: SlackApp, person: Person) -> str:
+    """The page showing `person` a new link code and their linked Slack account, every value
+    escaped."""
+    address = slack_address(person)
+    linked_at = person.identities.slack_linked_at
+    if address is None or linked_at is None:
+        linked = "linked Slack account: none"
+    else:
+        linked = f"linked Slack account: {address} since {linked_at.isoformat()}"
+    values = {
+        "name": person.display_name,
+        "person_id": person.person_id,
+        "linked": linked,
+        "code": issue_code(ctx, person),
+        "command": app.config.command,
+    }
+    return _LINK_PAGE.format(**{name: _escape(value) for name, value in values.items()})
+
+
+async def link_page(request: Request) -> Response:
+    """GET /slack/link: the signed-in person's link code, valid for SLACK_CODE_TTL.
+
+    404 while the app is off. A request carrying an Authorization header is 400
+    `session_only`, the cookie unread: a bearer is not a sign-in. Without a session the
+    browser signs in and comes back here. The page runs nothing and is never cached; the code
+    is audited `issue_slack_code` for the person, with no part of it.
+    """
+    ctx = ctx_of(request)
+    app = ctx.slack
+    if app is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if "authorization" in request.headers:
+        return JSONResponse({"error": "session_only"}, status_code=400)
+    person = session_person(request, ctx)
+    if person is None:
+        return RedirectResponse(
+            "/auth/login?" + urlencode({"next": "/slack/link"}), status_code=302
+        )
+    page = _link_page(ctx, app, person)
+    audit(
+        ctx.store,
+        action="issue_slack_code",
+        item_id=None,
+        actor=person.person_id,
+        related_id=None,
+        now=ctx.clock(),
+    )
+    return HTMLResponse(page, headers={**PAGE_CSP_HEADERS, "Cache-Control": "no-store"})
+
+
 ROUTES: list[RouteSpec] = [
     ("/slack/events", ["POST"], events),
     ("/slack/commands", ["POST"], commands),
     ("/slack/interactions", ["POST"], interactions),
+    ("/slack/link", ["GET"], link_page),
 ]
