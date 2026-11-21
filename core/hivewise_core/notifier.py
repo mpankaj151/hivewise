@@ -334,17 +334,22 @@ def _keep_thread(
 
 def _close_action(
     store: Store, opened: OutboxMessage, *, graph: ScopeGraph
-) -> Literal["close", "retire", "resend"] | None:
+) -> Literal["close", "retire", "resend", "retire_resend"] | None:
     """What a SENT `opened` thread needs once its dispute is closed, read without writing:
     "close" (a `closed` message among the same members), "retire" (its members changed, so
-    the thread is recalled), "resend" (the ruling to each participant alone), or None.
+    the thread is recalled), "resend" (the ruling to each participant alone),
+    "retire_resend" (both, in that order), or None.
 
     A dispute whose `closed` message was SENT is settled. One with a `closed` message in
     another state (pending, cancelled, failed or recalled) gets none again, but its thread is
-    still retired when its members change, so no one who left keeps it. When the members
-    are the same and a `closed` message FAILED with `RecipientUnreachable` (a member's Slack
-    link was lost or changed, so the thread's conversation cannot be posted to), the ruling
-    is resent, once: never while the dispute has a `ruled` message in any state.
+    still retired when its members change, so no one who left keeps it. The ruling is
+    resent, once (never while the dispute has a `ruled` message in any state), when a
+    `closed` message FAILED with `RecipientUnreachable` (a member's Slack link was lost or
+    changed, so the thread's conversation cannot be posted to); and, when the members have
+    changed, also when one was CANCELLED, never sent (ruling T4-1). A `ruled` message goes
+    to one current participant alone and is rendered again when it is sent, so no one who
+    left gets it. With the members unchanged, a CANCELLED `closed` message (its ruling
+    withdrawn, or its thread no longer the SENT one) is not resent.
     """
     if opened.state is not MessageState.SENT or opened.event != "opened":
         return None
@@ -355,16 +360,19 @@ def _close_action(
     closed = [m for m in messages if m.event == "closed"]
     if any(m.state is MessageState.SENT for m in closed):
         return None
-    if set(dispute_participants(dispute, store=store, graph=graph)) != set(opened.recipients):
-        # The conversation still holds a member who may no longer read the ruling.
-        return "retire"
+    changed = set(dispute_participants(dispute, store=store, graph=graph)) != set(opened.recipients)
     if not closed:
-        return "close"
+        # A changed conversation still holds a member who may no longer read the ruling.
+        return "retire" if changed else "close"
     unreachable = any(
         m.state is MessageState.FAILED and failure_type(m.error) == "RecipientUnreachable"
         for m in closed
     )
-    if unreachable and not any(m.event == "ruled" for m in messages):
+    cancelled = any(m.state is MessageState.CANCELLED for m in closed)
+    once = not any(m.event == "ruled" for m in messages)
+    if changed:
+        return "retire_resend" if once and (unreachable or cancelled) else "retire"
+    if unreachable and once:
         return "resend"
     return None
 
@@ -390,15 +398,16 @@ def _close_thread(
     store: Store, opened_id: str, *, graph: ScopeGraph, now: datetime, actor: str
 ) -> list[OutboxMessage]:
     """Inside the caller's batch: `_close_action` on the message as stored now, carried out;
-    the messages created: none, the one `closed` message, or on "resend" one `ruled`
-    message per current participant. The thread is retired only on "retire"."""
+    the messages created: none, the one `closed` message, or on "resend" and
+    "retire_resend" one `ruled` message per current participant. The thread is retired only
+    on "retire" and "retire_resend", before any `ruled` message is made."""
     opened = store.get_message(opened_id)
     if opened is None or opened.dispute_id is None:
         return []
     action = _close_action(store, opened, graph=graph)
-    if action == "retire":
+    if action in ("retire", "retire_resend"):
         retire_message(store, opened, now=now, actor=actor)
-    if action == "resend":
+    if action in ("resend", "retire_resend"):
         dispute = store.get_dispute(opened.dispute_id)
         if dispute is None:
             return []
@@ -437,11 +446,12 @@ def enqueue_dispute_threads(
     every tick. A SENT `opened` message whose dispute is closed and has no `closed` message
     in any state gets one in its conversation, unless its members changed: then it is
     retired and none is created. Its thread is retired too when its members change after a
-    `closed` message that was never sent. When the members are unchanged and the `closed`
-    message FAILED with `RecipientUnreachable`, the ruling is sent once to each current
-    participant alone (`ruled` messages, in no conversation), all in the same batch, and the
-    thread is left as it is. Only a thread that needs one of these opens a batch, which
-    reads it again.
+    `closed` message that was never sent. When the `closed` message FAILED with
+    `RecipientUnreachable`, or the members changed and it was CANCELLED, the ruling is sent
+    once to each current participant alone (`ruled` messages, in no conversation), all in
+    the same batch: the thread is left as it is when its members are unchanged, and retired
+    first when they changed (ruling T4-1). Only a thread that needs one of these opens a
+    batch, which reads it again.
     """
     created: list[OutboxMessage] = []
     for dispute in store.list_disputes(open_only=True):

@@ -361,7 +361,7 @@ def test_a_ruling_not_every_recipient_may_read_is_named_by_id(
     assert stored(store, closed.id).included == []
 
 
-def test_a_closed_message_whose_recipients_left_is_not_sent(
+def test_a_closed_message_whose_recipients_left_is_not_sent_and_the_ruling_is_resent(
     store: MemoryStore, clock: FakeClock, dispute: Dispute
 ) -> None:
     [opened] = threads(store, T0)
@@ -374,9 +374,15 @@ def test_a_closed_message_whose_recipients_left_is_not_sent(
     assert report.cancelled == [closed.id]
     assert len(transport.sent) == 1
 
-    # the thread the departed member still holds is recalled, and nothing more is made
-    assert threads(store, T0 + hours(2)) == []
+    # The thread the departed member still holds is recalled, and the ruling goes to each
+    # current participant alone instead (ruling T4-1), once.
+    [ruled] = threads(store, T0 + hours(2))
     assert stored(store, opened.id).state is MessageState.RECALL
+    assert (ruled.event, ruled.recipients, ruled.conversation) == ("ruled", ["p1"], None)
+    deliver(store, transport, T0 + hours(2))
+    assert stored(store, ruled.id).state is MessageState.SENT
+    sent = transport.sent[-1]
+    assert (sent.recipients, sent.rendered.lines) == (["p1"], ["Closed without a ruling."])
     assert threads(store, T0 + hours(3)) == []
 
 
@@ -483,6 +489,32 @@ def test_a_ruling_the_thread_cannot_take_goes_to_each_participant(
     [opened] = [m for m in store.list_messages(dispute_id=dispute.id) if m.event == "opened"]
     assert opened.state is MessageState.SENT
     assert threads(store, clock.tick(minutes=1)) == []  # once: no second ruled message
+
+
+def test_a_member_who_leaves_after_the_ruling_failed_still_gets_it_resent(
+    store: MemoryStore, dispute: Dispute, clock: FakeClock
+) -> None:
+    # Ruling T4-1: the members change after the closed message failed unreachable. The
+    # thread is retired, then the ruling goes to each current participant alone, once.
+    transport = FakeTransport()
+    r = ruled_thread(store, dispute, transport, clock)
+    transport.failures.append(RecipientUnreachable("slack:no_address"))
+    assert deliver(store, transport, clock.tick(minutes=1)).failed  # the closed message
+    set_teams(store, "p3", [])
+    [opened] = [m for m in store.list_messages(dispute_id=dispute.id) if m.event == "opened"]
+
+    made = threads(store, clock.tick(minutes=1))
+
+    assert stored(store, opened.id).state is MessageState.RECALL
+    assert [(m.event, m.recipients, m.conversation) for m in made] == [("ruled", ["p1"], None)]
+    deliver(store, transport, clock.tick(minutes=1))
+    sent = transport.sent[-1]
+    assert (sent.recipients, sent.rendered.lines) == (
+        ["p1"],
+        [f"Ruling {r.core.id}: {r.core.claim}"],
+    )
+    assert threads(store, clock.tick(minutes=1)) == []  # once
+    assert threads(store, clock.tick(hours=48)) == []
 
 
 def test_a_ruling_is_resent_once_whatever_happens_to_its_messages(
