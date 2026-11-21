@@ -19,11 +19,11 @@ from __future__ import annotations
 import re
 
 from hivewise_connectors.slack_channel import slack_plain
-from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound, StoreError
+from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound, QuestionNotOpen
 from hivewise_core.identities import person_for_slack_user
 from hivewise_core.ingest_context import audit
 from hivewise_core.notifier import Action, apply_action
-from hivewise_core.questions import QUESTION_MAX, QUESTION_NOT_OPEN
+from hivewise_core.questions import QUESTION_MAX
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.serving import Answer
@@ -299,9 +299,9 @@ def _settled(ctx: ServerContext, caller: Caller, action: Action, *, person_id: s
     """What `action` did for `person_id`, the caller's person, through the notifier's own
     `apply_action` in the acting block: CONFIRMED or REJECTED; NOT_FOUND for NotFound and
     NotAuthorised alike, so a presser who may not settle the question learns nothing of it;
-    NOT_OPEN for a question that is not active (a second press: the StoreError
-    QUESTION_NOT_OPEN, raised only after the presser is found to read the question);
-    REFUSED with the type of any other HivewiseError or ValueError."""
+    NOT_OPEN for a question that is not active (a second press: QuestionNotOpen, raised only
+    after the presser is found to read the question); REFUSED with the type of any other
+    HivewiseError or ValueError."""
     try:
         with caller.acting(ctx.store):
             apply_action(
@@ -313,10 +313,8 @@ def _settled(ctx: ServerContext, caller: Caller, action: Action, *, person_id: s
             )
     except (NotFound, NotAuthorised):
         return NOT_FOUND
-    except StoreError as exc:
-        if str(exc) == QUESTION_NOT_OPEN:
-            return NOT_OPEN
-        return REFUSED.format(type=type(exc).__name__)
+    except QuestionNotOpen:
+        return NOT_OPEN
     except (HivewiseError, ValueError) as exc:
         return REFUSED.format(type=type(exc).__name__)
     done = CONFIRMED if action.kind == "confirm_answer" else REJECTED

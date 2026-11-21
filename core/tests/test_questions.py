@@ -23,7 +23,13 @@ import pytest
 
 from hivewise_core import questions as questions_module
 from hivewise_core.classify import ClassifyRole
-from hivewise_core.errors import BudgetExhausted, NotAuthorised, NotFound, StoreError
+from hivewise_core.errors import (
+    BudgetExhausted,
+    NotAuthorised,
+    NotFound,
+    QuestionNotOpen,
+    StoreError,
+)
 from hivewise_core.ingest import WriteOutcome, ingest
 from hivewise_core.ingest_context import INGEST_READER, IngestContext, audit, has_open_notice
 from hivewise_core.memory_store import MemoryStore
@@ -740,7 +746,7 @@ def test_confirm_refuses_in_the_order_that_tells_a_stranger_nothing(
     assert _audited(store, "refused_confirm_answer") == [qid, done.core.id, rotation.core.id]
 
     # An answered question is not open.
-    with pytest.raises(StoreError, match="^question is not open$"):
+    with pytest.raises(QuestionNotOpen, match="^question is not open$"):
         _confirm(store, clock, done.core.id, log_answer.core.id, "p3")
 
     # A proposal superseded since it was made is no longer available.

@@ -35,7 +35,13 @@ from typing import Literal, NoReturn
 
 from pydantic import BaseModel
 
-from hivewise_core.errors import BudgetExhausted, NotAuthorised, NotFound, StoreError
+from hivewise_core.errors import (
+    BudgetExhausted,
+    NotAuthorised,
+    NotFound,
+    QuestionNotOpen,
+    StoreError,
+)
 from hivewise_core.ingest import ingest
 from hivewise_core.ingest_context import (
     INGEST_READER,
@@ -295,9 +301,6 @@ def kb_ask(
 _CONFIRMABLE = frozenset({Status.ACTIVE, Status.ANSWERED})
 _NOT_ASKER_OR_EXPERT = "not the question's asker or its expert"
 _UNAVAILABLE = "the proposed answer is no longer available"
-# The StoreError message of a confirm or reject of a question that is not active: a caller
-# that tells it apart (the Slack buttons) compares the message, so the type stays StoreError.
-QUESTION_NOT_OPEN = "question is not open"
 
 
 def _state(question: Item) -> QuestionState:
@@ -363,7 +366,7 @@ def _checked(
     if not context.graph.can_read(person_id, str(question.core.scope)):
         _refuse(store, question_id, refusal=refusal, context=context, actor=actor)
     if question.status is not Status.ACTIVE:
-        raise StoreError(QUESTION_NOT_OPEN)
+        raise QuestionNotOpen("question is not open")
     proposed = answer_id in _state(question).proposed_answers
     # A proposal the person cannot read answers as one never made (ruling T7-1), so no
     # refusal tells a reader of the question that an item they cannot read was proposed.
@@ -379,7 +382,7 @@ def _still_open(store: Store, question_id: str, answer_id: str) -> Item:
     answer. Its refusals write no audit row, since they are inside the batch."""
     question = store.get(question_id, INGEST_READER)
     if question is None or question.status is not Status.ACTIVE:
-        raise StoreError(QUESTION_NOT_OPEN)
+        raise QuestionNotOpen("question is not open")
     if answer_id not in _state(question).proposed_answers:
         raise NotFound(answer_id)
     return question
@@ -425,7 +428,7 @@ def confirm_answer(
        audit row, exactly as an absent id.
     2. `person_id` cannot read the question's scope: audited `refused_confirm_answer`,
        outside any batch, then `NotAuthorised`.
-    3. The question is not active: `StoreError("question is not open")`.
+    3. The question is not active: `QuestionNotOpen("question is not open")`, a StoreError.
     4. `answer_id` is not among its proposals, or is one `person_id` cannot read through
        `context.graph.reader(person_id)` (one with no row included):
        `NotFound(answer_id)`, alike for each (ruling T7-1).
