@@ -807,6 +807,14 @@ def test_a_link_code_in_a_mention_is_spent_at_once(
         "<@U0BOT> is ({code}). mine?",
         "<@U0BOT> \x00 {code}",
         "<@U0BOT> {code}" + " too long" * 60,
+        # Final re-review G-1: a dead code or code-shaped word first, Slack italics, a hyphen,
+        # a format character the cleaned text drops, and the app's mention glued on.
+        "<@U0BOT> link {old} did not work, so {code}",
+        "<@U0BOT> old abc." + "0" * 64 + " new {code}",
+        "<@U0BOT> my code is _{code}_",
+        "<@U0BOT> link -{code}",
+        "<@U0BOT> code\u200b{code}",
+        "hi<@U0BOT>{code}",
     ],
 )
 def test_a_code_anywhere_in_a_mention_is_spent_at_once_and_never_asked(
@@ -832,9 +840,11 @@ def test_a_code_anywhere_in_a_mention_is_spent_at_once_and_never_asked(
     everyone(slack)
     clock.tick(minutes=1)  # so the code does not seal the instant it is redeemed at
     signed_in("sub-p1")
+    old = slack_code(client)
+    clock.tick(minutes=11)  # `old` is expired, and still a code's shape
     code = slack_code(client)
     seen = len(store.query_audit())
-    mentioned(client, clock, typed.format(code=code), "U1")
+    mentioned(client, clock, typed.format(code=code, old=old), "U1")
     [reply] = slack.ephemeral
     spent = reply.params["user"] == "U1" and reply.params["text"] == slack_escape(
         LINKED.format(person_id="p1") + " " + code_seen(ctx, slack_app(ctx))
@@ -843,7 +853,9 @@ def test_a_code_anywhere_in_a_mention_is_spent_at_once_and_never_asked(
     # Bare booleans: a failure here must not print a form that may hold the code.
     never_asked = slack.posted == [] and counted.calls == 0 and spy.prompts == []
     assert never_asked
-    assert [r.action for r in store.query_audit()[seen:]] == ["put_person", "link_slack"]
+    actions = [r.action for r in store.query_audit()[seen:]]
+    assert actions.count("link_slack") == 1
+    assert set(actions) <= {"put_person", "link_slack", "refused_link_slack"}
     # U9, who saw it in the channel, types it privately: refused, and alice keeps U1.
     taken = slack_post(
         client, "/slack/commands", command_body("link " + code, user="U9"), at=clock.now
@@ -856,13 +868,70 @@ def test_a_code_anywhere_in_a_mention_is_spent_at_once_and_never_asked(
     held = any(p.identities.slack_user_id == "U9" for p in store.list_persons())
     assert not held
 
-    secrets = [code, *code.split(".")]
+    secrets = [code, *code.split("."), old, *old.split(".")]
     texts = [*spy.prompts, caplog.text, taken.content.decode()]
     texts += [repr(row) for row in store.query_audit()]
     texts += [json.dumps(form) for _, form in slack.calls]
     leaked = any(secret in text for secret in secrets for text in texts)
-    halved = len(code.split(".")) == 2
+    halved = len(code.split(".")) == 2 and len(old.split(".")) == 2
     assert halved
+    assert not leaked
+
+
+@pytest.mark.parametrize("first_of", ["alice", "carol"])
+def test_two_live_codes_in_one_mention_are_both_spent(
+    client: TestClient,
+    ctx: ServerContext,
+    store: Store,
+    seeded: Seeded,
+    slack: FakeSlack,
+    clock: FakeClock,
+    signed_in: Callable[..., Person],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    first_of: str,
+) -> None:
+    # Final re-review G-1: every code in the text is redeemed, not only the first, so none
+    # stays live where the channel read it. With `first_of` carol, carol's live code comes
+    # first and is `taken` for U1 (ruling R2-3), so alice's own code after it is spent only
+    # when it is redeemed too.
+    caplog.set_level(logging.DEBUG)
+    with_slack(ctx, slack)
+    spy = RecordingCompleter(ctx.answerer)
+    ctx.answerer = spy
+    counted = _Counting(monkeypatch)
+    link_team(store)
+    everyone(slack)
+    clock.tick(minutes=1)
+    signed_in("sub-p3" if first_of == "carol" else "sub-p1")
+    first = slack_code(client)
+    clock.tick(minutes=1)
+    signed_in("sub-p1")
+    second = slack_code(client)
+    distinct = first != second
+    assert distinct
+    mentioned(client, clock, f"<@U0BOT> {first} or maybe {second}", "U1")
+    [reply] = slack.ephemeral
+    spent = reply.params["text"] == slack_escape(
+        LINKED.format(person_id="p1") + " " + code_seen(ctx, slack_app(ctx))
+    )
+    assert spent
+    never_asked = slack.posted == [] and counted.calls == 0 and spy.prompts == []
+    assert never_asked
+    for code in (first, second) if first_of == "alice" else (second,):
+        typed = slack_post(
+            client, "/slack/commands", command_body("link " + code, user="U9"), at=clock.now
+        )
+        refused_text = typed.json()["text"] == slack_escape(CODE_REFUSED.format(url=TEST_ORIGIN))
+        assert refused_text
+    alice = store.get_person("p1")
+    assert alice is not None and alice.identities.slack_user_id == "U1"
+    held = any(p.identities.slack_user_id == "U9" for p in store.list_persons())
+    assert not held
+    secrets = [first, second, *first.split("."), *second.split(".")]
+    texts = [*spy.prompts, caplog.text, *(repr(row) for row in store.query_audit())]
+    texts += [json.dumps(form) for _, form in slack.calls]
+    leaked = any(secret in text for secret in secrets for text in texts)
     assert not leaked
 
 

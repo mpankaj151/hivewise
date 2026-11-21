@@ -9,13 +9,15 @@ the person at or after its issue time (ruling R5-2), and every redemption writes
 `link_slack` and stores a new link time, so a code links once. No table holds a code.
 
 A code is a secret: it is never logged, audited, sent to Slack or passed to a model; only the
-signed-in page that issued it shows it. So any text typed into Slack that holds one, in any
-position (`code_in`), is a link attempt and nothing else (ruling T8-2).
+signed-in page that issued it shows it. So any text typed into Slack that holds a sealed
+value's MAC, in any position and whatever is glued to it (`codes_in`), is a link attempt and
+nothing else, and every code in it is redeemed (`redeem_codes`; rulings T8-2 and FR-1).
 """
 
 from __future__ import annotations
 
 import re
+import string
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
@@ -35,10 +37,15 @@ SLACK_CODE_TTL = timedelta(minutes=10)
 # PATCH /v1/persons on a person whose claim a link cleared; `update_person` is every PATCH of
 # the person, which names no field, so every one counts.
 LINK_CHANGES = frozenset({"link_slack", "unlink_slack", "update_person"})
-# Text shaped like a sealed value (`seal`): unpadded base64url, a ".", and 64 lowercase hex
-# digits. The look-behind lets a match start only where a run of base64url characters starts,
-# so one search is linear in the text (ruling R7-1).
-CODE_SHAPE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]+\.[0-9a-f]{64}")
+# A sealed value's MAC (`seal`): 64 lowercase hex digits, after its "." and its payload.
+# Matched only at a fixed place and length, so it never backtracks (ruling R7-1).
+CODE_MAC = re.compile(r"[0-9a-f]{64}")
+# The characters of a sealed value's payload: unpadded base64url.
+PAYLOAD_CHARS = frozenset(string.ascii_letters + string.digits + "-_")
+# The longest payload a link code can have. Its sealed JSON (a person id, a Slack id, two ISO
+# times, the expiry and the purpose) is well under 384 characters, so under 512 as base64url.
+# It bounds the start offsets tried before each MAC, so a search is linear in the text.
+CODE_PAYLOAD_MAX = 512
 
 
 class Redeemed(BaseModel):
@@ -63,12 +70,52 @@ def _sealed_state(person: Person) -> tuple[str, str]:
     return person.identities.slack_user_id or "", _linked_at(person)
 
 
-def code_in(text: str) -> str | None:
-    """The first text in `text` shaped like a link code (CODE_SHAPE), whatever the words
-    around it and wherever it is; None when there is none. A session cookie or any other
-    sealed value has the same shape, so it is found too, and refused when redeemed."""
-    found = CODE_SHAPE.search(text)
-    return None if found is None else found.group(0)
+class Codes(BaseModel):
+    """What `codes_in` found: `seen`, whether any text holds a "." followed by 64 lowercase
+    hex digits (a sealed value's MAC, live or not); `codes`, each distinct link code in them
+    that unseals now, in the order found."""
+
+    model_config = ConfigDict(frozen=True)
+
+    seen: bool
+    codes: tuple[str, ...]
+
+
+def codes_in(ctx: ServerContext, *texts: str) -> Codes:
+    """Every link code in `texts` (a Slack request's raw text and its cleaned text), whatever
+    is glued to it and wherever it is (ruling FR-1).
+
+    Each "." followed by exactly 64 lowercase hex digits (CODE_MAC, whatever follows them) is
+    a mark. For each mark every start offset in the run of PAYLOAD_CHARS before the ".", at
+    most CODE_PAYLOAD_MAX characters back, is tried, and each candidate that `unseal` accepts
+    for the purpose "slack" is kept. So a code glued after other base64url characters (Slack's
+    `_italics_`, a hyphen, a word a dropped format character or mention joined to it) is
+    found, and so is every code after a dead one. One clock read; linear in the text."""
+    now = ctx.clock()
+    seen = False
+    codes: list[str] = []
+    for text in texts:
+        dot = text.find(".")
+        while dot != -1:
+            end = dot + 65
+            if CODE_MAC.fullmatch(text, dot + 1, end) is not None:
+                seen = True
+                start = dot
+                while (
+                    start > 0
+                    and dot - start < CODE_PAYLOAD_MAX
+                    and text[start - 1] in PAYLOAD_CHARS
+                ):
+                    start -= 1
+                for offset in range(start, dot):
+                    candidate = text[offset:end]
+                    if candidate in codes:
+                        continue
+                    payload = unseal(candidate, secret=ctx.session_secret, now=now, purpose="slack")
+                    if payload is not None:
+                        codes.append(candidate)
+            dot = text.find(".", dot + 1)
+    return Codes(seen=seen, codes=tuple(codes))
 
 
 def issue_code(ctx: ServerContext, person: Person) -> str:
@@ -195,14 +242,25 @@ def redeem_code(ctx: ServerContext, code: str, slack_user: str) -> Redeemed:
         redeemed = _redeem(ctx, read, slack_user, now)
     if redeemed.outcome != "linked":
         actor = redeemed.person_id if redeemed.outcome == "taken" else None
-        audit(
-            ctx.store,
-            action="refused_link_slack",
-            item_id=None,
-            actor=actor or "anonymous",
-            now=now,
-        )
+        _refused(ctx, actor=actor or "anonymous", now=now)
     return redeemed
+
+
+def _refused(ctx: ServerContext, *, actor: str, now: datetime) -> None:
+    """One `refused_link_slack` audit row, holding no part of any code, outside any batch."""
+    audit(ctx.store, action="refused_link_slack", item_id=None, actor=actor, now=now)
+
+
+def redeem_codes(ctx: ServerContext, found: Codes, slack_user: str) -> Redeemed:
+    """Every code `codes_in` found redeemed for `slack_user`, in order (`redeem_code`), so
+    none stays live where the text was seen (ruling FR-1); what the first that linked did,
+    else what the first did. With none, a mark that unsealed as no code: `refused`, audited
+    `refused_link_slack` as `anonymous`. A code `taken` spends nothing (ruling R2-3)."""
+    results = [redeem_code(ctx, code, slack_user) for code in found.codes]
+    if not results:
+        _refused(ctx, actor="anonymous", now=ctx.clock())
+        return Redeemed(outcome="refused")
+    return next((r for r in results if r.outcome == "linked"), results[0])
 
 
 def redeemed_text(ctx: ServerContext, redeemed: Redeemed) -> str:

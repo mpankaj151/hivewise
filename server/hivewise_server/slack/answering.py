@@ -33,7 +33,7 @@ from hivewise_server.context import ServerContext
 from hivewise_server.handlers import AnswerArgs, AskArgs
 from hivewise_server.principals import Caller, Forbidden, person_caller
 from hivewise_server.slack.app import SlackApp
-from hivewise_server.slack.link import code_in, redeem_code, redeemed_text
+from hivewise_server.slack.link import Codes, codes_in, redeem_codes, redeemed_text
 from hivewise_server.slack.payloads import BlockAction, Mention
 from hivewise_server.slack.replies import (
     ASK_BLOCKED,
@@ -213,35 +213,36 @@ def _private(app: SlackApp, mention: Mention, message: SlackMessage) -> Sent | N
     return post_private(app, user=mention.user, channel=mention.channel, message=message)
 
 
-def _spend_in_mention(ctx: ServerContext, app: SlackApp, mention: Mention, code: str) -> None:
-    """A code typed in a mention, in any position and among any words: spent at once for the
-    mentioner (rulings R2-1 and T8-2), so no one else in the channel, which saw it, can redeem
-    it; what that did is told privately with CODE_SEEN. The mention is never asked."""
-    redeemed = redeem_code(ctx, code, mention.user)
+def _spend_in_mention(ctx: ServerContext, app: SlackApp, mention: Mention, found: Codes) -> None:
+    """Codes typed in a mention, in any position, among any words and whatever is glued to
+    them: every one spent at once for the mentioner (rulings R2-1, T8-2 and FR-1), so no one
+    else in the channel, which saw them, can redeem one; what that did is told privately with
+    CODE_SEEN. The mention is never asked."""
+    redeemed = redeem_codes(ctx, found, mention.user)
     _private(app, mention, plain(redeemed_text(ctx, redeemed) + " " + code_seen(ctx, app)))
 
 
 def answer_mention(ctx: ServerContext, app: SlackApp, mention: Mention) -> None:
     """A mention of the app, answered as the person the mentioner's Slack id is linked to.
 
-    In this order: the app's own mention is ignored; a question (`mention_question`) or raw
-    text holding a link code anywhere (`code_in`) spends it for the mentioner and is never
-    asked, whoever typed it; text holding U+0000 is UNUSABLE; a question whose first word,
-    casefolded, is `link` shows how to link, redeeming nothing; a mentioner linked to no one
-    is told how to link and nothing else; no question or `help` shows the usage, and a
-    question past QUESTION_MAX is TOO_LONG. Then, when `thread_scope` names a scope, the
-    answer comes from a `kb_answer` call scoped to it, read as that scope alone; an answered
-    or disputed one goes in the thread only when `thread_scope` names the same scope again
-    right before it is sent, and privately otherwise. With no thread scope the question is
-    answered privately from what the person can read. Each reply Slack took of an answered
-    or disputed answer is audited.
+    In this order: the app's own mention is ignored; raw text or a question
+    (`mention_question`) holding a sealed value's MAC anywhere (`codes_in`) spends every code
+    in it for the mentioner and is never asked, whoever typed it; text holding U+0000 is
+    UNUSABLE; a question whose first word, casefolded, is `link` shows how to link,
+    redeeming nothing; a mentioner linked to no one is told how to link and nothing else; no
+    question or `help` shows the usage, and a question past QUESTION_MAX is TOO_LONG. Then,
+    when `thread_scope` names a scope, the answer comes from a `kb_answer` call scoped to it,
+    read as that scope alone; an answered or disputed one goes in the thread only when
+    `thread_scope` names the same scope again right before it is sent, and privately
+    otherwise. With no thread scope the question is answered privately from what the person
+    can read. Each reply Slack took of an answered or disputed answer is audited.
     """
     if mention.user == app.client.identity().user_id:
         return
     question = mention_question(mention.text, bot_user=app.client.identity().user_id)
-    code = code_in(question) or code_in(mention.text)
-    if code is not None:
-        _spend_in_mention(ctx, app, mention, code)
+    found = codes_in(ctx, mention.text, question)
+    if found.seen:
+        _spend_in_mention(ctx, app, mention, found)
         return
     if "\x00" in mention.text:
         _private(app, mention, plain(UNUSABLE))

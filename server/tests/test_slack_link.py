@@ -30,7 +30,14 @@ from hivewise_server.context import ServerContext
 from hivewise_server.handlers import AnswerArgs
 from hivewise_server.principals import Caller
 from hivewise_server.session import SESSION_COOKIE, seal
-from hivewise_server.slack.link import CODE_SHAPE, LINK_CHANGES, SLACK_CODE_TTL, code_in
+from hivewise_server.slack.link import (
+    CODE_MAC,
+    CODE_PAYLOAD_MAX,
+    LINK_CHANGES,
+    SLACK_CODE_TTL,
+    Codes,
+    codes_in,
+)
 from hivewise_server.testing import (
     CLI_CODE,
     SESSION_SECRET,
@@ -522,6 +529,13 @@ def test_the_code_reaches_no_log_audit_row_or_slack_answer(
         "is {code}, mine?",
         "\x00 {code}",
         "{code}" + " too long" * 60,
+        # Final re-review G-1: the same helper as a mention's, on a command's raw and cleaned
+        # text alike.
+        "link {old} did not work, so {code}",
+        "old abc." + "0" * 64 + " new {code}",
+        "my code is _{code}_",
+        "link -{code}",
+        "code\u200b{code}",
     ],
 )
 def test_a_code_anywhere_in_a_command_links_and_is_never_asked(
@@ -554,14 +568,18 @@ def test_a_code_anywhere_in_a_command_links_and_is_never_asked(
     monkeypatch.setattr(handlers, "answer", counted)
     clock.tick(minutes=1)
     signed_in("sub-p1")
+    old = slack_code(client)
+    clock.tick(minutes=11)  # `old` is expired, and still a code's shape
     code = slack_code(client)
     seen = len(store.query_audit())
-    response = _command(client, clock, typed.format(code=code), "U1")
+    response = _command(client, clock, typed.format(code=code, old=old), "U1")
     linked = response.json()["text"] == linked_text("p1")
     assert linked
     never_asked = answered == [] and spy.prompts == [] and slack.calls == []
     assert never_asked
-    assert [e.action for e in store.query_audit()[seen:]] == ["put_person", "link_slack"]
+    actions = [e.action for e in store.query_audit()[seen:]]
+    assert actions.count("link_slack") == 1
+    assert set(actions) <= {"put_person", "link_slack", "refused_link_slack"}
     # Spent: U9 typing it is refused, and alice keeps U1.
     refusal = _command(client, clock, f"link {code}", "U9")
     refused_text = refusal.json()["text"] == REFUSED_TEXT
@@ -570,7 +588,7 @@ def test_a_code_anywhere_in_a_command_links_and_is_never_asked(
     assert (slack_address(alice), alice.identities.slack_linked_at) == ("U1", clock.now)
     assert not _holds(store, "U9")
 
-    secrets = [code, *code.split(".")]
+    secrets = [code, *code.split("."), old, *old.split(".")]
     texts = [*spy.prompts, caplog.text, response.content.decode(), refusal.content.decode()]
     texts += [event.model_dump_json() for event in store.query_audit()]
     texts += [json.dumps(form) for _, form in slack.calls]
@@ -580,20 +598,62 @@ def test_a_code_anywhere_in_a_command_links_and_is_never_asked(
     assert not leaked
 
 
-def test_code_in_finds_a_sealed_shape_wherever_it_is(clock: FakeClock) -> None:
+def _scan(ctx: ServerContext, *texts: str) -> Codes:
+    """`codes_in`, which on any Exception raises AssertionError naming its type alone, with
+    no frame below: a raising frame's arguments, the texts, would hold the code."""
+    __tracebackhide__ = True
+    try:
+        return codes_in(ctx, *texts)
+    except Exception as exc:
+        raise AssertionError(f"codes_in raised {type(exc).__name__}") from None
+
+
+def test_codes_in_finds_every_code_whatever_is_glued_to_it(
+    ctx: ServerContext, clock: FakeClock
+) -> None:
     __tracebackhide__ = True  # a failure here must not print the code it was given
     code = _sealed({"person_id": "p3", "sid": "", "at": "", "iat": clock.now.isoformat()}, clock)
-    for typed in (code, f"link {code}", f"a b {code} c", f"({code}).", f'"{code}"', f"x\n{code}"):
-        found = code_in(typed) == code
-        assert found
-    # Hex past the 64 digits is not the code's: the code is still found.
-    longer = code_in(code + "abc") == code
-    assert longer
+    other = _sealed({"person_id": "p1", "sid": "", "at": "", "iat": clock.now.isoformat()}, clock)
+    glued = (
+        code,
+        f"link {code}",
+        f"a b {code} c",
+        f"({code}).",
+        f'"{code}"',
+        f"x\n{code}",
+        f"_{code}_",
+        f"-{code}",
+        f"word{code}",
+        f"abc.{'0' * 64} {code}",
+        code + "abc",  # hex past the 64 digits is not the code's
+        other.split(".")[1] + code,  # another MAC glued on
+    )
+    for typed in glued:
+        found = _scan(ctx, typed)
+        each = found.seen and found.codes == (code,)
+        assert each
+    # Every code, in order, from every text, each once.
+    both = _scan(ctx, f"{code} and {other}", f"again {code}")
+    every = both.codes == (code, other)
+    assert every
+    # A MAC's shape is seen though nothing unseals: expired, another purpose, or garbage.
+    clock.tick(minutes=11)
+    for typed in (code, "abc." + "0" * 64, "." + "f" * 64):
+        dead = _scan(ctx, typed)
+        refused = dead.seen and dead.codes == ()
+        assert refused
     for typed in ("", "link", "link abc", "a.b", "abc." + "0" * 63, "abc." + "G" * 64, "0" * 64):
-        assert code_in(typed) is None, typed
-    # Linear: a long run with no match is searched at once.
-    assert code_in(("z" * 4000 + ".") * 10) is None
-    assert CODE_SHAPE.pattern == r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]+\.[0-9a-f]{64}"
+        assert not _scan(ctx, typed).seen, typed
+    # Bounded: long runs and many marks are searched at once.
+    assert not _scan(ctx, ("z" * 4000 + ".") * 10).seen
+    assert _scan(ctx, ("z" * 600 + "." + "0" * 64 + " ") * 60).codes == ()
+    # The longest code the page can issue fits the bound: an 80-character person id, a
+    # 21-character Slack id and two ISO times with microseconds and an offset.
+    at = clock.now.isoformat(timespec="microseconds")
+    longest = _sealed({"person_id": "p" * 80, "sid": "U" + "A" * 20, "at": at, "iat": at}, clock)
+    fits = len(longest.split(".")[0]) < CODE_PAYLOAD_MAX
+    assert fits
+    assert CODE_MAC.pattern == "[0-9a-f]{64}"
 
 
 def test_link_changes_name_every_action_that_moves_a_link() -> None:

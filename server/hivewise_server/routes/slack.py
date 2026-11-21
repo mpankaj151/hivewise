@@ -46,7 +46,7 @@ from hivewise_server.routes import PAGE_CSP_HEADERS, RouteSpec, ctx_of, read_bod
 from hivewise_server.routes.enrol import _escape
 from hivewise_server.slack.answering import act, answer_command, answer_mention
 from hivewise_server.slack.app import SlackApp, same_workspace, verified
-from hivewise_server.slack.link import code_in, issue_code, redeem_code, redeemed_text
+from hivewise_server.slack.link import Codes, codes_in, issue_code, redeem_codes, redeemed_text
 from hivewise_server.slack.payloads import (
     Command,
     UrlVerification,
@@ -187,11 +187,12 @@ async def events(request: Request) -> Response:
     return Response(status_code=200, background=background(reported))
 
 
-def _redeemed(ctx: ServerContext, command: Command, code: str) -> Response:
-    """A command holding a link code anywhere, among any words (ruling T8-2): the code
-    redeemed for the Slack user who typed it, and what that did, in the response. The text
-    is never asked, so the code reaches no model, button, log or audit row."""
-    return ephemeral(redeemed_text(ctx, redeem_code(ctx, code, command.user_id)))
+def _redeemed(ctx: ServerContext, command: Command, found: Codes) -> Response:
+    """A command holding a sealed value's MAC anywhere, among any words (rulings T8-2 and
+    FR-1): every code in it redeemed for the Slack user who typed it (`redeem_codes`), and
+    what that did, in the response. The text is never asked, so no code reaches a model,
+    button, log or audit row."""
+    return ephemeral(redeemed_text(ctx, redeem_codes(ctx, found, command.user_id)))
 
 
 def _link(ctx: ServerContext) -> Response:
@@ -209,8 +210,9 @@ def _link(ctx: ServerContext) -> Response:
 
 async def commands(request: Request) -> Response:
     """POST /slack/commands, from this workspace, in this order, every decision taken from
-    the cleaned text (`one_line_safe`): text holding a link code anywhere (`code_in`) links
-    the typist with it and is never asked; text holding U+0000 is UNUSABLE; a first word,
+    the cleaned text (`one_line_safe`): raw or cleaned text holding a sealed value's MAC
+    anywhere (`codes_in`) links the typist with every code in it and is never asked; text
+    holding U+0000 is UNUSABLE; a first word,
     compared casefolded, `link` with no code is refused; no text or `help` shows how to
     use the app; a typist whose Slack id is linked to no one is told how to link and nothing
     else; a question past QUESTION_MAX characters is TOO_LONG; any other is acknowledged
@@ -224,9 +226,9 @@ async def commands(request: Request) -> Response:
     if command is None or not same_workspace(app, command.team_id):
         return _acknowledged()
     question = one_line_safe(command.text)
-    code = code_in(question)
-    if code is not None:
-        return _redeemed(ctx, command, code)
+    found = codes_in(ctx, command.text, question)
+    if found.seen:
+        return _redeemed(ctx, command, found)
     if "\x00" in command.text:
         return ephemeral(UNUSABLE)
     first = question.split(" ")[0].casefold()
