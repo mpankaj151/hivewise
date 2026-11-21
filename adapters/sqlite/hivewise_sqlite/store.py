@@ -1499,6 +1499,13 @@ class SqliteStore(ActingFor):
         rows = self._conn.execute("SELECT state, count(*) AS n FROM outbox GROUP BY state")
         return {MessageState(r["state"]): r["n"] for r in rows}
 
+    def count_message_errors(self) -> dict[str, int]:
+        rows = self._conn.execute(
+            "SELECT json_extract(record_json, '$.error') AS error, count(*) AS n FROM outbox "
+            "WHERE json_extract(record_json, '$.error') IS NOT NULL GROUP BY error"
+        )
+        return {r["error"]: r["n"] for r in rows}
+
     def put_needs_review(self, chunk: NeedsReviewChunk, *, actor: str) -> None:
         with self._tx():
             self._conn.execute(

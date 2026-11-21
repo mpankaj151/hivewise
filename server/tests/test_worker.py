@@ -311,6 +311,37 @@ def test_build_connectors_leaves_out_a_source_whose_builder_fails(
     ]
 
     assert build_connectors(configs) == {"standup": built}
+    # Final review I-2: each source left out, with the reason it is paused for.
+    failures: dict[str, str] = {}
+    assert build_connectors(configs, failures=failures) == {"standup": built}
+    assert failures == {"allhands": "config:ConfigError"}
+
+
+def test_a_known_connector_that_does_not_build_is_paused_with_its_word(
+    ctx: ServerContext, clock: FakeClock, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:  # final review I-2
+    monkeypatch.delenv("HIVEWISE_SLACK_BOT_TOKEN", raising=False)
+    configs = [
+        source_config("chat", connector="slack", options={"channel": "C0PLATFORM"}),
+        source_config("bad", connector="slack", options={"channel": "general"}),
+        source_config("notes", connector="meetings", options={"folder": "relative"}),
+        source_config("retro", connector="unknown"),
+    ]
+    failures: dict[str, str] = {}
+    assert worker.build_connectors(configs, failures=failures) == {}
+    assert failures == {
+        "chat": "config:slack:token_unset",
+        "bad": "config:slack:channel",
+        "notes": "config:meetings:folder",
+    }
+    for config in configs:
+        with_source(ctx, config)
+    report = tick(ctx, connectors={}, transport=None, unbuilt=failures)
+    assert report.errors == []
+    assert _state(ctx.store, "chat").paused == "config:slack:token_unset"
+    assert _state(ctx.store, "bad").paused == "config:slack:channel"
+    assert _state(ctx.store, "notes").paused == "config:meetings:folder"
+    assert _state(ctx.store, "retro").paused == "config:unknown_connector"
 
 
 def test_the_unknown_connector_pause_never_restores_a_withdrawn_opt_in(  # Review Focus 5
@@ -819,6 +850,9 @@ def test_run_closes_every_slack_client_it_built(
     ctx.config.sources.append(
         source_config("chat", connector="slack", options={"channel": "C0PLATFORM"})
     )
+    ctx.config.sources.append(
+        source_config("bad", connector="slack", options={"channel": "general"})
+    )
     handed: list[dict[str, Any]] = []
     monkeypatch.setattr(worker.logging, "basicConfig", lambda **kw: None)
     for name in ("hivewise_server", "hivewise_core"):
@@ -832,6 +866,7 @@ def test_run_closes_every_slack_client_it_built(
 
     [kw] = handed
     assert set(kw["connectors"]) == {"chat"}
+    assert kw["unbuilt"] == {"bad": "config:slack:channel"}  # final review I-2
     assert isinstance(kw["transport"], ChainTransport)
     assert len(made) == 2
     assert all(client.is_closed for client in made)
@@ -918,7 +953,11 @@ def test_a_tick_harvests_a_meetings_folder_and_announces_its_queue_in_slack(
     assert to_p1.state is MessageState.SENT
     assert to_p1.transport_ref is not None and to_p1.transport_ref.startswith("slack:D")
     to_p3 = _review_queue(ctx.store, "p3")  # the delegate, unlinked
-    assert (to_p3.state, to_p3.error) == (MessageState.FAILED, "RecipientUnreachable")
+    # Final review I-2: the error keeps its fixed word.
+    assert (to_p3.state, to_p3.error) == (
+        MessageState.FAILED,
+        "RecipientUnreachable:slack:no_address",
+    )
 
 
 def test_a_transport_outage_leaves_the_message_pending_and_the_harvest_running(  # Review Focus 5
@@ -949,14 +988,15 @@ def test_a_transport_outage_leaves_the_message_pending_and_the_harvest_running( 
     assert report.errors == []
     runs = {run.name: run for run in report.harvested}
     assert runs["standup"].queued == 1
-    assert runs["chat"].stopped == "source:ConnectorError"
+    failed = "source:ConnectorError:slack:conversations.history:ConnectError"
+    assert runs["chat"].stopped == failed  # final review I-2
     chat = _state(ctx.store, "chat")
-    assert (chat.paused, chat.failures) == ("source:ConnectorError", 1)
+    assert (chat.paused, chat.failures) == (failed, 1)
     pending = _review_queue(ctx.store, "p1")
     assert (pending.state, pending.attempts, pending.error) == (
         MessageState.PENDING,
         1,
-        "TransportError",
+        "TransportError:slack:ConnectTimeout",
     )
     assert pending.not_before > clock()
 

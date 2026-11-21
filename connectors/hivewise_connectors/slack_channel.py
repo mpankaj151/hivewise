@@ -498,7 +498,7 @@ def build_slack(
         opened = open_slack(
             slack or SlackConfig(), client=client, token_env=options.get("token_env")
         )
-    except ConfigError as exc:
-        # The message names the variable, never a value.
-        raise ConnectorError(str(exc)) from None
+    except ConfigError:
+        # A fixed word: the variable is a name a config gives (final review I-2).
+        raise ConnectorError("slack:token_unset") from None
     return SlackChannelConnector(opened, channel, backfill_days=int(days))

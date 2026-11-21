@@ -132,11 +132,14 @@ class QueueCounts(BaseModel):
 
 class OutboxCounts(BaseModel):
     """The notifier's outbox as an admin's GET /v1/status counts it: the messages waiting to
-    be sent, those that failed for good, and those sent that could not be deleted."""
+    be sent, those that failed for good, and those sent that could not be deleted; and
+    `errors`, how many messages hold each error (`RecipientUnreachable:slack:no_address`),
+    a type and a fixed word, never a message's text (final review I-2)."""
 
     pending: int = 0
     failed: int = 0
     undeletable: int = 0
+    errors: dict[str, int] = Field(default_factory=dict)
 
 
 class TeamStatus(BaseModel):
@@ -201,8 +204,9 @@ class SourceStatus(BaseModel):
     scope that the caller reads (not tied to who reviews them: an admin counts them too), and
     `needs_review` the chunks of its current scope the caller reads. `spend`,
     `dropped_chunks` and `flagged_chunks` are its runs' totals, for `kb status`'s spend and
-    health. A source no config names any more has `connector` "(removed)", no digest, and
-    nothing waiting: its owner's only act is the opt-out. So has one whose config names
+    health; `last_ignored` and `last_retrying` are its last run's (`SourceState`). A source
+    no config names any more has `connector` "(removed)", no digest, and nothing waiting:
+    its owner's only act is the opt-out. So has one whose config names
     another owner, as the owner its stored state names sees it, with `connector`
     "(owner replaced)" and `ready` "owner_replaced"."""
 
@@ -225,3 +229,5 @@ class SourceStatus(BaseModel):
     needs_review: int = 0
     dropped_chunks: int = 0
     flagged_chunks: int = 0
+    last_ignored: int = 0
+    last_retrying: int = 0

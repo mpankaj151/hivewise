@@ -656,7 +656,7 @@ def _team_lines(
     """The team-state lines `kb status` prints, for this machine's store and for the team
     server's view alike, each omitted when it is empty or zero; every id and name one safe
     line. Each team source has a line of its health, and one of its spend when it has any;
-    the outbox's line is an admin's, omitted when every count is zero."""
+    the outbox's lines are an admin's, omitted when every count is zero."""
 
     def ids(values: list[str]) -> str:
         return " ".join(one_line_safe(value) for value in values)
@@ -688,6 +688,9 @@ def _team_lines(
             f"outbox: {outbox.pending} pending, {outbox.failed} failed, "
             f"{outbox.undeletable} not deletable"
         )
+    if outbox.errors:
+        errors = ", ".join(f"{error} {n}" for error, n in sorted(outbox.errors.items()))
+        lines.append(one_line_safe(f"outbox errors: {errors}"))
     return lines
 
 
@@ -706,12 +709,18 @@ def _source_state(source: SourceStatus) -> str:
 
 
 def _source_lines(source: SourceStatus) -> list[str]:
-    """A team source's health line, and its spend line when it has spent or set chunks
-    aside; a role missing from its spend is printed as 0. Every text one safe line."""
+    """A team source's health line; what its last run passed or could not read, when it
+    did; and its spend line when it has spent or set chunks aside, a role missing from its
+    spend printed as 0. Every text one safe line."""
     line = f"source {source.name} ({source.scope}): {_source_state(source)}"
     if source.documents_waiting:
         line += f", {source.documents_waiting} documents to review"
     lines = [one_line_safe(line)]
+    if source.last_ignored or source.last_retrying:
+        lines.append(
+            f"  last run: {source.last_ignored} ignored, {source.last_retrying} unreadable "
+            "(tried again next run)"
+        )
     if source.spend or source.needs_review or source.dropped_chunks or source.flagged_chunks:
         spend = ", ".join(f"{role} {source.spend.get(role, 0)}" for role in _SPEND_ROLES)
         lines.append(

@@ -514,6 +514,42 @@ def test_an_unreachable_recipient_fails_at_once(store: MemoryStore, clock: FakeC
     assert notice.id in [n.id for n in store.list_notices("p3")]
 
 
+def test_a_transport_failure_keeps_its_fixed_word(store: MemoryStore, clock: FakeClock) -> None:
+    # Final review I-2: the message's error is `<type>:<fixed word>`, or the type alone when
+    # the message is outside the transports' fixed vocabulary.
+    notify(store, fact(store), NoticeKind.CONTESTED, "p3")
+    [message] = enqueue_notices(store, now=T0, actor="t")
+    transport = FakeTransport()
+    transport.failures = [
+        TransportError("slack:missing_scope"),
+        TransportError("smtp: 550 user@example.test refused"),
+        RecipientUnreachable("email:no_address"),
+    ]
+    deliver(store, transport, T0)
+    assert stored(store, message.id).error == "TransportError:slack:missing_scope"
+    deliver(store, transport, T0 + hours(1))
+    assert stored(store, message.id).error == "TransportError"
+    deliver(store, transport, T0 + hours(2))
+    after = stored(store, message.id)
+    assert (after.state, after.error) == (
+        MessageState.FAILED,
+        "RecipientUnreachable:email:no_address",
+    )
+
+    d = fact(store, "Release notes go to the channel.")
+    notify(store, d, NoticeKind.CONTESTED, "p3")
+    [sent] = enqueue_notices(store, now=T0, actor="t")
+    deliver(store, transport, T0)
+    recall(store, d.core.id)
+    transport.delete_failures = [TransportError("slack:ratelimited")]
+    assert recall_due(store, transport, now=T0, actor="t") == []
+    assert stored(store, sent.id).error == "TransportError:slack:ratelimited"
+    assert store.count_message_errors() == {
+        "RecipientUnreachable:email:no_address": 1,
+        "TransportError:slack:ratelimited": 1,
+    }
+
+
 # --- a write the server commits while a message is in flight ----------------------------------
 
 
@@ -655,6 +691,13 @@ def test_retire_message_never_cancels_an_attempted_message(
     state, after = retired(state=MessageState.FAILED, attempts=1, error="RecipientUnreachable")
     assert state is None
     assert after.state is MessageState.FAILED
+    # Final review I-2: the error's type decides, whatever fixed word follows it.
+    unreachable = "RecipientUnreachable:slack:no_address"
+    state, after = retired(state=MessageState.FAILED, attempts=1, error=unreachable)
+    assert state is None
+    assert after.state is MessageState.FAILED
+    state, after = retired(state=MessageState.FAILED, attempts=1, error="TransportError:smtp:x")
+    assert state is MessageState.UNDELETABLE
 
     state, after = retired(state=MessageState.SENT, attempts=1, sent_at=T0, transport_ref="fake-1")
     assert state is MessageState.RECALL

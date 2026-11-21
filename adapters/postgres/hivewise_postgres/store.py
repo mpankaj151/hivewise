@@ -1619,6 +1619,14 @@ class PgStore(ActingFor):
             ).fetchall()
         return {MessageState(r["state"]): r["n"] for r in rows}
 
+    def count_message_errors(self) -> dict[str, int]:
+        with self._tx(write=False):
+            rows = self._conn.execute(
+                "SELECT record_json->>'error' AS error, count(*) AS n FROM outbox "
+                "WHERE record_json->>'error' IS NOT NULL GROUP BY record_json->>'error'"
+            ).fetchall()
+        return {r["error"]: r["n"] for r in rows}
+
     def put_needs_review(self, chunk: NeedsReviewChunk, *, actor: str) -> None:
         with self._tx(write=True):
             self._conn.execute(

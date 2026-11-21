@@ -152,6 +152,68 @@ def test_a_source_that_is_not_ready_fetches_nothing(store: MemoryStore) -> None:
     assert connector.calls == []
 
 
+def test_a_connector_failure_keeps_its_fixed_word(store: MemoryStore) -> None:  # I-2
+    lines: list[str] = []
+    for n, (message, reason) in enumerate(
+        [
+            (
+                "slack:conversations.history:not_in_channel",
+                "source:ConnectorError:slack:conversations.history:not_in_channel",
+            ),
+            ("meetings:folder", "source:ConnectorError:meetings:folder"),
+            # Outside the fixed vocabulary, the type alone is kept.
+            ("meetings: cannot read /srv/notes/Priya.md", "source:ConnectorError"),
+            ("slack:" + "x" * 200, "source:ConnectorError"),
+        ]
+    ):
+        config = source_config(f"s{n}")
+        opted_in(store, config)
+        run = harvest(
+            store, config, FakeConnector([A], fail=ConnectorError(message)), log=lines.append
+        )
+        assert run.stopped == reason
+        state = store.get_source_state(f"s{n}")
+        assert state is not None and state.paused == reason
+        assert lines[-1] == f"s{n}: stopped, {reason}"
+    leaked = any("Priya" in line or "/srv" in line for line in lines)
+    assert not leaked
+
+
+class Counting:
+    """A connector serving `documents` once, then nothing, each batch saying it ignored
+    `ignored` items and could not read `retrying` files."""
+
+    name = "fake"
+
+    def __init__(self, documents: list[Document], *, ignored: int, retrying: int) -> None:
+        self.documents = documents
+        self.ignored = ignored
+        self.retrying = retrying
+
+    def fetch_since(self, cursor: str | None, *, now: object, limit: int) -> FetchResult:
+        served = self.documents if cursor is None else []
+        return FetchResult(
+            documents=served,
+            next_cursor="1" if served or cursor else None,
+            ignored=self.ignored if cursor is None else 0,
+            retrying=self.retrying,
+        )
+
+
+def test_a_runs_ignored_and_retrying_counts_are_kept(store: MemoryStore) -> None:  # I-2, M-3
+    config = source_config()
+    opted_in(store, config)
+    run = harvest(store, config, Counting([A], ignored=2, retrying=3))
+    assert (run.documents, run.ignored, run.retrying) == (1, 2, 3)  # the most one fetch met
+    state = store.get_source_state("standup")
+    assert state is not None
+    assert (state.last_ignored, state.last_retrying) == (2, 3)
+    harvest(store, config, Counting([], ignored=0, retrying=0))
+    state = store.get_source_state("standup")
+    assert state is not None
+    assert (state.last_ignored, state.last_retrying) == (0, 0)  # the last run's, not a sum
+
+
 def test_a_failing_source_is_paused_with_backoff_and_blocks_no_other(store: MemoryStore) -> None:
     standup, allhands = source_config(), source_config("allhands")
     opted_in(store, standup)

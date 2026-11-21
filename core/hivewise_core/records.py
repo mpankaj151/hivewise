@@ -227,6 +227,9 @@ class SourceState(_Record):
     run schedule, and the counts and spend of every run, added up across runs.
 
     `failures` counts consecutive failed runs; `paused` is the reason the source is paused.
+    `last_ignored` and `last_retrying` are the last run's alone: what it passed (items its
+    connector skipped, documents core refused) and the most files one of its fetches could
+    not read, which are tried again (final review I-2).
     """
 
     name: str
@@ -247,6 +250,8 @@ class SourceState(_Record):
     dropped_chunks: int = 0
     flagged_chunks: int = 0
     spend: dict[str, int] = Field(default_factory=dict)
+    last_ignored: int = Field(default=0, ge=0)
+    last_retrying: int = Field(default=0, ge=0)
 
 
 class MessageKind(StrEnum):
@@ -270,7 +275,9 @@ class OutboxMessage(_Record):
     rendered from the store, as it then is, when the message is sent.
 
     `included` names the items whose text any attempt to send it may have carried, written
-    before each attempt; `error` is an exception's type name.
+    before each attempt; `error` is `errors.failure_reason` of the last failure, an
+    exception's type name and, for a transport's, its fixed word
+    (`RecipientUnreachable:slack:no_address`), or a word of the notifier's own.
     """
 
     id: str = Field(min_length=26, max_length=26)

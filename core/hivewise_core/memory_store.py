@@ -1018,6 +1018,9 @@ class MemoryStore(ActingFor):
     def count_messages(self) -> dict[MessageState, int]:
         return dict(Counter(m.state for m in self._outbox.values()))
 
+    def count_message_errors(self) -> dict[str, int]:
+        return dict(Counter(m.error for m in self._outbox.values() if m.error is not None))
+
     def put_needs_review(self, chunk: NeedsReviewChunk, *, actor: str) -> None:
         self._needs_review[chunk.id] = chunk
         self._audit_write(actor, "put_needs_review", None, chunk.id)

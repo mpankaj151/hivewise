@@ -16,7 +16,7 @@ from pydantic import BaseModel
 
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import ModelsConfig, SourceConfig
-from hivewise_core.errors import NotFound
+from hivewise_core.errors import NotFound, failure_type
 from hivewise_core.owners import OwnersFile, Routing
 from hivewise_core.records import (
     AuditEvent,
@@ -364,8 +364,9 @@ def dismiss_item_notices(
     return len(waiting)
 
 
-# The error a send that reached no address records: on a first attempt, such a message was
-# never delivered (a transport raises it only when no recipient received anything).
+# The type of the error a send that reached no address records, whatever fixed word follows
+# it: on a first attempt, such a message was never delivered (a transport raises it only when
+# no recipient received anything).
 _UNREACHABLE = "RecipientUnreachable"
 
 
@@ -399,7 +400,8 @@ def retire_message(
     elif message.attempts > 0 and (
         state is MessageState.PENDING
         or (
-            state is MessageState.FAILED and (message.error != _UNREACHABLE or message.attempts > 1)
+            state is MessageState.FAILED
+            and (failure_type(message.error) != _UNREACHABLE or message.attempts > 1)
         )
     ):
         written, action = MessageState.UNDELETABLE, "message_undeletable"

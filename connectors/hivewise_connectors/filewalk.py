@@ -80,8 +80,10 @@ def fetch_changed(
     ``unstattable``, goes on the cursor's retry list. A retried file is ordered by its change
     time with the rest, so one the cursor has already passed comes first. A None is counted in
     ``ignored`` and passed as a served file is: it moves the cursor and leaves the retry list.
-    Only documents count against ``limit``. A path that does not encode as strict UTF-8 is
-    left out before anything else (ruling R9-2).
+    ``retrying`` counts the files this fetch could not stat or read (final review I-2): each
+    of ``unstattable`` and each ``load`` that raised another ``OSError``. Only documents count
+    against ``limit``. A path that does not encode as strict UTF-8 is left out before anything
+    else (ruling R9-2).
     """
     found = {path: stat for path, stat in found.items() if _utf8(path)}
     unstattable = {path for path in unstattable if _utf8(path)}
@@ -100,6 +102,7 @@ def fetch_changed(
     ignored = 0
     served_new: list[tuple[datetime, str]] = []
     next_retry = set(unstattable)
+    retrying = len(unstattable)
     for i, (changed, path) in enumerate(candidates):
         if len(documents) >= limit:
             next_retry.update(p for _, p in candidates[i:] if p in retry)
@@ -110,6 +113,7 @@ def fetch_changed(
             continue  # removed since the walk: nothing left to retry
         except OSError:
             next_retry.add(path)
+            retrying += 1
             continue
         if document is None:
             ignored += 1
@@ -127,11 +131,15 @@ def fetch_changed(
         last, at_last = after.mtime, seen
     else:
         # Nothing served yet: every file is still eligible, so a retry list adds nothing.
-        return FetchResult(documents=documents, next_cursor=None, ignored=ignored)
+        return FetchResult(
+            documents=documents, next_cursor=None, ignored=ignored, retrying=retrying
+        )
     state: dict[str, object] = {
         "mtime": last.isoformat(timespec="microseconds"),
         "paths": sorted(at_last),
     }
     if next_retry:
         state["retry"] = sorted(next_retry)
-    return FetchResult(documents=documents, next_cursor=json.dumps(state), ignored=ignored)
+    return FetchResult(
+        documents=documents, next_cursor=json.dumps(state), ignored=ignored, retrying=retrying
+    )

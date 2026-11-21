@@ -452,6 +452,11 @@ class Store(Protocol):
         the query, and audited by no row."""
         ...
 
+    def count_message_errors(self) -> dict[str, int]:
+        """How many messages hold each `error`, whatever their state; a message with none is
+        not counted. Counted in the query, and audited by no row."""
+        ...
+
     # A team source's needs-review bucket. put_needs_review upserts by id; it and
     # delete_needs_review audit with item_id None and the chunk's id as related_id.
     def put_needs_review(self, chunk: NeedsReviewChunk, *, actor: str) -> None: ...

@@ -466,10 +466,11 @@ def test_a_rate_limit_after_a_built_day_keeps_that_day() -> None:  # ruling RF5-
         )
 
     run = harvested(at(25))
-    assert run.documents == 1 and run.stopped == "source:ConnectorError"
+    failed = "source:ConnectorError:slack:conversations.replies:ratelimited"  # I-2
+    assert run.documents == 1 and run.stopped == failed
     assert stored_cursor(store) == '{"day": "2026-09-30"}'
     state = store.get_source_state("standup")
-    assert state is not None and state.paused == "source:ConnectorError" and state.failures == 1
+    assert state is not None and state.paused == failed and state.failures == 1
     run = harvested(at(26))  # the six 429s spent
     assert run.stopped is None and run.documents == 1
     assert stored_cursor(store) == '{"day": "2026-10-01"}'  # it started at 10-01
@@ -732,10 +733,11 @@ def test_build_slack_reads_its_options_and_the_token_variable(
     assert fake.calls == []  # building makes no Slack call
 
     monkeypatch.delenv("HIVEWISE_SLACK_BOT_TOKEN")
-    assert refused(channel) == "HIVEWISE_SLACK_BOT_TOKEN is not set"
+    # Final review I-2: a fixed word, never the variable a config names.
+    assert refused(channel) == "slack:token_unset"
     monkeypatch.delenv("OTHER", raising=False)
-    assert refused({**channel, "token_env": "OTHER"}) == "OTHER is not set"
-    assert refused(channel, slack=SlackConfig(bot_token_env="OTHER")) == "OTHER is not set"
+    assert refused({**channel, "token_env": "OTHER"}) == "slack:token_unset"
+    assert refused(channel, slack=SlackConfig(bot_token_env="OTHER")) == "slack:token_unset"
     monkeypatch.setenv("OTHER", fake.token)
     config = source_config(connector="slack", options=channel)
     built = build_slack(config, slack=SlackConfig(bot_token_env="OTHER"), client=fake.http())

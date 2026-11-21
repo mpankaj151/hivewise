@@ -1905,6 +1905,26 @@ class StoreContract:
             MessageState.CANCELLED: 1,
         }
 
+    def test_messages_are_counted_by_error(self, store: Store, clock: FakeClock) -> None:
+        # Final review I-2: what `kb status` shows of why messages fail, counted in the query.
+        assert store.count_message_errors() == {}
+        m1, m2, m3 = _three_messages(*(new_item_id() for _ in range(4)))
+        unreachable = "RecipientUnreachable:slack:no_address"
+        store.put_message(m1.replace(error=unreachable, attempts=1), actor="t")
+        store.put_message(m2, actor="t")
+        store.put_message(m3.replace(state=MessageState.FAILED, error=unreachable), actor="t")
+        assert store.count_message_errors() == {unreachable: 2}
+        before = len(store.query_audit())
+        store.count_message_errors()
+        assert len(store.query_audit()) == before
+        store.put_message(
+            m1.replace(error="TransportError:smtp:SMTPAuthenticationError"), actor="t"
+        )
+        assert store.count_message_errors() == {
+            unreachable: 1,
+            "TransportError:smtp:SMTPAuthenticationError": 1,
+        }
+
     def test_needs_review_chunks_are_kept_by_source(self, store: Store, clock: FakeClock) -> None:
         def chunk(
             source: str, created_at: datetime, scope: str = "team:platform"

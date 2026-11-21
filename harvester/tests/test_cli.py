@@ -4149,9 +4149,7 @@ def test_kb_worker_that_cannot_reach_the_database_for_its_lock_names_the_type_on
     for name in ("hivewise_server", "hivewise_core"):
         monkeypatch.setattr(logging.getLogger(name), "level", logging.getLogger(name).level)
     monkeypatch.setattr(hivewise_server.worker.ServerContext, "open", lambda directory: ctx)
-    monkeypatch.setattr(
-        hivewise_server.worker, "build_connectors", lambda sources, *, slack=None: {}
-    )
+    monkeypatch.setattr(hivewise_server.worker, "build_connectors", lambda sources, **_: {})
     monkeypatch.setattr(hivewise_server.worker, "build_transport", lambda ctx: None)
     monkeypatch.setattr(hivewise_server.worker, "open_worker_lock", lambda c: WorkerLock(dsn))
     ticked: list[int] = []
@@ -4225,6 +4223,16 @@ def test_status_prints_source_and_outbox_lines() -> None:
     ]
     assert lines([status()], OutboxCounts()) == [f"{head} ok"]
     assert lines([], OutboxCounts()) == []
+    # Final review I-2: what the last run passed or could not read, and why messages fail.
+    errors = {"TransportError:slack:missing_scope": 2, "RecipientUnreachable:email:x\n": 1}
+    assert lines(
+        [status(last_ignored=2, last_retrying=3)], OutboxCounts(failed=3, errors=errors)
+    ) == [
+        f"{head} ok",
+        "  last run: 2 ignored, 3 unreadable (tried again next run)",
+        "outbox: 0 pending, 3 failed, 0 not deletable",
+        "outbox errors: RecipientUnreachable:email:x 1, TransportError:slack:missing_scope 2",
+    ]
     assert lines(
         [status(spend={"extract": 120, "screen": 30}, needs_review=1, flagged_chunks=2)],
         OutboxCounts(),

@@ -35,7 +35,15 @@ from pydantic import BaseModel
 
 from hivewise_core.config import ModelsConfig, SourceConfig
 from hivewise_core.connectors import TEAM_KINDS, Connector, Document, document_key
-from hivewise_core.errors import BudgetExhausted, HivewiseError, NotAuthorised, NotFound, StoreError
+from hivewise_core.errors import (
+    BudgetExhausted,
+    HivewiseError,
+    NotAuthorised,
+    NotFound,
+    StoreError,
+    failure_reason,
+    fixed_message,
+)
 from hivewise_core.ingest_context import (
     audit,
     knowledge_holders,
@@ -310,11 +318,15 @@ CONNECTOR_BUILDERS: dict[str, Callable[[SourceConfig], Connector]] = {}
 def build_connectors(
     sources: Sequence[SourceConfig],
     builders: Mapping[str, Callable[[SourceConfig], Connector]] | None = None,
+    *,
+    failures: dict[str, str] | None = None,
 ) -> dict[str, Connector]:
     """A connector for each source whose type `builders` (`CONNECTOR_BUILDERS` when None)
     knows, by source name. A builder that raises `HivewiseError` (a missing option or
-    credential, say) leaves its source out, logged by its name and the error's type; the
-    worker then pauses it."""
+    credential, say) leaves its source out; the worker then pauses it. Its reason,
+    `config:<the builder's fixed message>` (`config:slack:channel`), or `config:<Type>` for a
+    message outside the vocabulary (final review I-2), is logged with the source's name and
+    put in `failures` when given."""
     known = CONNECTOR_BUILDERS if builders is None else builders
     built: dict[str, Connector] = {}
     for config in sources:
@@ -324,7 +336,10 @@ def build_connectors(
         try:
             built[config.name] = builder(config)
         except HivewiseError as exc:
-            logger.warning("%s: connector not built: %s", config.name, type(exc).__name__)
+            reason = f"config:{fixed_message(exc) or type(exc).__name__}"
+            logger.warning("%s: connector not built: %s", config.name, reason)
+            if failures is not None:
+                failures[config.name] = reason
     return built
 
 
@@ -342,6 +357,8 @@ class SourceRun(BaseModel):
     needs_review: int = 0
     # Items the connector skipped and documents core refused (DocumentTooLarge): seen, passed.
     ignored: int = 0
+    # The most files one fetch of the run could not read, each tried again next run.
+    retrying: int = 0
     stopped: str | None = None
 
 
@@ -490,10 +507,13 @@ class _SourceHarvest:
             try:
                 batch = self.connector.fetch_since(cursor, now=self.now, limit=self.limit)
             except Exception as exc:
-                self.stop_with(_Stop(f"source:{type(exc).__name__}"))
+                # A ConnectorError keeps its fixed word (final review I-2); else the type.
+                self.stop_with(_Stop(f"source:{failure_reason(exc)}"))
                 return
             # What the connector skipped (ruling RF5-2); `_advance_past`'s refetch adds nothing.
             self.run.ignored += batch.ignored
+            # Each fetch meets the same unreadable files again, so the run keeps the most.
+            self.run.retrying = max(self.run.retrying, batch.retrying)
             for k, doc in enumerate(batch.documents):
                 stop = self._document(doc)
                 if stop is not None:
@@ -679,6 +699,8 @@ class _SourceHarvest:
                 "dropped_chunks": stored.dropped_chunks + self.dropped_chunks,
                 "flagged_chunks": stored.flagged_chunks + self.flagged_chunks,
                 "spend": spend,
+                "last_ignored": self.run.ignored,
+                "last_retrying": self.run.retrying,
             }
             stop = self.stop
             if stop is None:

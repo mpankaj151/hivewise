@@ -656,10 +656,51 @@ def test_an_unstattable_file_is_retried(tmp_path: Path) -> None:  # M-2
     finally:
         (tmp_path / "ro").chmod(0o755)
     assert files(first) == ["b.md"]
+    assert first.retrying == 1  # final review I-2
     assert first.next_cursor is not None
     assert json.loads(first.next_cursor)["retry"] == ["ro/a.md"]
     second = connector.fetch_since(first.next_cursor, now=NOW, limit=10)
     assert files(second) == ["ro/a.md"]
+    assert second.retrying == 0
+
+
+def test_an_unreadable_file_is_counted_and_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:  # final review I-2
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root reads a file of mode 000")
+    caplog.set_level(logging.WARNING)
+    locked = [put(tmp_path / f"locked-{n}.md", "Carol C.: Locked.", minutes(n)) for n in (1, 2)]
+    for path in locked:
+        path.chmod(0o000)
+    try:
+        connector = MeetingsConnector("standup", str(tmp_path))
+        first = connector.fetch_since(None, now=NOW, limit=10)
+        assert (first.documents, first.ignored, first.retrying) == ([], 0, 2)
+        unreadable = [r.getMessage() for r in caplog.records if "unreadable" in r.getMessage()]
+        assert unreadable == ["meetings standup: 2 files could not be read, unreadable"]
+        named = "locked" in caplog.text
+        assert not named
+
+        store = team_store(FakeClock())
+        config = source_config()
+        opted_in(store, config)
+        run = harvest_source(
+            store,
+            config,
+            connector,
+            models=MODELS,
+            roles=team_roles(),
+            pipeline=PipelineConfig(),
+            graph=graph_of(store),
+            now=NOW,
+        )
+        assert (run.stopped, run.documents, run.retrying) == (None, 0, 2)
+        state = store.get_source_state("standup")
+        assert state is not None and state.last_retrying == 2
+    finally:
+        for path in locked:
+            path.chmod(0o644)
 
 
 def test_only_documents_count_against_the_limit(tmp_path: Path) -> None:  # M-2

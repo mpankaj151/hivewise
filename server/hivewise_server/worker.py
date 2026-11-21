@@ -87,7 +87,8 @@ logger = logging.getLogger(__name__)
 ACTOR = "worker"
 NOT_ENABLED = "set [worker] enabled = true in kb.toml to run kb worker"
 LOCK_HELD = "another kb worker holds the lock"
-# The pause of a source no connector builder made: its type is unknown, or its builder failed.
+# The pause of a source whose type no connector builder knows. One whose builder failed is
+# paused with its own reason, `config:<the builder's fixed message>` (final review I-2).
 UNKNOWN_CONNECTOR = "config:unknown_connector"
 
 
@@ -104,18 +105,22 @@ class TickReport(BaseModel):
 
 
 def build_connectors(
-    sources: Sequence[SourceConfig], *, slack: SlackConfig | None = None
+    sources: Sequence[SourceConfig],
+    *,
+    slack: SlackConfig | None = None,
+    failures: dict[str, str] | None = None,
 ) -> dict[str, Connector]:
     """Core's `build_connectors` with the team connectors: a Slack source reads the token
     `slack` (the server's `[slack]`) names unless its own `token_env` names another. Each
     Slack source gets a `SlackClient` of its own, never shared with another source or with
-    the transport, since a run resets and spends its client's waits."""
+    the transport, since a run resets and spends its client's waits. `failures` receives the
+    pause reason of each source whose builder failed."""
     builders: dict[str, Callable[[SourceConfig], Connector]] = {
         **CONNECTOR_BUILDERS,
         **TEAM_CONNECTORS,
         "slack": functools.partial(build_slack, slack=slack),
     }
-    return core_sources.build_connectors(sources, builders)
+    return core_sources.build_connectors(sources, builders, failures=failures)
 
 
 def _public_host(ctx: ServerContext) -> str:
@@ -208,8 +213,12 @@ def _harvest(
     report: TickReport,
     connectors: Mapping[str, Connector],
     log: Callable[[str], None],
+    unbuilt: Mapping[str, str],
 ) -> None:
     """Run each configured source that is due, each in its own `try`.
+
+    A source with no connector is paused with its builder's reason in `unbuilt`, else as
+    `UNKNOWN_CONNECTOR`.
 
     A source whose stored state holds no opt-in is skipped before any model client is
     built, since no opt-in can be ready. A stored `next_run` after now skips the source too.
@@ -232,7 +241,8 @@ def _harvest(
                 continue
             connector = connectors.get(source.name)
             if connector is None:
-                pause_source(ctx.store, source.name, UNKNOWN_CONNECTOR, actor=ACTOR)
+                reason = unbuilt.get(source.name, UNKNOWN_CONNECTOR)
+                pause_source(ctx.store, source.name, reason, actor=ACTOR)
                 continue
             # Asked before any model client is built: a source that will not run (its
             # config changed, say) is paused as `harvest_source` would pause it, and builds
@@ -296,19 +306,20 @@ def tick(
     connectors: Mapping[str, Connector],
     transport: Transport | None,
     log: Callable[[str], None] = logger.info,
+    unbuilt: Mapping[str, str] | None = None,
 ) -> TickReport:
     """One pass of the schedule: the sweeps, the harvest, then, only with a transport, the
     notifier. Each stage runs in its own `try`; an exception is added to `errors` by its
     type and logged once, and the next stage runs. It never raises. With no transport
     nothing is enqueued, so no backlog builds while the notifier is off. `log` takes the
-    harvest's INFO lines."""
+    harvest's INFO lines; `unbuilt` is `build_connectors`' `failures`."""
     report = TickReport()
     try:
         _sweeps(ctx)
     except Exception as exc:
         _failed(report, "sweeps", exc)
     try:
-        _harvest(ctx, report, connectors, log)
+        _harvest(ctx, report, connectors, log, unbuilt or {})
     except Exception as exc:
         _failed(report, "harvest", exc)
     if transport is not None:
@@ -335,6 +346,7 @@ def run_loop(
     once: bool = False,
     sleep: Callable[[float], None] = time.sleep,
     lock: ScheduleLock | None = None,
+    unbuilt: Mapping[str, str] | None = None,
 ) -> None:
     """Tick, then sleep `[worker] tick_seconds`, until `once` or a KeyboardInterrupt (which
     SIGTERM raises under `run`). `ConfigError` unless `[worker] enabled`.
@@ -350,7 +362,7 @@ def run_loop(
             raise ConfigError(LOCK_HELD)
         while True:
             if lock is None or lock.ensure():
-                tick(ctx, connectors=connectors, transport=transport)
+                tick(ctx, connectors=connectors, transport=transport, unbuilt=unbuilt)
             else:
                 logger.warning("worker lock not held: tick skipped")
             if once:
@@ -389,8 +401,9 @@ def run(directory: Path, *, once: bool = False) -> None:
     previous = signal.signal(signal.SIGTERM, _interrupt)
     connectors: dict[str, Connector] = {}
     transport: Transport | None = None
+    unbuilt: dict[str, str] = {}
     try:
-        connectors = build_connectors(ctx.config.sources, slack=ctx.config.slack)
+        connectors = build_connectors(ctx.config.sources, slack=ctx.config.slack, failures=unbuilt)
         transport = build_transport(ctx)
         run_loop(
             ctx,
@@ -398,6 +411,7 @@ def run(directory: Path, *, once: bool = False) -> None:
             transport=transport,
             once=once,
             lock=open_worker_lock(ctx.config),
+            unbuilt=unbuilt,
         )
     finally:
         # Each step runs whatever the one before raised: callbacks run last-in, first-out.

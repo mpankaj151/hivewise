@@ -16,7 +16,10 @@ own tools export or sync their meeting files. The folder is never trusted:
   holds one descriptor per ancestor, so a deeper chain would run the worker out of them and
   stop the source on every fetch. Each directory pruned there is counted and logged.
 - One guard per file (ruling R9-2): whatever one file raises makes it ignored, counted and
-  logged by a reason word or an exception type alone, never its path, name or text. Only the
+  logged by a reason word or an exception type alone, never its path, name or text. A file
+  that cannot be stat'ed, opened or read (an ``OSError``) is retried instead: counted in
+  ``FetchResult.retrying`` and logged once per fetch, ``unreadable`` and how many, with no
+  path (final review I-2). Only the
   folder itself failing stops the source. ``fwalk``'s ``onerror`` covers only its opens of
   subdirectories: its root open and any ``scandir`` failure raise, and are left to raise, since
   a partial walk could let the cursor pass files it never saw. A folder gone or replaced by a
@@ -117,14 +120,13 @@ class MeetingsConnector:
             return self._load(relative, times, walk, now)
 
         result = fetch_changed(walk.found, walk.unstattable, cursor, limit=limit, load=load)
+        if result.retrying:
+            logger.warning(
+                "meetings %s: %d files could not be read, unreadable", self.source, result.retrying
+            )
         if not walk.ignored:
             return result
-        return FetchResult(
-            documents=result.documents,
-            next_cursor=result.next_cursor,
-            waiting=result.waiting,
-            ignored=result.ignored + walk.ignored,
-        )
+        return result.model_copy(update={"ignored": result.ignored + walk.ignored})
 
     def _ignored(self, reason: str) -> None:
         logger.warning("meetings %s: a file was ignored, %s", self.source, reason)

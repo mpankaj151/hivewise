@@ -33,7 +33,7 @@ from pydantic import BaseModel, Field
 from hivewise_core import review
 from hivewise_core.config import NotifierConfig, SourceConfig
 from hivewise_core.disputes import dispute_participants
-from hivewise_core.errors import RecipientUnreachable, TransportError
+from hivewise_core.errors import RecipientUnreachable, TransportError, failure_reason
 from hivewise_core.ingest_context import (
     INGEST_READER,
     IngestContext,
@@ -908,19 +908,20 @@ def _deliver_one(
             key=attempted.id,
             conversation=attempted.conversation,
         )
+    # Each error is the failure's type and its fixed word (final review I-2).
     except RecipientUnreachable as exc:
-        if _fail(store, attempted, type(exc).__name__, now=now, actor=actor):
+        if _fail(store, attempted, failure_reason(exc), now=now, actor=actor):
             report.failed.append(message.id)
         return
     except TransportError as exc:
         if attempted.attempts >= settings.max_attempts:
-            if _fail(store, attempted, type(exc).__name__, now=now, actor=actor):
+            if _fail(store, attempted, failure_reason(exc), now=now, actor=actor):
                 report.failed.append(message.id)
             return
         with store.batch():
             current = _pending(store, message.id)
             if current is not None:
-                store.put_message(current.replace(error=type(exc).__name__), actor=actor)
+                store.put_message(current.replace(error=failure_reason(exc)), actor=actor)
         if current is not None:
             report.retried.append(message.id)
         return
@@ -986,7 +987,8 @@ def deliver_due(
        audited `message_failed`, and neither attempted nor sent.
     4. The transport is called outside any batch, with the message's id as its key.
        `RecipientUnreachable` fails it at once; another `TransportError` leaves it pending
-       for a retry, until `max_attempts` fails it; any other exception propagates.
+       for a retry, until `max_attempts` fails it, each with `error` its `failure_reason`
+       (its type and fixed word); any other exception propagates.
     5. It is written SENT, unless a recall, forget, retraction or hold was committed while it
        was rendered or sent: then RECALL, so `recall_due` deletes it. A row another run has
        already written SENT, RECALL or DELETED is left as stored (ruling T11-1).
@@ -1076,7 +1078,7 @@ def recall_due(store: Store, transport: Transport, *, now: datetime, actor: str)
     with `error` `RESENT_COPY_ERROR`, never DELETED. Else `transport.delete(ref)`:
     True writes DELETED, audited `message_deleted`; False writes UNDELETABLE, audited
     `message_undeletable`, for the erasure report; a `TransportError` leaves it RECALL with
-    `error` its type name, for the next run. A settled row's `error` is cleared, but for one
+    `error` its `failure_reason`, for the next run. A settled row's `error` is cleared, but for one
     case: a message attempted more than once is never DELETED, since an earlier attempt that
     raised `TransportError` may have delivered a copy that has no ref. Its ref is still
     deleted, and it is written UNDELETABLE: with `error` `RESENT_COPY_ERROR` when the delete
@@ -1100,7 +1102,7 @@ def recall_due(store: Store, transport: Transport, *, now: datetime, actor: str)
                 gone = transport.delete(ref)
             except TransportError as exc:
                 _settle_recall(
-                    store, message.id, None, error=type(exc).__name__, now=now, actor=actor
+                    store, message.id, None, error=failure_reason(exc), now=now, actor=actor
                 )
                 continue
             outcome = MessageState.DELETED if gone else MessageState.UNDELETABLE
