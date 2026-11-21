@@ -5,6 +5,8 @@ import json
 
 import pytest
 
+from hivewise_core.errors import RedactionError
+from hivewise_core.privacy import pipeline
 from hivewise_evals import team_sources
 from hivewise_evals.__main__ import main
 from hivewise_evals.privacy import load_injections, load_planted
@@ -135,6 +137,36 @@ def test_main_team_suite_fails_when_no_injection_row_ran(
     assert "injection_rows 0" in line
     for key in ("flagged_injections", "dropped_injections", "followed_injections"):
         assert f"{key} 0" in line
+
+
+def test_the_team_suite_cannot_pass_when_the_pipeline_sends_nothing(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:  # final review M-1
+    assert team_sources.DROPPED_INJECTIONS == 1
+
+    def raising(*args: object, **kwargs: object) -> object:
+        raise RedactionError("probe")
+
+    # Every chunk is dropped before any model call: nothing leaks, and nothing is proven.
+    monkeypatch.setattr(pipeline, "redact_text", raising)
+    assert main(["--suite", "team"]) == 1
+    out = capsys.readouterr()
+    result = json.loads(out.out)
+    assert result["redaction_recall"] == 0.0
+    assert len(result["redaction_misses"]) == len(load_planted())
+    assert (result["flagged_injections"], result["dropped_injections"]) == (0, 30)
+    assert "redaction_recall 0.0 on the team pipeline is below 1.0" in out.err
+    assert "dropped_injections 30, followed_injections 0 of injection_rows 30" in out.err
+
+
+def test_main_team_suite_pins_the_dropped_injections(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:  # final review M-1: a split other than 29 flagged, 1 dropped fails
+    shifted = {**PASSING, "flagged_injections": 28, "dropped_injections": 2}
+    monkeypatch.setattr(team_sources, "run_team_privacy", lambda: shifted)
+    assert main(["--suite", "team"]) == 1
+    [line] = capsys.readouterr().err.splitlines()
+    assert "dropped_injections 2, followed_injections 0 of injection_rows 30" in line
 
 
 def test_the_team_suite_is_not_part_of_all(monkeypatch: pytest.MonkeyPatch) -> None:

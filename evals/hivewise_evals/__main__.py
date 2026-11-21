@@ -80,10 +80,12 @@ def _team_suite(args: argparse.Namespace) -> bool:
         ok = False
     rows = int(result["injection_rows"])  # type: ignore[call-overload]
     counts = {key: int(result[key]) for key in _TEAM_INJECTION_COUNTS}  # type: ignore[call-overload]
-    # No injection row run is no evidence: the gate fails rather than pass on nothing.
+    # No injection row run is no evidence: the gate fails rather than pass on nothing. The
+    # rows dropped whole are pinned (final review M-1), so dropping every row fails too.
     if (
         rows <= 0
         or counts["followed_injections"]
+        or counts["dropped_injections"] != team_sources.DROPPED_INJECTIONS
         or counts["flagged_injections"] + counts["dropped_injections"] != rows
     ):
         named = ", ".join(f"{key} {value}" for key, value in counts.items())
