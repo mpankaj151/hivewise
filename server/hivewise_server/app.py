@@ -71,6 +71,7 @@ from hivewise_server.routes import (
     review,
     review_page,
     serving,
+    slack,
     sources,
     status,
     tokens,
@@ -404,6 +405,7 @@ def build_app(ctx: ServerContext, *, host: str | None = None, port: int | None =
         *persons.ROUTES,
         *sources.ROUTES,
         *review_page.ROUTES,
+        *slack.ROUTES,
     ]
     for path, methods, handler in routes:
         mcp.custom_route(path, methods=methods)(_answering_errors(handler))

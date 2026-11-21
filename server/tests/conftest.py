@@ -17,6 +17,7 @@ from hivewise_core.store import Store
 from hivewise_core.testing.factories import FakeClock
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import Seeded, seed_team
+from hivewise_core.testing.slack import FakeSlack
 from hivewise_postgres.store import PgStore
 from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_server.app import build_app
@@ -86,6 +87,25 @@ def store(request: pytest.FixtureRequest, clock: FakeClock) -> Iterator[Store]:
 def seeded(store: Store, clock: FakeClock) -> Seeded:
     """The scope-leak contract's team, persons included, written to the server's store."""
     return seed_team(store, clock)
+
+
+@pytest.fixture
+def slack() -> FakeSlack:
+    """The test workspace: users U1 to U4 (Alice, Bob, Carol, Dave) and U9, linked to no one
+    unless a test links them, and the channels C0PLATFORM and C0RANDOM with no members kept,
+    so membership rules apply only once a test calls `join` (ruling C14)."""
+    fake = FakeSlack()
+    for user_id, name in (
+        ("U1", "Alice Example"),
+        ("U2", "Bob Example"),
+        ("U3", "Carol Example"),
+        ("U4", "Dave Example"),
+        ("U9", "Nina Nobody"),
+    ):
+        fake.add_user(user_id, name)
+    fake.channels["C0PLATFORM"] = []
+    fake.channels["C0RANDOM"] = []
+    return fake
 
 
 @pytest.fixture

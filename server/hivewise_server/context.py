@@ -41,6 +41,7 @@ from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Store
 from hivewise_postgres import open_pg_store
 from hivewise_server.oidc import OidcClient
+from hivewise_server.slack.app import SlackApp
 
 OWNERS_FILENAME = "owners.toml"
 # Every session and grant is an HMAC-SHA256 under the session secret.
@@ -88,6 +89,9 @@ class ServerContext:
     answerer: Completer
     screener: Completer
     screen_budget: TokenBudget
+    # The Slack app, which only `kb server` opens (`main.run`): `open` leaves it None, so `kb
+    # worker`, which opens the same context, holds neither the signing secret nor a client.
+    slack: SlackApp | None = field(default=None, repr=False)
     _owners: OwnersFile = field(default_factory=OwnersFile.empty, init=False, repr=False)
     _owners_mtime: int | None = field(default=None, init=False, repr=False)
     _swept_at: datetime | None = field(default=None, init=False, repr=False)
@@ -327,8 +331,12 @@ class ServerContext:
         return person
 
     def close(self) -> None:
-        """Close the store and the issuer client."""
+        """Close the Slack app when it is open, the store and the issuer client."""
         try:
-            self.store.close()
+            if self.slack is not None:
+                self.slack.close()
         finally:
-            self.http.close()
+            try:
+                self.store.close()
+            finally:
+                self.http.close()

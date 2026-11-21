@@ -50,6 +50,7 @@ from hivewise_core.testing.factories import (
 )
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import Seeded
+from hivewise_core.testing.slack import SIGNING_SECRET, FakeSlack
 from hivewise_harvester.push import PUSH_BATCH_ITEMS, PushBatch, payload
 from hivewise_postgres.store import PgStore
 from hivewise_postgres.testing import require_dsn
@@ -69,6 +70,7 @@ from hivewise_server.routes import (
     nesting_depth,
 )
 from hivewise_server.session import seal, unseal
+from hivewise_server.slack import app as slack_app
 from hivewise_server.testing import (
     SESSION_SECRET,
     TEST_ORIGIN,
@@ -1068,3 +1070,59 @@ def test_kb_server_serves_mcp_at_the_address_it_binds(
     # Host, and the config's port, replaced rather than added, is not.
     first, second = statuses
     assert first not in (401, 421) and second == 421
+
+
+def test_kb_server_opens_the_slack_app_and_the_worker_never_does(
+    kb_dir: Path,
+    issuer: FakeIssuer,
+    clock: FakeClock,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HIVEWISE_SESSION_SECRET", SESSION_SECRET)
+    monkeypatch.delenv("HIVEWISE_OIDC_CLIENT_SECRET", raising=False)
+    monkeypatch.delenv("HIVEWISE_SLACK_SIGNING_SECRET", raising=False)
+    monkeypatch.delenv("HIVEWISE_SLACK_BOT_TOKEN", raising=False)
+    path = kb_dir / CONFIG_FILENAME
+    assert TEST_ORIGIN.startswith("https://")
+    path.write_text(path.read_text() + "\n[slack]\napp = true\n")
+    real_open = ServerContext.open
+
+    # The worker's side: the same context opens with no signing secret, and holds no app.
+    with httpx.Client(transport=issuer.transport()) as http:
+        worker = real_open(kb_dir, http=http, clock=clock, store=store)
+        assert worker.slack is None
+
+    monkeypatch.setenv("HIVEWISE_SLACK_SIGNING_SECRET", SIGNING_SECRET)
+    monkeypatch.setenv("HIVEWISE_SLACK_BOT_TOKEN", FakeSlack.token)
+    opened = real_open(
+        kb_dir, http=httpx.Client(transport=issuer.transport()), clock=clock, store=store
+    )
+    assert opened.slack is None
+    served: list[Starlette] = []
+    app_closed: list[bool] = []
+    store_closed: list[bool] = []
+    monkeypatch.setattr(ServerContext, "open", classmethod(lambda cls, directory: opened))
+    monkeypatch.setattr(slack_app, "open_slack", lambda config, client=None: FakeSlack().client())
+    monkeypatch.setattr(slack_app.SlackApp, "close", lambda self: app_closed.append(True))
+    monkeypatch.setattr(opened.store, "close", lambda: store_closed.append(True))
+    monkeypatch.setattr(main.uvicorn, "run", lambda app, **kw: served.append(app))
+
+    main.run(kb_dir)
+    [app] = served
+    assert isinstance(app.state.ctx.slack, slack_app.SlackApp)
+    assert app_closed == [True] and store_closed == [True]
+
+    # With the secret unset, kb server refuses to start, and closes the context it opened.
+    monkeypatch.delenv("HIVEWISE_SLACK_SIGNING_SECRET")
+    second = real_open(
+        kb_dir, http=httpx.Client(transport=issuer.transport()), clock=clock, store=store
+    )
+    assert second.slack is None
+    second_closed: list[bool] = []
+    monkeypatch.setattr(ServerContext, "open", classmethod(lambda cls, directory: second))
+    monkeypatch.setattr(second.store, "close", lambda: second_closed.append(True))
+    with pytest.raises(ConfigError) as raised:
+        main.run(kb_dir)
+    assert str(raised.value) == "HIVEWISE_SLACK_SIGNING_SECRET is not set"
+    assert served == [app] and second_closed == [True] and app_closed == [True]

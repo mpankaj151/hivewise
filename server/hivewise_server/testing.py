@@ -19,7 +19,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
@@ -38,7 +38,7 @@ from starlette.types import ASGIApp, Message, Receive, Send
 from starlette.types import Scope as AsgiScope
 
 from hivewise_core.classify import ClassifyLabel, ClassifyRole
-from hivewise_core.config import CONFIG_FILENAME, SourceConfig
+from hivewise_core.config import CONFIG_FILENAME, SlackConfig, SourceConfig
 from hivewise_core.connectors import Document
 from hivewise_core.ingest import WriteOutcome
 from hivewise_core.ingest_context import INGEST_READER, IngestContext, source_harvester_id
@@ -54,9 +54,11 @@ from hivewise_core.store import Store
 from hivewise_core.testing.factories import ALICE, BOB, T0, TEAM_PERSONS, FakeClock, make_item
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import ACME, FINANCE, Seeded, _Labels, _push, _vote
+from hivewise_core.testing.slack import SIGNING_SECRET, FakeSlack, signed
 from hivewise_core.testing.sources import FakeConnector, opted_in, source_config, team_roles
 from hivewise_core.withdrawal import compromise_key
 from hivewise_server.context import OWNERS_FILENAME, ServerContext
+from hivewise_server.slack.app import SlackApp
 
 if TYPE_CHECKING:
     # typer 0.27 vendors click, so its CliRunner's Result is typer's own, not click's.
@@ -754,3 +756,52 @@ class FakeSmtp:
     def quit(self) -> object:
         self.quits += 1
         return (221, b"bye")
+
+
+def with_slack(
+    ctx: ServerContext, fake: FakeSlack, *, channels: Mapping[str, str] | None = None
+) -> SlackApp:
+    """Turn the Slack app on for `ctx`, over the fake workspace: `ctx.slack`, returned, with
+    the synthetic signing secret and `channels` mapped (C0PLATFORM to team:platform by
+    default). The app's identity is asked once and `fake.calls` then cleared, so a test's
+    `slack.calls == []` means the request made no call."""
+    app = SlackApp(
+        client=fake.client(),
+        config=SlackConfig(app=True, channels=dict(channels or {"C0PLATFORM": "team:platform"})),
+        signing_secret=SIGNING_SECRET.encode(),
+    )
+    app.client.identity()
+    fake.calls.clear()
+    ctx.slack = app
+    return app
+
+
+def slack_post(
+    client: TestClient,
+    path: str,
+    body: bytes,
+    *,
+    at: datetime,
+    secret: str = SIGNING_SECRET,
+    headers: Mapping[str, str | bytes] | None = None,
+    signed_headers: bool = True,
+) -> httpx2.Response:
+    """POST `body` to `path` as Slack would at `at`: signed under `secret` (unless
+    `signed_headers` is false), with the Content-Type of a JSON body (one starting with "{")
+    or else of a form, then `headers` laid over them. The headers go as raw byte pairs (a
+    str value encoded ASCII, a bytes value as it is), so a test can send a header that is not
+    ASCII; Starlette decodes each as latin-1."""
+    laid: dict[str, tuple[bytes, bytes]] = {}
+
+    def lay(name: str, value: str | bytes) -> None:
+        raw = value if isinstance(value, bytes) else value.encode("ascii")
+        laid[name.lower()] = (name.encode("ascii"), raw)
+
+    json_body = body.startswith(b"{")
+    lay("Content-Type", "application/json" if json_body else "application/x-www-form-urlencoded")
+    if signed_headers:
+        for name, signature_part in signed(body, at=at, secret=secret).items():
+            lay(name, signature_part)
+    for name, value in (headers or {}).items():
+        lay(name, value)
+    return client.post(path, content=body, headers=list(laid.values()))
