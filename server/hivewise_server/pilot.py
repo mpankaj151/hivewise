@@ -14,6 +14,7 @@ from pathlib import Path
 from hivewise_core.config import load_config
 from hivewise_core.errors import ConfigError
 from hivewise_core.ingest_context import INGEST_READER
+from hivewise_core.privacy.pipeline import SESSION_SOURCE
 from hivewise_core.schema import Item
 from hivewise_core.store import Store
 from hivewise_postgres import open_pg_store
@@ -53,7 +54,7 @@ def d18_observed(store: Store, *, since: datetime | None = None) -> dict[str, ob
             continue
         source = item.core.sources[0]
         author = item.core.author.person_id
-        if source.type != "session" or author is None or author == event.actor:
+        if source.type != SESSION_SOURCE or author is None or author == event.actor:
             continue
         counted += 1
         delay = event.time - source.captured_at

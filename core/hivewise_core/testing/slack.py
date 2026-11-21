@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
+from types import MappingProxyType
 from typing import Any, ClassVar
 from urllib.parse import parse_qsl, urlencode
 
@@ -34,14 +35,17 @@ _COMPUTED = frozenset({"type", "user", "text", "ts", "thread_ts"})
 # The fake app's signing secret: synthetic, as every test value is.
 SIGNING_SECRET = "slack-signing-secret-0000"
 # What `conversations.info` shows for a channel `channel_info` leaves out: private and
-# shared with no one. A test replaces a channel's entry to change or drop a flag.
-PRIVATE_UNSHARED: dict[str, Any] = {
-    "is_private": True,
-    "is_shared": False,
-    "is_ext_shared": False,
-    "is_org_shared": False,
-    "is_pending_ext_shared": False,
-}
+# shared with no one. A test replaces a channel's entry to change or drop a flag. Read-only:
+# a test copies it (`{**PRIVATE_UNSHARED, ...}`), so none changes what another's channel shows.
+PRIVATE_UNSHARED: Mapping[str, Any] = MappingProxyType(
+    {
+        "is_private": True,
+        "is_shared": False,
+        "is_ext_shared": False,
+        "is_org_shared": False,
+        "is_pending_ext_shared": False,
+    }
+)
 # The synthetic parts of a request Slack sends. No test ever calls a response_url.
 _APP_ID = "A0APP"
 _TEAM_DOMAIN = "acme-test"

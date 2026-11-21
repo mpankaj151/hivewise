@@ -17,7 +17,7 @@ from hivewise_core.schema import Author, Item, Source
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import ALICE, T0, FakeClock, make_item
 from hivewise_server.pilot import d18_observed, run
-from hivewise_server.slack.answering import SLACK_ANSWER, SLACK_DISPUTED
+from hivewise_server.slack.answering import SLACK_ANSWER, SLACK_DISPUTED, SLACK_FLAGGED
 
 NOTHING = {
     "suite": "pilot-d18",
@@ -102,7 +102,7 @@ def _disputed(store: Store) -> None:
 
 def _flagged(store: Store) -> None:
     # Task 8's action for a reply whose answer was replaced because a citation is flagged.
-    cited(store, session_item(store, T0), "p3", T0 + timedelta(hours=1), action="slack_flagged")
+    cited(store, session_item(store, T0), "p3", T0 + timedelta(hours=1), action=SLACK_FLAGGED)
 
 
 @pytest.mark.parametrize(

@@ -3,6 +3,7 @@ socket: every request is answered by `FakeSlack.handler` through `httpx.MockTran
 
 import json
 from datetime import UTC, datetime, timedelta
+from types import MappingProxyType
 from typing import Any
 from urllib.parse import parse_qsl
 
@@ -889,6 +890,10 @@ def test_the_fake_answers_conversation_info() -> None:
         "is_org_shared": False,
         "is_pending_ext_shared": False,
     }
+    # Read-only, so no test can change what every other test's channel shows.
+    assert isinstance(PRIVATE_UNSHARED, MappingProxyType)
+    with pytest.raises(TypeError):
+        PRIVATE_UNSHARED["is_private"] = False  # type: ignore[index]
     assert info() == {"id": "C0PLATFORM", **PRIVATE_UNSHARED}
     fake.channel_info["C0PLATFORM"] = {**PRIVATE_UNSHARED, "is_ext_shared": True}
     assert info()["is_ext_shared"] is True

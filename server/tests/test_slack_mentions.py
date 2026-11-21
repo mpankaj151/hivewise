@@ -265,8 +265,14 @@ def test_one_member_who_may_not_read_the_scope_makes_the_reply_private(
     if member == "unlinked":
         joined = "U9"
     elif member == "claimed_only":
-        _claim(client, issuer, "p4", "U4")
-        joined = "U4"
+        # A reader of team:platform whose id is a claim only, so only the link rule makes
+        # the reply private: root clears alice's link, then she claims U1 again herself.
+        cleared = client.patch(
+            "/v1/persons/p1", json={"slack_user_id": None}, headers=person_bearer(issuer, "p0")
+        )
+        assert cleared.status_code == 200, cleared.text
+        _claim(client, issuer, "p1", "U1")
+        joined = "U1"
     elif member == "reader_of_another_team":
         joined = "U2"
     elif member == "in_no_team":

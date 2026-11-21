@@ -387,11 +387,51 @@ def test_ephemeral_falls_back_to_a_direct_message(
     assert direct.params["text"].split("\n")[0] == PLATFORM_FACT
     assert slack.ephemeral == []
     assert rows(store) == [(platform_fact.core.id, "p3", f"{direct.channel}:{direct.ts}")]
-    # A command typed in a direct message is answered there, with no ephemeral tried.
+    # A command typed in a direct message is answered there, with no ephemeral tried, and
+    # audited with the direct message's `<channel>:<ts>` as its related id.
     slack.calls.clear()
     asked(client, clock, PLATFORM_QUESTION, "U3", channel="D0A1")
     assert methods(slack) == ["conversations.open", "chat.postMessage"]
-    assert slack.posted[-1].channel == conversation
+    again = slack.posted[-1]
+    assert again.channel == conversation
+    assert rows(store)[-1] == (platform_fact.core.id, "p3", f"{conversation}:{again.ts}")
+    assert len(rows(store)) == 2
+
+
+@pytest.mark.parametrize(
+    ("method", "answer"),
+    [
+        ("conversations.open", {"ok": True}),
+        ("conversations.open", {"ok": True, "channel": {"id": 7}}),
+        ("chat.postMessage", {"ok": True, "channel": "D0X"}),
+        ("chat.postMessage", {"ok": True, "ts": "1700000000.000001"}),
+    ],
+)
+def test_a_direct_message_slack_answers_oddly_is_lost_and_logged(
+    client: TestClient,
+    ctx: ServerContext,
+    store: Store,
+    seeded: Seeded,
+    slack: FakeSlack,
+    clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+    method: str,
+    answer: dict[str, Any],
+) -> None:
+    # `_direct`'s answers in a shape Slack never sends: nothing is recorded as kept, nothing
+    # is audited, and one fixed line names the method.
+    caplog.set_level(logging.INFO)
+    with_slack(ctx, slack)
+    link_team(store)
+    slack_facts(store)
+    slack.fail[method] = [httpx.Response(200, json=answer)]
+    response = asked(client, clock, PLATFORM_QUESTION, "U3", channel="D0A1")
+    assert (response.status_code, response.json()) == (200, shown(LOOKING_SENT))
+    assert rows(store) == []
+    warned = [(r.levelno, r.getMessage()) for r in caplog.records if r.name == "hivewise_server"]
+    assert warned == [(logging.WARNING, f"slack {method}: bad_response")]
+    failed = any("slack job failed" in r.getMessage() for r in caplog.records)
+    assert not failed
 
 
 def test_a_slack_outage_after_the_acknowledgement_loses_only_the_reply(

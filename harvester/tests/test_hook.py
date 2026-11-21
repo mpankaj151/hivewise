@@ -261,6 +261,50 @@ def test_session_start_briefs_with_the_configured_source_authority(
     assert isinstance(authority, dict) and authority["meeting"] == 0.2
 
 
+def test_hook_session_start_sends_nothing_to_a_plain_http_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A saved session for an http server is never sent: the hook exits 0 and prints nothing.
+    plain = "http://kb.example.test"
+    kb = tmp_path / "kb"
+    result = runner.invoke(app, ["init", "--dir", str(kb)])
+    assert result.exit_code == 0, result.output
+    set_team_server_url(kb, plain)
+    value = "PLANTEDSESSIONVALUE"
+    save_session(
+        kb,
+        CliSession(
+            server_url=plain,
+            person_id=load_config(kb).solo.person_id,
+            origin=plain,
+            expires_at=T0.replace(year=T0.year + 1),
+            session=value,
+        ),
+    )
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"data": {}})
+
+    real = httpx.Client
+
+    def client(*args: Any, **kwargs: Any) -> httpx.Client:
+        return real(*args, transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", client)
+    cwd = tmp_path / "app"
+    cwd.mkdir()
+    hooked = runner.invoke(
+        app, ["hook", "session-start", "--dir", str(kb)], input=json.dumps({"cwd": str(cwd)})
+    )
+    assert hooked.exit_code == 0
+    assert hooked.stdout == ""
+    assert seen == []
+    leaked = value in hooked.output
+    assert not leaked
+
+
 def test_hook_session_start_never_fails_in_remote_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

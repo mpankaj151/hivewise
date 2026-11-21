@@ -383,7 +383,7 @@ def test_kb_login_refuses_a_plain_http_server(
     set_team_server_url(directory, PLAIN)
     kb = MemberKb(directory, client, recorded)
     assert kb("login", code=1).stderr.splitlines() == [INSECURE]
-    assert load_pending(directory) is None
+    assert not (directory / LOGIN_FILE).exists()  # nothing written before the refusal
     assert kb("login", "--code", "x", code=1).stderr.splitlines() == [INSECURE]
     assert kb.requests == []
 

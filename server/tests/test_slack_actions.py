@@ -201,6 +201,65 @@ def test_a_button_acts_for_whoever_the_id_is_linked_to_now(
     assert proposed(store, question) == [answer.core.id]
 
 
+def test_another_workspaces_press_is_acknowledged_and_ignored(
+    client: TestClient,
+    ctx: ServerContext,
+    store: Store,
+    seeded: Seeded,
+    slack: FakeSlack,
+    clock: FakeClock,
+) -> None:
+    with_slack(ctx, slack)
+    link_team(store)
+    question, answer = proposal(store, clock)
+    seen = len(store.query_audit())
+    body = action_body(
+        value("confirm_answer", question, answer), user="U3", channel="D0A1", team="T0OTHER"
+    )
+    response = slack_post(client, "/slack/interactions", body, at=clock.now)
+    assert acknowledged(response)
+    assert (slack.posted, slack.ephemeral) == ([], [])
+    assert stored(store, question.core.id).status is Status.ACTIVE
+    assert proposed(store, question) == [answer.core.id]
+    assert store.query_audit()[seen:] == []
+    # The control: the same press from this workspace confirms.
+    assert acknowledged(pressed(client, clock, value("confirm_answer", question, answer), "U3"))
+    assert stored(store, question.core.id).status is Status.ANSWERED
+
+
+def test_a_press_from_the_askers_new_proven_id_confirms(
+    client: TestClient,
+    ctx: ServerContext,
+    store: Store,
+    seeded: Seeded,
+    slack: FakeSlack,
+    clock: FakeClock,
+    issuer: FakeIssuer,
+) -> None:
+    # Carol, the asker, links a new Slack account (U7) through her own proof: the new id's
+    # press confirms her question, and the old id, now linked to no one, is told how to link.
+    with_slack(ctx, slack)
+    link_team(store)
+    question, answer = proposal(store, clock)
+    cleared = client.patch(
+        "/v1/persons/p3", json={"slack_user_id": None}, headers=person_bearer(issuer, ROOT)
+    )
+    assert cleared.status_code == 200, cleared.text
+    slack.add_user("U7", "Carol")
+    addressed(store, "p3", slack="U7", now=clock.now)
+    confirm = value("confirm_answer", question, answer)
+    assert acknowledged(pressed(client, clock, confirm, "U3"))
+    assert said(slack) == NOT_LINKED_SENT
+    assert stored(store, question.core.id).status is Status.ACTIVE
+    assert acknowledged(pressed(client, clock, confirm, "U7"))
+    assert said(slack) == (
+        f"Confirmed: question {question.core.id} is answered by {answer.core.id}."
+    )
+    assert slack.posted[-1].channel.startswith("D")
+    assert slack.conversations[slack.posted[-1].channel] == ["U7"]
+    assert stored(store, question.core.id).status is Status.ANSWERED
+
+
 def test_a_button_pressed_twice_says_the_question_is_closed(
     client: TestClient,
     ctx: ServerContext,
