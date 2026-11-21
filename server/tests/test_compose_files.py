@@ -114,6 +114,19 @@ def test_the_server_reads_the_model_keys_from_the_environment() -> None:
         assert f"{name}: ${{{name}:-}}" in block, name
 
 
+def test_the_server_takes_the_slack_secrets_and_the_worker_no_signing_secret() -> None:
+    text = (COMPOSE / "docker-compose.yml").read_text()
+    server = _settings(_service_block(text, "server"))
+    for name in ["HIVEWISE_SLACK_BOT_TOKEN", "HIVEWISE_SLACK_SIGNING_SECRET"]:
+        assert f"{name}: ${{{name}:-}}" in server, name
+    # The worker verifies no Slack request, so it never holds the signing secret.
+    assert "HIVEWISE_SLACK_SIGNING_SECRET" not in _service_block(text, "worker")
+    e2e = (COMPOSE / "docker-compose.e2e.yml").read_text()
+    assert 'HIVEWISE_SLACK_SIGNING_SECRET: ""' in _settings(_service_block(e2e, "server"))
+    assert "HIVEWISE_SLACK_SIGNING_SECRET" not in _service_block(e2e, "worker")
+    assert "HIVEWISE_SLACK_SIGNING_SECRET=" in (COMPOSE / ".env.example").read_text().splitlines()
+
+
 def test_no_compose_file_holds_a_secret() -> None:
     checked = 0
     for name in COMPOSE_FILES:
@@ -208,6 +221,12 @@ def test_the_commented_example_is_a_valid_config() -> None:
     assert config.notifier.email.port == 587
     assert config.notifier.email.password_env == "HIVEWISE_SMTP_PASSWORD"
     assert config.slack is not None
+    assert config.slack.app is True
+    assert config.slack.signing_secret_env == "HIVEWISE_SLACK_SIGNING_SECRET"
+    assert config.slack.channels == {"C0123456789": "team:platform"}
+    # Turning the app on needs an https public_url, which the example says beside it.
+    [app_line] = [line for line in example if line.startswith("# app = true")]
+    assert "# needs an https [server] public_url and HIVEWISE_SLACK_SIGNING_SECRET" in app_line
 
     as_it_stands = Config.model_validate(tomllib.loads(text))
     assert as_it_stands.sources == []

@@ -34,6 +34,7 @@ from hivewise_harvester.remote import (
     CliSession,
     CliToken,
     PendingLogin,
+    Remote,
     RemoteError,
     challenge_for,
     forget_session,
@@ -44,12 +45,14 @@ from hivewise_harvester.remote import (
     open_remote,
     remote_mode,
     save_session,
+    secure_server,
     segment,
+    usable_session,
 )
 from hivewise_harvester.solo import Solo, open_solo, set_team_server_url
 from hivewise_server.testing import s256_challenge
 
-SERVER = "http://kb.test"
+SERVER = "https://kb.test"
 EXPIRES = datetime(2026, 11, 20, 9, 0, tzinfo=UTC)
 
 
@@ -119,7 +122,7 @@ def test_session_files_are_private_and_never_shown(tmp_path: Path) -> None:
     assert loaded == session  # the positive control: the value was stored and read back
     leaked = "SESSIONVALUE" in repr(loaded) or "SESSIONVALUE" in str(loaded)
     assert not leaked
-    for malformed in ("{not json", '{"server_url": "http://kb.test"}', "[]", "\xff"):
+    for malformed in ("{not json", '{"server_url": "https://kb.test"}', "[]", "\xff"):
         (tmp_path / SESSION_FILE).write_text(malformed)
         assert load_session(tmp_path) is None
     assert forget_session(tmp_path) is True
@@ -132,7 +135,7 @@ def test_session_files_are_private_and_never_shown(tmp_path: Path) -> None:
     assert load_pending(tmp_path) == pending
     leaked = "PLANTEDVERIFIER" in repr(load_pending(tmp_path))
     assert not leaked
-    (tmp_path / LOGIN_FILE).write_text('{"server_url": "http://kb.test", "verifier": "v"}')
+    (tmp_path / LOGIN_FILE).write_text('{"server_url": "https://kb.test", "verifier": "v"}')
     assert load_pending(tmp_path) is None
     (tmp_path / LOGIN_FILE).unlink()
     assert load_pending(tmp_path) is None
@@ -168,7 +171,90 @@ def test_open_remote_refuses_before_any_request(
     finally:
         trailing.store.close()
     [request] = server.requests
-    assert str(request.url) == "http://kb.test/me"
+    assert str(request.url) == "https://kb.test/me"
+
+
+PLAIN = "http://kb.example.test"
+
+
+@pytest.mark.parametrize(
+    ("url", "secure"),
+    [
+        ("https://kb.example.test", True),
+        ("https://kb.example.test:8443/", True),
+        ("http://127.0.0.1:8787", True),
+        ("http://127.9.9.9", True),
+        ("http://localhost:8787", True),
+        ("http://[::1]:8787", True),
+        ("http://kb.example.test", False),
+        ("http://127.0.0.1.evil.test", False),
+        ("http://localhost.evil.test", False),
+        ("http://10.0.0.5:8787", False),
+        ("ftp://kb.example.test", False),
+        ("https://", False),
+        ("http://[::1", False),
+        ("", False),
+    ],
+)
+def test_a_server_is_secure_over_https_or_on_this_machine(url: str, secure: bool) -> None:
+    assert secure_server(url) is secure
+
+
+def test_open_remote_refuses_a_plain_http_server_before_any_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _init(tmp_path, server_url=PLAIN)
+    solo = open_solo(tmp_path)
+    try:
+        save_session(tmp_path, _session(solo.person_id, server_url=PLAIN))
+
+        def built(*args: object, **kwargs: object) -> httpx.Client:
+            raise AssertionError("no client is built for a plain http server")
+
+        monkeypatch.setattr(httpx, "Client", built)
+        with pytest.raises(RemoteError) as refused:
+            open_remote(solo).__enter__()
+        assert refused.value.code == "insecure_server"
+        assert _remote_failure(refused.value, PLAIN, not_found=None) == (
+            "kb.example.test is not https: kb signs in only over https, or to this machine",
+            1,
+        )
+        # The session is checked before the scheme: with none, the soft fallbacks stay silent.
+        assert forget_session(tmp_path)
+        with pytest.raises(RemoteError) as refused:
+            open_remote(solo).__enter__()
+        assert refused.value.code == "not_signed_in"
+    finally:
+        solo.store.close()
+
+
+def test_usable_session_is_the_one_rule(tmp_path: Path) -> None:
+    _init(tmp_path)
+    solo = open_solo(tmp_path)
+    try:
+        assert _raised(partial(usable_session, solo)).code == "not_signed_in"
+        save_session(tmp_path, _session(solo.person_id, server_url="https://other.test"))
+        assert _raised(partial(usable_session, solo)).code == "other_server"
+        save_session(tmp_path, _session("01ARZ3NDEKTSV4RRFFQ69G5FAV"))
+        assert _raised(partial(usable_session, solo)).code == "other_person"
+        right = _session(solo.person_id)
+        save_session(tmp_path, right)
+        assert usable_session(solo) == right
+    finally:
+        solo.store.close()
+
+
+def test_a_remote_path_starts_with_a_slash(server: _Server) -> None:
+    with httpx.Client() as client:
+        remote = Remote(server_url=SERVER, session=_session("p1"), client=client)
+        for call in (
+            partial(remote.get, "@evil.test/v1/x"),
+            partial(remote.post, "v1/x", {}),
+        ):
+            with pytest.raises(ValueError) as refused:
+                call()
+            assert str(refused.value) == "a remote path starts with /"
+    assert server.requests == []
 
 
 def _raised(call: Callable[[], object]) -> RemoteError:
@@ -294,8 +380,8 @@ def test_remote_maps_answers_to_errors_and_lines(
     assert len(server.requests) == sent_before + 1
 
     # A hand-edited server URL httpx cannot parse is unreachable, and nothing is sent.
-    set_team_server_url(tmp_path, "http://kb.test:abc")
-    save_session(tmp_path, _session(solo.person_id, server_url="http://kb.test:abc"))
+    set_team_server_url(tmp_path, "https://kb.test:abc")
+    save_session(tmp_path, _session(solo.person_id, server_url="https://kb.test:abc"))
     edited = open_solo(tmp_path)
     try:
         with open_remote(edited) as remote:
@@ -303,7 +389,7 @@ def test_remote_maps_answers_to_errors_and_lines(
     finally:
         edited.store.close()
     assert (invalid.code, invalid.status) == ("InvalidURL", None)
-    assert _remote_failure(invalid, "http://kb.test:abc", not_found=None) == (
+    assert _remote_failure(invalid, "https://kb.test:abc", not_found=None) == (
         "server unreachable (InvalidURL)",
         1,
     )

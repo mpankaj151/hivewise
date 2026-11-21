@@ -17,6 +17,7 @@ from hivewise_core.store import Store
 from hivewise_core.testing.factories import FakeClock
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import Seeded, seed_team
+from hivewise_core.testing.slack import FakeSlack
 from hivewise_postgres.store import PgStore
 from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_server.app import build_app
@@ -24,6 +25,7 @@ from hivewise_server.context import ServerContext
 from hivewise_server.oidc import OidcClient
 from hivewise_server.testing import (
     SESSION_SECRET,
+    TEST_ORIGIN,
     Recorded,
     Recording,
     s256_challenge,
@@ -88,8 +90,27 @@ def seeded(store: Store, clock: FakeClock) -> Seeded:
 
 
 @pytest.fixture
+def slack() -> FakeSlack:
+    """The test workspace: users U1 to U4 (Alice, Bob, Carol, Dave) and U9, linked to no one
+    unless a test links them, and the channels C0PLATFORM and C0RANDOM with no members kept,
+    so membership rules apply only once a test calls `join` (ruling C14)."""
+    fake = FakeSlack()
+    for user_id, name in (
+        ("U1", "Alice Example"),
+        ("U2", "Bob Example"),
+        ("U3", "Carol Example"),
+        ("U4", "Dave Example"),
+        ("U9", "Nina Nobody"),
+    ):
+        fake.add_user(user_id, name)
+    fake.channels["C0PLATFORM"] = []
+    fake.channels["C0RANDOM"] = []
+    return fake
+
+
+@pytest.fixture
 def server_config() -> ServerConfig:
-    return ServerConfig(public_url="http://testserver", admin_emails=["root@example.test"])
+    return ServerConfig(public_url=TEST_ORIGIN, admin_emails=["root@example.test"])
 
 
 def _toml_table(name: str, values: dict[str, Any]) -> str:
@@ -150,7 +171,7 @@ def app(ctx: ServerContext, recorded: Recorded) -> Starlette:
 def client(app: Starlette) -> Iterator[TestClient]:
     """A browser on the server's own origin: the lifespan runs, and a cookie POST is
     same-origin unless a test says otherwise."""
-    with TestClient(app, headers={"Origin": "http://testserver"}) as client:
+    with TestClient(app, base_url=TEST_ORIGIN, headers={"Origin": TEST_ORIGIN}) as client:
         yield client
 
 
@@ -175,7 +196,7 @@ def signed_in(client: TestClient, issuer: FakeIssuer) -> Callable[..., Person]:
         assert "hw_session" in client.cookies
         form = token_form(issuer)
         assert form["code"] == code and s256_challenge(form["code_verifier"]) == challenge
-        assert form["redirect_uri"] == "http://testserver/auth/callback"
+        assert form["redirect_uri"] == f"{TEST_ORIGIN}/auth/callback"
         me = client.get("/me")
         assert me.status_code == 200, me.text
         return Person.model_validate(me.json()["person"])

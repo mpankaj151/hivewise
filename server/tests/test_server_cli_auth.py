@@ -26,17 +26,19 @@ from hivewise_core.config import load_config
 from hivewise_core.keys import generate_private_key
 from hivewise_core.records import Person
 from hivewise_core.store import Store
-from hivewise_core.testing.factories import FakeClock
+from hivewise_core.testing.factories import ALICE_PERSON, FakeClock
 from hivewise_core.testing.oidc import FakeIssuer
-from hivewise_harvester import remote
+from hivewise_harvester import cli, remote
 from hivewise_harvester.keys import enrolment_url
-from hivewise_harvester.remote import LOGIN_FILE, SESSION_FILE, load_session
+from hivewise_harvester.remote import LOGIN_FILE, SESSION_FILE, load_pending, load_session
 from hivewise_harvester.solo import open_solo, set_team_server_url
 from hivewise_server.context import ServerContext
 from hivewise_server.routes.cli import CLI_CODE_TTL
 from hivewise_server.session import OIDC_COOKIE, SESSION_COOKIE, seal
 from hivewise_server.testing import (
+    TEST_ORIGIN,
     MemberKb,
+    Recorded,
     UnclosedClient,
     agent_token,
     audit_rows,
@@ -141,7 +143,7 @@ def test_the_code_and_its_verifier_buy_a_session_that_reads_as_the_person(
     assert answer.headers["cache-control"] == "no-store"
     body = answer.json()
     assert set(body) == {"session", "expires_at", "person_id", "origin"}
-    assert (body["person_id"], body["origin"]) == (person.person_id, "http://testserver")
+    assert (body["person_id"], body["origin"]) == (person.person_id, TEST_ORIGIN)
     session = body["session"]
     assert audit_rows(store, seen) == [("cli_sign_in", person.person_id, None, person.person_id)]
 
@@ -190,7 +192,7 @@ def test_cli_code_exchange_refuses_foreign_and_stale_codes(
     oidc_cookie = login.cookies[OIDC_COOKIE]
     enrol_page = client.get(
         enrolment_url(
-            "http://testserver", generate_private_key(), label="laptop", person_id=person.person_id
+            TEST_ORIGIN, generate_private_key(), label="laptop", person_id=person.person_id
         )
     )
     assert enrol_page.status_code == 200
@@ -259,7 +261,7 @@ def test_kb_login_keeps_the_session_private_and_bound(
     # No sign-in in progress: no login.json, or one that does not load.
     no_login = kb("login", "--code", "x", code=1)
     assert no_login.stderr.splitlines() == ["no sign-in in progress; run kb login"]
-    planted = {"server_url": "http://testserver", "verifier": "PLANTEDVERIFIER"}
+    planted = {"server_url": TEST_ORIGIN, "verifier": "PLANTEDVERIFIER"}
     (directory / LOGIN_FILE).write_text(json.dumps(planted))
     malformed = kb("login", "--code", "x", code=1)
     assert malformed.stderr.splitlines() == ["no sign-in in progress; run kb login"]
@@ -269,13 +271,13 @@ def test_kb_login_keeps_the_session_private_and_bound(
     assert not leaked
 
     # The link and the stored server URL drop a trailing "/" in [team] server_url.
-    set_team_server_url(directory, "http://testserver/")
+    set_team_server_url(directory, "https://testserver/")
     started = kb("login")
     link = started.stdout.splitlines()[-1]
-    assert link.startswith("http://testserver/auth/cli?challenge=")
+    assert link.startswith("https://testserver/auth/cli?challenge=")
     cli_login(kb, client, signed_in, "sub-1")
     saved = load_session(directory)
-    assert saved is not None and saved.server_url == "http://testserver"
+    assert saved is not None and saved.server_url == TEST_ORIGIN
     assert saved.person_id == alice.person_id
     assert (directory / SESSION_FILE).stat().st_mode & 0o777 == 0o600
     assert not (directory / LOGIN_FILE).exists()
@@ -343,9 +345,9 @@ def test_member_kb_never_fails_naming_a_secret(
     kb = MemberKb(directory, client)
     planted = "PLANTEDSESSIONVALUE"
     saved = remote.CliSession(
-        server_url="http://testserver",
+        server_url=TEST_ORIGIN,
         person_id=OTHER,
-        origin="http://testserver",
+        origin=TEST_ORIGIN,
         expires_at=datetime(2026, 11, 20, 9, 0, tzinfo=UTC),
         session=planted,
     )
@@ -367,3 +369,65 @@ def test_member_kb_never_fails_naming_a_secret(
     shown = failure("login", "--code", code)
     leaked = code in shown
     assert not leaked
+
+
+INSECURE = "kb.example.test is not https: kb signs in only over https, or to this machine"
+PLAIN = "http://kb.example.test"
+
+
+def test_kb_login_refuses_a_plain_http_server(
+    client: TestClient, recorded: Recorded, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: UnclosedClient(client))
+    directory = member_directory(tmp_path, ALICE_PERSON)
+    set_team_server_url(directory, PLAIN)
+    kb = MemberKb(directory, client, recorded)
+    assert kb("login", code=1).stderr.splitlines() == [INSECURE]
+    assert not (directory / LOGIN_FILE).exists()  # nothing written before the refusal
+    assert kb("login", "--code", "x", code=1).stderr.splitlines() == [INSECURE]
+    assert kb.requests == []
+
+
+def test_a_remote_command_refuses_a_plain_http_server(
+    client: TestClient, recorded: Recorded, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: UnclosedClient(client))
+    directory = member_directory(tmp_path, ALICE_PERSON)
+    set_team_server_url(directory, PLAIN)
+    value = "PLANTEDSESSIONVALUE"
+    saved = remote.CliSession(
+        server_url=PLAIN,
+        person_id=ALICE_PERSON.person_id,
+        origin=PLAIN,
+        expires_at=datetime(2026, 11, 20, 9, 0, tzinfo=UTC),
+        session=value,
+    )
+    remote.save_session(directory, saved)
+    kb = MemberKb(directory, client, recorded)
+    assert kb("questions", "list", code=1).stderr.splitlines() == [INSECURE]
+    assert kb.requests == []
+    leaked = any(value in text for text in kb.printed)
+    assert not leaked
+
+
+def test_kb_login_reports_a_session_it_cannot_save(
+    client: TestClient,
+    signed_in: Callable[..., Person],
+    recorded: Recorded,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: UnclosedClient(client))
+
+    def unwritable(directory: Path, session: remote.CliSession) -> None:
+        raise PermissionError("synthetic: the directory is read-only")
+
+    monkeypatch.setattr(cli, "save_session", unwritable)
+    directory = member_directory(tmp_path, signed_in("sub-alice", name="Alice"))
+    kb = MemberKb(directory, client, recorded)
+    cli_login(kb, client, signed_in, "sub-alice", code=1)
+    assert kb.printed[-1].splitlines()[-1] == "session.json not written (PermissionError)"
+    traced = "Traceback" in "".join(kb.printed)
+    assert not traced
+    assert load_pending(directory) is not None
+    assert not (directory / SESSION_FILE).exists()

@@ -76,7 +76,7 @@ def test_an_oidc_bearer_is_a_human_caller_and_a_session_is_the_same_person(
     body = me.json()
     assert (body["person"]["person_id"], body["scopes"], body["admin"]) == ("p1", alice, False)
     assert body["enrol_command"] == (
-        "kb enrol http://testserver --person-id p1 --display-name Alice"
+        "kb enrol https://testserver --person-id p1 --display-name Alice"
     )
     # The same subject's browser session is the same person, answered alike.
     assert signed_in("sub-p1").person_id == "p1"

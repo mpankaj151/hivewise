@@ -1,9 +1,9 @@
 """Sealed values: a JSON payload signed with HMAC-SHA256 under the session secret.
 
 The session cookie, the sign-in state, the enrol page's form value, an on-behalf-of grant,
-the CLI sign-in's short-lived code and the review page's form value are each sealed for one
-purpose, and a value unseals only for the purpose it was sealed for, so none passes as
-another. Pure: the caller passes the secret and the time.
+the CLI sign-in's short-lived code, the review page's form value and the Slack link code are
+each sealed for one purpose, and a value unseals only for the purpose it was sealed for, so
+none passes as another. Pure: the caller passes the secret and the time.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
-Purpose = Literal["session", "oidc", "enrol", "obo", "cli", "review"]
+Purpose = Literal["session", "oidc", "enrol", "obo", "cli", "review", "slack"]
 
 # The cookie holding the signed-in person's sealed session.
 SESSION_COOKIE = "hw_session"

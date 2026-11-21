@@ -156,7 +156,8 @@ def build_transport(ctx: ServerContext) -> Transport | None:
 
     The Slack transport gets a `SlackClient` of its own, whose `waits_left` stays 0, so no
     send ever waits out a rate limit. It is opened last, after every check that can fail,
-    so a failing build leaves no client open."""
+    so a failing build leaves no client open. Its messages carry the confirm buttons exactly
+    while `[slack] app` is on, since only the app answers a press."""
     config = ctx.config
     names = config.notifier.transports
     if not names:
@@ -170,7 +171,9 @@ def build_transport(ctx: ServerContext) -> Transport | None:
     if "email" in names and config.notifier.email is not None:
         built["email"] = _email_transport(ctx, config.notifier.email)
     if "slack" in names and config.slack is not None:
-        built["slack"] = SlackTransport(open_slack(config.slack), ctx.store, buttons=False)
+        built["slack"] = SlackTransport(
+            open_slack(config.slack), ctx.store, buttons=config.slack.app
+        )
     return ChainTransport([built[name] for name in names])
 
 

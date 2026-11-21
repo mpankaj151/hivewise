@@ -7,13 +7,15 @@ token or the server's text: a `SlackError` is a method and one word.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 import re
 import string
 import time
 from collections.abc import Callable, Generator, Iterator
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Self, TypeGuard
 from urllib.parse import urlsplit
 
 import httpx
@@ -123,6 +125,17 @@ def next_cursor(answer: dict[str, Any]) -> str | None:
     meta = answer.get("response_metadata")
     cursor = meta.get("next_cursor") if isinstance(meta, dict) else None
     return cursor if isinstance(cursor, str) and cursor else None
+
+
+def request_signature(secret: bytes, timestamp: str, body: bytes) -> str:
+    """Slack's `v0` signature of a request: `v0=` and the hex HMAC-SHA256, under the
+    signing secret, of `v0:<timestamp>:<the raw body>`. Compare it with
+    `hmac.compare_digest`, never `==`. A timestamp that is not ASCII is a ValueError that
+    names no value."""
+    if not timestamp.isascii():
+        raise ValueError("timestamp is not ASCII")
+    basestring = b"v0:" + timestamp.encode("ascii") + b":" + body
+    return "v0=" + hmac.new(secret, basestring, hashlib.sha256).hexdigest()
 
 
 class _BearerAuth(httpx.Auth):
@@ -241,13 +254,32 @@ class SlackClient:
         reports more, `too_many_pages` is raised; an earlier answer that reports more
         (`has_more`) with no cursor to follow is `bad_response`. A read never ends
         silently with data left (rulings RF6-1 and T4-1)."""
+        return self._paged(method, key, _a_dict, max_pages, params)
+
+    def strings(
+        self, method: str, key: str, *, max_pages: int = 50, **params: Param
+    ) -> Iterator[str]:
+        """As `pages`, for an answer whose `key` is a list of strings (ids): any other
+        element is `bad_response`, and the same `too_many_pages` rule holds."""
+        return self._paged(method, key, _a_str, max_pages, params)
+
+    def _paged[T](
+        self,
+        method: str,
+        key: str,
+        element: Callable[[object], TypeGuard[T]],
+        max_pages: int,
+        params: dict[str, Param],
+    ) -> Iterator[T]:
+        """The one pager behind `pages` and `strings`: each answer's `key` must be a list
+        whose every element passes `element`."""
         if max_pages < 1:
             raise ValueError("max_pages must be at least 1")
         cursor: str | None = None
         for page in range(1, max_pages + 1):
             answer = self.call(method, **{**params, "cursor": cursor})
             items = answer.get(key)
-            if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+            if not isinstance(items, list) or not all(element(i) for i in items):
                 raise SlackError(method, "bad_response")
             yield from items
             cursor = next_cursor(answer)
@@ -276,6 +308,14 @@ class SlackClient:
                 url += "/"
             self._identity = SlackIdentity(team_id=team_id, user_id=user_id, url=url)
         return self._identity
+
+
+def _a_dict(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict)
+
+
+def _a_str(value: object) -> TypeGuard[str]:
+    return isinstance(value, str)
 
 
 def _workspace_url(url: str) -> bool:

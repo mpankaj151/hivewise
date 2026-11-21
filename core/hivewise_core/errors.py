@@ -21,6 +21,12 @@ class NotFound(StoreError):
     """The id does not exist, or the reader may not see it."""
 
 
+class QuestionNotOpen(StoreError):
+    """A confirm or reject of a question that is not active. A StoreError, so the HTTP API
+    answers it as any other (409 `{"error": "StoreError"}`); the Slack buttons tell it by
+    its type."""
+
+
 class IdConflict(StoreError):
     """An insert named an id whose row has different signed fields."""
 

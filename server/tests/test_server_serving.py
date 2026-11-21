@@ -20,6 +20,7 @@ from hivewise_core.testing.factories import ALICE_PERSON, make_dispute, make_ite
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_server.principals import OBO_HEADER
 from hivewise_server.testing import (
+    TEST_ORIGIN,
     add_queued,
     audit_rows,
     bearer,
@@ -671,7 +672,7 @@ def test_concurrent_requests_never_share_an_on_behalf_of_stamp(
             yield b'"value": "wrong"}'
 
         transport = httpx2.ASGITransport(app=client.app)
-        async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as http:
+        async with httpx2.AsyncClient(transport=transport, base_url=TEST_ORIGIN) as http:
 
             async def a() -> None:
                 response = await http.post("/v1/feedback", content=body(), headers=acting)

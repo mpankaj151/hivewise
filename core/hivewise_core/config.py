@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from pathlib import Path
 from typing import Literal
@@ -276,11 +277,7 @@ class SourceConfig(_Section):
     @classmethod
     def _a_team_or_org_scope(cls, value: str) -> str:
         """One team or org scope. The message names no value."""
-        try:
-            scope = Scope.parse(value)
-        except ValueError:
-            scope = None
-        if scope is None or scope.kind not in ("team", "org"):
+        if not _a_team_or_org(value):
             raise ValueError("a source's scope is a team or an org scope")
         return value
 
@@ -368,12 +365,61 @@ class NotifierConfig(_Section):
         return value
 
 
+# A Slack channel id `[slack.channels]` may map: a public ("C") or private ("G") channel,
+# never a direct message. Used with `re.fullmatch`; linear (no nested quantifier).
+SLACK_CHANNEL_ID = r"^[CG][A-Z0-9]{1,20}$"
+# A slash command's name, as `[slack] command` names it. Used with `re.fullmatch`.
+_SLASH_COMMAND = r"^/[a-z0-9_-]{1,31}$"
+_MAX_MAPPED_CHANNELS = 64
+_MAX_CHANNEL_SCOPE = 96
+
+
 class SlackConfig(_Section):
-    """The Slack workspace's bot token: never written here, `bot_token_env` names the
-    environment variable holding it. Slack's API host is a constant, never config, so no
-    kb.toml can send the token elsewhere."""
+    """The Slack workspace: its bot token and the app's signing secret are never written
+    here, `bot_token_env` and `signing_secret_env` name the environment variables holding
+    them. Slack's API host is a constant, never config, so no kb.toml can send the token
+    elsewhere.
+
+    `app` turns on the Slack app (its routes and the notifier's buttons). `command` is the
+    app's slash command. `channels` maps a channel id to the one team or org scope a reply
+    in that channel may be shared in; a channel left out is always answered privately."""
 
     bot_token_env: str = "HIVEWISE_SLACK_BOT_TOKEN"
+    app: bool = False
+    signing_secret_env: str = "HIVEWISE_SLACK_SIGNING_SECRET"
+    command: str = "/kb"
+    channels: dict[str, str] = Field(default_factory=dict, max_length=_MAX_MAPPED_CHANNELS)
+
+    @field_validator("command")
+    @classmethod
+    def _a_slash_command(cls, value: str) -> str:
+        """A slash command's name, in full. The message names no value."""
+        if re.fullmatch(_SLASH_COMMAND, value) is None:
+            raise ValueError("[slack] command is not a slash command name")
+        return value
+
+    @field_validator("channels")
+    @classmethod
+    def _channels_to_team_or_org_scopes(cls, value: dict[str, str]) -> dict[str, str]:
+        """Each key a channel id and each value one team or org scope, at most
+        `_MAX_CHANNEL_SCOPE` characters. The messages name no value."""
+        for channel, scope in value.items():
+            if re.fullmatch(SLACK_CHANNEL_ID, channel) is None:
+                raise ValueError("[slack.channels] names something that is not a channel id")
+            if len(scope) > _MAX_CHANNEL_SCOPE or not _a_team_or_org(scope):
+                raise ValueError(
+                    "[slack.channels] maps a channel to something that is not a team or org scope"
+                )
+        return value
+
+
+def _a_team_or_org(value: str) -> bool:
+    """Whether `value` is one team or org scope."""
+    try:
+        scope = Scope.parse(value)
+    except ValueError:
+        return False
+    return scope.kind in ("team", "org")
 
 
 class Config(_Section):

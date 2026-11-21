@@ -287,7 +287,9 @@ class OutboxMessage(_Record):
     item_id: str | None = None
     dispute_id: str | None = None
     source: str | None = None
-    event: Literal["opened", "closed"] | None = None
+    # A dispute thread's: "opened" and "closed" go to its group thread; "ruled" carries the
+    # ruling to one participant alone, when the thread could not take it.
+    event: Literal["opened", "closed", "ruled"] | None = None
     state: MessageState = MessageState.PENDING
     created_at: AwareDatetime
     not_before: AwareDatetime
@@ -301,11 +303,16 @@ class OutboxMessage(_Record):
     @model_validator(mode="after")
     def _names_what_it_is_about(self) -> OutboxMessage:
         """A NOTICE names its notice and goes to one person; a DISPUTE_THREAD names its
-        dispute and event; a REVIEW_QUEUE names its source and goes to one person."""
+        dispute and event, and a `ruled` one goes to one person; a REVIEW_QUEUE names its
+        source and goes to one person."""
         if self.kind is MessageKind.NOTICE:
             named = self.notice_id is not None and len(self.recipients) == 1
         elif self.kind is MessageKind.DISPUTE_THREAD:
-            named = self.dispute_id is not None and self.event is not None
+            named = (
+                self.dispute_id is not None
+                and self.event is not None
+                and (self.event != "ruled" or len(self.recipients) == 1)
+            )
         elif self.kind is MessageKind.REVIEW_QUEUE:
             named = self.source is not None and len(self.recipients) == 1
         else:

@@ -49,7 +49,13 @@ from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_postgres.worker_lock import WorkerLock
 from hivewise_server import worker
 from hivewise_server.context import ServerContext
-from hivewise_server.testing import person_bearer, seed_source_queue, wall_clock, with_source
+from hivewise_server.testing import (
+    TEST_ORIGIN,
+    person_bearer,
+    seed_source_queue,
+    wall_clock,
+    with_source,
+)
 from hivewise_server.transports.chain import ChainTransport
 from hivewise_server.transports.email import EmailTransport
 from hivewise_server.transports.slack import SlackTransport
@@ -683,6 +689,20 @@ def test_build_transport_follows_the_config(
     assert build_transport(ctx) is None
 
 
+def test_the_worker_sends_buttons_only_while_the_app_is_on(
+    ctx: ServerContext, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HIVEWISE_SLACK_BOT_TOKEN", FakeSlack.token)
+    ctx.config.notifier.transports = ["slack"]
+    for app, buttons in ((True, True), (False, False)):
+        ctx.config.slack = SlackConfig(app=app)
+        transport = build_transport(ctx)
+        assert isinstance(transport, ChainTransport)
+        [slack] = transport.transports
+        assert isinstance(slack, SlackTransport) and slack.buttons is buttons
+        worker.close_built({}, transport)
+
+
 def test_the_smtp_password_is_read_only_for_a_login(
     ctx: ServerContext, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -725,7 +745,7 @@ def test_the_email_domain_is_the_public_urls_host_alone(  # ruling C5
     for public_url, domain in (
         ("http://localhost:8787", "localhost"),
         ("https://ops:pw-synthetic@KB.Example.Test:8443/base/", "kb.example.test"),
-        ("http://testserver", "testserver"),
+        (TEST_ORIGIN, "testserver"),
     ):
         monkeypatch.setattr(ctx.server, "public_url", public_url)
         transport = build_transport(ctx)

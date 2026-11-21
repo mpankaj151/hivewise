@@ -4,7 +4,8 @@ message, each only to people whose Slack id is linked (spec Architecture > Notif
 `deliver_due` has already decided who may receive what and rendered it through the
 recipient's reader. This transport reaches exactly those people, at `slack_address`, with
 text that is literal in Slack: escaped by `slack_escape`, sent with `mrkdwn=false` and
-`parse=none`, and never unfurled, so no item text pings, mentions or links.
+`parse=none`, and never unfurled, so no item text pings, mentions or links. A message with
+buttons carries that text as a `plain_text` section, which renders no markup either.
 
 A send is one `conversations.open` and one `chat.postMessage`. `RecipientUnreachable` is
 raised only when nothing was posted: before any call for a missing address, or when Slack
@@ -114,10 +115,21 @@ def _button(index: int, action: Action) -> dict[str, Any]:
     return button
 
 
+def text_section(block_id: str, text: str) -> dict[str, Any]:
+    """A section block showing `text` literally: a `plain_text` object renders no markup
+    (`*bold*`, `_italic_`, `~strike~`, code) and no emoji shortcode. `text` is already
+    escaped by its caller (`slack_escape`)."""
+    return {
+        "type": "section",
+        "block_id": block_id,
+        "text": {"type": "plain_text", "text": text, "emoji": False},
+    }
+
+
 def slack_message(rendered: Rendered, *, key: str, buttons: bool) -> dict[str, str]:
     """The `chat.postMessage` arguments beside `channel`: the escaped text, sent literal and
     never unfurled; and, only when `buttons` and the message has actions, the blocks: the
-    same text as one verbatim section, then the buttons, at most `BUTTONS_PER_BLOCK` to an
+    same text as one `text_section`, then the buttons, at most `BUTTONS_PER_BLOCK` to an
     actions block."""
     text = slack_escape("\n".join([rendered.title, *rendered.lines]), limit=TEXT_LIMIT)
     message = {
@@ -129,13 +141,7 @@ def slack_message(rendered: Rendered, *, key: str, buttons: bool) -> dict[str, s
     }
     if buttons and rendered.actions:
         elements = [_button(i, action) for i, action in enumerate(rendered.actions)]
-        blocks: list[dict[str, Any]] = [
-            {
-                "type": "section",
-                "block_id": f"hw:{key}:text",
-                "text": {"type": "mrkdwn", "text": text, "verbatim": True},
-            }
-        ]
+        blocks: list[dict[str, Any]] = [text_section(f"hw:{key}:text", text)]
         for n, start in enumerate(range(0, len(elements), BUTTONS_PER_BLOCK)):
             blocks.append(
                 {
@@ -166,8 +172,8 @@ def _text(answer: dict[str, Any], *path: str) -> str | None:
 class SlackTransport:
     """Sends through one bot token's `SlackClient` to the linked Slack ids of stored persons.
 
-    `buttons` adds the confirm buttons to a message that has actions; it stays off until
-    the server serves the interaction route they post to (M4c-2).
+    `buttons` adds the confirm buttons to a message that has actions; `build_transport`
+    turns it on exactly while `[slack] app` is, since only the app answers a press.
     """
 
     name = "slack"

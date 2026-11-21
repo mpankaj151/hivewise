@@ -19,7 +19,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
@@ -38,7 +38,7 @@ from starlette.types import ASGIApp, Message, Receive, Send
 from starlette.types import Scope as AsgiScope
 
 from hivewise_core.classify import ClassifyLabel, ClassifyRole
-from hivewise_core.config import CONFIG_FILENAME, SourceConfig
+from hivewise_core.config import CONFIG_FILENAME, SlackConfig, SourceConfig
 from hivewise_core.connectors import Document
 from hivewise_core.ingest import WriteOutcome
 from hivewise_core.ingest_context import INGEST_READER, IngestContext, source_harvester_id
@@ -54,9 +54,17 @@ from hivewise_core.store import Store
 from hivewise_core.testing.factories import ALICE, BOB, T0, TEAM_PERSONS, FakeClock, make_item
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import ACME, FINANCE, Seeded, _Labels, _push, _vote
-from hivewise_core.testing.sources import FakeConnector, opted_in, source_config, team_roles
+from hivewise_core.testing.slack import SIGNING_SECRET, FakeSlack, signed
+from hivewise_core.testing.sources import (
+    FakeConnector,
+    addressed,
+    opted_in,
+    source_config,
+    team_roles,
+)
 from hivewise_core.withdrawal import compromise_key
 from hivewise_server.context import OWNERS_FILENAME, ServerContext
+from hivewise_server.slack.app import SlackApp
 
 if TYPE_CHECKING:
     # typer 0.27 vendors click, so its CliRunner's Result is typer's own, not click's.
@@ -64,6 +72,10 @@ if TYPE_CHECKING:
 
 # A synthetic 36-byte session secret: never a real one.
 SESSION_SECRET = "test-session-secret-0123456789abcdef"
+# The harness's origin: the conftest's `[server] public_url`, every TestClient's base URL and
+# Origin, mcp_call's base URL and member_directory's `[team] server_url`. It is https, as a
+# real deployment is, so the server's cookies carry Secure and the member CLI sends its session.
+TEST_ORIGIN = "https://testserver"
 
 
 def s256_challenge(verifier: str) -> str:
@@ -437,10 +449,10 @@ def mcp_call(
         async with (
             httpx2.AsyncClient(
                 transport=httpx2.ASGITransport(app=client.app),
-                base_url="http://testserver",
+                base_url=TEST_ORIGIN,
                 headers=headers,
             ) as http,
-            Client(streamable_http_client("http://testserver/mcp", http_client=http)) as session,
+            Client(streamable_http_client(f"{TEST_ORIGIN}/mcp", http_client=http)) as session,
         ):
             result = await session.call_tool(tool, args)
         if not expect_error:
@@ -462,6 +474,8 @@ def mcp_call(
 # The line `kb login` prints its link after, and the code the sign-in page shows.
 LOGIN_LINE = "open this link signed in, then run kb login --code <the code it shows>:"
 CLI_CODE = re.compile(r'id="cli-code">([^<]+)<')
+# The link code GET /slack/link shows.
+SLACK_CODE = re.compile(r'id="slack-code">([^<]+)<')
 # The line `kb enrol` prints before its link, and the enrol form's hidden fields.
 ENROL_LINE = re.compile(r"open this link signed in to enrol key (\S+) \([^)]*\):")
 HIDDEN = re.compile(r'<input type="hidden" name="(\w+)" value="([^"]*)">')
@@ -597,7 +611,7 @@ class MemberKb:
 
 def member_directory(root: Path, person: Person) -> Path:
     """A member install for `person` in `root / member-<the person id's last 6>`: `kb init`,
-    `[team] server_url` the TestClient's http://testserver, and `[solo]` naming the person
+    `[team] server_url` the TestClient's TEST_ORIGIN, and `[solo]` naming the person
     and their person scope.
 
     `[solo]` is written directly, past `rewrite_solo_identity`'s ULID check, so the seeded
@@ -611,7 +625,7 @@ def member_directory(root: Path, person: Person) -> Path:
     directory = root / f"member-{person.person_id[-6:]}"
     result = CliRunner().invoke(cli_app, ["init", "--dir", str(directory)])
     assert result.exit_code == 0, result.output
-    solo.set_team_server_url(directory, "http://testserver")
+    solo.set_team_server_url(directory, TEST_ORIGIN)
     solo._write_table(
         directory,
         "solo",
@@ -750,3 +764,90 @@ class FakeSmtp:
     def quit(self) -> object:
         self.quits += 1
         return (221, b"bye")
+
+
+# The facts the Slack app's tests ask about (`slack_facts`). None shares a content word with a
+# claim `seed_team` writes, so no seeded dispute outranks one.
+PLATFORM_FACT = "The cache TTL is 60 seconds."
+ALICE_FACT = "The scratch bucket holds runbook drafts."
+HOSTILE_FACT = "The pager rota <!channel> is *bold* <https://evil.test|the wiki> & more."
+
+
+def slack_facts(store: Store) -> dict[str, Item]:
+    """The three facts, each active and inserted: "platform" (PLATFORM_FACT, team:platform)
+    and "alice" (ALICE_FACT, person:p1), both by alice, and "hostile" (HOSTILE_FACT,
+    team:platform)."""
+    platform = Scope(kind="team", id="platform")
+    facts = {
+        "platform": make_item(claim=PLATFORM_FACT, scope=platform, author=ALICE),
+        "alice": make_item(claim=ALICE_FACT, scope=Scope(kind="person", id="p1"), author=ALICE),
+        "hostile": make_item(claim=HOSTILE_FACT, scope=platform),
+    }
+    store.insert(list(facts.values()), actor="seed")
+    return facts
+
+
+def link_team(store: Store) -> None:
+    """Alice, Bob and Carol linked to the Slack ids U1, U2 and U3."""
+    for person_id, slack_user_id in (("p1", "U1"), ("p2", "U2"), ("p3", "U3")):
+        addressed(store, person_id, slack=slack_user_id)
+
+
+def with_slack(
+    ctx: ServerContext, fake: FakeSlack, *, channels: Mapping[str, str] | None = None
+) -> SlackApp:
+    """Turn the Slack app on for `ctx`, over the fake workspace: `ctx.slack`, returned, with
+    the synthetic signing secret and `channels` mapped (C0PLATFORM to team:platform by
+    default). The app's identity is asked once and `fake.calls` then cleared, so a test's
+    `slack.calls == []` means the request made no call."""
+    app = SlackApp(
+        client=fake.client(),
+        config=SlackConfig(app=True, channels=dict(channels or {"C0PLATFORM": "team:platform"})),
+        signing_secret=SIGNING_SECRET.encode(),
+    )
+    app.client.identity()
+    fake.calls.clear()
+    ctx.slack = app
+    return app
+
+
+def slack_code(client: TestClient) -> str:
+    """The link code GET /slack/link shows the person whose session `client` holds. Each
+    check is a bare boolean, so no failure prints the page or its code."""
+    page = client.get("/slack/link")
+    shown = page.status_code == 200
+    assert shown
+    found = SLACK_CODE.search(page.text)
+    assert found is not None
+    return html.unescape(found.group(1))
+
+
+def slack_post(
+    client: TestClient,
+    path: str,
+    body: bytes,
+    *,
+    at: datetime,
+    secret: str = SIGNING_SECRET,
+    headers: Mapping[str, str | bytes] | None = None,
+    signed_headers: bool = True,
+) -> httpx2.Response:
+    """POST `body` to `path` as Slack would at `at`: signed under `secret` (unless
+    `signed_headers` is false), with the Content-Type of a JSON body (one starting with "{")
+    or else of a form, then `headers` laid over them. The headers go as raw byte pairs (a
+    str value encoded ASCII, a bytes value as it is), so a test can send a header that is not
+    ASCII; Starlette decodes each as latin-1."""
+    laid: dict[str, tuple[bytes, bytes]] = {}
+
+    def lay(name: str, value: str | bytes) -> None:
+        raw = value if isinstance(value, bytes) else value.encode("ascii")
+        laid[name.lower()] = (name.encode("ascii"), raw)
+
+    json_body = body.startswith(b"{")
+    lay("Content-Type", "application/json" if json_body else "application/x-www-form-urlencoded")
+    if signed_headers:
+        for name, signature_part in signed(body, at=at, secret=secret).items():
+            lay(name, signature_part)
+    for name, value in (headers or {}).items():
+        lay(name, value)
+    return client.post(path, content=body, headers=list(laid.values()))

@@ -50,6 +50,7 @@ from hivewise_core.testing.factories import (
 )
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import Seeded
+from hivewise_core.testing.slack import SIGNING_SECRET, FakeSlack
 from hivewise_harvester.push import PUSH_BATCH_ITEMS, PushBatch, payload
 from hivewise_postgres.store import PgStore
 from hivewise_postgres.testing import require_dsn
@@ -69,8 +70,10 @@ from hivewise_server.routes import (
     nesting_depth,
 )
 from hivewise_server.session import seal, unseal
+from hivewise_server.slack import app as slack_app
 from hivewise_server.testing import (
     SESSION_SECRET,
+    TEST_ORIGIN,
     Recorded,
     agent_token,
     audit_rows,
@@ -84,7 +87,7 @@ from hivewise_server.testing import (
 
 SECRET = b"s" * 32
 PURPOSES = ("session", "oidc", "enrol", "obo")
-CALLBACK = "http://testserver/auth/callback"
+CALLBACK = "https://testserver/auth/callback"
 
 
 def _query(response: httpx.Response) -> dict[str, str]:
@@ -288,6 +291,16 @@ def test_healthz_sees_a_lost_postgres_connection_and_the_server_recovers(
     assert client.get("/me", headers=p1).status_code == 200
 
 
+def test_the_harness_runs_on_https(
+    client: TestClient, ctx: ServerContext, issuer: FakeIssuer
+) -> None:
+    assert str(client.base_url) == TEST_ORIGIN == ctx.public_url == "https://testserver"
+    callback = _callback(client, issuer, "sub-1")
+    assert callback.status_code == 303, callback.text
+    assert "Secure" in _cookie(callback, "hw_session")
+    assert client.get("/me").status_code == 200
+
+
 def test_login_redirects_to_the_issuer_with_pkce_and_callback_signs_in(
     client: TestClient, issuer: FakeIssuer, store: Store, signed_in: Callable[..., Person]
 ) -> None:
@@ -301,7 +314,7 @@ def test_login_redirects_to_the_issuer_with_pkce_and_callback_signs_in(
     oidc_cookie = _cookie(login, "hw_oidc")
     for flag in ("HttpOnly", "Max-Age=600", "Path=/", "SameSite=lax"):
         assert flag in oidc_cookie, flag
-    assert "Secure" not in oidc_cookie  # public_url is http
+    assert "Secure" in oidc_cookie  # public_url is https
 
     # The callback posts the login's verifier and the callback URL, and sets the session.
     code = issuer.grant("sub-0", nonce=query["nonce"])
@@ -315,7 +328,7 @@ def test_login_redirects_to_the_issuer_with_pkce_and_callback_signs_in(
     session_cookie = _cookie(callback, "hw_session")
     for flag in ("HttpOnly", f"Max-Age={12 * 3600}", "Path=/", "SameSite=lax"):
         assert flag in session_cookie, flag
-    assert "Secure" not in session_cookie
+    assert "Secure" in session_cookie
     assert "Max-Age=0" in _cookie(callback, "hw_oidc")  # the login state is spent
     assert "hw_oidc" not in client.cookies
 
@@ -326,7 +339,7 @@ def test_login_redirects_to_the_issuer_with_pkce_and_callback_signs_in(
     assert me["person"]["person_id"] == person.person_id
     assert me["scopes"] == [f"person:{person.person_id}"]
     assert me["enrol_command"] == (
-        f"kb enrol http://testserver --person-id {person.person_id} --display-name Root"
+        f"kb enrol https://testserver --person-id {person.person_id} --display-name Root"
     )
     assert "Set-Cookie" not in client.get("/me").headers  # the session is not re-issued
     # A display name is quoted for the shell.
@@ -406,7 +419,9 @@ def test_an_api_audience_still_signs_people_in_through_the_callback(
     with httpx.Client(transport=issuer.transport()) as http:
         ctx = _context(kb_dir, issuer, clock, store, http)
         assert ctx.oidc.config.audience == "api://hivewise"
-        with TestClient(build_app(ctx), headers={"Origin": "http://testserver"}) as client:
+        with TestClient(
+            build_app(ctx), base_url=TEST_ORIGIN, headers={"Origin": TEST_ORIGIN}
+        ) as client:
             callback = _callback(client, issuer, "sub-1")  # a default-audience id token
             assert callback.status_code == 303, callback.text
             assert "hw_session" in client.cookies
@@ -500,7 +515,7 @@ def test_cookies_are_secure_and_testserver_is_no_host_on_an_https_public_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path = kb_dir / CONFIG_FILENAME
-    http_url = 'public_url = "http://testserver"'
+    http_url = 'public_url = "https://testserver"'
     assert http_url in path.read_text()
     path.write_text(path.read_text().replace(http_url, 'public_url = "https://kb.example.test/"'))
     monkeypatch.setenv("HIVEWISE_SESSION_SECRET", SESSION_SECRET)
@@ -1055,3 +1070,59 @@ def test_kb_server_serves_mcp_at_the_address_it_binds(
     # Host, and the config's port, replaced rather than added, is not.
     first, second = statuses
     assert first not in (401, 421) and second == 421
+
+
+def test_kb_server_opens_the_slack_app_and_the_worker_never_does(
+    kb_dir: Path,
+    issuer: FakeIssuer,
+    clock: FakeClock,
+    store: Store,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HIVEWISE_SESSION_SECRET", SESSION_SECRET)
+    monkeypatch.delenv("HIVEWISE_OIDC_CLIENT_SECRET", raising=False)
+    monkeypatch.delenv("HIVEWISE_SLACK_SIGNING_SECRET", raising=False)
+    monkeypatch.delenv("HIVEWISE_SLACK_BOT_TOKEN", raising=False)
+    path = kb_dir / CONFIG_FILENAME
+    assert TEST_ORIGIN.startswith("https://")
+    path.write_text(path.read_text() + "\n[slack]\napp = true\n")
+    real_open = ServerContext.open
+
+    # The worker's side: the same context opens with no signing secret, and holds no app.
+    with httpx.Client(transport=issuer.transport()) as http:
+        worker = real_open(kb_dir, http=http, clock=clock, store=store)
+        assert worker.slack is None
+
+    monkeypatch.setenv("HIVEWISE_SLACK_SIGNING_SECRET", SIGNING_SECRET)
+    monkeypatch.setenv("HIVEWISE_SLACK_BOT_TOKEN", FakeSlack.token)
+    opened = real_open(
+        kb_dir, http=httpx.Client(transport=issuer.transport()), clock=clock, store=store
+    )
+    assert opened.slack is None
+    served: list[Starlette] = []
+    app_closed: list[bool] = []
+    store_closed: list[bool] = []
+    monkeypatch.setattr(ServerContext, "open", classmethod(lambda cls, directory: opened))
+    monkeypatch.setattr(slack_app, "open_slack", lambda config, client=None: FakeSlack().client())
+    monkeypatch.setattr(slack_app.SlackApp, "close", lambda self: app_closed.append(True))
+    monkeypatch.setattr(opened.store, "close", lambda: store_closed.append(True))
+    monkeypatch.setattr(main.uvicorn, "run", lambda app, **kw: served.append(app))
+
+    main.run(kb_dir)
+    [app] = served
+    assert isinstance(app.state.ctx.slack, slack_app.SlackApp)
+    assert app_closed == [True] and store_closed == [True]
+
+    # With the secret unset, kb server refuses to start, and closes the context it opened.
+    monkeypatch.delenv("HIVEWISE_SLACK_SIGNING_SECRET")
+    second = real_open(
+        kb_dir, http=httpx.Client(transport=issuer.transport()), clock=clock, store=store
+    )
+    assert second.slack is None
+    second_closed: list[bool] = []
+    monkeypatch.setattr(ServerContext, "open", classmethod(lambda cls, directory: second))
+    monkeypatch.setattr(second.store, "close", lambda: second_closed.append(True))
+    with pytest.raises(ConfigError) as raised:
+        main.run(kb_dir)
+    assert str(raised.value) == "HIVEWISE_SLACK_SIGNING_SECRET is not set"
+    assert served == [app] and second_closed == [True] and app_closed == [True]

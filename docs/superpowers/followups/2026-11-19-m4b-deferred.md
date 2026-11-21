@@ -93,4 +93,4 @@ M4b, team sources and the notifier (offline), was built from `docs/superpowers/p
   - a replaced owner who is now the delegate gets no opt-out button; (decided M4c-1: deferred to M5)
   - `kb review web --port 80` or `443` can never serve, because browsers omit the default port from Host. (decided M4c-1: deferred to M5)
 - **Live screen on team chunks (follow-up):** add injection rows the deterministic prescreen misses and measure the live screen's own catch rate. This is the same open measurement as M4a's for questions. (done M4c-1: Task 12; the run is in the M4c-1 record)
-- **The Compose worker service, the connectors and transports, and the pilot** are M4c's, by the plan's scope. (M4c-1: connectors, transports and the Compose worker; M4c-2: the Slack app and the pilot)
+- **The Compose worker service, the connectors and transports, and the pilot** are M4c's, by the plan's scope. (M4c-1: connectors, transports and the Compose worker; M4c-2: the Slack app and the pilot) (done M4c-2: the Slack app; the pilot's runbook and measure)

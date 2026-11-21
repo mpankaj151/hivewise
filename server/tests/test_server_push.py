@@ -63,7 +63,7 @@ from hivewise_harvester.push import PushBatch, payload
 from hivewise_harvester.solo import open_solo
 from hivewise_server import context as server_context
 from hivewise_server.context import ServerContext
-from hivewise_server.testing import audit_rows, bearer, persons
+from hivewise_server.testing import TEST_ORIGIN, audit_rows, bearer, persons
 
 PLATFORM = Scope(kind="team", id="platform")
 FINANCE = Scope(kind="team", id="finance")
@@ -664,7 +664,7 @@ def test_a_member_push_from_kb_review_accept_lands(
         ('person_id = "solo"', 'person_id = "p1"'),
         ('display_name = "Me"', 'display_name = "Alice"'),
         ('scope = "person:solo"', 'scope = "team:platform"'),
-        ('# server_url = "https://kb.example.com"', 'server_url = "http://testserver" #'),
+        ('# server_url = "https://kb.example.com"', 'server_url = "https://testserver" #'),
     ):
         assert old in text
         text = text.replace(old, new)
@@ -673,7 +673,7 @@ def test_a_member_push_from_kb_review_accept_lands(
     solo = open_solo(member)
     try:
         _, record = ensure_device_key(solo)
-        record_enrolment(solo, server_url="http://testserver", key_id=record.key_id)
+        record_enrolment(solo, server_url=TEST_ORIGIN, key_id=record.key_id)
         ids = []
         for claim, flags in (
             ("Deploys happen on Tuesday.", []),

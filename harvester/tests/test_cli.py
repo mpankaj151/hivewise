@@ -1389,6 +1389,36 @@ def test_text_leaves_machine_names_each_configured_transport(tmp_path: Path) -> 
     assert not told
 
 
+_SLACK_APP_LEAVES = (
+    "questions asked in Slack and their answers (item claims) are sent to slack.com by the "
+    "Slack app"
+)
+
+
+def test_kb_status_names_the_slack_app(tmp_path: Path) -> None:
+    d = str(tmp_path)
+    notifier_leaves = (
+        "notices and dispute threads (item claims, excerpts, question text) are sent to "
+        "slack.com by the notifier"
+    )
+
+    def leaves_with(toml: str) -> list[str]:
+        (tmp_path / "kb.toml").write_text(toml)
+        return _common._text_leaves_machine(load_config(tmp_path))
+
+    # The app's line comes last, after the notifier's.
+    with_app = leaves_with('[slack]\napp = true\n[notifier]\ntransports = ["slack"]\n')
+    assert with_app[-2:] == [notifier_leaves, _SLACK_APP_LEAVES]
+    assert leaves_with("[slack]\napp = true\n")[-1] == _SLACK_APP_LEAVES
+    code, out = run("status", "--json", "--dir", d)
+    assert code == 0, out
+    assert json.loads(out)["text_leaves_machine"][-1] == _SLACK_APP_LEAVES
+
+    for toml in ("[slack]\napp = false\n", "[slack]\n", ""):
+        leaves = leaves_with(toml)
+        assert not any("the Slack app" in line for line in leaves), toml
+
+
 _REMOTE_LEAVES = (
     "kb's remote commands send their arguments (search queries, questions, projects, feedback "
     "notes, ruling claims, revocation reasons) to kb.example.com"

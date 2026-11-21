@@ -31,6 +31,9 @@ ForbiddenReason = Literal[
 
 # The header an agent or bot sends a person's on-behalf-of grant in, beside its own bearer.
 OBO_HEADER = "X-Hivewise-On-Behalf-Of"
+# The audit action of a person caller refused the one scope a request asked for
+# (`person_caller`'s `only_scope`).
+REFUSED_SLACK_SCOPE = "refused_slack_scope"
 # The methods a cookie authorises from any origin: they write nothing.
 SAFE_METHODS = frozenset({"GET", "HEAD"})
 
@@ -141,6 +144,48 @@ def _refuse(ctx: ServerContext, action: str, *, actor: str, related_id: str | No
     )
 
 
+def _preamble(ctx: ServerContext) -> None:
+    """What every caller's resolution runs first, outside any acting block: refresh the
+    owners file, then, unless `[worker] enabled` makes them `kb worker`'s, the review queue's
+    expiry sweep and the open questions' sweep."""
+    ctx.refresh_owners()
+    if not ctx.config.worker.enabled:
+        ctx.expire_review_queue()
+        ctx.sweep_questions()
+
+
+def person_caller(ctx: ServerContext, person_id: str, *, only_scope: str | None = None) -> Caller:
+    """The stored person `person_id` in person, for a request that proved it is theirs some
+    other way than a bearer or the session (a Slack id linked to them): never an admin,
+    whatever the person is, and acting for no one else. `resolve_caller`'s preamble runs
+    first.
+
+    Unauthenticated when the person is not stored. With `only_scope`, the reader reads that
+    one scope alone; when the person cannot read it, the refusal is audited
+    REFUSED_SLACK_SCOPE as the person, with no ids, outside any batch, then
+    Forbidden("forbidden_scope")."""
+    _preamble(ctx)
+    if ctx.store.get_person(person_id) is None:
+        raise Unauthenticated()
+    graph = ctx.graph()
+    if only_scope is None:
+        reader = graph.reader(person_id)
+    elif graph.can_read(person_id, only_scope):
+        reader = Reader(person_id=person_id, scopes=frozenset({only_scope}))
+    else:
+        _refuse(ctx, REFUSED_SLACK_SCOPE, actor=person_id, related_id=None)
+        raise Forbidden("forbidden_scope")
+    return Caller(
+        principal=Principal(id=person_id, person_id=person_id, kind="human"),
+        person_id=person_id,
+        reader=reader,
+        actor=person_id,
+        on_behalf_of=None,
+        token=None,
+        admin=False,
+    )
+
+
 def resolve_caller(request: Request, *, ctx: ServerContext) -> Caller:
     """The request's one Caller. Its reads and audits run here, before any acting block.
 
@@ -152,10 +197,7 @@ def resolve_caller(request: Request, *, ctx: ServerContext) -> Caller:
     kind its verified claims name; any other request carrying an Authorization header is
     Unauthenticated, never the cookie's person; else the session cookie names a person.
     """
-    ctx.refresh_owners()
-    if not ctx.config.worker.enabled:
-        ctx.expire_review_queue()
-        ctx.sweep_questions()
+    _preamble(ctx)
     graph = ctx.graph()
     user = request.scope.get("user")
     if isinstance(user, AuthenticatedUser):

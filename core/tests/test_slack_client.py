@@ -3,6 +3,7 @@ socket: every request is answered by `FakeSlack.handler` through `httpx.MockTran
 
 import json
 from datetime import UTC, datetime, timedelta
+from types import MappingProxyType
 from typing import Any
 from urllib.parse import parse_qsl
 
@@ -20,9 +21,19 @@ from hivewise_core.slack import (
     SlackError,
     SlackIdentity,
     open_slack,
+    request_signature,
     slack_escape,
 )
-from hivewise_core.testing.slack import FakeSlack, Posted
+from hivewise_core.testing.slack import (
+    PRIVATE_UNSHARED,
+    SIGNING_SECRET,
+    FakeSlack,
+    Posted,
+    action_body,
+    command_body,
+    mention_body,
+    signed,
+)
 
 T0 = datetime(2026, 11, 2, 9, 0, tzinfo=UTC)
 
@@ -716,3 +727,261 @@ def test_say_keeps_the_fields_it_computes() -> None:  # review Minor 7
         "thread_ts": parent,
         "subtype": "thread_broadcast",
     }
+
+
+# The public example on Slack's "Verifying requests" page: no secret of anyone's.
+SLACK_EXAMPLE_SECRET = b"8f742231b10e8888abcd99yyyzzz85a5"
+SLACK_EXAMPLE_BODY = (
+    b"token=xyzz0WbapA4vBCDEFasx0q6G&team_id=T1DC2JH3J&team_domain=testteamnow&channel_id=G8PSS9T3V"
+    b"&channel_name=foobar&user_id=U2CERLKJA&user_name=roadrunner&command=%2Fwebhook-collect&text="
+    b"&response_url=https%3A%2F%2Fhooks.slack.com%2Fcommands%2FT1DC2JH3J%2F397700885554%2F96rGlfmibIGlgcZRskXaIFfN"
+    b"&trigger_id=398738663015.47445629121.803a0bc887a14d10d2c447fce8b6703c"
+)
+SLACK_EXAMPLE_SIGNATURE = "v0=a2114d57b48eac39b9ad189dd8316235a7b4a8d21a10bd27519666489c69b503"
+
+
+def test_the_request_signature_is_slacks_own() -> None:
+    assert request_signature(SLACK_EXAMPLE_SECRET, "1531420618", SLACK_EXAMPLE_BODY) == (
+        SLACK_EXAMPLE_SIGNATURE
+    )
+    # One byte of the body, of the timestamp or of the secret changed gives another signature.
+    for secret, timestamp, body in [
+        (SLACK_EXAMPLE_SECRET, "1531420618", SLACK_EXAMPLE_BODY + b"x"),
+        (SLACK_EXAMPLE_SECRET, "1531420618", SLACK_EXAMPLE_BODY.replace(b"text=", b"text=a")),
+        (SLACK_EXAMPLE_SECRET, "1531420619", SLACK_EXAMPLE_BODY),
+        (SLACK_EXAMPLE_SECRET[:-1] + b"6", "1531420618", SLACK_EXAMPLE_BODY),
+    ]:
+        signature = request_signature(secret, timestamp, body)
+        assert signature.startswith("v0=") and len(signature) == 3 + 64
+        assert signature != SLACK_EXAMPLE_SIGNATURE
+    # A fullwidth digit one, which `isdigit` would take.
+    with pytest.raises(ValueError, match="timestamp is not ASCII"):
+        request_signature(b"k", "１", b"")
+
+
+def test_signed_gives_the_two_headers() -> None:
+    stamp = str(int(T0.timestamp()))
+    assert signed(b"a=1", at=T0) == {
+        "X-Slack-Request-Timestamp": stamp,
+        "X-Slack-Signature": request_signature(SIGNING_SECRET.encode(), stamp, b"a=1"),
+    }
+    other = signed(b"a=1", at=T0, secret="another-synthetic-secret")
+    assert other["X-Slack-Request-Timestamp"] == stamp
+    assert other["X-Slack-Signature"] == request_signature(
+        b"another-synthetic-secret", stamp, b"a=1"
+    )
+    assert other["X-Slack-Signature"] != signed(b"a=1", at=T0)["X-Slack-Signature"]
+
+
+def test_strings_pages_a_list_of_ids() -> None:
+    fake = FakeSlack()
+    client = fake.client()
+    fake.join("C0PLATFORM", *[f"U{n}" for n in range(1, 6)])
+    every = ["U1", "U2", "U3", "U4", "U5"]
+    ids = client.strings("conversations.members", "members", channel="C0PLATFORM", limit=2)
+    assert list(ids) == every
+    assert [method for method, _ in fake.calls] == ["conversations.members"] * 3
+    assert [form.get("cursor") for _, form in fake.calls] == [None, "2", "4"]
+
+    read: list[str] = []
+    with pytest.raises(SlackError) as info:
+        read.extend(
+            client.strings(
+                "conversations.members", "members", max_pages=2, channel="C0PLATFORM", limit=2
+            )
+        )
+    assert (info.value.method, info.value.error) == ("conversations.members", "too_many_pages")
+    assert read == every[:4]
+
+    for answer in [
+        {"ok": True, "members": ["U1", {"id": "U2"}]},
+        {"ok": True, "members": "U1"},
+        {"ok": True},
+    ]:
+        fake.fail["conversations.members"] = [httpx.Response(200, json=answer)]
+        with pytest.raises(SlackError) as info:
+            list(client.strings("conversations.members", "members", channel="C0PLATFORM"))
+        assert (info.value.method, info.value.error) == ("conversations.members", "bad_response")
+    # More reported with no cursor to follow is bad_response, as for pages.
+    fake.fail["conversations.members"] = [
+        httpx.Response(200, json={"ok": True, "members": ["U1"], "has_more": True})
+    ]
+    with pytest.raises(SlackError) as info:
+        list(client.strings("conversations.members", "members", channel="C0PLATFORM"))
+    assert info.value.error == "bad_response"
+    with pytest.raises(ValueError):
+        list(client.strings("conversations.members", "members", max_pages=0))
+
+    with pytest.raises(SlackError) as info:
+        list(client.strings("conversations.members", "members", channel="C0NONE"))
+    assert info.value.error == "channel_not_found"
+    # A channel with messages and no members set lists no one.
+    fake.say("C0RANDOM", "U1", "hello", T0)
+    assert list(client.strings("conversations.members", "members", channel="C0RANDOM")) == []
+
+
+def test_the_fake_posts_ephemeral_messages_only_to_a_member() -> None:
+    fake = FakeSlack()
+    client = fake.client()
+    fake.join("C0PLATFORM", "U1", FakeSlack.bot_user_id)
+    fake.join("C0PLATFORM", "U1")  # each user once
+    assert fake.members == {"C0PLATFORM": ["U1", "U0BOT"]}
+    assert fake.channels == {"C0PLATFORM": []}
+    answer = client.call("chat.postEphemeral", channel="C0PLATFORM", user="U1", text="hi")
+    assert answer["message_ts"] == "1800000001.000001"
+    assert fake.ephemeral == [
+        Posted(
+            channel="C0PLATFORM",
+            ts="1800000001.000001",
+            params={"channel": "C0PLATFORM", "user": "U1", "text": "hi"},
+        )
+    ]
+    assert fake.posted == []
+    second = client.call("chat.postEphemeral", channel="C0PLATFORM", user="U1", text="again")
+    assert second["message_ts"] == "1800000001.000002"
+
+    for params, word in [
+        ({"channel": "C0PLATFORM", "user": "U3", "text": "hi"}, "user_not_in_channel"),
+        ({"channel": "C0NONE", "user": "U1", "text": "hi"}, "channel_not_found"),
+        ({"channel": "C0PLATFORM", "user": "U1"}, "no_text"),
+    ]:
+        assert _raises(client, "chat.postEphemeral", **params).error == word, params
+    # A direct conversation takes an ephemeral message only for a user it lists.
+    fake.add_user("U1", "Alice")
+    fake.add_user("U3", "Carol")
+    dm = client.call("conversations.open", users="U1")["channel"]["id"]
+    assert client.call("chat.postEphemeral", channel=dm, user="U1", text="hi")["message_ts"]
+    error = _raises(client, "chat.postEphemeral", channel=dm, user="U3", text="hi")
+    assert error.error == "user_not_in_channel"
+    # A channel with no members set takes one for anyone.
+    fake.say("C0RANDOM", "U1", "hello", T0)
+    assert client.call("chat.postEphemeral", channel="C0RANDOM", user="U3", text="hi")["ok"]
+    assert len(fake.ephemeral) == 4 and fake.posted == []
+
+
+def test_the_fake_refuses_a_post_to_a_channel_the_bot_is_not_in() -> None:
+    fake = FakeSlack()
+    client = fake.client()
+    fake.join("C0PLATFORM", "U1")
+    error = _raises(client, "chat.postMessage", channel="C0PLATFORM", text="hi")
+    assert error.error == "not_in_channel"
+    assert fake.posted == []
+    fake.join("C0PLATFORM", FakeSlack.bot_user_id)
+    assert client.call("chat.postMessage", channel="C0PLATFORM", text="hi")["ts"]
+    # A channel with no members set posts as before.
+    fake.say("C1", "U1", "hello", T0)
+    assert client.call("chat.postMessage", channel="C1", text="hi")["ts"]
+    assert [p.channel for p in fake.posted] == ["C0PLATFORM", "C1"]
+
+
+def test_the_fake_answers_conversation_info() -> None:
+    fake = FakeSlack()
+    client = fake.client()
+    fake.join("C0PLATFORM", "U1")
+
+    def info() -> dict[str, Any]:
+        channel: dict[str, Any] = client.call("conversations.info", channel="C0PLATFORM")["channel"]
+        return channel
+
+    assert PRIVATE_UNSHARED == {
+        "is_private": True,
+        "is_shared": False,
+        "is_ext_shared": False,
+        "is_org_shared": False,
+        "is_pending_ext_shared": False,
+    }
+    # Read-only, so no test can change what every other test's channel shows.
+    assert isinstance(PRIVATE_UNSHARED, MappingProxyType)
+    with pytest.raises(TypeError):
+        PRIVATE_UNSHARED["is_private"] = False  # type: ignore[index]
+    assert info() == {"id": "C0PLATFORM", **PRIVATE_UNSHARED}
+    fake.channel_info["C0PLATFORM"] = {**PRIVATE_UNSHARED, "is_ext_shared": True}
+    assert info()["is_ext_shared"] is True
+    fake.channel_info["C0PLATFORM"] = {**PRIVATE_UNSHARED, "is_private": False}
+    assert info()["is_private"] is False
+    fake.channel_info["C0PLATFORM"] = {}
+    assert info() == {"id": "C0PLATFORM"}
+    assert _raises(client, "conversations.info", channel="C0NONE").error == "channel_not_found"
+    # A conversation the app opened answers too.
+    fake.add_user("U1", "Alice")
+    dm = client.call("conversations.open", users="U1")["channel"]["id"]
+    assert client.call("conversations.info", channel=dm)["channel"]["id"] == dm
+
+
+def test_the_request_builders_make_what_slack_sends() -> None:
+    command = dict(parse_qsl(command_body("link abc", user="U3").decode()))
+    assert {key: command[key] for key in ("team_id", "user_id", "channel_id", "command")} == {
+        "team_id": "T0TEST",
+        "user_id": "U3",
+        "channel_id": "C0PLATFORM",
+        "command": "/kb",
+    }
+    assert command["text"] == "link abc"
+    assert command["response_url"] == "https://hooks.slack.example/commands/T0TEST/1/synthetic"
+    assert command["trigger_id"]
+    other_command = command_body(
+        "a & b=c", user="U1", channel="C0RANDOM", team="T0OTHER", command="/x"
+    )
+    other = dict(parse_qsl(other_command.decode()))
+    assert (other["text"], other["channel_id"], other["team_id"], other["command"]) == (
+        "a & b=c",
+        "C0RANDOM",
+        "T0OTHER",
+        "/x",
+    )
+
+    mention = json.loads(
+        mention_body("<@U0BOT> hi", user="U1", channel="C0PLATFORM", ts="1700000000.000001")
+    )
+    assert {key: mention[key] for key in ("type", "team_id", "event_id")} == {
+        "type": "event_callback",
+        "team_id": "T0TEST",
+        "event_id": "Ev0001",
+    }
+    assert mention["event"] == {
+        "type": "app_mention",
+        "user": "U1",
+        "text": "<@U0BOT> hi",
+        "ts": "1700000000.000001",
+        "channel": "C0PLATFORM",
+        "event_ts": "1700000000.000001",
+    }
+    threaded = json.loads(
+        mention_body(
+            "<@U0BOT> hi",
+            user="U1",
+            channel="C0PLATFORM",
+            ts="1700000000.000002",
+            thread_ts="1700000000.000001",
+            event_id="Ev0002",
+            team="T0OTHER",
+            bot_id="B0OTHER",
+        )
+    )
+    assert (threaded["event_id"], threaded["team_id"]) == ("Ev0002", "T0OTHER")
+    assert threaded["event"]["thread_ts"] == "1700000000.000001"
+    assert threaded["event"]["bot_id"] == "B0OTHER"
+    # The extras are laid over the event's own fields.
+    replaced = json.loads(
+        mention_body("x", user="U1", channel="C1", ts="1.000001", type="message", subtype="x")
+    )
+    assert (replaced["event"]["type"], replaced["event"]["subtype"]) == ("message", "x")
+
+    form = dict(parse_qsl(action_body("v", user="U3", channel="D0A1").decode()))
+    assert list(form) == ["payload"]
+    payload = json.loads(form["payload"])
+    assert payload["type"] == "block_actions"
+    assert payload["user"] == {"id": "U3", "team_id": "T0TEST"}
+    assert payload["team"]["id"] == "T0TEST"
+    assert payload["container"]["type"] == "message"
+    assert payload["container"]["channel_id"] == "D0A1"
+    assert payload["container"]["message_ts"]
+    assert payload["channel"]["id"] == "D0A1"
+    assert payload["response_url"].startswith("https://hooks.slack.example/")
+    [action] = payload["actions"]
+    assert (action["type"], action["action_id"], action["value"]) == ("button", "hw_0", "v")
+    assert action["block_id"]
+    pressed = action_body("w", user="U1", channel="C1", team="T0OTHER", action_id="hw_1")
+    other_action = json.loads(dict(parse_qsl(pressed.decode()))["payload"])
+    assert other_action["user"]["team_id"] == other_action["team"]["id"] == "T0OTHER"
+    assert other_action["actions"][0]["action_id"] == "hw_1"

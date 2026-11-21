@@ -550,6 +550,29 @@ def test_a_transport_failure_keeps_its_fixed_word(store: MemoryStore, clock: Fak
     }
 
 
+def test_the_failure_after_the_last_retry_keeps_its_word(
+    store: MemoryStore, clock: FakeClock
+) -> None:
+    notify(store, fact(store), NoticeKind.CONTESTED, "p3")
+    [message] = enqueue_notices(store, now=T0, actor="t")
+    settings = NotifierConfig(max_attempts=2)
+    transport = FakeTransport()
+    transport.failures = [TransportError("slack:missing_scope")] * 2
+
+    assert deliver(store, transport, T0, settings).retried == [message.id]
+    assert stored(store, message.id).error == "TransportError:slack:missing_scope"
+    report = deliver(store, transport, T0 + hours(1), settings)
+
+    assert report.failed == [message.id]
+    after = stored(store, message.id)
+    assert (after.state, after.attempts, after.error) == (
+        MessageState.FAILED,
+        2,
+        "TransportError:slack:missing_scope",
+    )
+    assert transport.failures == []
+
+
 # --- a write the server commits while a message is in flight ----------------------------------
 
 

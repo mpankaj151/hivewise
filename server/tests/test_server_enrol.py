@@ -24,6 +24,7 @@ from hivewise_server.principals import OBO_HEADER
 from hivewise_server.session import seal
 from hivewise_server.testing import (
     HIDDEN,
+    TEST_ORIGIN,
     audit_rows,
     bearer,
     bot_token,
@@ -43,7 +44,7 @@ def _hidden(page: str) -> dict[str, str]:
 
 def _page(client: TestClient, key: Any, person_id: str, *, label: str = "laptop") -> str:
     """The enrol page `kb enrol`'s link opens, which must answer 200."""
-    page = client.get(enrolment_url("http://testserver", key, label=label, person_id=person_id))
+    page = client.get(enrolment_url(TEST_ORIGIN, key, label=label, person_id=person_id))
     assert page.status_code == 200
     return page.text
 
@@ -74,7 +75,7 @@ def test_enrol_needs_a_session_then_confirms_the_key_for_the_signed_in_person(
     signed_in: Callable[..., Person],
 ) -> None:
     key = generate_private_key()
-    other = enrolment_url("http://testserver", key, label="laptop", person_id=OTHER)
+    other = enrolment_url(TEST_ORIGIN, key, label="laptop", person_id=OTHER)
     r = client.get(other, follow_redirects=False)
     assert r.status_code == 302 and r.headers["location"].startswith("/auth/login?next=%2Fenrol%3F")
     assert parse_qs(urlsplit(r.headers["location"]).query)["next"] == [
@@ -88,7 +89,7 @@ def test_enrol_needs_a_session_then_confirms_the_key_for_the_signed_in_person(
     assert "<form" not in refused.text
     assert audit_rows(store, seen) == [("refused_enrol", person.person_id, None, key_id)]
 
-    url = enrolment_url("http://testserver", key, label="laptop", person_id=person.person_id)
+    url = enrolment_url(TEST_ORIGIN, key, label="laptop", person_id=person.person_id)
     page = client.get(url)
     visible = re.sub(r"<input[^>]*>", "", page.text)
     assert page.status_code == 200 and "laptop" in page.text and "<script" not in page.text
@@ -96,7 +97,7 @@ def test_enrol_needs_a_session_then_confirms_the_key_for_the_signed_in_person(
     assert key_id[:12] in visible and key_id not in page.text
     assert key_id[-4:] not in visible.replace(key_id[:12], "")
     assert f"confirm only if your terminal printed a key starting {key_id[:12]}" in page.text
-    command = f"kb enrol http://testserver --person-id {person.person_id} --display-name Alice"
+    command = f"kb enrol https://testserver --person-id {person.person_id} --display-name Alice"
     assert command in page.text and "Alice" in visible and person.person_id in visible
     assert page.text.count("<form") == 1 and page.text.count("<button") == 1
     form = _hidden(page.text)
@@ -175,7 +176,7 @@ def test_enrol_refuses_a_forged_csrf_another_persons_key_and_a_malformed_key(
 
     # A GET naming another person is refused alike, before any form is offered.
     seen = len(store.query_audit())
-    url = enrolment_url("http://testserver", key, label="laptop", person_id=OTHER)
+    url = enrolment_url(TEST_ORIGIN, key, label="laptop", person_id=OTHER)
     assert client.get(url).json() == {"error": "person_mismatch"}
     assert audit_rows(store, seen) == [("refused_enrol", pid, None, key_id)]
 
@@ -289,7 +290,7 @@ def test_the_enrol_routes_refuse_a_request_carrying_an_authorization_header(
     person = signed_in("sub-1", name="Alice")
     key = generate_private_key()
     key_id = key_id_for(public_key_text(key))
-    url = enrolment_url("http://testserver", key, label="laptop", person_id=person.person_id)
+    url = enrolment_url(TEST_ORIGIN, key, label="laptop", person_id=person.person_id)
     form = _hidden(_page(client, key, person.person_id))
     token = issuer.token("sub-1")
     assert "hw_session" in client.cookies
@@ -322,7 +323,7 @@ def test_a_cross_origin_enrol_post_is_refused_by_the_session_rule(
     assert (cross.status_code, cross.json()) == (403, {"error": "csrf"})
     assert audit_rows(store, seen) == [("refused_csrf", person.person_id, None, None)]
     assert store.get_key(key_id) is None
-    unsigned = TestClient(client.app, headers={"Origin": "http://testserver"})
+    unsigned = TestClient(client.app, base_url=TEST_ORIGIN, headers={"Origin": TEST_ORIGIN})
     alone = unsigned.post("/enrol", data=form)
     assert (alone.status_code, alone.json()) == (401, {"error": "unauthenticated"})
     assert store.get_key(key_id) is None

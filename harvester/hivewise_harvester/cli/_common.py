@@ -149,6 +149,8 @@ def _remote_failure(exc: RemoteError, server_url: str, *, not_found: str | None)
     code = one_line_safe(exc.code)
     if exc.code == "not_signed_in":
         return f"not signed in to {host}; run kb login", 1
+    if exc.code == "insecure_server":  # remote.secure_server refused it
+        return f"{host} is not https: kb signs in only over https, or to this machine", 1
     if exc.code in ("other_server", "other_person") or exc.status == 401:
         return f"your sign-in to {host} is no longer valid; run kb login", 1
     if exc.status == 404:
@@ -426,6 +428,12 @@ def _text_leaves_machine(config: Config) -> list[str]:
         leaves.append(
             "notices and dispute threads (item claims, excerpts, question text) are sent to "
             f"{host} by the notifier"
+        )
+    if config.slack is not None and config.slack.app:
+        # Slack's API host is a constant, never config.
+        leaves.append(
+            "questions asked in Slack and their answers (item claims) are sent to slack.com "
+            "by the Slack app"
         )
     return leaves
 
