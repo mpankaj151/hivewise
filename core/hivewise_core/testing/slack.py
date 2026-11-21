@@ -14,12 +14,12 @@ import json
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any, ClassVar
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlencode
 
 import httpx
 from pydantic import BaseModel
 
-from hivewise_core.slack import SLACK_API, SlackClient
+from hivewise_core.slack import SLACK_API, SlackClient, request_signature
 
 _API = httpx.URL(SLACK_API)
 _DEFAULT_LIMIT = 100
@@ -31,9 +31,30 @@ _MAX_DIGITS = 20
 # The fields `say` computes; an `extra` of the same name never overwrites one.
 _COMPUTED = frozenset({"type", "user", "text", "ts", "thread_ts"})
 
+# The fake app's signing secret: synthetic, as every test value is.
+SIGNING_SECRET = "slack-signing-secret-0000"
+# What `conversations.info` shows for a channel `channel_info` leaves out: private and
+# shared with no one. A test replaces a channel's entry to change or drop a flag.
+PRIVATE_UNSHARED: dict[str, Any] = {
+    "is_private": True,
+    "is_shared": False,
+    "is_ext_shared": False,
+    "is_org_shared": False,
+    "is_pending_ext_shared": False,
+}
+# The synthetic parts of a request Slack sends. No test ever calls a response_url.
+_APP_ID = "A0APP"
+_TEAM_DOMAIN = "acme-test"
+_COMMAND_RESPONSE_URL = "https://hooks.slack.example/commands/T0TEST/1/synthetic"
+_ACTION_RESPONSE_URL = "https://hooks.slack.example/actions/T0TEST/1/synthetic"
+_TRIGGER_ID = "1000000000001.1000000000.synthetic"
+_ACTION_MESSAGE_TS = "1800000000.000001"
+_ACTION_BLOCK_ID = "hw_block"
+
 
 class Posted(BaseModel):
-    """A message `chat.postMessage` took: its conversation, its ts, and the form as sent."""
+    """A message `chat.postMessage` or `chat.postEphemeral` took: its conversation, its ts,
+    and the form as sent."""
 
     channel: str
     ts: str
@@ -66,8 +87,9 @@ def _never_sleep(seconds: float) -> None:
 
 
 class FakeSlack:
-    """One workspace: its users, its channels' messages, the conversations opened, and what
-    was posted and deleted. `calls` records the method and form of every request, in order,
+    """One workspace: its users, its channels' messages, members and flags, the
+    conversations opened, and what was posted (to a channel, or ephemerally to one member)
+    and deleted. `calls` records the method and form of every request, in order,
     never its header. `fail[method]` entries are answered (a response) or raised (an
     exception) once each, in turn, after the call is recorded."""
 
@@ -80,11 +102,26 @@ class FakeSlack:
         self.users: dict[str, dict[str, Any]] = {}
         self.channels: dict[str, list[dict[str, Any]]] = {}
         self.conversations: dict[str, list[str]] = {}
+        # A channel's members, as `conversations.members` lists them. A channel with none
+        # set takes any post, as before members were kept.
+        self.members: dict[str, list[str]] = {}
+        # A channel's flags as `conversations.info` shows them; a channel left out is
+        # PRIVATE_UNSHARED.
+        self.channel_info: dict[str, dict[str, Any]] = {}
         self.posted: list[Posted] = []
+        self.ephemeral: list[Posted] = []
         self.deleted: list[tuple[str, str]] = []
         self.calls: list[tuple[str, dict[str, str]]] = []
         self.fail: dict[str, list[httpx.Response | Exception]] = {}
         self._said = 0
+
+    def join(self, channel: str, *users: str) -> None:
+        """`users` join `channel`, which is created when new; each is listed once."""
+        self.channels.setdefault(channel, [])
+        members = self.members.setdefault(channel, [])
+        for user in users:
+            if user not in members:
+                members.append(user)
 
     def add_user(
         self,
@@ -237,15 +274,48 @@ class FakeSlack:
         self.conversations[conversation] = ids
         return {"channel": {"id": conversation}}
 
-    def _post(self, form: dict[str, str]) -> dict[str, Any]:
+    def _known(self, form: dict[str, str]) -> str:
+        """The form's channel when it is a channel or an opened conversation."""
         channel = form.get("channel", "")
         if channel not in self.conversations and channel not in self.channels:
             raise _Refused("channel_not_found")
+        return channel
+
+    def _post(self, form: dict[str, str]) -> dict[str, Any]:
+        channel = self._known(form)
+        members = self.members.get(channel)
+        if members is not None and self.bot_user_id not in members:
+            raise _Refused("not_in_channel")
         if not form.get("text"):
             raise _Refused("no_text")
         ts = f"1800000000.{len(self.posted) + 1:06d}"
         self.posted.append(Posted(channel=channel, ts=ts, params=form))
         return {"channel": channel, "ts": ts}
+
+    def _post_ephemeral(self, form: dict[str, str]) -> dict[str, Any]:
+        channel = self._known(form)
+        user = form.get("user", "")
+        members = self.members.get(channel)
+        listed = self.conversations.get(channel)
+        if (members is not None and user not in members) or (
+            listed is not None and user not in listed
+        ):
+            raise _Refused("user_not_in_channel")
+        if not form.get("text"):
+            raise _Refused("no_text")
+        ts = f"1800000001.{len(self.ephemeral) + 1:06d}"
+        self.ephemeral.append(Posted(channel=channel, ts=ts, params=form))
+        return {"message_ts": ts}
+
+    def _members(self, form: dict[str, str]) -> dict[str, Any]:
+        channel = form.get("channel", "")
+        if channel not in self.channels:
+            raise _Refused("channel_not_found")
+        return _page("members", self.members.get(channel, []), form)
+
+    def _info(self, form: dict[str, str]) -> dict[str, Any]:
+        channel = self._known(form)
+        return {"channel": {"id": channel, **self.channel_info.get(channel, PRIVATE_UNSHARED)}}
 
     def _delete(self, form: dict[str, str]) -> dict[str, Any]:
         channel, ts = form.get("channel", ""), form.get("ts", "")
@@ -261,12 +331,15 @@ class FakeSlack:
         "conversations.history": _history,
         "conversations.replies": _replies,
         "conversations.open": _open,
+        "conversations.members": _members,
+        "conversations.info": _info,
         "chat.postMessage": _post,
+        "chat.postEphemeral": _post_ephemeral,
         "chat.delete": _delete,
     }
 
 
-def _page(key: str, items: list[dict[str, Any]], form: dict[str, str]) -> dict[str, Any]:
+def _page(key: str, items: list[Any], form: dict[str, str]) -> dict[str, Any]:
     """`limit` of `items` (default 100) from the offset `cursor` names (none is 0), with
     `has_more` and the next offset as `response_metadata.next_cursor` ("" at the end)."""
     limit_text, cursor = form.get("limit", str(_DEFAULT_LIMIT)), form.get("cursor", "0")
@@ -289,3 +362,108 @@ def _json(answer: dict[str, Any]) -> httpx.Response:
     return httpx.Response(
         200, content=json.dumps(answer), headers={"Content-Type": "application/json"}
     )
+
+
+def signed(body: bytes, *, at: datetime, secret: str = SIGNING_SECRET) -> dict[str, str]:
+    """The two headers Slack signs `body` with at `at`, under `secret`."""
+    timestamp = str(int(at.timestamp()))
+    return {
+        "X-Slack-Request-Timestamp": timestamp,
+        "X-Slack-Signature": request_signature(secret.encode("utf-8"), timestamp, body),
+    }
+
+
+def command_body(
+    text: str,
+    *,
+    user: str,
+    channel: str = "C0PLATFORM",
+    team: str = FakeSlack.team_id,
+    command: str = "/kb",
+) -> bytes:
+    """The URL-encoded form Slack posts for a slash command."""
+    return urlencode(
+        {
+            "team_id": team,
+            "team_domain": _TEAM_DOMAIN,
+            "channel_id": channel,
+            "user_id": user,
+            "command": command,
+            "text": text,
+            "api_app_id": _APP_ID,
+            "response_url": _COMMAND_RESPONSE_URL,
+            "trigger_id": _TRIGGER_ID,
+        }
+    ).encode("ascii")
+
+
+def mention_body(
+    text: str,
+    *,
+    user: str,
+    channel: str,
+    ts: str,
+    thread_ts: str | None = None,
+    event_id: str = "Ev0001",
+    team: str = FakeSlack.team_id,
+    **event: Any,
+) -> bytes:
+    """The Events API body Slack posts for an `app_mention`; `event`'s extras are laid
+    over the event's own fields."""
+    mention: dict[str, Any] = {
+        "type": "app_mention",
+        "user": user,
+        "text": text,
+        "ts": ts,
+        "channel": channel,
+        "event_ts": ts,
+    }
+    if thread_ts is not None:
+        mention["thread_ts"] = thread_ts
+    mention |= event
+    seconds, _, _ = ts.partition(".")
+    envelope = {
+        "type": "event_callback",
+        "team_id": team,
+        "api_app_id": _APP_ID,
+        "event": mention,
+        "event_id": event_id,
+        "event_time": int(seconds) if _digits(seconds) else 0,
+    }
+    return json.dumps(envelope).encode("utf-8")
+
+
+def action_body(
+    value: str,
+    *,
+    user: str,
+    channel: str,
+    team: str = FakeSlack.team_id,
+    action_id: str = "hw_0",
+) -> bytes:
+    """The URL-encoded form Slack posts when a button is pressed: one `payload` field,
+    a `block_actions` JSON."""
+    payload = {
+        "type": "block_actions",
+        "user": {"id": user, "team_id": team},
+        "team": {"id": team, "domain": _TEAM_DOMAIN},
+        "api_app_id": _APP_ID,
+        "container": {
+            "type": "message",
+            "message_ts": _ACTION_MESSAGE_TS,
+            "channel_id": channel,
+            "is_ephemeral": False,
+        },
+        "channel": {"id": channel},
+        "response_url": _ACTION_RESPONSE_URL,
+        "trigger_id": _TRIGGER_ID,
+        "actions": [
+            {
+                "type": "button",
+                "action_id": action_id,
+                "block_id": _ACTION_BLOCK_ID,
+                "value": value,
+            }
+        ],
+    }
+    return urlencode({"payload": json.dumps(payload)}).encode("ascii")

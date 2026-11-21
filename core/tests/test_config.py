@@ -1,3 +1,4 @@
+import re
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from hivewise_core.config import (
     IngestSettings,
     PrivacyConfig,
     RoleConfig,
+    SlackConfig,
     build_answerer,
     build_classifier,
     build_completer,
@@ -650,6 +652,111 @@ def test_the_slack_section_names_only_a_variable(tmp_path: Path) -> None:
     assert not told
     message = str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
     assert message.startswith(": slack.bot_token: ")
+
+
+def test_slack_takes_the_apps_settings(tmp_path: Path) -> None:
+    (tmp_path / CONFIG_FILENAME).write_text(
+        '[slack]\napp = true\n[slack.channels]\nC0PLATFORM = "team:platform"\n'
+    )
+    slack = load_config(tmp_path).slack
+    assert slack == SlackConfig(app=True, channels={"C0PLATFORM": "team:platform"})
+    assert slack.signing_secret_env == "HIVEWISE_SLACK_SIGNING_SECRET"
+    assert slack.command == "/kb"
+    (tmp_path / CONFIG_FILENAME).write_text(
+        '[slack]\nsigning_secret_env = "TEAM_SLACK_SIGNING"\ncommand = "/hive-wise_2"\n'
+        '[slack.channels]\nC0PLATFORM = "team:platform"\nG0ORG = "org:acme"\n'
+    )
+    slack = load_config(tmp_path).slack
+    assert slack is not None
+    assert (slack.app, slack.signing_secret_env, slack.command) == (
+        False,
+        "TEAM_SLACK_SIGNING",
+        "/hive-wise_2",
+    )
+    assert slack.channels == {"C0PLATFORM": "team:platform", "G0ORG": "org:acme"}
+    (tmp_path / CONFIG_FILENAME).write_text("[slack]\n")
+    slack = load_config(tmp_path).slack
+    assert slack is not None and slack.app is False and slack.channels == {}
+    # At most 64 channels are mapped; the message names no value.
+    many = "".join(f'C{n:04d} = "team:platform"\n' for n in range(65))
+    (tmp_path / CONFIG_FILENAME).write_text("[slack.channels]\n" + many)
+    with pytest.raises(ConfigError) as info:
+        load_config(tmp_path)
+    told = "C0064" in str(info.value) or "team:platform" in str(info.value)
+    assert not told
+    assert (
+        str(info.value)
+        .removeprefix(str(tmp_path / CONFIG_FILENAME))
+        .startswith(": slack.channels: ")
+    )
+    (tmp_path / CONFIG_FILENAME).write_text("[slack.channels]\n" + many.split("C0064")[0])
+    slack = load_config(tmp_path).slack
+    assert slack is not None and len(slack.channels) == 64
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [
+        ('command = "kb"', "[slack] command is not a slash command name"),
+        ('command = "/kb\\n"', "[slack] command is not a slash command name"),
+        ('command = "/KB"', "[slack] command is not a slash command name"),
+        ('command = "/' + "k" * 32 + '"', "[slack] command is not a slash command name"),
+        ('command = "/"', "[slack] command is not a slash command name"),
+        (
+            '[slack.channels]\nD0A1 = "team:platform"',
+            "[slack.channels] names something that is not a channel id",
+        ),
+        (
+            '[slack.channels]\n"C0PLATFORM\\n" = "team:platform"',
+            "[slack.channels] names something that is not a channel id",
+        ),
+        (
+            '[slack.channels]\nC0platform = "team:platform"',
+            "[slack.channels] names something that is not a channel id",
+        ),
+        (
+            '[slack.channels]\nC0PLATFORM = "person:p1"',
+            "[slack.channels] maps a channel to something that is not a team or org scope",
+        ),
+        (
+            '[slack.channels]\nC0PLATFORM = "platform"',
+            "[slack.channels] maps a channel to something that is not a team or org scope",
+        ),
+        (
+            '[slack.channels]\nC0PLATFORM = "team:' + "x" * 92 + '"',
+            "[slack.channels] maps a channel to something that is not a team or org scope",
+        ),
+    ],
+)
+def test_a_malformed_slack_table_is_refused_naming_no_value(
+    tmp_path: Path, table: str, message: str
+) -> None:
+    (tmp_path / CONFIG_FILENAME).write_text("[slack]\n" + table + "\n")
+    with pytest.raises(ConfigError) as info:
+        load_config(tmp_path)
+    told = str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+    # The table's values, and each channel key: the setting's own name is not a value.
+    pairs = [tomllib.loads(line).popitem() for line in table.split("\n") if "=" in line]
+    values = [text.strip() for pair in pairs for text in pair if text != "command"]
+    named = any(value in told for value in values)
+    assert not named
+    assert message in told
+
+
+def test_the_slack_patterns_meet_their_hostile_input() -> None:  # ruling R7-1; no timing
+    assert config_module.SLACK_CHANNEL_ID == r"^[CG][A-Z0-9]{1,20}$"
+    assert re.fullmatch(config_module.SLACK_CHANNEL_ID, "C" + "A" * 100_000) is None
+    assert re.fullmatch(config_module.SLACK_CHANNEL_ID, "C0PLATFORM") is not None
+    assert re.fullmatch(config_module.SLACK_CHANNEL_ID, "C0PLATFORM\n") is None
+    assert config_module._SLASH_COMMAND == r"^/[a-z0-9_-]{1,31}$"
+    assert re.fullmatch(config_module._SLASH_COMMAND, "/" + "k" * 100_000) is None
+
+
+def test_a_scope_of_96_characters_is_mapped(tmp_path: Path) -> None:
+    scope = "team:" + "x" * 91
+    (tmp_path / CONFIG_FILENAME).write_text(f'[slack.channels]\nC0PLATFORM = "{scope}"\n')
+    slack = load_config(tmp_path).slack
+    assert slack is not None and slack.channels == {"C0PLATFORM": scope}
 
 
 EMAIL_TOML = '[notifier.email]\nhost = "smtp.example.test"\nsender = "kb@example.test"\n'
