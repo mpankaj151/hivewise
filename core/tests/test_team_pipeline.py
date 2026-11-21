@@ -306,14 +306,14 @@ def test_a_spent_budget_stops_before_the_document() -> None:
     assert extract.prompts == []
 
 
-def _slack_doc(slack_user: str | None) -> Document:
+def _slack_doc(slack_user: str | None, speaker: str | None = "Carol C.") -> Document:
     return Document(
         connector="slack",
         link="https://acme-test.slack.com/archives/C0PLATFORM/p1790845200000001",
         kind="slack",
         text="",
         segments=[
-            Segment(speaker="Carol C.", text="Rollbacks need two approvals.", slack_user=slack_user)
+            Segment(speaker=speaker, text="Rollbacks need two approvals.", slack_user=slack_user)
         ],
         captured_at=T0,
     )
@@ -336,6 +336,12 @@ def test_a_slack_author_is_linked_only_through_a_linked_slack_id() -> None:  # r
     assert _author(run(_slack_doc("U7"), persons=persons)).person_id is None
     # The same words as a meeting segment, with no Slack id, still link by the confirmed name.
     assert _author(run(_slack_doc(None))).person_id == "p3"
+    # Final review M-5: attribution never depends on the editable name. A linked author whose
+    # users.info gave no name is still p3; an unlinked one is the source's.
+    nameless = _author(run(_slack_doc("U2", speaker=None), persons=persons))
+    assert (nameless.person_id, nameless.display_name) == ("p3", p3_linked.display_name)
+    unlinked = _author(run(_slack_doc("U7", speaker=None), persons=persons))
+    assert (unlinked.person_id, unlinked.display_name) == (None, "standup")
 
 
 def _storable_run(

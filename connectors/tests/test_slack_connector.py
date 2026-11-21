@@ -663,6 +663,22 @@ def test_a_slack_failure_names_the_method_and_the_word() -> None:
     [doc] = fetch(fake).documents
     assert [(s.speaker, s.slack_user) for s in doc.segments] == [(None, "U404")]
 
+    # Final review M-5: linked, the nameless author is still its person's.
+    [p3] = [p for p in speaker_persons() if p.person_id == "p3"]
+    p3_linked, _ = link_slack(p3, [], "U404", now=DAY)
+    persons = [p3_linked if p.person_id == "p3" else p for p in speaker_persons()]
+    result = run_team_document(
+        doc,
+        roles=team_roles(),
+        config=PipelineConfig(),
+        scope=Scope.parse("team:platform"),
+        harvester_id="source:chat",
+        fallback_name="chat",
+        persons=persons,
+        now=at(49),
+    )
+    assert [c.core.author.person_id for c in result.candidates] == ["p3"]
+
 
 def test_a_renamed_member_is_never_attributed_as_a_colleague() -> None:  # ruling R2-1
     fake = workspace()

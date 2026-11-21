@@ -222,9 +222,18 @@ def test_a_slack_author_is_labelled_by_id_not_by_name() -> None:  # ruling R2-1
             Segment(speaker="Carol", text="c", slack_user="U2"),
             Segment(speaker="Carol C.", text="d"),
             Segment(speaker=None, text="e", slack_user="U9"),
+            Segment(speaker="Dana", text="f", slack_user="U9"),
+            Segment(speaker=None, text="g"),
+            Segment(speaker=None, text="h", slack_user="U5"),
         ]
     )
-    assert [s.speaker for s in labelled.segments] == ["S1", "S2", "S1", "S3", "S?"]
-    assert labelled.slack_users == {"S1": "U2", "S2": "U7"}
-    assert labelled.speakers == {"S1": "Carol C.", "S2": "Carol C.", "S3": "Carol C."}
+    # Final review M-5: a Slack author with no name is still its id's label, named by the
+    # first name given, else empty.
+    assert [s.speaker for s in labelled.segments] == [
+        "S1", "S2", "S1", "S3", "S4", "S4", "S?", "S5",
+    ]  # fmt: skip
+    assert labelled.slack_users == {"S1": "U2", "S2": "U7", "S4": "U9", "S5": "U5"}
+    assert labelled.speakers == {
+        "S1": "Carol C.", "S2": "Carol C.", "S3": "Carol C.", "S4": "Dana", "S5": "",
+    }  # fmt: skip
     assert all(s.slack_user is None for s in labelled.segments)
