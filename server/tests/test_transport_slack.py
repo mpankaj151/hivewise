@@ -28,6 +28,7 @@ from hivewise_server.transports.slack import (
     action_value,
     read_action,
     slack_message,
+    text_section,
 )
 
 KEY = new_item_id()
@@ -324,7 +325,7 @@ def test_buttons_are_built_only_when_enabled() -> None:
     blocks = json.loads(message["blocks"])
     assert [b["type"] for b in blocks] == ["section", "actions"]
     assert blocks[0]["block_id"] == f"hw:{KEY}:text"
-    assert blocks[0]["text"] == {"type": "mrkdwn", "text": message["text"], "verbatim": True}
+    assert blocks[0] == text_section(f"hw:{KEY}:text", message["text"])
     assert blocks[1]["block_id"] == f"hw:{KEY}:a0"
     elements = blocks[1]["elements"]
     assert [e["action_id"] for e in elements] == ["hw_confirm_answer_0", "hw_reject_answer_1"]
@@ -362,6 +363,25 @@ def test_buttons_are_built_only_when_enabled() -> None:
         action_value(confirm)[:-1],
     ]:
         assert read_action(value) is None
+
+
+def test_button_text_is_plain_text() -> None:
+    question, answer = new_item_id(), new_item_id()
+    rendered = Rendered(
+        title="A proposed answer to your question",
+        lines=["Answer 01J: *deploy* on _Tuesday_ <!channel> ~now~ `x` & more"],
+        actions=[
+            Action(kind="confirm_answer", question_id=question, answer_id=answer, label="Confirm")
+        ],
+    )
+    message = slack_message(rendered, key=KEY, buttons=True)
+    [section, actions] = json.loads(message["blocks"])
+    assert section == text_section(f"hw:{KEY}:text", message["text"])
+    assert section["text"]["type"] == "plain_text" and section["text"]["emoji"] is False
+    assert "verbatim" not in section["text"]
+    assert "&lt;!channel&gt;" in section["text"]["text"] and "&amp;" in section["text"]["text"]
+    assert "*deploy*" in section["text"]["text"]  # literal: a plain_text object renders no markup
+    assert (message["mrkdwn"], message["parse"]) == ("false", "none")
 
 
 def test_the_transport_sends_buttons_only_when_enabled(
