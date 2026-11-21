@@ -44,7 +44,8 @@ from hivewise_server import handlers
 from hivewise_server.context import ServerContext
 from hivewise_server.handlers import AnswerArgs
 from hivewise_server.principals import Caller
-from hivewise_server.slack.replies import ask_value
+from hivewise_server.slack.answering import SLACK_ANSWER, SLACK_DISPUTED, SLACK_FLAGGED
+from hivewise_server.slack.replies import ASK_FORBIDDEN, NOT_FOUND, ask_value
 from hivewise_server.testing import link_team, person_bearer, slack_post, with_slack
 from hivewise_server.transports.slack import action_value
 
@@ -65,6 +66,8 @@ NOT_LINKED_SENT = (
     "https://testserver/slack/link signed in, then type /kb link &lt;code&gt; here."
 )
 CHANNEL = "C0PLATFORM"
+# Every audit action a Slack reply writes, one row per citation it showed.
+SLACK_ACTIONS = frozenset({SLACK_ANSWER, SLACK_DISPUTED, SLACK_FLAGGED})
 ROOT = "p0"
 EVENT_IDS = itertools.count(1)
 
@@ -232,8 +235,13 @@ def test_a_thread_reply_holds_only_the_mapped_scopes_items(
     leaked = any(claim in channel_text(slack) for claim in OUTSIDE)
     assert not leaked
     assert json.loads(reply.params["blocks"])[0]["text"]["type"] == "plain_text"
-    thread = [row for row in rows(store, "slack_answer") if row[2] == f"{CHANNEL}:{reply.ts}"]
-    assert thread == [(written["platform"].core.id, "p1", f"{CHANNEL}:{reply.ts}")]
+    post = f"{CHANNEL}:{reply.ts}"
+    thread = [
+        (row.action, row.item_id, row.actor)
+        for row in store.query_audit()
+        if row.action in SLACK_ACTIONS and row.related_id == post
+    ]
+    assert thread == [(SLACK_ANSWER, written["platform"].core.id, "p1")]
 
 
 @pytest.mark.parametrize("extra", ["bob_in_finance", "unlinked", "claimed_only", "dave_in_no_team"])
@@ -253,12 +261,17 @@ def test_a_channel_holding_one_non_reader_gets_nothing_posted(
     elif extra == "unlinked":
         joined = "U9"
     elif extra == "claimed_only":
-        # Dave claims U4 himself: a claim, never a link.
-        patched = client.patch(
-            "/v1/persons/p4", json={"slack_user_id": "U4"}, headers=person_bearer(issuer, "p4")
+        # A reader of team:platform whose id is a claim only: root clears alice's link, then
+        # alice claims U1 again herself, which never proves it. U1 stays in the channel.
+        cleared = client.patch(
+            "/v1/persons/p1", json={"slack_user_id": None}, headers=person_bearer(issuer, ROOT)
         )
-        assert patched.status_code == 200, patched.text
-        joined = "U4"
+        assert cleared.status_code == 200, cleared.text
+        claimed = client.patch(
+            "/v1/persons/p1", json={"slack_user_id": "U1"}, headers=person_bearer(issuer, "p1")
+        )
+        assert claimed.status_code == 200, claimed.text
+        joined = "U1"
     else:
         addressed(store, "p4", slack="U4")
         joined = "U4"
@@ -386,11 +399,11 @@ def test_a_disputed_answer_in_a_thread_cites_only_the_scopes_sides(
     leaked = any(item.core.claim in shown for item in seeded.members["finance"])
     assert not leaked
     written = store.query_audit()[before:]
-    assert {row.action for row in written} == {"slack_disputed"}
+    assert {row.action for row in written} == {SLACK_DISPUTED}
     assert {(row.item_id, row.actor, row.related_id) for row in written} == {
         (item.core.id, "p3", f"{CHANNEL}:{reply.ts}") for item in seeded.members["platform"]
     }
-    assert rows(store, "slack_answer") == []
+    assert rows(store, SLACK_ANSWER) == []
 
 
 def test_a_non_reader_who_joins_while_the_answer_is_written_sees_nothing(
@@ -463,7 +476,7 @@ def test_a_button_shows_a_non_reader_nothing(
         )
         assert acknowledged(pressed(client, clock, value, "U2"))
     private = private_text(slack, "U2")
-    assert len(private_to(slack, "U2")) == 2
+    assert [post.params["text"] for post in private_to(slack, "U2")] == [NOT_FOUND, NOT_FOUND]
     leaked = question.core.claim in private or PLATFORM in private
     assert not leaked
     after = _stored(store, question.core.id)
@@ -477,6 +490,8 @@ def test_a_button_shows_a_non_reader_nothing(
 
     assert acknowledged(pressed(client, clock, ask_value(QUESTION, "team:platform"), "U2"))
     assert _platform_questions(store) == asked_before
+    said = [post.params["text"] for post in private_to(slack, "U2")]
+    assert said == [NOT_FOUND, NOT_FOUND, ASK_FORBIDDEN]
     leaked = PLATFORM in private_text(slack, "U2")
     assert not leaked
 
