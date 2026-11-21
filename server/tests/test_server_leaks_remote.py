@@ -39,6 +39,7 @@ from hivewise_core.wire import TeamStatus, TombstonePage
 from hivewise_server.principals import OBO_HEADER
 from hivewise_server.session import SESSION_COOKIE
 from hivewise_server.testing import (
+    TEST_ORIGIN,
     add_queued,
     agent_token,
     audit_rows,
@@ -467,7 +468,7 @@ def test_a_cli_code_and_its_session_bind_exactly_one_person(
 
     def as_cli(session: str) -> dict[str, str]:
         """The headers the CLI sends: its session cookie and the Origin the token named."""
-        return {"Cookie": f"{SESSION_COOKIE}={session}", "Origin": "http://testserver"}
+        return {"Cookie": f"{SESSION_COOKIE}={session}", "Origin": TEST_ORIGIN}
 
     p1_verifier, p2_verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     p1_code = code_for("sub-p1", p1_verifier)

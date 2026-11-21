@@ -31,6 +31,7 @@ from hivewise_harvester.cli import _server_lines
 from hivewise_harvester.remote import load_session, save_session
 from hivewise_server.context import ServerContext
 from hivewise_server.testing import (
+    TEST_ORIGIN,
     MemberKb,
     Recorded,
     UnclosedClient,
@@ -299,7 +300,7 @@ def test_the_server_block_prints_server_text_as_one_safe_line() -> None:
         held_orphaned=[hostile],
     )
     safe = "01ARZ3NDEK [2Jforgedline"
-    assert _server_lines("http://testserver", view) == [
+    assert _server_lines(TEST_ORIGIN, view) == [
         "server: testserver",
         "  active forged: 9: 1",
         "server queue: 0 documents, 0 candidates (0 flagged), 0 expired",

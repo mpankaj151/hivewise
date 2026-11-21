@@ -133,9 +133,11 @@ from hivewise_harvester.remote import (
     remote_mode,
     save_pending,
     save_session,
+    secure_server,
     segment,
     send,
     sync_tombstones,
+    usable_session,
 )
 from hivewise_harvester.solo import Solo, rewrite_solo_identity, set_team_server_url
 
@@ -789,13 +791,12 @@ def _server_failure(solo: Solo, server: TeamStatus | RemoteError | None) -> int:
 
 def _signed_in(solo: Solo) -> CliSession | None:
     """The saved session remote commands would send, when there is one: saved for `[team]
-    server_url` and the `[solo]` person (`open_remote`'s rule). Its expiry is the server's to
-    judge, so an expired one still counts."""
-    session = load_session(solo.directory)
-    server_url = (solo.config.team.server_url or "").rstrip("/")
-    if session is None or (session.server_url, session.person_id) != (server_url, solo.person_id):
+    server_url` and the `[solo]` person (`usable_session`, `open_remote`'s rule). Its expiry
+    is the server's to judge, so an expired one still counts."""
+    try:
+        return usable_session(solo)
+    except RemoteError:
         return None
-    return session
 
 
 @app.command()
@@ -1158,7 +1159,7 @@ def login(
     commands run there as you. Without --code this prints a link: open it signed in, then
     run kb login --code with the code the page shows, within 10 minutes. The session is
     kept in session.json, readable by you alone, and never printed; the server decides when
-    it expires."""
+    it expires. kb signs in, and sends the session, only over https or to this machine."""
     try:
         config = load_config(directory)
     except HivewiseError as exc:  # as _with_solo reports one
@@ -1168,6 +1169,12 @@ def login(
         _usage("kb login needs [team] server_url")
     # The form open_remote compares a saved session's server URL with.
     server_url = config.team.server_url.rstrip("/")
+    if not secure_server(server_url):  # before login.json is written or anything is sent
+        line, exit_code = _remote_failure(
+            RemoteError("insecure_server"), server_url, not_found=None
+        )
+        typer.echo(line, err=True)
+        raise typer.Exit(exit_code)
     if code is None:
         verifier = secrets.token_urlsafe(32)
         pending = PendingLogin(
@@ -1231,7 +1238,11 @@ def _login_with_code(solo: Solo, server_url: str, code: str) -> int:
         expires_at=token.expires_at,
         session=token.session,
     )
-    save_session(solo.directory, session)
+    try:
+        save_session(solo.directory, session)
+    except OSError as exc:  # login.json is kept: the sign-in is still in progress
+        typer.echo(f"session.json not written ({type(exc).__name__})", err=True)
+        return 1
     forget_pending(solo.directory)
     typer.echo(
         f"signed in to {one_line_safe(_host(server_url))} as {one_line_safe(token.person_id)} "

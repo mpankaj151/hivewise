@@ -269,16 +269,16 @@ def test_hook_session_start_never_fails_in_remote_mode(
     kb = tmp_path / "kb"
     result = runner.invoke(app, ["init", "--dir", str(kb)])
     assert result.exit_code == 0, result.output
-    set_team_server_url(kb, "http://kb.test")
+    set_team_server_url(kb, "https://kb.test")
     config = (kb / CONFIG_FILENAME).read_text()
     assert config.count("blocklist = []") == 1
     (kb / CONFIG_FILENAME).write_text(config.replace("blocklist = []", 'blocklist = ["zebrafish"]'))
     save_session(
         kb,
         CliSession(
-            server_url="http://kb.test",
+            server_url="https://kb.test",
             person_id=load_config(kb).solo.person_id,
-            origin="http://kb.test",
+            origin="https://kb.test",
             expires_at=T0.replace(year=T0.year + 1),
             session="SESSIONVALUE",
         ),

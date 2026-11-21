@@ -71,6 +71,7 @@ from hivewise_server.routes import (
 from hivewise_server.session import seal, unseal
 from hivewise_server.testing import (
     SESSION_SECRET,
+    TEST_ORIGIN,
     Recorded,
     agent_token,
     audit_rows,
@@ -84,7 +85,7 @@ from hivewise_server.testing import (
 
 SECRET = b"s" * 32
 PURPOSES = ("session", "oidc", "enrol", "obo")
-CALLBACK = "http://testserver/auth/callback"
+CALLBACK = "https://testserver/auth/callback"
 
 
 def _query(response: httpx.Response) -> dict[str, str]:
@@ -288,6 +289,16 @@ def test_healthz_sees_a_lost_postgres_connection_and_the_server_recovers(
     assert client.get("/me", headers=p1).status_code == 200
 
 
+def test_the_harness_runs_on_https(
+    client: TestClient, ctx: ServerContext, issuer: FakeIssuer
+) -> None:
+    assert str(client.base_url) == TEST_ORIGIN == ctx.public_url == "https://testserver"
+    callback = _callback(client, issuer, "sub-1")
+    assert callback.status_code == 303, callback.text
+    assert "Secure" in _cookie(callback, "hw_session")
+    assert client.get("/me").status_code == 200
+
+
 def test_login_redirects_to_the_issuer_with_pkce_and_callback_signs_in(
     client: TestClient, issuer: FakeIssuer, store: Store, signed_in: Callable[..., Person]
 ) -> None:
@@ -301,7 +312,7 @@ def test_login_redirects_to_the_issuer_with_pkce_and_callback_signs_in(
     oidc_cookie = _cookie(login, "hw_oidc")
     for flag in ("HttpOnly", "Max-Age=600", "Path=/", "SameSite=lax"):
         assert flag in oidc_cookie, flag
-    assert "Secure" not in oidc_cookie  # public_url is http
+    assert "Secure" in oidc_cookie  # public_url is https
 
     # The callback posts the login's verifier and the callback URL, and sets the session.
     code = issuer.grant("sub-0", nonce=query["nonce"])
@@ -315,7 +326,7 @@ def test_login_redirects_to_the_issuer_with_pkce_and_callback_signs_in(
     session_cookie = _cookie(callback, "hw_session")
     for flag in ("HttpOnly", f"Max-Age={12 * 3600}", "Path=/", "SameSite=lax"):
         assert flag in session_cookie, flag
-    assert "Secure" not in session_cookie
+    assert "Secure" in session_cookie
     assert "Max-Age=0" in _cookie(callback, "hw_oidc")  # the login state is spent
     assert "hw_oidc" not in client.cookies
 
@@ -326,7 +337,7 @@ def test_login_redirects_to_the_issuer_with_pkce_and_callback_signs_in(
     assert me["person"]["person_id"] == person.person_id
     assert me["scopes"] == [f"person:{person.person_id}"]
     assert me["enrol_command"] == (
-        f"kb enrol http://testserver --person-id {person.person_id} --display-name Root"
+        f"kb enrol https://testserver --person-id {person.person_id} --display-name Root"
     )
     assert "Set-Cookie" not in client.get("/me").headers  # the session is not re-issued
     # A display name is quoted for the shell.
@@ -406,7 +417,9 @@ def test_an_api_audience_still_signs_people_in_through_the_callback(
     with httpx.Client(transport=issuer.transport()) as http:
         ctx = _context(kb_dir, issuer, clock, store, http)
         assert ctx.oidc.config.audience == "api://hivewise"
-        with TestClient(build_app(ctx), headers={"Origin": "http://testserver"}) as client:
+        with TestClient(
+            build_app(ctx), base_url=TEST_ORIGIN, headers={"Origin": TEST_ORIGIN}
+        ) as client:
             callback = _callback(client, issuer, "sub-1")  # a default-audience id token
             assert callback.status_code == 303, callback.text
             assert "hw_session" in client.cookies
@@ -500,7 +513,7 @@ def test_cookies_are_secure_and_testserver_is_no_host_on_an_https_public_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path = kb_dir / CONFIG_FILENAME
-    http_url = 'public_url = "http://testserver"'
+    http_url = 'public_url = "https://testserver"'
     assert http_url in path.read_text()
     path.write_text(path.read_text().replace(http_url, 'public_url = "https://kb.example.test/"'))
     monkeypatch.setenv("HIVEWISE_SESSION_SECRET", SESSION_SECRET)

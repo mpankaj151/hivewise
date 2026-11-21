@@ -5,7 +5,8 @@ A member in remote mode (a `[team] server_url`, and a store that is not the team
 runs the team's commands against `kb server` over HTTP, as the person in person: `kb login`
 trades a code the person's signed-in browser shows, and the verifier only this machine
 holds, for a session sealed exactly as the browser's. The session is sent only as the
-`hw_session` cookie, with the Origin the server named, to the server it was saved for.
+`hw_session` cookie, with the Origin the server named, to the server it was saved for, and
+only over https or to this machine (`secure_server`).
 
 `<dir>/session.json` and `<dir>/login.json` are written owner-only, and their secret fields
 (the session and the verifier) are never shown: not in a repr, an exception or a line. Every
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import urllib.parse
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -79,9 +81,10 @@ class CliToken(BaseModel):
 
 class RemoteError(Exception):
     """A remote call that did not answer as expected. `str(exc)` is `code`: a fixed word
-    (`not_signed_in`, `other_server`, `other_person`, `unauthenticated`, `bad_response`),
-    the server's error word, `HTTP <status>`, or a transport exception's type name. `status`
-    is the HTTP status when the server answered; `detail` is the server's detail text."""
+    (`not_signed_in`, `other_server`, `other_person`, `insecure_server`, `unauthenticated`,
+    `bad_response`), the server's error word, `HTTP <status>`, or a transport exception's
+    type name. `status` is the HTTP status when the server answered; `detail` is the
+    server's detail text."""
 
     def __init__(self, code: str, *, status: int | None = None, detail: str | None = None) -> None:
         super().__init__(code)
@@ -94,6 +97,32 @@ def remote_mode(config: Config) -> bool:
     """Whether the team's commands go to `[team] server_url`: a member's install names one,
     and its store is not the team's own Postgres store, which an operator runs on."""
     return config.team.server_url is not None and config.store.adapter != "postgres"
+
+
+def secure_server(server_url: str) -> bool:
+    """Whether a session may be sent to `server_url`: an `https` URL with a host, or an
+    `http` one whose host is this machine (`localhost`, or a loopback address: 127.0.0.0/8,
+    ::1). Anything else is False, a URL `urlsplit` refuses included.
+
+    Only the scheme and host are read, never the port, so a port httpx cannot parse is left
+    to httpx (`InvalidURL`)."""
+    try:
+        parts = urllib.parse.urlsplit(server_url)
+        host = parts.hostname
+    except ValueError:  # an unclosed IPv6 bracket, say
+        return False
+    if not host:
+        return False
+    if parts.scheme == "https":
+        return True
+    if parts.scheme != "http":
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:  # a name, not an address
+        return False
 
 
 def challenge_for(verifier: str) -> str:
@@ -214,6 +243,13 @@ def send(client: httpx.Client, method: str, url: str, **kwargs: Any) -> Any:
     return answer(response)
 
 
+def _check_path(path: str) -> None:
+    """Refuse, before any request, a path that does not start with "/": joined to the server
+    URL, `@evil.test/x` would name another host, and `v1/x` would extend the server's own."""
+    if not path.startswith("/"):
+        raise ValueError("a remote path starts with /")
+
+
 class Remote:
     """The server a session is for, reached through `client` as that session's person."""
 
@@ -230,6 +266,7 @@ class Remote:
 
     def get(self, path: str, *, params: Mapping[str, str] | None = None) -> Any:
         """GET `path` (each caller-given segment through `segment`) with `params`."""
+        _check_path(path)
         return send(
             self._client,
             "GET",
@@ -241,6 +278,7 @@ class Remote:
 
     def post(self, path: str, body: Mapping[str, Any]) -> Any:
         """POST `body` as JSON to `path` (each caller-given segment through `segment`)."""
+        _check_path(path)
         return send(
             self._client,
             "POST",
@@ -251,14 +289,12 @@ class Remote:
         )
 
 
-@contextmanager
-def open_remote(solo: Solo, *, timeout: float = REMOTE_TIMEOUT) -> Iterator[Remote]:
-    """The client for `[team] server_url` as the saved session's person.
-
-    Refused before any request: `not_signed_in` without a session, `other_server` for one
-    saved for another server URL, `other_person` for one saved for anyone but the `[solo]`
-    person. The CLI never judges expiry: the server's clock does, and answers 401.
-    """
+def usable_session(solo: Solo) -> CliSession:
+    """The saved session remote commands send: the one saved for `[team] server_url` (its
+    trailing "/" stripped) and the `[solo]` person. Otherwise RemoteError, checked in this
+    order: `not_signed_in` without a session, `other_server` for one saved for another
+    server URL, `other_person` for one saved for anyone but the `[solo]` person. The CLI
+    never judges expiry: the server's clock does, and answers 401."""
     server_url = (solo.config.team.server_url or "").rstrip("/")
     session = load_session(solo.directory)
     if session is None:
@@ -267,6 +303,21 @@ def open_remote(solo: Solo, *, timeout: float = REMOTE_TIMEOUT) -> Iterator[Remo
         raise RemoteError("other_server")
     if session.person_id != solo.person_id:
         raise RemoteError("other_person")
+    return session
+
+
+@contextmanager
+def open_remote(solo: Solo, *, timeout: float = REMOTE_TIMEOUT) -> Iterator[Remote]:
+    """The client for `[team] server_url` as the saved session's person.
+
+    Refused before any client is built: first `usable_session`'s refusals, so an install
+    that never signed in still answers `not_signed_in`; then `insecure_server` for a server
+    the session may not be sent to (`secure_server`).
+    """
+    server_url = (solo.config.team.server_url or "").rstrip("/")
+    session = usable_session(solo)
+    if not secure_server(server_url):
+        raise RemoteError("insecure_server")
     with httpx.Client(timeout=timeout) as client:
         yield Remote(server_url=server_url, session=session, client=client)
 

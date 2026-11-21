@@ -64,6 +64,10 @@ if TYPE_CHECKING:
 
 # A synthetic 36-byte session secret: never a real one.
 SESSION_SECRET = "test-session-secret-0123456789abcdef"
+# The harness's origin: the conftest's `[server] public_url`, every TestClient's base URL and
+# Origin, mcp_call's base URL and member_directory's `[team] server_url`. It is https, as a
+# real deployment is, so the server's cookies carry Secure and the member CLI sends its session.
+TEST_ORIGIN = "https://testserver"
 
 
 def s256_challenge(verifier: str) -> str:
@@ -437,10 +441,10 @@ def mcp_call(
         async with (
             httpx2.AsyncClient(
                 transport=httpx2.ASGITransport(app=client.app),
-                base_url="http://testserver",
+                base_url=TEST_ORIGIN,
                 headers=headers,
             ) as http,
-            Client(streamable_http_client("http://testserver/mcp", http_client=http)) as session,
+            Client(streamable_http_client(f"{TEST_ORIGIN}/mcp", http_client=http)) as session,
         ):
             result = await session.call_tool(tool, args)
         if not expect_error:
@@ -597,7 +601,7 @@ class MemberKb:
 
 def member_directory(root: Path, person: Person) -> Path:
     """A member install for `person` in `root / member-<the person id's last 6>`: `kb init`,
-    `[team] server_url` the TestClient's http://testserver, and `[solo]` naming the person
+    `[team] server_url` the TestClient's TEST_ORIGIN, and `[solo]` naming the person
     and their person scope.
 
     `[solo]` is written directly, past `rewrite_solo_identity`'s ULID check, so the seeded
@@ -611,7 +615,7 @@ def member_directory(root: Path, person: Person) -> Path:
     directory = root / f"member-{person.person_id[-6:]}"
     result = CliRunner().invoke(cli_app, ["init", "--dir", str(directory)])
     assert result.exit_code == 0, result.output
-    solo.set_team_server_url(directory, "http://testserver")
+    solo.set_team_server_url(directory, TEST_ORIGIN)
     solo._write_table(
         directory,
         "solo",

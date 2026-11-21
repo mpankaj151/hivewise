@@ -45,6 +45,7 @@ from hivewise_server.principals import OBO_HEADER
 from hivewise_server.testing import (
     HIDDEN,
     SESSION_SECRET,
+    TEST_ORIGIN,
     MemberKb,
     Recorded,
     UnclosedClient,
@@ -54,7 +55,7 @@ from hivewise_server.testing import (
     queued_ids,
 )
 
-SERVER_URL = "http://testserver"
+SERVER_URL = TEST_ORIGIN
 PUSHED = "The cache TTL is 60 seconds."
 BOT_CLAIM = "The cache TTL on the platform cluster is 30 seconds."
 LATER = "The cache TTL in production is 90 seconds."

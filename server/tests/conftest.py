@@ -24,6 +24,7 @@ from hivewise_server.context import ServerContext
 from hivewise_server.oidc import OidcClient
 from hivewise_server.testing import (
     SESSION_SECRET,
+    TEST_ORIGIN,
     Recorded,
     Recording,
     s256_challenge,
@@ -89,7 +90,7 @@ def seeded(store: Store, clock: FakeClock) -> Seeded:
 
 @pytest.fixture
 def server_config() -> ServerConfig:
-    return ServerConfig(public_url="http://testserver", admin_emails=["root@example.test"])
+    return ServerConfig(public_url=TEST_ORIGIN, admin_emails=["root@example.test"])
 
 
 def _toml_table(name: str, values: dict[str, Any]) -> str:
@@ -150,7 +151,7 @@ def app(ctx: ServerContext, recorded: Recorded) -> Starlette:
 def client(app: Starlette) -> Iterator[TestClient]:
     """A browser on the server's own origin: the lifespan runs, and a cookie POST is
     same-origin unless a test says otherwise."""
-    with TestClient(app, headers={"Origin": "http://testserver"}) as client:
+    with TestClient(app, base_url=TEST_ORIGIN, headers={"Origin": TEST_ORIGIN}) as client:
         yield client
 
 
@@ -175,7 +176,7 @@ def signed_in(client: TestClient, issuer: FakeIssuer) -> Callable[..., Person]:
         assert "hw_session" in client.cookies
         form = token_form(issuer)
         assert form["code"] == code and s256_challenge(form["code_verifier"]) == challenge
-        assert form["redirect_uri"] == "http://testserver/auth/callback"
+        assert form["redirect_uri"] == f"{TEST_ORIGIN}/auth/callback"
         me = client.get("/me")
         assert me.status_code == 200, me.text
         return Person.model_validate(me.json()["person"])

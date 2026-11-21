@@ -49,7 +49,13 @@ from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_postgres.worker_lock import WorkerLock
 from hivewise_server import worker
 from hivewise_server.context import ServerContext
-from hivewise_server.testing import person_bearer, seed_source_queue, wall_clock, with_source
+from hivewise_server.testing import (
+    TEST_ORIGIN,
+    person_bearer,
+    seed_source_queue,
+    wall_clock,
+    with_source,
+)
 from hivewise_server.transports.chain import ChainTransport
 from hivewise_server.transports.email import EmailTransport
 from hivewise_server.transports.slack import SlackTransport
@@ -725,7 +731,7 @@ def test_the_email_domain_is_the_public_urls_host_alone(  # ruling C5
     for public_url, domain in (
         ("http://localhost:8787", "localhost"),
         ("https://ops:pw-synthetic@KB.Example.Test:8443/base/", "kb.example.test"),
-        ("http://testserver", "testserver"),
+        (TEST_ORIGIN, "testserver"),
     ):
         monkeypatch.setattr(ctx.server, "public_url", public_url)
         transport = build_transport(ctx)
