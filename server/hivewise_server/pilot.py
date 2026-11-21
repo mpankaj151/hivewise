@@ -37,6 +37,11 @@ def d18_observed(store: Store, *, since: datetime | None = None) -> dict[str, ob
     item's author names a person other than the row's actor (the asker). Its delay is the
     row's time less that source's `captured_at`; it is within one day from zero to one day,
     both included. A disputed or flagged reply writes another action and is never read.
+
+    For a session session-browser summarised, `captured_at` is the summary's time, which is
+    at or after the session's end, so the measured delay can be under a day when the real one
+    is over: `"observed": true` then meets D18 only when the recorded session end and
+    question times are within 24 hours of each other (final review M-1).
     """
     rows = [
         (event, item_id)

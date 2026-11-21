@@ -48,27 +48,35 @@ You need all of these. Check each one off.
 Each member, A and B:
 
 1. Opens `<public_url>/slack/link` in the browser they signed in with. You should see the page show their name and person id, `linked Slack account: none`, and a link code valid for 10 minutes.
-2. Types `/kb link <code>` in Slack, with that code, in any channel the app can see or in a direct message to the app. You should see `Linked. Hivewise now answers this Slack account as person <id>.`
+2. Types `/kb link <code>` in Slack, with that code, in any channel the app can see (not in a direct message to the app: the manifest makes its Messages tab read-only, which may hide the composer there). You should see `Linked. Hivewise now answers this Slack account as person <id>.`
 3. Reloads `/slack/link`. You should see `linked Slack account: <their Slack id> since <time>`.
 
-A code works once, for ten minutes, and dies when the person's Slack link changes in any other way (an admin's PATCH of that person included). A refused code answers `That code was not accepted. Open <url>/slack/link for a new one.`: open the page again for a new one. A code typed in a mention (`@Hivewise link <code>`) is used at once, but the whole channel saw it, and the reply says so. Use `/kb link` instead.
+A code works once, for ten minutes, and dies when the person's Slack link changes in any other way (an admin's PATCH of that person included). A refused code answers `That code was not accepted. Open <url>/slack/link for a new one.`: open the page again for a new one. Any text typed to the app that holds a code, wherever the code is and whatever words are around it, is a link attempt and is never asked as a question. A code typed in a mention (`@Hivewise link <code>`, or `@Hivewise here is my code <code>`) is used at once, but the whole channel saw it, and the reply says so. Use `/kb link` instead.
 
 ## 5. First checks
 
 Each check is a thing the build could not verify offline. Do each, and record any that fails, with what you saw, in the deferral record.
 
 - **The Request URL shows as verified** on the Event Subscriptions page (section 3). The build could not confirm Slack's behaviour here from the docs. If it stays unverified: check the URL is `https://<host>/slack/events`, the server is up with `[slack] app = true`, and the server's log (`docker compose -f deploy/compose/docker-compose.yml logs server` on the Compose tier) holds no `slack request refused (/slack/events)` line. Each refused request writes that one WARNING line, naming the route and no value, beside its `refused_slack_request` audit row.
-- **A proposal reaches its asker as a direct message with Confirm buttons.** B asks something no one has answered yet: `/kb <question>`, then presses "Ask the team" on the reply. You should see `Asked the team: question <id> is open.` A then adds a matching item and accepts it in `kb review`. You should see a direct message from the app to B holding the proposal and the buttons `Confirm` and `Not an answer`. Pressing Confirm answers `Confirmed: question <id> is answered by <id>.` in that direct message. If no direct message arrives, check the app's Messages tab is on ("App Home"). If the button does nothing, check "Interactivity" shows the request URL, and look in the server's log for `slack request refused (/slack/interactions)`.
-- **A private answer where the app is not.** `/kb <question>` in a channel the app is not in arrives as a direct message from the app. If it does not, the log holds `slack chat.postMessage: <word>`; `messages_tab_disabled` means the Messages tab is off.
+- **A proposal reaches its asker as a direct message with Confirm buttons.** B asks something no one has answered yet: `/kb <question>`, then presses "Ask the team" on the reply. You should see `Asked the team: question <id> is open.` A then adds a matching item and accepts it in `kb review`. You should see a direct message from the app to B holding the proposal and the buttons `Confirm` and `Not an answer`. Pressing Confirm answers `Confirmed: question <id> is answered by <id>.` in that direct message, and pressing it again answers `That question is no longer open.` If no direct message arrives, check the app's Messages tab is on ("App Home"). If the button does nothing, check "Interactivity" shows the request URL, and look in the server's log for `slack request refused (/slack/interactions)`.
+- **A private answer where the app is not.** `/kb <question>` in a channel the app is not in arrives as a direct message from the app; the server's log first holds `slack chat.postEphemeral: <word>`, Slack's reason for refusing the private reply in the channel. If no direct message arrives, the log holds `slack chat.postMessage: <word>`; `messages_tab_disabled` means the Messages tab is off.
 - **`/kb` with no text shows the usage:** `Ask a question: /kb <your question>. Link your account: /kb link <code>, with the code from <url>/slack/link.`
 - **Literal characters in a reply.** Add an item holding `a < b & c` (and one holding `*bold*`), then ask about it. You should see a reply, and a message whose buttons carry the item, show `<`, `&` and `*bold*` as typed: not `&lt;`, not `&amp;`, and not bold. If it shows entities, record it: `text_section` must then send unescaped text.
-- **The pilot channel's flags.** `conversations.info` on the real private pilot channel must show `is_private` true and all four sharing flags, `is_shared`, `is_ext_shared`, `is_org_shared` and `is_pending_ext_shared`, each false. If any flag is missing, every reply in that channel goes private. To look, in the server's own environment, where the bot token is set (the token is read from stdin and never printed):
+- **The pilot channel's flags.** `conversations.info` on the real private pilot channel must show `is_private` true and all four sharing flags, `is_shared`, `is_ext_shared`, `is_org_shared` and `is_pending_ext_shared`, each false. If any flag is missing, every reply in that channel goes private. Look where the bot token is set, never typing it, and print only the flags:
 
-  ```sh
-  printf 'Authorization: Bearer %s\n' "$HIVEWISE_SLACK_BOT_TOKEN" | curl -s -H @- "https://slack.com/api/conversations.info?channel=<channel id>"
-  ```
+  - On the Compose tier, the token is set inside the `server` container, not in your host shell, and the image has no `curl`. Run the server's own Python there; it reads the token from the container's environment and prints only `ok`, Slack's error word and the five flags:
 
-  Record the five fields you saw.
+    ```sh
+    docker compose -f deploy/compose/docker-compose.yml exec -T server python -c 'import json, os, sys, urllib.request; r = urllib.request.Request("https://slack.com/api/conversations.info?channel=" + sys.argv[1], headers={"Authorization": "Bearer " + os.environ["HIVEWISE_SLACK_BOT_TOKEN"]}); a = json.load(urllib.request.urlopen(r, timeout=10)); c = a.get("channel") or {}; print(json.dumps({"ok": a.get("ok"), "error": a.get("error"), **{k: c.get(k) for k in ("is_private", "is_shared", "is_ext_shared", "is_org_shared", "is_pending_ext_shared")}}))' <channel id>
+    ```
+
+  - On any other deployment, in the server's own environment, where `HIVEWISE_SLACK_BOT_TOKEN` is set: `printf` is a shell builtin, so the token is on no command line, and `curl` reads the header from stdin. The answer holds no token:
+
+    ```sh
+    printf 'Authorization: Bearer %s\n' "$HIVEWISE_SLACK_BOT_TOKEN" | curl -s -H @- "https://slack.com/api/conversations.info?channel=<channel id>"
+    ```
+
+  Never run `env`, `printenv` or `docker compose config` to check the token is set: they print it. Record the five fields you saw.
 - **A mention in the mapped channel reaches the thread only while `conversations.info` shows the channel private and unshared.** `@Hivewise <question>` in the pilot channel should be answered in the thread under the mention. A Slack Connect channel (shared with another organisation) is answered privately.
 - **A mention in a mapped public channel is answered privately.** Map a public test channel for a moment, mention the app there, and you should see an answer only you can see. Remove the line afterwards.
 - **`/kb a < b & c` is asked as typed.** If the question arrives holding `&amp;` or `&lt;` (the answer or an "Ask the team" question shows them), record it.
@@ -78,7 +86,7 @@ Each check is a thing the build could not verify offline. Do each, and record an
 
 ## 6. The D18 run
 
-1. A works a session (Claude Code, Codex, Copilot CLI or OpenCode) in which a fact is stated, and ends it. Write down when it ended.
+1. A works a session (Claude Code, Codex, Copilot CLI or OpenCode) in which a fact is stated, and ends it. `[harvest.sessions] clis` defaults to `["claude", "codex"]`: for Copilot CLI or OpenCode, add it to `clis` in A's `kb.toml` first. Write down when it ended.
 2. At least `settle_hours` later, A runs `kb harvest --source sessions`. You should see its `sessions:` line show `0 waiting`, or `kb status` show `waiting 0` for sessions. If the session still waits, check `settle_hours` and `facet_grace_hours` (section 1).
 3. A accepts the candidate holding the fact in `kb review` (`kb review list`, then `kb review accept TARGET`). You should see it queued and pushed.
 4. Within 24 hours of the session's end, B asks about the fact in Slack: `/kb <question>`, or `@Hivewise <question>` in the pilot channel. Write down when B asked. You should see an answer citing the item: its claim, `(session, <date>, <item id>)`.
