@@ -44,7 +44,7 @@ from hivewise_server.errors import BodyTooLarge
 from hivewise_server.principals import session_person
 from hivewise_server.routes import PAGE_CSP_HEADERS, RouteSpec, ctx_of, read_body
 from hivewise_server.routes.enrol import _escape
-from hivewise_server.slack.answering import act, answer_mention, answer_privately
+from hivewise_server.slack.answering import act, answer_command, answer_mention
 from hivewise_server.slack.app import SlackApp, same_workspace, verified
 from hivewise_server.slack.link import code_in, issue_code, redeem_code, redeemed_text
 from hivewise_server.slack.payloads import (
@@ -214,7 +214,8 @@ async def commands(request: Request) -> Response:
     compared casefolded, `link` with no code is refused; no text or `help` shows how to
     use the app; a typist whose Slack id is linked to no one is told how to link and nothing
     else; a question past QUESTION_MAX characters is TOO_LONG; any other is acknowledged
-    LOOKING and answered privately afterwards, as the linked person."""
+    LOOKING and answered privately afterwards (`answer_command`), as the person the typist's
+    Slack id is linked to when that job runs."""
     got = await _slack_body(request, COMMANDS)
     if isinstance(got, Response):
         return got
@@ -238,11 +239,12 @@ async def commands(request: Request) -> Response:
         return ephemeral(not_linked(ctx, app))
     if len(question) > QUESTION_MAX:
         return ephemeral(TOO_LONG)
+    # The job reads the typist's link again when it runs (ruling T7-2): this check only
+    # answers an unlinked typist at once.
     job = functools.partial(
-        answer_privately,
+        answer_command,
         ctx,
         app,
-        person_id=person.person_id,
         slack_user=command.user_id,
         channel=command.channel_id,
         question=question,

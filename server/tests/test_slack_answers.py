@@ -5,25 +5,31 @@ offering "Ask the team". An unlinked typist is told how to link and nothing else
 
 import json
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import httpx
 import httpx2
 import pytest
+from starlette.background import BackgroundTask
 from starlette.testclient import TestClient
 
 from hivewise_core.errors import HivewiseError
 from hivewise_core.models import Completion
 from hivewise_core.notifier import Action
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
+from hivewise_core.serving import Answer
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import T0, FakeClock, make_item
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import Seeded
 from hivewise_core.testing.slack import SIGNING_SECRET, FakeSlack, command_body
-from hivewise_core.testing.sources import RecordingCompleter
+from hivewise_core.testing.sources import RecordingCompleter, addressed
 from hivewise_server import handlers
 from hivewise_server.context import ServerContext
+from hivewise_server.handlers import AnswerArgs
+from hivewise_server.principals import Caller
+from hivewise_server.routes import slack as routes_slack
 from hivewise_server.slack.replies import AskButton, ask_value, read_ask
 from hivewise_server.testing import (
     ALICE_FACT,
@@ -200,6 +206,63 @@ def test_unknown_offers_ask_the_team(
         question="Who owns the billing dashboards?", scope=None
     )
     assert len(blocks) == 2
+    assert rows(store) == []
+
+
+@pytest.mark.parametrize("relink", ["to_bob", "cleared"])
+def test_a_command_is_answered_as_whoever_the_id_is_linked_to_when_it_runs(
+    client: TestClient,
+    ctx: ServerContext,
+    store: Store,
+    seeded: Seeded,
+    slack: FakeSlack,
+    clock: FakeClock,
+    issuer: FakeIssuer,
+    monkeypatch: pytest.MonkeyPatch,
+    relink: str,
+) -> None:
+    # Ruling T7-2: the job resolves the typist's Slack id itself, as a button press does,
+    # so a link changed after the acknowledgement is the one that answers.
+    with_slack(ctx, slack)
+    link_team(store)
+    slack_facts(store)
+    slack.join("C0PLATFORM", "U1", "U2", "U3", "U0BOT")
+    held: list[Callable[[], None]] = []
+
+    def hold(job: Callable[[], None]) -> BackgroundTask:
+        held.append(job)
+        return BackgroundTask(lambda: None)
+
+    monkeypatch.setattr(routes_slack, "background", hold)
+    callers: list[str | None] = []
+    real = handlers.answer
+
+    def recording(ctx: ServerContext, caller: Caller, args: AnswerArgs) -> Answer:
+        callers.append(caller.person_id)
+        return real(ctx, caller, args)
+
+    monkeypatch.setattr(handlers, "answer", recording)
+    response = asked(client, clock, PLATFORM_QUESTION, "U3")
+    assert (response.status_code, response.json()) == (200, shown(LOOKING_SENT))
+    assert (slack.calls, callers) == ([], [])
+    cleared = client.patch(
+        "/v1/persons/p3", json={"slack_user_id": None}, headers=person_bearer(issuer, "p0")
+    )
+    assert cleared.status_code == 200, cleared.text
+    if relink == "to_bob":
+        addressed(store, "p2", slack="U3")  # Bob (team:finance) now holds U3
+    [job] = held
+    job()
+    [reply] = slack.ephemeral
+    assert reply.params["user"] == "U3"
+    if relink == "to_bob":
+        assert callers == ["p2"]
+        assert reply.params["text"] == UNKNOWN_SENT
+    else:
+        assert callers == []
+        assert reply.params["text"] == NOT_LINKED_SENT
+    leaked = PLATFORM_FACT in reply.params["text"] or PLATFORM_FACT in reply.params["blocks"]
+    assert not leaked
     assert rows(store) == []
 
 

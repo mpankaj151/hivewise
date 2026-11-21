@@ -125,6 +125,27 @@ def answer_privately(
         record_answer(ctx, answer, person_id=person_id, sent=sent)
 
 
+def answer_command(
+    ctx: ServerContext, app: SlackApp, *, slack_user: str, channel: str, question: str
+) -> None:
+    """A slash command's question, answered privately (`answer_privately`) as the person
+    `slack_user` is linked to when the job runs, read again here as a button press does
+    (ruling T7-2): a link changed since the acknowledgement answers as the new person, and a
+    typist linked to no one by then is told how to link, and nothing else."""
+    person = person_for_slack_user(ctx.store.list_persons(), slack_user)
+    if person is None:
+        post_private(app, user=slack_user, channel=channel, message=plain(not_linked(ctx, app)))
+        return
+    answer_privately(
+        ctx,
+        app,
+        person_id=person.person_id,
+        slack_user=slack_user,
+        channel=channel,
+        question=question,
+    )
+
+
 def mention_question(text: str, *, bot_user: str) -> str:
     """A mention's question: `text` with every mention of `bot_user` removed, then as people
     read it (`slack_plain`: any other mention is `[REDACTED:name]`, entities unescaped), then
