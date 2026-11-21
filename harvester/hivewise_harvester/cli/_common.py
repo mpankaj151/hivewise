@@ -429,6 +429,12 @@ def _text_leaves_machine(config: Config) -> list[str]:
             "notices and dispute threads (item claims, excerpts, question text) are sent to "
             f"{host} by the notifier"
         )
+    if config.slack is not None and config.slack.app:
+        # Slack's API host is a constant, never config.
+        leaves.append(
+            "questions asked in Slack and their answers (item claims) are sent to slack.com "
+            "by the Slack app"
+        )
     return leaves
 
 

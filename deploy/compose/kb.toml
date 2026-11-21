@@ -1,7 +1,7 @@
 # The team server's kb.toml, mounted read-only at /config/kb.toml. No secret is written
 # here: the Postgres DSN, the session secret, the OIDC client secret, the model keys, the
-# Slack bot token and the SMTP password come only from the environment variables each *_env
-# line names, which docker-compose.yml sets from .env.
+# Slack bot token and signing secret and the SMTP password come only from the environment
+# variables each *_env line names, which docker-compose.yml sets from .env.
 
 [store]
 adapter = "postgres"  # kb server refuses SQLite, which serves a single user
@@ -98,6 +98,13 @@ api_key_env = "HIVEWISE_MODEL_API_KEY"
 #
 # [slack]
 # bot_token_env = "HIVEWISE_SLACK_BOT_TOKEN"  # the token is read only from this variable
+# app = true  # needs an https [server] public_url and HIVEWISE_SLACK_SIGNING_SECRET
+# signing_secret_env = "HIVEWISE_SLACK_SIGNING_SECRET"  # read only from this variable
+#
+# [slack.channels]
+# # A private channel whose answers may go in its thread, mapped to the one team or org
+# # scope each of its members must be able to read; any other channel is answered privately.
+# C0123456789 = "team:platform"
 #
 # [notifier]
 # transports = ["slack", "email"]  # tried in this order, each at most once
