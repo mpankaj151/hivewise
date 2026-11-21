@@ -1,11 +1,12 @@
 """The Slack app's routes: `/slack/events`, `/slack/commands` and `/slack/interactions`.
 
 Each answers 404 while the app is off. Otherwise it reads the raw body (the only await), and
-refuses it 401, audited `refused_slack_request` as `anonymous` with no ids, unless Slack's
-signature over it verifies within five minutes of the server's clock (`verified`): until then
-nothing is parsed, no other store row is read and no call is made. A verified body is read
-by its reader; anything that is not what Slack sends is acknowledged, 200 with an empty body,
-and ignored. A request from another workspace is acknowledged and ignored too.
+refuses it 401, audited `refused_slack_request` as `anonymous` with no ids and logged as the
+one WARNING line `slack request refused (<route>)`, unless Slack's signature over it verifies
+within five minutes of the server's clock (`verified`): until then nothing is parsed, no
+other store row is read and no call is made. A verified body is read by its reader; anything
+that is not what Slack sends is acknowledged, 200 with an empty body, and ignored. A request
+from another workspace is acknowledged and ignored too.
 
 A person's mention of the app is acknowledged once per event id and answered afterwards,
 in its thread only when the channel rule allows (`answer_mention`).
@@ -68,6 +69,9 @@ from hivewise_server.slack.replies import (
 
 TIMESTAMP_HEADER = "x-slack-request-timestamp"
 SIGNATURE_HEADER = "x-slack-signature"
+EVENTS = "/slack/events"
+COMMANDS = "/slack/commands"
+INTERACTIONS = "/slack/interactions"
 
 logger = logging.getLogger("hivewise_server")
 
@@ -120,8 +124,10 @@ def _acknowledged() -> Response:
     return Response(status_code=200)
 
 
-def _refused(ctx: ServerContext) -> Response:
-    """A request that is not Slack's: audited as anonymous, outside any batch, then 401."""
+def _refused(ctx: ServerContext, route: str) -> Response:
+    """A request that is not Slack's: audited as anonymous, outside any batch, and logged as
+    one fixed WARNING line naming `route` (a route path of ROUTES, never the request's) and no
+    header, body, signature or timestamp value (ruling T14-1); then 401."""
     audit(
         ctx.store,
         action="refused_slack_request",
@@ -129,12 +135,16 @@ def _refused(ctx: ServerContext) -> Response:
         actor="anonymous",
         now=ctx.clock(),
     )
+    logger.warning("slack request refused (%s)", route)
     return JSONResponse({"error": "unauthenticated"}, status_code=401)
 
 
-async def _slack_body(request: Request) -> tuple[ServerContext, SlackApp, bytes] | Response:
-    """The context, the app and the verified raw body; or the answer that ends the request:
-    404 while the app is off, 401 for a body too large or not signed by Slack in time."""
+async def _slack_body(
+    request: Request, route: str
+) -> tuple[ServerContext, SlackApp, bytes] | Response:
+    """The context, the app and the verified raw body of a request to `route`; or the answer
+    that ends the request: 404 while the app is off, 401 for a body too large or not signed
+    by Slack in time."""
     ctx = ctx_of(request)
     app = ctx.slack
     if app is None:
@@ -142,7 +152,7 @@ async def _slack_body(request: Request) -> tuple[ServerContext, SlackApp, bytes]
     try:
         body = await read_body(request)
     except BodyTooLarge:
-        return _refused(ctx)
+        return _refused(ctx, route)
     if not verified(
         app.signing_secret,
         timestamp=request.headers.get(TIMESTAMP_HEADER),
@@ -150,7 +160,7 @@ async def _slack_body(request: Request) -> tuple[ServerContext, SlackApp, bytes]
         body=body,
         now=ctx.clock(),
     ):
-        return _refused(ctx)
+        return _refused(ctx, route)
     return ctx, app, body
 
 
@@ -160,7 +170,7 @@ async def events(request: Request) -> Response:
     of its event id; the retry headers are not read), is acknowledged and answered
     afterwards (`answer_mention`); a repeat, or another workspace's, is acknowledged and
     nothing runs."""
-    got = await _slack_body(request)
+    got = await _slack_body(request, EVENTS)
     if isinstance(got, Response):
         return got
     ctx, app, body = got
@@ -205,7 +215,7 @@ async def commands(request: Request) -> Response:
     use the app; a typist whose Slack id is linked to no one is told how to link and nothing
     else; a question past QUESTION_MAX characters is TOO_LONG; any other is acknowledged
     LOOKING and answered privately afterwards, as the linked person."""
-    got = await _slack_body(request)
+    got = await _slack_body(request, COMMANDS)
     if isinstance(got, Response):
         return got
     ctx, app, body = got
@@ -245,7 +255,7 @@ async def interactions(request: Request) -> Response:
     """POST /slack/interactions: a pressed button from this workspace is acknowledged, 200
     with an empty body, and acted on afterwards for the person the presser's Slack id is
     linked to then (`act`); anything else is acknowledged and nothing runs."""
-    got = await _slack_body(request)
+    got = await _slack_body(request, INTERACTIONS)
     if isinstance(got, Response):
         return got
     ctx, app, body = got
@@ -308,8 +318,8 @@ async def link_page(request: Request) -> Response:
 
 
 ROUTES: list[RouteSpec] = [
-    ("/slack/events", ["POST"], events),
-    ("/slack/commands", ["POST"], commands),
-    ("/slack/interactions", ["POST"], interactions),
+    (EVENTS, ["POST"], events),
+    (COMMANDS, ["POST"], commands),
+    (INTERACTIONS, ["POST"], interactions),
     ("/slack/link", ["GET"], link_page),
 ]
