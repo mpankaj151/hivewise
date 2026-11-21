@@ -4,7 +4,9 @@ A message row holds ids only. `enqueue_notices` gives each notice its recipient 
 (ruling T13-1) one message, and an open `answer_proposed` notice one more, at most once a day,
 while its question holds a proposal its asker surely does not hold yet.
 `enqueue_dispute_threads` keeps one group thread per open dispute among its current
-participants, opened again when they change, and posts its ruling into that thread.
+participants, opened again when they change, and posts its ruling into that thread; a
+ruling the thread cannot take (its post refused as unreachable) goes once to each
+participant alone.
 `enqueue_review_queues` tells each person who reviews a source (its stored state and current
 config both name them, and they read its scope) that its queue waits, at most once a day.
 
@@ -33,7 +35,12 @@ from pydantic import BaseModel, Field
 from hivewise_core import review
 from hivewise_core.config import NotifierConfig, SourceConfig
 from hivewise_core.disputes import dispute_participants
-from hivewise_core.errors import RecipientUnreachable, TransportError, failure_reason
+from hivewise_core.errors import (
+    RecipientUnreachable,
+    TransportError,
+    failure_reason,
+    failure_type,
+)
 from hivewise_core.ingest_context import (
     INGEST_READER,
     IngestContext,
@@ -327,42 +334,80 @@ def _keep_thread(
 
 def _close_action(
     store: Store, opened: OutboxMessage, *, graph: ScopeGraph
-) -> Literal["close", "retire"] | None:
+) -> Literal["close", "retire", "resend"] | None:
     """What a SENT `opened` thread needs once its dispute is closed, read without writing:
     "close" (a `closed` message among the same members), "retire" (its members changed, so
-    the thread is recalled), or None.
+    the thread is recalled), "resend" (the ruling to each participant alone), or None.
 
     A dispute whose `closed` message was SENT is settled. One with a `closed` message in
     another state (pending, cancelled, failed or recalled) gets none again, but its thread is
-    still retired when its members change, so no one who left keeps it.
+    still retired when its members change, so no one who left keeps it. When the members
+    are the same and a `closed` message FAILED with `RecipientUnreachable` (a member's Slack
+    link was lost or changed, so the thread's conversation cannot be posted to), the ruling
+    is resent, once: never while the dispute has a `ruled` message in any state.
     """
     if opened.state is not MessageState.SENT or opened.event != "opened":
         return None
     dispute = None if opened.dispute_id is None else store.get_dispute(opened.dispute_id)
     if dispute is None or dispute.closed_at is None:
         return None
-    closed = [m for m in store.list_messages(dispute_id=dispute.id) if m.event == "closed"]
+    messages = store.list_messages(dispute_id=dispute.id)
+    closed = [m for m in messages if m.event == "closed"]
     if any(m.state is MessageState.SENT for m in closed):
         return None
     if set(dispute_participants(dispute, store=store, graph=graph)) != set(opened.recipients):
         # The conversation still holds a member who may no longer read the ruling.
         return "retire"
-    return None if closed else "close"
+    if not closed:
+        return "close"
+    unreachable = any(
+        m.state is MessageState.FAILED and failure_type(m.error) == "RecipientUnreachable"
+        for m in closed
+    )
+    if unreachable and not any(m.event == "ruled" for m in messages):
+        return "resend"
+    return None
+
+
+def _ruled(dispute: Dispute, members: Sequence[str], now: datetime) -> list[OutboxMessage]:
+    """The dispute's ruling as one message to each member alone, in no conversation."""
+    return [
+        OutboxMessage.build(
+            id=new_item_id(),
+            kind=MessageKind.DISPUTE_THREAD,
+            recipients=[member],
+            dispute_id=dispute.id,
+            event="ruled",
+            conversation=None,
+            created_at=now,
+            not_before=now,
+        )
+        for member in members
+    ]
 
 
 def _close_thread(
     store: Store, opened_id: str, *, graph: ScopeGraph, now: datetime, actor: str
-) -> OutboxMessage | None:
+) -> list[OutboxMessage]:
     """Inside the caller's batch: `_close_action` on the message as stored now, carried out;
-    the `closed` message created, if any."""
+    the messages created: none, the one `closed` message, or on "resend" one `ruled`
+    message per current participant. The thread is retired only on "retire"."""
     opened = store.get_message(opened_id)
     if opened is None or opened.dispute_id is None:
-        return None
+        return []
     action = _close_action(store, opened, graph=graph)
     if action == "retire":
         retire_message(store, opened, now=now, actor=actor)
+    if action == "resend":
+        dispute = store.get_dispute(opened.dispute_id)
+        if dispute is None:
+            return []
+        ruled = _ruled(dispute, dispute_participants(dispute, store=store, graph=graph), now)
+        for message in ruled:
+            store.put_message(message, actor=actor)
+        return ruled
     if action != "close":
-        return None
+        return []
     closed = OutboxMessage.build(
         id=new_item_id(),
         kind=MessageKind.DISPUTE_THREAD,
@@ -374,7 +419,7 @@ def _close_thread(
         not_before=now,
     )
     store.put_message(closed, actor=actor)
-    return closed
+    return [closed]
 
 
 def enqueue_dispute_threads(
@@ -392,8 +437,11 @@ def enqueue_dispute_threads(
     every tick. A SENT `opened` message whose dispute is closed and has no `closed` message
     in any state gets one in its conversation, unless its members changed: then it is
     retired and none is created. Its thread is retired too when its members change after a
-    `closed` message that was never sent. Only a thread that needs one of these opens a
-    batch, which reads it again.
+    `closed` message that was never sent. When the members are unchanged and the `closed`
+    message FAILED with `RecipientUnreachable`, the ruling is sent once to each current
+    participant alone (`ruled` messages, in no conversation), all in the same batch, and the
+    thread is left as it is. Only a thread that needs one of these opens a batch, which
+    reads it again.
     """
     created: list[OutboxMessage] = []
     for dispute in store.list_disputes(open_only=True):
@@ -412,9 +460,8 @@ def enqueue_dispute_threads(
         if _close_action(store, opened, graph=graph) is None:
             continue
         with store.batch():
-            made = _close_thread(store, opened.id, graph=graph, now=now, actor=actor)
-        if made is not None:
-            created.append(made)
+            closing = _close_thread(store, opened.id, graph=graph, now=now, actor=actor)
+        created.extend(closing)
     return created
 
 
@@ -645,6 +692,13 @@ def _thread_closed(
     ]
     if not any(set(each.recipients) == set(message.recipients) for each in opened):
         return None
+    return _ruling_rendered(store, dispute, readers)
+
+
+def _ruling_rendered(store: Store, dispute: Dispute, readers: Sequence[Reader]) -> Rendered | None:
+    """The closed dispute's ruling, as a `closed` or a `ruled` message carries it: None
+    when the ruling is retracted or held; by id only when not every reader reads it live,
+    or when it is flagged; else its claim. With no ruling, that it closed without one."""
     title = one_line_safe(f"Dispute {dispute.id} is ruled")
     ruling_id = dispute.ruling_id
     if ruling_id is None:
@@ -680,6 +734,10 @@ def _render_thread(store: Store, message: OutboxMessage, graph: ScopeGraph) -> R
         return _thread_opened(dispute, readers, store)
     if message.event == "closed":
         return _thread_closed(store, message, dispute, readers)
+    if message.event == "ruled":
+        if dispute.closed_at is None or len(message.recipients) != 1:
+            return None
+        return _ruling_rendered(store, dispute, readers)
     return None
 
 
@@ -708,7 +766,9 @@ def render(
     `closed` one is None unless the SENT `opened` message of its conversation has the same
     recipients, and when its ruling is retracted or held. It quotes a live, unflagged ruling
     every recipient reads; a flagged one by id only, saying its text is not sent; any other
-    by id alone; and with no ruling, says the dispute closed without one.
+    by id alone; and with no ruling, says the dispute closed without one. A `ruled` one is
+    None unless the dispute is closed and its one recipient is a participant now; it carries
+    the ruling as a `closed` one does, with no thread to match.
     """
     if message.kind is MessageKind.NOTICE:
         return _render_notice(store, message, graph)
