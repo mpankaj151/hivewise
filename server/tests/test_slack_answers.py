@@ -261,6 +261,10 @@ def test_an_answer_resting_on_a_flagged_item_never_quotes_it(
     assert lines[0] == "The answer rests on a flagged item; read it with kb search."
     assert lines[1] == "Sources:"
     assert lines[2] == f"[1] flagged; find it with kb search. ({item.core.id})"
+    # A reply whose answer was replaced is no cited answer: audited slack_flagged, never
+    # slack_answer, with the same ids (ruling T7-1).
+    assert rows(store, "slack_flagged") == [(item.core.id, "p3", None)]
+    assert rows(store) == []
 
 
 def test_a_question_too_long_or_holding_nul_is_refused_at_once(

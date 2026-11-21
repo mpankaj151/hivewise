@@ -196,6 +196,12 @@ def _unsendable(citation: Citation) -> bool:
     return not UNSENDABLE_FLAGS.isdisjoint(citation.flags)
 
 
+def flagged(answer: Answer) -> bool:
+    """Whether any citation the reply shows (the first SHOWN_CITATIONS) is flagged
+    UNSENDABLE_FLAGS, so the reply's answer is FLAGGED_ANSWER."""
+    return any(_unsendable(citation) for citation in answer.citations[:SHOWN_CITATIONS])
+
+
 def _source_line(n: int, citation: Citation) -> str:
     if _unsendable(citation):
         return f"[{n}] flagged; find it with kb search. ({citation.id})"
@@ -209,7 +215,7 @@ def answer_message(answer: Answer, *, question: str, ask_scope: str | None) -> S
     Then the first SHOWN_CITATIONS citations under "Sources:". An unknown answer adds the
     "Ask the team" button, asking `question` in `ask_scope`."""
     shown = answer.citations[:SHOWN_CITATIONS]
-    if any(_unsendable(citation) for citation in shown):
+    if flagged(answer):
         head = FLAGGED_ANSWER
     elif answer.status == "answered":
         head = answer.answer or ""
@@ -234,6 +240,16 @@ def answer_message(answer: Answer, *, question: str, ask_scope: str | None) -> S
     return SlackMessage(text=text, blocks=blocks)
 
 
+def _kept(posted: dict[str, Any]) -> Sent | None:
+    """The `<channel>:<ts>` of a message `chat.postMessage` answered it kept; None, logged,
+    for an answer in a shape Slack never sends."""
+    kept, ts = posted.get("channel"), posted.get("ts")
+    if not isinstance(kept, str) or not isinstance(ts, str):
+        logger.warning("slack chat.postMessage: bad_response")
+        return None
+    return Sent(post=f"{kept}:{ts}")
+
+
 def _direct(app: SlackApp, *, user: str, message: SlackMessage) -> Sent | None:
     """`message` as a direct message from the app to `user`; None, logged by its method and
     word, when Slack took nothing or answered in a shape it never sends."""
@@ -248,11 +264,7 @@ def _direct(app: SlackApp, *, user: str, message: SlackMessage) -> Sent | None:
     except SlackError as exc:
         logger.warning("slack %s: %s", exc.method, exc.error)
         return None
-    kept, ts = posted.get("channel"), posted.get("ts")
-    if not isinstance(kept, str) or not isinstance(ts, str):
-        logger.warning("slack chat.postMessage: bad_response")
-        return None
-    return Sent(post=f"{kept}:{ts}")
+    return _kept(posted)
 
 
 def post_private(app: SlackApp, *, user: str, channel: str, message: SlackMessage) -> Sent | None:
@@ -267,3 +279,19 @@ def post_private(app: SlackApp, *, user: str, channel: str, message: SlackMessag
         else:
             return Sent(post=None)
     return _direct(app, user=user, message=message)
+
+
+def post_thread(
+    app: SlackApp, *, channel: str, thread_ts: str, message: SlackMessage
+) -> Sent | None:
+    """`message` as a reply in the thread `thread_ts` of `channel`, which everyone in the
+    channel reads. None, logged by its method and word, when Slack took nothing or answered
+    in a shape it never sends. Never raises."""
+    try:
+        posted = app.client.call(
+            "chat.postMessage", channel=channel, thread_ts=thread_ts, **params(message)
+        )
+    except SlackError as exc:
+        logger.warning("slack %s: %s", exc.method, exc.error)
+        return None
+    return _kept(posted)

@@ -7,6 +7,9 @@ nothing is parsed, no other store row is read and no call is made. A verified bo
 by its reader; anything that is not what Slack sends is acknowledged, 200 with an empty body,
 and ignored. A request from another workspace is acknowledged and ignored too.
 
+A person's mention of the app is acknowledged once per event id and answered afterwards,
+in its thread only when the channel rule allows (`answer_mention`).
+
 What each request does after its acknowledgement runs in a `background` task, wrapped in
 `reporting`, so a job that raises tells the person `FAILED`. `/kb link <code>` and the usage
 text are answered in the HTTP response instead: linking is one store batch. A question is
@@ -36,7 +39,7 @@ from hivewise_server.errors import BodyTooLarge
 from hivewise_server.principals import session_person
 from hivewise_server.routes import PAGE_CSP_HEADERS, RouteSpec, ctx_of, read_body
 from hivewise_server.routes.enrol import _escape
-from hivewise_server.slack.answering import answer_privately
+from hivewise_server.slack.answering import answer_mention, answer_privately
 from hivewise_server.slack.app import SlackApp, same_workspace, verified
 from hivewise_server.slack.link import issue_code, redeem_code, redeemed_text
 from hivewise_server.slack.payloads import Command, UrlVerification, read_command, read_event
@@ -142,15 +145,26 @@ async def _slack_body(request: Request) -> tuple[ServerContext, SlackApp, bytes]
 
 
 async def events(request: Request) -> Response:
-    """POST /slack/events: Slack's URL check is answered with its challenge."""
+    """POST /slack/events: Slack's URL check is answered with its challenge. A person's
+    mention of the app from this workspace, delivered for the first time (`first_delivery`
+    of its event id; the retry headers are not read), is acknowledged and answered
+    afterwards (`answer_mention`); a repeat, or another workspace's, is acknowledged and
+    nothing runs."""
     got = await _slack_body(request)
     if isinstance(got, Response):
         return got
-    _, _, body = got
+    ctx, app, body = got
     event = read_event(body)
     if isinstance(event, UrlVerification):
         return JSONResponse({"challenge": event.challenge})
-    return _acknowledged()
+    if event is None or not same_workspace(app, event.team_id):
+        return _acknowledged()
+    if not app.first_delivery(event.event_id):
+        return _acknowledged()
+    mention = event
+    job = functools.partial(answer_mention, ctx, app, mention)
+    reported = reporting(app, user=mention.user, channel=mention.channel, job=job)
+    return Response(status_code=200, background=background(reported))
 
 
 def _link(ctx: ServerContext, command: Command, words: list[str]) -> Response:
