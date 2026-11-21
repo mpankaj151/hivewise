@@ -31,7 +31,12 @@ from hivewise_core.testing.slack import (
     signed,
 )
 from hivewise_server.context import ServerContext
-from hivewise_server.principals import Forbidden, Unauthenticated, person_caller
+from hivewise_server.principals import (
+    REFUSED_SLACK_SCOPE,
+    Forbidden,
+    Unauthenticated,
+    person_caller,
+)
 from hivewise_server.routes import MAX_BODY_BYTES
 from hivewise_server.routes.slack import background
 from hivewise_server.slack.app import (
@@ -527,6 +532,25 @@ def test_a_person_caller_is_the_person_and_never_an_admin(
     assert forbidden.value.reason == "forbidden_scope"
     with pytest.raises(Unauthenticated):
         person_caller(ctx, "nobody")
+
+
+def test_a_person_caller_refused_a_scope_is_audited_first(
+    ctx: ServerContext, store: Store, seeded: Seeded
+) -> None:
+    assert REFUSED_SLACK_SCOPE == "refused_slack_scope"
+    person_caller(ctx, "p1")  # the preamble's sweeps run once, on this fixed clock
+    before = len(store.query_audit())
+    person_caller(ctx, "p1", only_scope="team:platform")
+    person_caller(ctx, "p2")
+    assert store.query_audit()[before:] == []
+    with pytest.raises(Forbidden) as forbidden:
+        person_caller(ctx, "p2", only_scope="team:platform")
+    assert forbidden.value.reason == "forbidden_scope"
+    added = [
+        (e.action, e.actor, e.on_behalf_of, e.item_id, e.related_id)
+        for e in store.query_audit()[before:]
+    ]
+    assert added == [("refused_slack_scope", "p2", None, None, None)]
 
 
 # --- secrets ------------------------------------------------------------------------------

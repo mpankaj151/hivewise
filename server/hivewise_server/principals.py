@@ -31,6 +31,9 @@ ForbiddenReason = Literal[
 
 # The header an agent or bot sends a person's on-behalf-of grant in, beside its own bearer.
 OBO_HEADER = "X-Hivewise-On-Behalf-Of"
+# The audit action of a person caller refused the one scope a request asked for
+# (`person_caller`'s `only_scope`).
+REFUSED_SLACK_SCOPE = "refused_slack_scope"
 # The methods a cookie authorises from any origin: they write nothing.
 SAFE_METHODS = frozenset({"GET", "HEAD"})
 
@@ -158,7 +161,9 @@ def person_caller(ctx: ServerContext, person_id: str, *, only_scope: str | None 
     first.
 
     Unauthenticated when the person is not stored. With `only_scope`, the reader reads that
-    one scope alone, and Forbidden("forbidden_scope") when the person cannot read it."""
+    one scope alone; when the person cannot read it, the refusal is audited
+    REFUSED_SLACK_SCOPE as the person, with no ids, outside any batch, then
+    Forbidden("forbidden_scope")."""
     _preamble(ctx)
     if ctx.store.get_person(person_id) is None:
         raise Unauthenticated()
@@ -168,6 +173,7 @@ def person_caller(ctx: ServerContext, person_id: str, *, only_scope: str | None 
     elif graph.can_read(person_id, only_scope):
         reader = Reader(person_id=person_id, scopes=frozenset({only_scope}))
     else:
+        _refuse(ctx, REFUSED_SLACK_SCOPE, actor=person_id, related_id=None)
         raise Forbidden("forbidden_scope")
     return Caller(
         principal=Principal(id=person_id, person_id=person_id, kind="human"),
