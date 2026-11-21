@@ -7,14 +7,17 @@ nothing is parsed, no other store row is read and no call is made. A verified bo
 by its reader; anything that is not what Slack sends is acknowledged, 200 with an empty body,
 and ignored. A request from another workspace is acknowledged and ignored too.
 
-What each request does after its acknowledgement runs in a `background` task. `/kb link
-<code>` is answered in the HTTP response instead: linking is one store batch.
+What each request does after its acknowledgement runs in a `background` task, wrapped in
+`reporting`, so a job that raises tells the person `FAILED`. `/kb link <code>` and the usage
+text are answered in the HTTP response instead: linking is one store batch. A question is
+acknowledged with `LOOKING` and answered privately afterwards, as the linked person.
 
 GET `/slack/link` is the signed-in page that shows a member their link code.
 """
 
 from __future__ import annotations
 
+import functools
 import logging
 from collections.abc import Callable
 from urllib.parse import urlencode
@@ -23,8 +26,9 @@ from starlette.background import BackgroundTask
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from hivewise_core.identities import slack_address
+from hivewise_core.identities import person_for_slack_user, slack_address
 from hivewise_core.ingest_context import audit
+from hivewise_core.questions import QUESTION_MAX
 from hivewise_core.records import Person
 from hivewise_core.sanitize import one_line_safe
 from hivewise_server.context import ServerContext
@@ -32,10 +36,22 @@ from hivewise_server.errors import BodyTooLarge
 from hivewise_server.principals import session_person
 from hivewise_server.routes import PAGE_CSP_HEADERS, RouteSpec, ctx_of, read_body
 from hivewise_server.routes.enrol import _escape
+from hivewise_server.slack.answering import answer_privately
 from hivewise_server.slack.app import SlackApp, same_workspace, verified
 from hivewise_server.slack.link import issue_code, redeem_code, redeemed_text
 from hivewise_server.slack.payloads import Command, UrlVerification, read_command, read_event
-from hivewise_server.slack.replies import CODE_REFUSED, ephemeral, usage
+from hivewise_server.slack.replies import (
+    CODE_REFUSED,
+    FAILED,
+    LOOKING,
+    TOO_LONG,
+    UNUSABLE,
+    ephemeral,
+    not_linked,
+    plain,
+    post_private,
+    usage,
+)
 
 TIMESTAMP_HEADER = "x-slack-request-timestamp"
 SIGNATURE_HEADER = "x-slack-signature"
@@ -68,6 +84,22 @@ def background(job: Callable[[], None]) -> BackgroundTask:
             logger.error("slack job failed: %s", type(exc).__name__)
 
     return BackgroundTask(run)
+
+
+def reporting(
+    app: SlackApp, *, user: str, channel: str, job: Callable[[], None]
+) -> Callable[[], None]:
+    """`job`, which on any Exception first tells `user` privately in `channel` that it failed
+    (`FAILED`), then raises it again for `background` to log by its type."""
+
+    def run() -> None:
+        try:
+            job()
+        except Exception:
+            post_private(app, user=user, channel=channel, message=plain(FAILED))
+            raise
+
+    return run
 
 
 def _acknowledged() -> Response:
@@ -138,9 +170,12 @@ def _link(ctx: ServerContext, command: Command, words: list[str]) -> Response:
 
 
 async def commands(request: Request) -> Response:
-    """POST /slack/commands: from this workspace, `link <code>` links the typist (the first
-    word of the cleaned text, compared casefolded); anything else is shown how to use the
-    app."""
+    """POST /slack/commands, from this workspace, in this order: text holding U+0000 is
+    UNUSABLE; then every decision is taken from the cleaned text (`one_line_safe`), whose
+    first word, compared casefolded, `link` links the typist; no text or `help` shows how to
+    use the app; a typist whose Slack id is linked to no one is told how to link and nothing
+    else; a question past QUESTION_MAX characters is TOO_LONG; any other is acknowledged
+    LOOKING and answered privately afterwards, as the linked person."""
     got = await _slack_body(request)
     if isinstance(got, Response):
         return got
@@ -148,10 +183,31 @@ async def commands(request: Request) -> Response:
     command = read_command(body)
     if command is None or not same_workspace(app, command.team_id):
         return _acknowledged()
-    words = one_line_safe(command.text).split(" ")
-    if words[0].casefold() == "link":
+    if "\x00" in command.text:
+        return ephemeral(UNUSABLE)
+    question = one_line_safe(command.text)
+    words = question.split(" ")
+    first = words[0].casefold()
+    if first == "link":
         return _link(ctx, command, words)
-    return ephemeral(usage(ctx, app))
+    if not question or first == "help":
+        return ephemeral(usage(ctx, app))
+    person = person_for_slack_user(ctx.store.list_persons(), command.user_id)
+    if person is None:
+        return ephemeral(not_linked(ctx, app))
+    if len(question) > QUESTION_MAX:
+        return ephemeral(TOO_LONG)
+    job = functools.partial(
+        answer_privately,
+        ctx,
+        app,
+        person_id=person.person_id,
+        slack_user=command.user_id,
+        channel=command.channel_id,
+        question=question,
+    )
+    reported = reporting(app, user=command.user_id, channel=command.channel_id, job=job)
+    return ephemeral(LOOKING, background=background(reported))
 
 
 async def interactions(request: Request) -> Response:

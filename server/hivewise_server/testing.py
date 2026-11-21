@@ -55,7 +55,13 @@ from hivewise_core.testing.factories import ALICE, BOB, T0, TEAM_PERSONS, FakeCl
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import ACME, FINANCE, Seeded, _Labels, _push, _vote
 from hivewise_core.testing.slack import SIGNING_SECRET, FakeSlack, signed
-from hivewise_core.testing.sources import FakeConnector, opted_in, source_config, team_roles
+from hivewise_core.testing.sources import (
+    FakeConnector,
+    addressed,
+    opted_in,
+    source_config,
+    team_roles,
+)
 from hivewise_core.withdrawal import compromise_key
 from hivewise_server.context import OWNERS_FILENAME, ServerContext
 from hivewise_server.slack.app import SlackApp
@@ -758,6 +764,33 @@ class FakeSmtp:
     def quit(self) -> object:
         self.quits += 1
         return (221, b"bye")
+
+
+# The facts the Slack app's tests ask about (`slack_facts`). None shares a content word with a
+# claim `seed_team` writes, so no seeded dispute outranks one.
+PLATFORM_FACT = "The cache TTL is 60 seconds."
+ALICE_FACT = "The scratch bucket holds runbook drafts."
+HOSTILE_FACT = "The pager rota <!channel> is *bold* <https://evil.test|the wiki> & more."
+
+
+def slack_facts(store: Store) -> dict[str, Item]:
+    """The three facts, each active and inserted: "platform" (PLATFORM_FACT, team:platform)
+    and "alice" (ALICE_FACT, person:p1), both by alice, and "hostile" (HOSTILE_FACT,
+    team:platform)."""
+    platform = Scope(kind="team", id="platform")
+    facts = {
+        "platform": make_item(claim=PLATFORM_FACT, scope=platform, author=ALICE),
+        "alice": make_item(claim=ALICE_FACT, scope=Scope(kind="person", id="p1"), author=ALICE),
+        "hostile": make_item(claim=HOSTILE_FACT, scope=platform),
+    }
+    store.insert(list(facts.values()), actor="seed")
+    return facts
+
+
+def link_team(store: Store) -> None:
+    """Alice, Bob and Carol linked to the Slack ids U1, U2 and U3."""
+    for person_id, slack_user_id in (("p1", "U1"), ("p2", "U2"), ("p3", "U3")):
+        addressed(store, person_id, slack=slack_user_id)
 
 
 def with_slack(
