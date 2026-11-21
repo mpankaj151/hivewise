@@ -19,14 +19,18 @@ from starlette.testclient import TestClient
 from hivewise_core.identities import slack_address
 from hivewise_core.records import Person
 from hivewise_core.review_page import PAGE_CSP
+from hivewise_core.serving import Answer
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import FakeClock
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.slack import FakeSlack, command_body
-from hivewise_core.testing.sources import addressed
+from hivewise_core.testing.sources import RecordingCompleter, addressed
+from hivewise_server import handlers
 from hivewise_server.context import ServerContext
+from hivewise_server.handlers import AnswerArgs
+from hivewise_server.principals import Caller
 from hivewise_server.session import SESSION_COOKIE, seal
-from hivewise_server.slack.link import LINK_CHANGES, SLACK_CODE_TTL
+from hivewise_server.slack.link import CODE_SHAPE, LINK_CHANGES, SLACK_CODE_TTL, code_in
 from hivewise_server.testing import (
     CLI_CODE,
     SESSION_SECRET,
@@ -349,10 +353,10 @@ def test_a_code_that_is_not_one_is_refused_alike(
         refused_alike(f"link {_sealed({**valid, **changed}, clock)}", case)
     missing = {name: value for name, value in valid.items() if name != "iat"}
     refused_alike(f"link {_sealed(missing, clock)}", "no iat")
-    # One word too few or too many: never redeemed.
+    # No code in the text: never redeemed. (A code among other words is a link attempt:
+    # `test_a_code_anywhere_in_a_command_links_and_is_never_asked`.)
     refused_alike("link", "link alone")
     refused_alike("link a b", "two words")
-    refused_alike(f"link {_sealed(valid, clock)} again", "a good code and a word")
     # The control: the same fields, sealed as the page seals them, link the typist.
     answer = link(client, clock, _sealed(valid, clock), "U9")
     assert answer == linked_text("p3")
@@ -489,7 +493,7 @@ def test_the_code_reaches_no_log_audit_row_or_slack_answer(
     signed_in("sub-p3")
     carol_code = slack_code(client)
     taken = typed(f"link {carol_code}", "U1")
-    # A real code with one word too many reaches the route but never `redeem_code`.
+    # A real code with one word too many is still a link attempt (ruling T8-2): redeemed.
     extra = typed(f"link {carol_code} again", "U3")
     codes = [alice_code, carol_code]
     # Each whole code, and each half of it (the sealed payload and its MAC), on its own.
@@ -505,9 +509,91 @@ def test_the_code_reaches_no_log_audit_row_or_slack_answer(
     assert linking == linked_text("p1")
     assert refusal == REFUSED_TEXT
     assert taken == TAKEN_TEXT
-    assert extra == REFUSED_TEXT
-    assert _last(store) == ("refused_link_slack", "anonymous", None, None)
-    assert slack_address(_person(store, "p3")) is None
+    assert extra == linked_text("p3")
+    assert _last(store) == ("link_slack", "p3", None, "p3")
+    assert slack_address(_person(store, "p3")) == "U3"
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "what is {code}",
+        "link {code} please",
+        "is {code}, mine?",
+        "\x00 {code}",
+        "{code}" + " too long" * 60,
+    ],
+)
+def test_a_code_anywhere_in_a_command_links_and_is_never_asked(
+    client: TestClient,
+    ctx: ServerContext,
+    store: Store,
+    slack: FakeSlack,
+    signed_in: Callable[..., Person],
+    clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    typed: str,
+) -> None:
+    # Ruling T8-2, final review C-1: a command holding a code anywhere is a link attempt.
+    # It is redeemed for the typist and never reaches `handlers.answer`, the answer model,
+    # an "Ask the team" value, a log or an audit row.
+    caplog.set_level(logging.DEBUG)
+    with_slack(ctx, slack)
+    persons(store)
+    addressed(store, "p1", slack="U1", now=clock.now)  # alice's U1 linked
+    spy = RecordingCompleter(ctx.answerer)
+    ctx.answerer = spy
+    answered: list[AnswerArgs] = []
+    real = handlers.answer
+
+    def counted(ctx: ServerContext, caller: Caller, args: AnswerArgs) -> Answer:
+        answered.append(args)
+        return real(ctx, caller, args)
+
+    monkeypatch.setattr(handlers, "answer", counted)
+    clock.tick(minutes=1)
+    signed_in("sub-p1")
+    code = slack_code(client)
+    seen = len(store.query_audit())
+    response = _command(client, clock, typed.format(code=code), "U1")
+    linked = response.json()["text"] == linked_text("p1")
+    assert linked
+    never_asked = answered == [] and spy.prompts == [] and slack.calls == []
+    assert never_asked
+    assert [e.action for e in store.query_audit()[seen:]] == ["put_person", "link_slack"]
+    # Spent: U9 typing it is refused, and alice keeps U1.
+    refusal = _command(client, clock, f"link {code}", "U9")
+    refused_text = refusal.json()["text"] == REFUSED_TEXT
+    assert refused_text
+    alice = _person(store, "p1")
+    assert (slack_address(alice), alice.identities.slack_linked_at) == ("U1", clock.now)
+    assert not _holds(store, "U9")
+
+    secrets = [code, *code.split(".")]
+    texts = [*spy.prompts, caplog.text, response.content.decode(), refusal.content.decode()]
+    texts += [event.model_dump_json() for event in store.query_audit()]
+    texts += [json.dumps(form) for _, form in slack.calls]
+    leaked = any(secret in text for secret in secrets for text in texts)
+    halved = len(code.split(".")) == 2
+    assert halved
+    assert not leaked
+
+
+def test_code_in_finds_a_sealed_shape_wherever_it_is(clock: FakeClock) -> None:
+    __tracebackhide__ = True  # a failure here must not print the code it was given
+    code = _sealed({"person_id": "p3", "sid": "", "at": "", "iat": clock.now.isoformat()}, clock)
+    for typed in (code, f"link {code}", f"a b {code} c", f"({code}).", f'"{code}"', f"x\n{code}"):
+        found = code_in(typed) == code
+        assert found
+    # Hex past the 64 digits is not the code's: the code is still found.
+    longer = code_in(code + "abc") == code
+    assert longer
+    for typed in ("", "link", "link abc", "a.b", "abc." + "0" * 63, "abc." + "G" * 64, "0" * 64):
+        assert code_in(typed) is None, typed
+    # Linear: a long run with no match is searched at once.
+    assert code_in(("z" * 4000 + ".") * 10) is None
+    assert CODE_SHAPE.pattern == r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]+\.[0-9a-f]{64}"
 
 
 def test_link_changes_name_every_action_that_moves_a_link() -> None:

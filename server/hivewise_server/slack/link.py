@@ -9,11 +9,13 @@ the person at or after its issue time (ruling R5-2), and every redemption writes
 `link_slack` and stores a new link time, so a code links once. No table holds a code.
 
 A code is a secret: it is never logged, audited, sent to Slack or passed to a model; only the
-signed-in page that issued it shows it.
+signed-in page that issued it shows it. So any text typed into Slack that holds one, in any
+position (`code_in`), is a link attempt and nothing else (ruling T8-2).
 """
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
@@ -33,6 +35,10 @@ SLACK_CODE_TTL = timedelta(minutes=10)
 # PATCH /v1/persons on a person whose claim a link cleared; `update_person` is every PATCH of
 # the person, which names no field, so every one counts.
 LINK_CHANGES = frozenset({"link_slack", "unlink_slack", "update_person"})
+# Text shaped like a sealed value (`seal`): unpadded base64url, a ".", and 64 lowercase hex
+# digits. The look-behind lets a match start only where a run of base64url characters starts,
+# so one search is linear in the text (ruling R7-1).
+CODE_SHAPE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]+\.[0-9a-f]{64}")
 
 
 class Redeemed(BaseModel):
@@ -55,6 +61,14 @@ def _sealed_state(person: Person) -> tuple[str, str]:
     """What a code seals of the person's link: their stored Slack id ("" with none) and link
     time."""
     return person.identities.slack_user_id or "", _linked_at(person)
+
+
+def code_in(text: str) -> str | None:
+    """The first text in `text` shaped like a link code (CODE_SHAPE), whatever the words
+    around it and wherever it is; None when there is none. A session cookie or any other
+    sealed value has the same shape, so it is found too, and refused when redeemed."""
+    found = CODE_SHAPE.search(text)
+    return None if found is None else found.group(0)
 
 
 def issue_code(ctx: ServerContext, person: Person) -> str:

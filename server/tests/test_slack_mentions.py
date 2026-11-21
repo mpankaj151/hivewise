@@ -793,6 +793,73 @@ def test_a_link_code_in_a_mention_is_spent_at_once(
     assert counted.calls == 0
 
 
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "<@U0BOT> link {code} please",
+        "<@U0BOT> here is my code {code}",
+        "<@U0BOT> is ({code}). mine?",
+        "<@U0BOT> \x00 {code}",
+        "<@U0BOT> {code}" + " too long" * 60,
+    ],
+)
+def test_a_code_anywhere_in_a_mention_is_spent_at_once_and_never_asked(
+    client: TestClient,
+    ctx: ServerContext,
+    store: Store,
+    seeded: Seeded,
+    slack: FakeSlack,
+    clock: FakeClock,
+    signed_in: Callable[..., Person],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    typed: str,
+) -> None:
+    # Ruling T8-2, final review C-1: a code the channel saw, in any position, is spent for
+    # the mentioner at once, so no channel member can take over its person with it.
+    caplog.set_level(logging.DEBUG)
+    with_slack(ctx, slack)
+    spy = RecordingCompleter(ctx.answerer)
+    ctx.answerer = spy
+    counted = _Counting(monkeypatch)
+    link_team(store)  # alice's U1 linked at T0
+    everyone(slack)
+    clock.tick(minutes=1)  # so the code does not seal the instant it is redeemed at
+    signed_in("sub-p1")
+    code = slack_code(client)
+    seen = len(store.query_audit())
+    mentioned(client, clock, typed.format(code=code), "U1")
+    [reply] = slack.ephemeral
+    spent = reply.params["user"] == "U1" and reply.params["text"] == slack_escape(
+        LINKED.format(person_id="p1") + " " + code_seen(ctx, slack_app(ctx))
+    )
+    assert spent
+    # Bare booleans: a failure here must not print a form that may hold the code.
+    never_asked = slack.posted == [] and counted.calls == 0 and spy.prompts == []
+    assert never_asked
+    assert [r.action for r in store.query_audit()[seen:]] == ["put_person", "link_slack"]
+    # U9, who saw it in the channel, types it privately: refused, and alice keeps U1.
+    taken = slack_post(
+        client, "/slack/commands", command_body("link " + code, user="U9"), at=clock.now
+    )
+    refused_text = taken.json()["text"] == slack_escape(CODE_REFUSED.format(url=TEST_ORIGIN))
+    assert refused_text
+    alice = store.get_person("p1")
+    assert alice is not None and alice.identities.slack_user_id == "U1"
+    assert alice.identities.slack_linked_at == clock.now
+    held = any(p.identities.slack_user_id == "U9" for p in store.list_persons())
+    assert not held
+
+    secrets = [code, *code.split(".")]
+    texts = [*spy.prompts, caplog.text, taken.content.decode()]
+    texts += [repr(row) for row in store.query_audit()]
+    texts += [json.dumps(form) for _, form in slack.calls]
+    leaked = any(secret in text for secret in secrets for text in texts)
+    halved = len(code.split(".")) == 2
+    assert halved
+    assert not leaked
+
+
 def test_member_pages_bound_the_listed_channel() -> None:
     assert (MEMBER_PAGES, MEMBERS_PER_PAGE) == (5, 200)
     assert BOT_MENTION.pattern == r"<@([UW][A-Z0-9]{1,20})(?:\|[^<>|]*)?>"
