@@ -11,6 +11,7 @@ import httpx2
 import pytest
 from starlette.testclient import TestClient
 
+from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound
 from hivewise_core.ingest_context import INGEST_READER
 from hivewise_core.models import FakeCompleter
 from hivewise_core.notifier import Action
@@ -35,6 +36,7 @@ from hivewise_server.testing import (
 from hivewise_server.transports.slack import action_value, text_section
 
 NOT_FOUND_SENT = "That question or answer was not found."
+NOT_OPEN_SENT = "That question is no longer open."
 NOT_LINKED_SENT = (
     "Your Slack account is not linked to Hivewise. Open "
     "https://testserver/slack/link signed in, then type /kb link &lt;code&gt; here."
@@ -213,9 +215,16 @@ def test_a_button_pressed_twice_says_the_question_is_closed(
     confirm = value("confirm_answer", question, answer)
     pressed(client, clock, confirm, "U3")
     assert stored(store, question.core.id).status is Status.ANSWERED
-    assert acknowledged(pressed(client, clock, confirm, "U3"))
-    assert said(slack) == "That could not be done (StoreError)."
+    # A second press of either button says the question is not open (plan: "A pressed
+    # button is not removed").
+    for kind in ("confirm_answer", "reject_answer"):
+        assert acknowledged(pressed(client, clock, value(kind, question, answer), "U3"))
+        assert said(slack) == NOT_OPEN_SENT, kind
     assert stored(store, question.core.id).status is Status.ANSWERED
+    # One who may not read the question still learns nothing of it: not found, as an
+    # absent one.
+    assert acknowledged(pressed(client, clock, confirm, "U2"))
+    assert said(slack) == NOT_FOUND_SENT
 
 
 def test_a_press_job_that_raises_is_reported_as_failed(
@@ -359,4 +368,29 @@ def test_ask_refuses_a_scope_the_presser_cannot_read(
     # Dave belongs to no team, so a button with no scope has nowhere to ask.
     pressed(client, clock, ask_value("Who owns it?", None), "U4")
     assert said(slack) == SCOPE_SENT
+    assert all_questions(store) == []
+
+
+@pytest.mark.parametrize("refusal", [NotAuthorised, NotFound])
+def test_ask_answers_not_authorised_and_not_found_alike(
+    client: TestClient,
+    ctx: ServerContext,
+    store: Store,
+    seeded: Seeded,
+    slack: FakeSlack,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: type[HivewiseError],
+) -> None:
+    # A refusal from below the handler's own scope check (kb_ask's NotAuthorised, or a
+    # NotFound) says what a Forbidden scope says, so neither tells the presser more.
+    with_slack(ctx, slack)
+    link_team(store)
+
+    def refused(*args: object, **kwargs: object) -> None:
+        raise refusal("synthetic")
+
+    monkeypatch.setattr("hivewise_server.slack.answering.handlers.ask", refused)
+    pressed(client, clock, ask_value("Who owns it?", "team:platform"), "U3")
+    assert said(slack) == FORBIDDEN_SENT
     assert all_questions(store) == []

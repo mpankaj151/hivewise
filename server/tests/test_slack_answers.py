@@ -364,12 +364,21 @@ def test_ephemeral_falls_back_to_a_direct_message(
     seeded: Seeded,
     slack: FakeSlack,
     clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.INFO)
     with_slack(ctx, slack)
     link_team(store)
     platform_fact = slack_facts(store)["platform"]
     slack.fail["chat.postEphemeral"] = [refused("user_not_in_channel")]
     asked(client, clock, PLATFORM_QUESTION, "U3")
+    # The refusal is logged by its method and Slack's word alone, before the fallback.
+    warned = [
+        (r.name, r.levelno, r.getMessage()) for r in caplog.records if r.name == "hivewise_server"
+    ]
+    assert warned == [
+        ("hivewise_server", logging.WARNING, "slack chat.postEphemeral: user_not_in_channel")
+    ]
     assert methods(slack) == ["chat.postEphemeral", "conversations.open", "chat.postMessage"]
     assert slack.calls[1][1] == {"users": "U3"}
     [conversation] = [c for c, users in slack.conversations.items() if users == ["U3"]]

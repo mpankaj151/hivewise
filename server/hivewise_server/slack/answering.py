@@ -19,11 +19,11 @@ from __future__ import annotations
 import re
 
 from hivewise_connectors.slack_channel import slack_plain
-from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound
+from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound, StoreError
 from hivewise_core.identities import person_for_slack_user
 from hivewise_core.ingest_context import audit
 from hivewise_core.notifier import Action, apply_action
-from hivewise_core.questions import QUESTION_MAX
+from hivewise_core.questions import QUESTION_MAX, QUESTION_NOT_OPEN
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.serving import Answer
@@ -44,6 +44,7 @@ from hivewise_server.slack.replies import (
     ASKED,
     CONFIRMED,
     NOT_FOUND,
+    NOT_OPEN,
     REFUSED,
     REJECTED,
     SHOWN_CITATIONS,
@@ -297,6 +298,8 @@ def _settled(ctx: ServerContext, caller: Caller, action: Action, *, person_id: s
     """What `action` did for `person_id`, the caller's person, through the notifier's own
     `apply_action` in the acting block: CONFIRMED or REJECTED; NOT_FOUND for NotFound and
     NotAuthorised alike, so a presser who may not settle the question learns nothing of it;
+    NOT_OPEN for a question that is not active (a second press: the StoreError
+    QUESTION_NOT_OPEN, raised only after the presser is found to read the question);
     REFUSED with the type of any other HivewiseError or ValueError."""
     try:
         with caller.acting(ctx.store):
@@ -309,6 +312,10 @@ def _settled(ctx: ServerContext, caller: Caller, action: Action, *, person_id: s
             )
     except (NotFound, NotAuthorised):
         return NOT_FOUND
+    except StoreError as exc:
+        if str(exc) == QUESTION_NOT_OPEN:
+            return NOT_OPEN
+        return REFUSED.format(type=type(exc).__name__)
     except (HivewiseError, ValueError) as exc:
         return REFUSED.format(type=type(exc).__name__)
     done = CONFIRMED if action.kind == "confirm_answer" else REJECTED
@@ -328,8 +335,9 @@ def _asked(
     in no team or in several is ASK_SCOPE, and nothing is asked; else `handlers.ask` in the
     acting block, which caps, redacts and screens the question as for any caller, `where`
     naming the workspace and `channel`. ASKED, ASK_DUPLICATE, ASK_QUEUED or ASK_BLOCKED by
-    its outcome; ASK_FORBIDDEN for a scope the person cannot read; REFUSED with the type of
-    any other HivewiseError or ValueError."""
+    its outcome; ASK_FORBIDDEN for a scope the person cannot read, and alike for
+    NotAuthorised and NotFound, so no refusal says more than another; REFUSED with the type
+    of any other HivewiseError or ValueError."""
     if button.scope is None and len(ctx.person(person_id).teams) != 1:
         return ASK_SCOPE
     where = f"{app.client.identity().url} channel {channel}"
@@ -337,7 +345,7 @@ def _asked(
         with caller.acting(ctx.store):
             args = AskArgs(question=button.question, where=where, scope=button.scope)
             result = handlers.ask(ctx, caller, args)
-    except Forbidden:
+    except (Forbidden, NotAuthorised, NotFound):
         return ASK_FORBIDDEN
     except (HivewiseError, ValueError) as exc:
         return REFUSED.format(type=type(exc).__name__)

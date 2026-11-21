@@ -48,6 +48,7 @@ FLAGGED_ANSWER = "The answer rests on a flagged item; read it with kb search."
 ASK_LABEL = "Ask the team"
 FAILED = "Something went wrong; nothing was changed."
 NOT_FOUND = "That question or answer was not found."
+NOT_OPEN = "That question is no longer open."
 REFUSED = "That could not be done ({type})."
 CONFIRMED = "Confirmed: question {question_id} is answered by {answer_id}."
 REJECTED = "Rejected: {answer_id} does not answer question {question_id}."
@@ -269,13 +270,13 @@ def _direct(app: SlackApp, *, user: str, message: SlackMessage) -> Sent | None:
 
 def post_private(app: SlackApp, *, user: str, channel: str, message: SlackMessage) -> Sent | None:
     """`message` shown to `user` alone: ephemeral in `channel`, or, when Slack refuses that
-    or `channel` is already a direct message, a direct message from the app. None when Slack
-    took nothing. Never raises."""
+    (logged by its method and word, before the fallback) or `channel` is already a direct
+    message, a direct message from the app. None when Slack took nothing. Never raises."""
     if not channel.startswith("D"):
         try:
             app.client.call("chat.postEphemeral", channel=channel, user=user, **params(message))
-        except SlackError:
-            pass
+        except SlackError as exc:
+            logger.warning("slack %s: %s", exc.method, exc.error)
         else:
             return Sent(post=None)
     return _direct(app, user=user, message=message)
