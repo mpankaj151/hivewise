@@ -33,6 +33,10 @@ services:
       HIVEWISE_PG_DSN: postgresql://hivewise:${POSTGRES_PASSWORD}@postgres:5432/hivewise
       HIVEWISE_SESSION_SECRET: ${HIVEWISE_SESSION_SECRET:?set HIVEWISE_SESSION_SECRET to at least 32 bytes}
       HIVEWISE_OIDC_CLIENT_SECRET: ${HIVEWISE_OIDC_CLIENT_SECRET:-}
+      # The Slack app ([slack] app = true): its replies use the bot token, and every request
+      # to /slack/* is verified with the signing secret.
+      HIVEWISE_SLACK_BOT_TOKEN: ${HIVEWISE_SLACK_BOT_TOKEN:-}
+      HIVEWISE_SLACK_SIGNING_SECRET: ${HIVEWISE_SLACK_SIGNING_SECRET:-}
       # The answer, screen, classify and embed roles' keys, when a provider needs one.
       HIVEWISE_MODEL_API_KEY: ${HIVEWISE_MODEL_API_KEY:-}
       HIVEWISE_EMBED_API_KEY: ${HIVEWISE_EMBED_API_KEY:-}
@@ -67,7 +71,8 @@ services:
       # session advisory lock, one worker per deployment.
       HIVEWISE_PG_DSN: postgresql://hivewise:${POSTGRES_PASSWORD}@postgres:5432/hivewise
       HIVEWISE_SESSION_SECRET: ${HIVEWISE_SESSION_SECRET:?set HIVEWISE_SESSION_SECRET to at least 32 bytes}
-      # No HIVEWISE_OIDC_CLIENT_SECRET: the worker signs no one in.
+      # No HIVEWISE_OIDC_CLIENT_SECRET: the worker signs no one in. No Slack signing secret:
+      # the worker verifies no Slack request.
       HIVEWISE_SLACK_BOT_TOKEN: ${HIVEWISE_SLACK_BOT_TOKEN:-}
       HIVEWISE_SMTP_PASSWORD: ${HIVEWISE_SMTP_PASSWORD:-}
       HIVEWISE_MODEL_API_KEY: ${HIVEWISE_MODEL_API_KEY:-}
