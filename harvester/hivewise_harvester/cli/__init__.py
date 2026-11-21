@@ -988,6 +988,43 @@ def worker_command(
         raise typer.Exit(1) from None
 
 
+_NO_PILOT_EXTRA = "kb pilot needs the server extra: uv pip install 'hivewise-harvester[server]'"
+_SINCE_USAGE = "--since needs an ISO time with an offset"
+
+
+@app.command(name="pilot")
+def pilot_command(
+    directory: DirOption = Path("."),
+    since: Annotated[
+        str | None, typer.Option(help="Count only answers from this ISO time, with its offset")
+    ] = None,
+) -> None:
+    """Print, as one JSON line, whether the team store's Slack answers show D18: a cited
+    answer from someone else's session within one day of it. Ids, counts and times only."""
+    start: datetime | None = None
+    if since is not None:
+        try:
+            start = datetime.fromisoformat(since)
+        except ValueError:
+            _usage(_SINCE_USAGE)
+        if start.utcoffset() is None:
+            _usage(_SINCE_USAGE)
+    if importlib.util.find_spec("hivewise_server") is None:
+        typer.echo(_NO_PILOT_EXTRA, err=True)
+        raise typer.Exit(1)
+    from hivewise_server.pilot import run
+
+    try:
+        result = run(directory, since=start)
+    except ConfigError as exc:  # it names sections and variables, never a value
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    except StoreError as exc:  # the database cannot be reached
+        typer.echo(f"kb pilot: {type(exc).__name__}", err=True)
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps(result))
+
+
 # Seconds each request to the team server may take, and between two asks of the key status.
 _ENROL_TIMEOUT = 10
 _POLL_SECONDS = 2
