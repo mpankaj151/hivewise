@@ -172,8 +172,8 @@ def _text(answer: dict[str, Any], *path: str) -> str | None:
 class SlackTransport:
     """Sends through one bot token's `SlackClient` to the linked Slack ids of stored persons.
 
-    `buttons` adds the confirm buttons to a message that has actions; it stays off until
-    the server serves the interaction route they post to (M4c-2).
+    `buttons` adds the confirm buttons to a message that has actions; `build_transport`
+    turns it on exactly while `[slack] app` is, since only the app answers a press.
     """
 
     name = "slack"

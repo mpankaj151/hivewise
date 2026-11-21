@@ -8,6 +8,10 @@ A mention is answered in its thread only by an answer from its own `kb_answer` c
 to the channel's mapped scope and read as that scope alone, and only when `thread_scope`
 finds the channel private, shared with no one, and every member a linked reader of the scope,
 checked again right before the reply is sent. Anything else is answered privately.
+
+A pressed button (`act`) acts for the person the presser's Slack id is linked to at press
+time: a confirm or reject through the notifier's own `apply_action`, "Ask the team" through
+`handlers.ask`, each in the one acting block, and what it did told to the presser alone.
 """
 
 from __future__ import annotations
@@ -15,8 +19,10 @@ from __future__ import annotations
 import re
 
 from hivewise_connectors.slack_channel import slack_plain
+from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound
 from hivewise_core.identities import person_for_slack_user
 from hivewise_core.ingest_context import audit
+from hivewise_core.notifier import Action, apply_action
 from hivewise_core.questions import QUESTION_MAX
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.scopes import ScopeGraph
@@ -24,15 +30,26 @@ from hivewise_core.serving import Answer
 from hivewise_core.slack import SlackError
 from hivewise_server import handlers
 from hivewise_server.context import ServerContext
-from hivewise_server.handlers import AnswerArgs
-from hivewise_server.principals import person_caller
+from hivewise_server.handlers import AnswerArgs, AskArgs
+from hivewise_server.principals import Caller, Forbidden, person_caller
 from hivewise_server.slack.app import SlackApp
 from hivewise_server.slack.link import redeem_code, redeemed_text
-from hivewise_server.slack.payloads import Mention
+from hivewise_server.slack.payloads import BlockAction, Mention
 from hivewise_server.slack.replies import (
+    ASK_BLOCKED,
+    ASK_DUPLICATE,
+    ASK_FORBIDDEN,
+    ASK_QUEUED,
+    ASK_SCOPE,
+    ASKED,
+    CONFIRMED,
+    NOT_FOUND,
+    REFUSED,
+    REJECTED,
     SHOWN_CITATIONS,
     TOO_LONG,
     UNUSABLE,
+    AskButton,
     Sent,
     SlackMessage,
     answer_message,
@@ -43,8 +60,10 @@ from hivewise_server.slack.replies import (
     plain,
     post_private,
     post_thread,
+    read_ask,
     usage,
 )
+from hivewise_server.transports.slack import read_action
 
 SLACK_ANSWER = "slack_answer"
 SLACK_DISPUTED = "slack_disputed"
@@ -250,3 +269,89 @@ def answer_mention(ctx: ServerContext, app: SlackApp, mention: Mention) -> None:
         sent = _private(app, mention, message)
     if sent is not None:
         record_answer(ctx, answer, person_id=person_id, sent=sent)
+
+
+def _settled(ctx: ServerContext, caller: Caller, action: Action, *, person_id: str) -> str:
+    """What `action` did for `person_id`, the caller's person, through the notifier's own
+    `apply_action` in the acting block: CONFIRMED or REJECTED; NOT_FOUND for NotFound and
+    NotAuthorised alike, so a presser who may not settle the question learns nothing of it;
+    REFUSED with the type of any other HivewiseError or ValueError."""
+    try:
+        with caller.acting(ctx.store):
+            apply_action(
+                ctx.store,
+                action,
+                person_id=person_id,
+                context=ctx.ingest_context(),
+                actor=person_id,
+            )
+    except (NotFound, NotAuthorised):
+        return NOT_FOUND
+    except (HivewiseError, ValueError) as exc:
+        return REFUSED.format(type=type(exc).__name__)
+    done = CONFIRMED if action.kind == "confirm_answer" else REJECTED
+    return done.format(question_id=action.question_id, answer_id=action.answer_id)
+
+
+def _asked(
+    ctx: ServerContext,
+    app: SlackApp,
+    caller: Caller,
+    button: AskButton,
+    *,
+    person_id: str,
+    channel: str,
+) -> str:
+    """What "Ask the team" did for `person_id`, the caller's person: with no scope, a person
+    in no team or in several is ASK_SCOPE, and nothing is asked; else `handlers.ask` in the
+    acting block, which caps, redacts and screens the question as for any caller, `where`
+    naming the workspace and `channel`. ASKED, ASK_DUPLICATE, ASK_QUEUED or ASK_BLOCKED by
+    its outcome; ASK_FORBIDDEN for a scope the person cannot read; REFUSED with the type of
+    any other HivewiseError or ValueError."""
+    if button.scope is None and len(ctx.person(person_id).teams) != 1:
+        return ASK_SCOPE
+    where = f"{app.client.identity().url} channel {channel}"
+    try:
+        with caller.acting(ctx.store):
+            args = AskArgs(question=button.question, where=where, scope=button.scope)
+            result = handlers.ask(ctx, caller, args)
+    except Forbidden:
+        return ASK_FORBIDDEN
+    except (HivewiseError, ValueError) as exc:
+        return REFUSED.format(type=type(exc).__name__)
+    if result.outcome == "opened":
+        return ASKED.format(id=result.id)
+    if result.outcome == "duplicate":
+        return ASK_DUPLICATE.format(duplicate_of=result.duplicate_of)
+    if result.outcome == "queued":
+        return ASK_QUEUED
+    return ASK_BLOCKED
+
+
+def _pressed_value(value: str) -> Action | AskButton | None:
+    """What a button's value asks for: a confirm or reject (`read_action`), "Ask the team"
+    (`read_ask`), or None for a value the app did not make."""
+    return read_action(value) or read_ask(value)
+
+
+def act(ctx: ServerContext, app: SlackApp, pressed: BlockAction) -> None:
+    """A pressed button, acted on for the person the presser's Slack id is linked to now.
+
+    A value the app did not make does nothing: no call and no reply. A presser linked to no
+    one is told how to link, and nothing else. Otherwise that person, never an admin
+    (`person_caller`), confirms or rejects the proposal, or asks the team, and what that
+    did is told to the presser alone (`post_private`)."""
+    wanted = _pressed_value(pressed.value)
+    if wanted is None:
+        return
+    person = person_for_slack_user(ctx.store.list_persons(), pressed.user)
+    if person is None:
+        text = not_linked(ctx, app)
+    else:
+        person_id = person.person_id
+        caller = person_caller(ctx, person_id)
+        if isinstance(wanted, Action):
+            text = _settled(ctx, caller, wanted, person_id=person_id)
+        else:
+            text = _asked(ctx, app, caller, wanted, person_id=person_id, channel=pressed.channel)
+    post_private(app, user=pressed.user, channel=pressed.channel, message=plain(text))

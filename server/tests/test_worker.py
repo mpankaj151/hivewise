@@ -689,6 +689,20 @@ def test_build_transport_follows_the_config(
     assert build_transport(ctx) is None
 
 
+def test_the_worker_sends_buttons_only_while_the_app_is_on(
+    ctx: ServerContext, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HIVEWISE_SLACK_BOT_TOKEN", FakeSlack.token)
+    ctx.config.notifier.transports = ["slack"]
+    for app, buttons in ((True, True), (False, False)):
+        ctx.config.slack = SlackConfig(app=app)
+        transport = build_transport(ctx)
+        assert isinstance(transport, ChainTransport)
+        [slack] = transport.transports
+        assert isinstance(slack, SlackTransport) and slack.buttons is buttons
+        worker.close_built({}, transport)
+
+
 def test_the_smtp_password_is_read_only_for_a_login(
     ctx: ServerContext, seeded: Seeded, monkeypatch: pytest.MonkeyPatch
 ) -> None:

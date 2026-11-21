@@ -10,6 +10,9 @@ and ignored. A request from another workspace is acknowledged and ignored too.
 A person's mention of the app is acknowledged once per event id and answered afterwards,
 in its thread only when the channel rule allows (`answer_mention`).
 
+A pressed button is acknowledged and acted on afterwards, as the person the presser's
+Slack id is linked to then (`act`).
+
 What each request does after its acknowledgement runs in a `background` task, wrapped in
 `reporting`, so a job that raises tells the person `FAILED`. `/kb link <code>` and the usage
 text are answered in the HTTP response instead: linking is one store batch. A question is
@@ -39,10 +42,16 @@ from hivewise_server.errors import BodyTooLarge
 from hivewise_server.principals import session_person
 from hivewise_server.routes import PAGE_CSP_HEADERS, RouteSpec, ctx_of, read_body
 from hivewise_server.routes.enrol import _escape
-from hivewise_server.slack.answering import answer_mention, answer_privately
+from hivewise_server.slack.answering import act, answer_mention, answer_privately
 from hivewise_server.slack.app import SlackApp, same_workspace, verified
 from hivewise_server.slack.link import issue_code, redeem_code, redeemed_text
-from hivewise_server.slack.payloads import Command, UrlVerification, read_command, read_event
+from hivewise_server.slack.payloads import (
+    Command,
+    UrlVerification,
+    read_block_action,
+    read_command,
+    read_event,
+)
 from hivewise_server.slack.replies import (
     CODE_REFUSED,
     FAILED,
@@ -225,11 +234,19 @@ async def commands(request: Request) -> Response:
 
 
 async def interactions(request: Request) -> Response:
-    """POST /slack/interactions: acknowledged."""
+    """POST /slack/interactions: a pressed button from this workspace is acknowledged, 200
+    with an empty body, and acted on afterwards for the person the presser's Slack id is
+    linked to then (`act`); anything else is acknowledged and nothing runs."""
     got = await _slack_body(request)
     if isinstance(got, Response):
         return got
-    return _acknowledged()
+    ctx, app, body = got
+    pressed = read_block_action(body)
+    if pressed is None or not same_workspace(app, pressed.team_id):
+        return _acknowledged()
+    job = functools.partial(act, ctx, app, pressed)
+    reported = reporting(app, user=pressed.user, channel=pressed.channel, job=job)
+    return Response(status_code=200, background=background(reported))
 
 
 def _link_page(ctx: ServerContext, app: SlackApp, person: Person) -> str:
