@@ -228,7 +228,7 @@ def test_a_question_in_slack_is_answered_from_a_teammates_session_within_a_day(
     assert (pressed.status_code, pressed.content) == (200, b"")
     [question] = store.list_questions(scopes=["team:platform"])
     qid = question.core.id
-    assert question.core.claim == QUESTION
+    assert question.core.claim == QUESTION and question.status is Status.ACTIVE
     assert question.core.question is not None
     assert question.core.question.asked_by == carol.person_id
     assert slack.ephemeral[-1].params["text"] == f"Asked the team: question {qid} is open."
@@ -247,7 +247,8 @@ def test_a_question_in_slack_is_answered_from_a_teammates_session_within_a_day(
     who = ("--person-id", alice.person_id, "--display-name", alice.display_name)
     cli_enrol(kb, client, signed_in, "sub-alice", first=(TEST_ORIGIN, *who))
     _write_table(member, "solo", {"scope": "team:platform"})
-    _stage_session(sources, ended=now() - SESSION_AGE)
+    ended = now() - SESSION_AGE
+    _stage_session(sources, ended=ended)
     harvested = kb("harvest", "--source", "sessions")
     assert harvested.stdout.splitlines() == [
         "sessions: 1 documents, 1 candidates queued, 0 already known, 0 waiting"
@@ -270,6 +271,9 @@ def test_a_question_in_slack_is_answered_from_a_teammates_session_within_a_day(
     )
     assert item.core.author.person_id == alice.person_id != carol.person_id
     assert timedelta(0) <= now() - source.captured_at <= SESSION_AGE + timedelta(minutes=5)
+    # The item is captured when the staged session ended: its last timestamp, which
+    # `_stage_session` writes to the millisecond (truncated), never the harvest or push time.
+    assert timedelta(0) <= ended - source.captured_at < timedelta(milliseconds=1)
 
     # 5. Ingest proposed it for carol's question.
     state = _stored(store, qid).question_state
@@ -320,13 +324,14 @@ def test_a_question_in_slack_is_answered_from_a_teammates_session_within_a_day(
     assert row.time - source.captured_at <= timedelta(days=1)  # D18
     closed = _stored(store, qid).question_state
     assert closed is not None and closed.closed_at is not None
-    assert closed.closed_at - source.captured_at <= timedelta(days=1)
+    assert timedelta(0) <= closed.closed_at - source.captured_at <= timedelta(days=1)
     measure = d18_observed(store)
     assert (
         measure["observed"],
+        measure["slack_answers"],
         measure["within_one_day"],
         measure["from_someone_elses_session"],
-    ) == (True, 1, 1)
+    ) == (True, 1, 1, 1)
 
     # 9. Nothing secret travelled where it should not: no response to a Slack request, no
     # call the app or the transport made to Slack, and no line the member's CLI printed holds
