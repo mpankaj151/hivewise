@@ -298,11 +298,12 @@ def test_hook_session_start_sends_nothing_to_a_plain_http_server(
     hooked = runner.invoke(
         app, ["hook", "session-start", "--dir", str(kb)], input=json.dumps({"cwd": str(cwd)})
     )
+    # The leak check is a bare boolean, asserted before any equality over the same text.
+    leaked = value in hooked.output
+    assert not leaked
     assert hooked.exit_code == 0
     assert hooked.stdout == ""
     assert seen == []
-    leaked = value in hooked.output
-    assert not leaked
 
 
 def test_hook_session_start_never_fails_in_remote_mode(

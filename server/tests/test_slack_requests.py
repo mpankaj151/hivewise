@@ -231,15 +231,16 @@ def test_a_request_that_does_not_verify_is_refused_on_every_route(
     assert slack.calls == []
     # One fixed line the operator can find in the log (ruling T14-1): the route, and no
     # header, body, signature or timestamp value.
-    # The test client's own request line (`httpx2`) is not the server's.
-    warned = [(r.name, r.levelno, r.getMessage()) for r in caplog.records if r.name != "httpx2"]
-    assert warned == [("hivewise_server", logging.WARNING, f"slack request refused ({path})")]
+    # The leak check is a bare boolean, asserted before any equality over the same text.
     stamp = str(int(clock.now.timestamp()))
     leaked = any(
         value in caplog.text
         for value in (SIGNING_SECRET, "v0=", stamp, BODIES[path].decode("latin-1")[:24])
     )
     assert not leaked
+    # The test client's own request line (`httpx2`) is not the server's.
+    warned = [(r.name, r.levelno, r.getMessage()) for r in caplog.records if r.name != "httpx2"]
+    assert warned == [("hivewise_server", logging.WARNING, f"slack request refused ({path})")]
 
 
 @pytest.mark.parametrize("seconds", [-300, 0, 300])
