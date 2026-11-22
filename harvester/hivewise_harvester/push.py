@@ -73,6 +73,7 @@ __all__ = [
     "queue_sink",
     "queued",
     "refused_count",
+    "refused_ids",
     "rejected_ids",
     "team_mode",
 ]
@@ -230,7 +231,19 @@ def rejected_ids(solo: Solo) -> list[str]:
     """The ids of the items kept in push-queue/rejected, which the server rejected for good:
     by file name, then in each file's order. A file that cannot be read as a batch is
     skipped, logged by its error type."""
-    folder = _folder(solo) / REJECTED_DIR
+    return _kept_ids(_folder(solo) / REJECTED_DIR, "rejected")
+
+
+def refused_ids(solo: Solo) -> list[str]:
+    """The ids of the items of the batches in push-queue/refused, which the server refused
+    as invalid: by file name, then in each file's order. A file that cannot be read as a
+    batch is skipped, logged by its error type."""
+    return _kept_ids(_folder(solo) / REFUSED_DIR, "refused")
+
+
+def _kept_ids(folder: Path, what: str) -> list[str]:
+    """The ids of the items of the batch files in `folder`, by file name, then in each
+    file's order; an unreadable file is skipped, logged as `what` items by its error type."""
     if not folder.is_dir():
         return []
     ids: list[str] = []
@@ -240,7 +253,7 @@ def rejected_ids(solo: Solo) -> list[str]:
         try:
             batch = _read(path)
         except HivewiseError as exc:  # StoreError included
-            logger.warning("rejected items unreadable (%s)", type(exc).__name__)
+            logger.warning("%s items unreadable (%s)", what, type(exc).__name__)
             continue
         if batch is not None:
             ids.extend(item.core.id for item in batch.items)

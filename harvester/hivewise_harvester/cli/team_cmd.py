@@ -1,5 +1,6 @@
 """The kb team commands: key list and revoke, disputes, rule, feedback, confirm and retract,
-and the withdrawal lines kb forget and kb retract share."""
+the withdrawal lines kb forget and kb retract share, and the erasure report's lines kb
+forget and kb erasure print."""
 
 from __future__ import annotations
 
@@ -22,7 +23,15 @@ from hivewise_core.records import Dispute, KeyRecord, Principal
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Item, Status
 from hivewise_core.serving import Citation
-from hivewise_core.wire import DisputeMember, DisputeView, WithdrawalSummary
+from hivewise_core.wire import (
+    DisputeMember,
+    DisputeView,
+    ErasedItemView,
+    ErasureReportView,
+    MessageLine,
+    PersonRecordsView,
+    WithdrawalSummary,
+)
 from hivewise_core.withdrawal import CompromiseReport, compromise_key, retract
 from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
@@ -590,4 +599,121 @@ def _echo_summary(verb: Literal["forgot", "retracted"], summary: WithdrawalSumma
         deferred=summary.deferred,
     )
     for line in lines:
+        typer.echo(line)
+
+
+def _quoted(text: str) -> str:
+    """A free text a report prints: one safe line, then a JSON string, so it is quoted and
+    can never start a line or pass for one of the report's own."""
+    return json.dumps(one_line_safe(text), ensure_ascii=False)
+
+
+def _person_lines(report: ErasureReportView, person: PersonRecordsView) -> list[str]:
+    """The lines of a person's erasure, before its items: their records counted."""
+    restored = [one_line_safe(each) for each in person.restored]
+    lines = [
+        f"forgot person {one_line_safe(report.subject)}: {len(report.items)} items, "
+        f"{person.tombstones} tombstones, restored {restored or 'nothing'}, "
+        f"rechecked {person.rechecked}, notified {person.notified}",
+        f"removed {person.keys} keys, revoked {person.tokens} tokens, deleted {person.votes} "
+        f"votes and {person.notices} notices; rerouted {person.questions_rerouted} questions "
+        f"and {person.disputes_rerouted} disputes",
+    ]
+    if person.deferred:
+        lines.append(f"deferred re-checks: {person.deferred}")
+    if person.sources_owned:
+        names = ", ".join(_quoted(name) for name in person.sources_owned)
+        lines.append(f"team sources still naming them: {names}")
+    if person.reroute_deferred:
+        lines.append("rerouting deferred: their open questions and disputes still name them")
+    return lines
+
+
+def _item_lines(view: ErasedItemView) -> list[str]:
+    """One erased row, merged entry or queue row: its claim, sources and co-contributors'
+    names when shown; otherwise its id and counts."""
+    item_id = one_line_safe(view.item_id)
+    if not view.shown:
+        more = f", {view.co_contributor_count} co-contributors" if view.co_contributor_count else ""
+        return [f"  {item_id} erased: not readable here{more}"]
+    how = one_line_safe(view.how)
+    scope = one_line_safe(view.scope or "")
+    if view.how == "merged_entry":
+        into = one_line_safe(view.merged_into or "")
+        lines = [f"  {item_id} {how} in {scope}, merged into {into}"]
+    else:
+        lines = [f"  {item_id} {how} in {scope}: {_quoted(view.claim or '')}"]
+    lines += [
+        f"    source {one_line_safe(source.type)} {_quoted(source.link)}" for source in view.sources
+    ]
+    if view.co_contributors:
+        lines.append("    with " + ", ".join(_quoted(name) for name in view.co_contributors))
+    return lines
+
+
+def _message_line(message: MessageLine) -> str:
+    """One outbox message of an erasure, as `kb forget` and `kb erasure` print it."""
+    line = (
+        f"  message {one_line_safe(message.id)} {one_line_safe(message.kind.value)} "
+        f"{one_line_safe(message.state.value)}"
+    )
+    if message.pending:
+        line += " pending"
+    if message.ref is not None:
+        line += f" {_quoted(message.ref)}"
+    if message.error is not None:
+        line += f" ({one_line_safe(message.error)})"
+    return line
+
+
+def _report_lines(report: ErasureReportView) -> list[str]:
+    """The lines `kb forget` prints for an erasure report, locally and in remote mode.
+
+    Every text in it is one safe line (`one_line_safe`), ids included, whatever the server
+    sent; each free text (a claim, a source link, a co-contributor's or team source's name,
+    a message's ref) is then written as a JSON string, so it is quoted and can never start
+    a line. In order: the summary (an item's `_withdrawal_lines`, or a person's records),
+    the --everyone line, each item, each message, the sources Hivewise does not own, and
+    each surface's state.
+    """
+    lines: list[str] = []
+    if report.summary is not None:
+        summary = report.summary
+        lines += _withdrawal_lines(
+            "forgot",
+            summary.item_id,
+            merged=summary.merged,
+            merged_into=summary.merged_into,
+            tombstones=summary.tombstones,
+            unlinked=summary.unlinked,
+            restored=summary.restored,
+            rechecked=summary.rechecked,
+            notified=summary.notified,
+            deferred=summary.deferred,
+        )
+    if report.person is not None:
+        lines += _person_lines(report, report.person)
+    if report.command == "forget_everyone":
+        lines.append("this claim is blocked for every author in its scope")
+    for view in report.items:
+        lines += _item_lines(view)
+    lines += [_message_line(message) for message in report.messages]
+    if report.not_owned or report.not_owned_hidden:
+        lines.append("not owned by Hivewise, still holding this text:")
+        lines += [f"  {_quoted(link)}" for link in report.not_owned]
+        if report.not_owned_hidden:
+            lines.append(f"  and {report.not_owned_hidden} more in scopes not readable here")
+    lines += [
+        f"{one_line_safe(surface)}: {one_line_safe(state)}"
+        for surface, state in report.surfaces.items()
+    ]
+    return lines
+
+
+def _echo_report(report: ErasureReportView, *, as_json: bool) -> None:
+    """Print an erasure report: its JSON alone with `as_json`, else `_report_lines`."""
+    if as_json:
+        typer.echo(report.model_dump_json(indent=2))
+        return
+    for line in _report_lines(report):
         typer.echo(line)

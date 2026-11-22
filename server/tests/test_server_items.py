@@ -25,7 +25,7 @@ from hivewise_core.store import Store
 from hivewise_core.testing.factories import ALICE, T0, make_item, make_key
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import ACME, CAROL, Seeded
-from hivewise_core.wire import WithdrawalSummary
+from hivewise_core.wire import ErasureReportView, WithdrawalSummary
 from hivewise_harvester.solo import open_solo
 from hivewise_server.context import ServerContext
 from hivewise_server.testing import (
@@ -49,6 +49,8 @@ PLANTED = "AKIASYNTHETIC0000008"
 MASKED = "[REDACTED:aws-key]"
 NOT_FOUND = {"error": "not found"}
 HUMANS_ONLY = {"error": "humans_only"}
+# What a remote forget prints on stderr after it erased this machine's copy alone.
+THIS_MACHINE_ONLY = "erased on this machine only: the server holds no such item for you"
 # The offset message kb key revoke exits 2 with.
 NEEDS_OFFSET = "--compromised-since needs a time with a UTC offset, e.g. 2026-10-27T09:00:00+00:00"
 
@@ -371,10 +373,10 @@ def test_remote_forget_retract_and_keys_from_the_member_cli(
 
     # kb forget and kb retract print the local lines.
     forgotten, retracted = (item.core.id for item in items)
-    assert kb("forget", forgotten).stdout.splitlines() == [
+    assert kb("forget", forgotten).stdout.splitlines()[0] == (
         f"forgot {forgotten}: 2 tombstones, 0 links removed, restored nothing, rechecked 0, "
         "notified 0"
-    ]
+    )
     assert store.get(forgotten, INGEST_READER) is None
     assert kb("retract", retracted).stdout.splitlines() == [
         f"retracted {retracted}: 0 links removed, restored nothing, rechecked 0, notified 0"
@@ -436,10 +438,10 @@ def test_remote_forget_and_retract_erase_a_pre_team_local_item(
     # the local erasure audited as the local path audits it.
     since = len(kb.requests)
     out = kb("forget", forgotten.core.id)
-    assert out.stdout.splitlines() == [
+    assert out.stdout.splitlines()[0] == (
         f"forgot {forgotten.core.id}: 2 tombstones, 0 links removed, restored nothing, "
         "rechecked 0, notified 0"
-    ]
+    )
     assert [path for path, _ in kb.requests[since:]] == [_forget_path(forgotten.core.id)]
     local = open_solo(directory)
     try:
@@ -479,3 +481,54 @@ def test_remote_forget_and_retract_erase_a_pre_team_local_item(
         local.store.close()
     assert status is Status.ACTIVE
     assert retracted_row is not None and retracted_row.status is Status.RETRACTED
+
+
+def test_a_refused_remote_forget_erases_only_this_machines_copy(
+    client: TestClient,
+    store: Store,
+    signed_in: Callable[..., Person],
+    recorded: Recorded,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server holds the id in a scope the member may not erase, so it answers 404, and
+    this machine holds a copy: the copy is erased, the server's row stands, and stderr's
+    last line says the erasure was this machine's alone, so stdout stays the report."""
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: UnclosedClient(client))
+    alice = signed_in("sub-alice", name="Alice")
+    directory = member_directory(tmp_path, alice)
+    kb = MemberKb(directory, client, recorded)
+    cli_login(kb, client, signed_in, "sub-alice")
+    finance = Scope(kind="team", id="finance")
+    bob = Author(person_id="p2", display_name="Bob", harvester_id="h2")
+    plain, as_json = (
+        make_item(Status.ACTIVE, claim=claim, scope=finance, author=bob)
+        for claim in ("Finance closes on the fifth.", "Finance pays on Fridays.")
+    )
+    store.insert([plain, as_json], actor="test")
+    local = open_solo(directory)
+    try:
+        local.store.insert([plain, as_json], actor="test")
+    finally:
+        local.store.close()
+
+    out = kb("forget", plain.core.id)
+    assert out.stdout.splitlines()[0].startswith(f"forgot {plain.core.id}: 2 tombstones, ")
+    assert out.stderr.splitlines()[-1] == THIS_MACHINE_ONLY
+    out = kb("forget", as_json.core.id, "--json")
+    report = ErasureReportView.model_validate_json(out.stdout)
+    assert (report.command, report.subject) == ("forget", as_json.core.id)
+    assert out.stderr.splitlines()[-1] == THIS_MACHINE_ONLY
+
+    assert [path for path, _ in kb.requests if "/v1/items/" in path] == [
+        _forget_path(plain.core.id),
+        _forget_path(as_json.core.id),
+    ]
+    for item in (plain, as_json):
+        assert store.get(item.core.id, INGEST_READER) is not None  # the server's row stands
+    local = open_solo(directory)
+    try:
+        copies = [local.store.get(item.core.id, INGEST_READER) for item in (plain, as_json)]
+    finally:
+        local.store.close()
+    assert copies == [None, None]

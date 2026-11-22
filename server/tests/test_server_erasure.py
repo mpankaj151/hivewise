@@ -12,13 +12,15 @@ from __future__ import annotations
 import html
 from collections.abc import Callable
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from starlette.testclient import TestClient
 
 from hivewise_core.erasure import forget_person
-from hivewise_core.ingest_context import INGEST_READER
+from hivewise_core.ingest_context import INGEST_READER, notice_for_item
 from hivewise_core.keys import (
     generate_private_key,
     key_id_for,
@@ -29,8 +31,14 @@ from hivewise_core.keys import (
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.notifier import Action
-from hivewise_core.records import Person
-from hivewise_core.schema import Item, Scope, Status, new_item_id
+from hivewise_core.records import (
+    MessageKind,
+    MessageState,
+    NoticeKind,
+    OutboxMessage,
+    Person,
+)
+from hivewise_core.schema import Author, Item, Scope, Status, new_item_id
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import ALICE, T0, FakeClock, make_item
 from hivewise_core.testing.oidc import FakeIssuer
@@ -39,18 +47,24 @@ from hivewise_core.testing.scope_leaks import CAROL, Seeded
 from hivewise_core.testing.slack import FakeSlack, action_body
 from hivewise_core.wire import WithdrawalSummary
 from hivewise_harvester.keys import enrolment_url
-from hivewise_harvester.push import PushBatch, payload
+from hivewise_harvester.push import REFUSED_DIR, PushBatch, enqueue, payload, queued, refused_ids
+from hivewise_harvester.remote import load_session
+from hivewise_harvester.solo import PUSH_QUEUE_DIR, open_solo
 from hivewise_server.context import ServerContext
 from hivewise_server.routes import enrol, tokens
 from hivewise_server.testing import (
     HIDDEN,
     TEST_ORIGIN,
+    MemberKb,
     Recorded,
+    UnclosedClient,
     agent_token,
     audit_rows,
     bearer,
     bot_token,
+    cli_login,
     link_team,
+    member_directory,
     person_bearer,
     slack_facts,
     slack_post,
@@ -215,6 +229,8 @@ def test_an_erased_persons_credentials_all_stop(  # Review Focus 1
     assert slack_post(client, "/slack/interactions", press, at=clock.now).status_code == 200
     assert slack.posted[-1].params["text"] != NOT_LINKED_SENT
 
+    assert store.list_keys("p3") != []
+
     erased = _forget_person(client, "p3", person_bearer(issuer, "p0"))
     assert erased.status_code == 200, erased.text
 
@@ -357,3 +373,132 @@ def test_retract_still_answers_a_summary(
     data = answer.json()["data"]
     assert set(data) == set(WithdrawalSummary.model_fields)
     assert WithdrawalSummary.model_validate(data).item_id == item.core.id
+
+
+def test_the_later_read_lists_the_messages_of_the_erasure(
+    client: TestClient, store: Store, seeded: Seeded, issuer: FakeIssuer, clock: FakeClock
+) -> None:
+    # A SENT notice and an UNDELETABLE one name alice's platform item; she forgets it.
+    item = seeded.items["team:platform"]
+    notice = notice_for_item(item, kind=NoticeKind.WIDER_CONFLICT, recipient="p1", now=clock.now)
+    store.put_notice(notice, actor="seed")
+
+    def message(state: MessageState, ref: str, **fields: Any) -> OutboxMessage:
+        built = OutboxMessage.build(
+            id=new_item_id(),
+            kind=MessageKind.NOTICE,
+            recipients=["p1"],
+            notice_id=notice.id,
+            item_id=item.core.id,
+            state=state,
+            attempts=1,
+            sent_at=clock.now,
+            transport_ref=ref,
+            created_at=clock.now,
+            not_before=clock.now,
+            **fields,
+        )
+        store.put_message(built, actor="seed")
+        return built
+
+    sent = message(MessageState.SENT, "fake-1")
+    kept = message(
+        MessageState.UNDELETABLE, "C0123:1700000000.000100", named_scopes=["team:platform"]
+    )
+    alice = person_bearer(issuer, "p1")
+    forgot = client.post(f"/v1/items/{item.core.id}/forget", json={}, headers=alice)
+    assert forgot.status_code == 200, forgot.text
+
+    path = f"/v1/items/{item.core.id}/erasure"
+    read: dict[str, dict[str, Any]] = {}
+    for runner, headers in (("alice", alice), ("root", person_bearer(issuer, "p0"))):
+        answer = client.get(path, headers=headers)
+        assert answer.status_code == 200, answer.text
+        read[runner] = {line["id"]: line for line in answer.json()["data"]}
+    for lines in read.values():
+        assert set(lines) == {sent.id, kept.id}
+        assert (lines[sent.id]["state"], lines[sent.id]["pending"]) == ("recall", True)
+        assert (lines[kept.id]["state"], lines[kept.id]["pending"]) == ("undeletable", False)
+    # The ref only to a reader of every scope the message named (rulings R3-1 and R4-1).
+    assert read["alice"][kept.id]["ref"] == "C0123:1700000000.000100"
+    assert read["root"][kept.id]["ref"] is None
+
+
+def test_the_printed_report_holds_no_unreadable_text(  # Review Focus 4
+    client: TestClient,
+    store: Store,
+    seeded: Seeded,
+    signed_in: Callable[..., Person],
+    recorded: Recorded,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Dave erases himself from his member install; his one item is in team:platform, which
+    # he does not read.
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: UnclosedClient(client))
+    daves = seeded.members["platform"][1]
+    assert daves.core.author.person_id == "p4"
+    dave = store.get_person("p4")
+    assert dave is not None
+    kb = MemberKb(member_directory(tmp_path, dave), client, recorded)
+    cli_login(kb, client, signed_in, "sub-p4")
+    kb("forget", "--person", "p4", "--yes")
+    assert store.get(daves.core.id, INGEST_READER) is None
+    leaked = any(
+        text in line for line in kb.printed for text in ("Thursday", "team:platform", "session://")
+    )
+    assert not leaked
+    printed = [line for output in kb.printed for line in output.splitlines()]
+    assert f"  {daves.core.id} erased: not readable here" in printed
+
+
+def test_a_member_who_erases_themself_cleans_this_machine(  # decision 10
+    client: TestClient,
+    store: Store,
+    signed_in: Callable[..., Person],
+    recorded: Recorded,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: UnclosedClient(client))
+    alice = signed_in("sub-alice", name="Alice")
+    directory = member_directory(tmp_path, alice)
+    kb = MemberKb(directory, client, recorded)
+    cli_login(kb, client, signed_in, "sub-alice")
+    author = Author(person_id=alice.person_id, display_name="Alice", harvester_id="h-alice")
+    scope = Scope(kind="person", id=alice.person_id)
+    rows = [
+        make_item(Status.ACTIVE, claim=claim, scope=scope, author=author)
+        for claim in ("Alice's laptop runs the nightly build.", "Alice pairs on Tuesdays.")
+    ]
+    queued_item, refused_item = (
+        make_item(Status.ACTIVE, claim=claim, scope=scope, author=author)
+        for claim in ("Alice reviews on Fridays.", "Alice ships on Mondays.")
+    )
+    local = open_solo(directory)
+    try:
+        local.store.insert(rows, actor="test")
+        enqueue(local, [queued_item], key_id="k-alice")  # its only copy: no local row
+        refused = directory / PUSH_QUEUE_DIR / REFUSED_DIR
+        refused.mkdir()
+        batch = PushBatch(id=new_item_id(), key_id="k-alice", created_at=T0, items=[refused_item])
+        (refused / f"{batch.id}.json").write_text(batch.model_dump_json())
+        assert len(queued(local)) == 1 and refused_ids(local) == [refused_item.core.id]
+    finally:
+        local.store.close()
+
+    out = kb("forget", "--person", alice.person_id, "--yes")
+    assert out.stderr.splitlines()[-1] == (
+        "this machine: 4 local copies removed and signed out; kb.toml, the device key, the "
+        "needs-review records and the harvest cursors remain; delete this directory to "
+        "remove them"
+    )
+    assert store.get_person(alice.person_id) is None
+    local = open_solo(directory)
+    try:
+        assert [local.store.get(row.core.id, INGEST_READER) for row in rows] == [None, None]
+        assert (queued(local), refused_ids(local)) == ([], [])
+    finally:
+        local.store.close()
+    assert load_session(directory) is None
+    assert (directory / "kb.toml").exists()

@@ -22,6 +22,7 @@ from hivewise_core.ingest_context import INGEST_READER
 from hivewise_core.records import KeyRecord
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Kind
+from hivewise_harvester import team
 from hivewise_harvester.harvest import load_status, save_status
 from hivewise_harvester.keys import is_enrolled
 from hivewise_harvester.push import PushReport, push_all
@@ -35,6 +36,18 @@ DirOption = Annotated[
 JsonOption = Annotated[bool, typer.Option("--json", help="Machine-readable output")]
 
 _BLOCKED = "blocked: this claim was forgotten and cannot be re-added by this author"
+# What a remote erasure prints on stderr when it erased this machine's copy alone.
+_THIS_MACHINE_ONLY = "erased on this machine only: the server holds no such item for you"
+
+
+def _ensure_solo_person(solo: Solo) -> None:
+    """Re-create the `[solo]` person when a local `kb forget --person` erased them (a solo
+    install's, or a member's self-erasure), before any command writes under them: no later
+    `put_key` (`ensure_device_key`) or `put_candidate` calls `ensure_person` first, and the
+    store refuses an erased id (ruling R10-2). On the team store it never re-creates: there
+    the `[solo]` person is a server person."""
+    if not solo.on_team_store and solo.store.is_erased(solo.person_id):
+        team.ensure_person(solo)
 
 
 def _with_solo(directory: Path, body: Callable[[Solo], int]) -> None:
@@ -43,8 +56,13 @@ def _with_solo(directory: Path, body: Callable[[Solo], int]) -> None:
     except HivewiseError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
+
+    def ensured(opened: Solo) -> int:
+        _ensure_solo_person(opened)
+        return body(opened)
+
     try:
-        code = _run_local(solo, body)
+        code = _run_local(solo, ensured)
     finally:
         solo.store.close()
     if code:
@@ -80,13 +98,18 @@ def _erase_remote_or_local(
     Those are a member's pre-team items, which live only here, and a person can always erase
     their own (spec Erasure). No further request is sent, and the store is the member's own,
     so no existence oracle arises. An id held in neither place keeps the server's not found.
+    A local erasure that succeeds then says so on stderr (`_THIS_MACHINE_ONLY`), so stdout
+    stays the erasure's own output, one JSON document under --json.
     """
     try:
         return remote_erase()
     except RemoteError as exc:
         if exc.status != 404 or not _held_locally(solo, item_id):
             raise
-    return _run_local(solo, local_erase)
+    code = _run_local(solo, local_erase)
+    if code == 0:
+        typer.echo(_THIS_MACHINE_ONLY, err=True)
+    return code
 
 
 def _held_locally(solo: Solo, item_id: str) -> bool:
@@ -123,6 +146,7 @@ def _with_remote(
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     try:
+        _ensure_solo_person(solo)
         with open_remote(solo) as remote:
             code = body(solo, remote)
     except RemoteError as exc:

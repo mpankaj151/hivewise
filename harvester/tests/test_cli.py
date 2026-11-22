@@ -2532,9 +2532,9 @@ def test_kb_retract_and_forget_print_notices_and_review_list_shows_them(tmp_path
     )
     assert _stored(tmp_path, a).status is Status.RETRACTED
     code, out = run("forget", b, "--dir", d)
-    assert (code, out) == (
+    assert (code, out.splitlines()[0]) == (
         0,
-        f"forgot {b}: 2 tombstones, 0 links removed, restored nothing, rechecked 0, notified 1\n",
+        f"forgot {b}: 2 tombstones, 0 links removed, restored nothing, rechecked 0, notified 1",
     )
     code, out = run("retract", a, "--dir", d)  # a retracted item is no longer live
     assert code == 1 and "retracted" in out
@@ -2622,7 +2622,7 @@ def test_kb_forget_and_retract_on_a_merged_id(tmp_path: Path) -> None:
     code, out = run("retract", m1, "--dir", d)
     assert (code, out) == (0, f"retracted {m1} (merged into {t1}): 2 tombstones\n")
     code, out = run("forget", m2, "--dir", d)
-    assert (code, out) == (0, f"forgot {m2} (merged into {t2}): 2 tombstones\n")
+    assert (code, out.splitlines()[0]) == (0, f"forgot {m2} (merged into {t2}): 2 tombstones")
     for target_id in (t1, t2):
         target = _stored(tmp_path, target_id)
         assert (target.status, target.merged_sources, target.corroborated_by) == (
@@ -2732,7 +2732,7 @@ def test_kb_forget_reports_deferred_rechecks_and_still_exits_0(
         lambda config: ClassifyRole(_Labels("unrelated"), TokenBudget("classify", 0)),
     )
     code, out = run("forget", first, "--dir", d)
-    assert (code, out.splitlines()) == (
+    assert (code, out.splitlines()[:2]) == (
         0,
         [
             f"forgot {first}: 2 tombstones, 1 links removed, restored nothing, rechecked 0, "

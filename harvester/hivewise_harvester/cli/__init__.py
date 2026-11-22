@@ -1,6 +1,6 @@
-"""The kb command line: init, add, search, status, forget, brief, serve, server, worker, enrol,
-push, harvest, review, hook, key, disputes, rule, feedback, confirm, retract, ask and
-questions."""
+"""The kb command line: init, add, search, status, forget, erasure, brief, serve, server,
+worker, enrol, push, harvest, review, hook, key, disputes, rule, feedback, confirm, retract,
+ask and questions."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from hivewise_core.config import (
     load_config,
 )
 from hivewise_core.disputes import reroute_open_disputes
+from hivewise_core.erasure import erasure_status, forget_person_reported, forget_reported
 from hivewise_core.errors import BudgetExhausted, ConfigError, HivewiseError, StoreError
 from hivewise_core.feedback import flagged_notes, unlisted_contested
 from hivewise_core.ingest import WriteOutcome, ingest
@@ -60,12 +61,13 @@ from hivewise_core.serving import Citation, _shadowed, kb_brief
 from hivewise_core.store import SearchQuery
 from hivewise_core.wire import (
     ErasureReportView,
+    MessageLine,
     OutboxCounts,
     QuestionCounts,
     SourceStatus,
     TeamStatus,
 )
-from hivewise_core.withdrawal import forget_item, orphaned_held
+from hivewise_core.withdrawal import orphaned_held
 from hivewise_harvester import team
 from hivewise_harvester.cli._common import (
     _BLOCKED,
@@ -77,7 +79,6 @@ from hivewise_harvester.cli._common import (
     _hit_dict,
     _host,
     _key_status,
-    _merged_target,
     _not_enrolled,
     _push,
     _push_after_accept,
@@ -94,8 +95,8 @@ from hivewise_harvester.cli._common import (
 from hivewise_harvester.cli.questions_cmd import kb_ask_command, questions_app
 from hivewise_harvester.cli.review_cmd import _expire, review_app, write_line
 from hivewise_harvester.cli.team_cmd import (
-    _echo_summary,
-    _withdrawal_lines,
+    _echo_report,
+    _message_line,
     disputes,
     kb_confirm,
     kb_feedback,
@@ -113,7 +114,15 @@ from hivewise_harvester.keys import (
     record_enrolment,
     sign_items,
 )
-from hivewise_harvester.push import queue_sink, queued, refused_count, rejected_ids, team_mode
+from hivewise_harvester.push import (
+    drop_tombstoned,
+    queue_sink,
+    queued,
+    refused_count,
+    refused_ids,
+    rejected_ids,
+    team_mode,
+)
 from hivewise_harvester.remote import (
     LOGIN_WAIT,
     REMOTE_TIMEOUT,
@@ -799,12 +808,31 @@ def _signed_in(solo: Solo) -> CliSession | None:
         return None
 
 
+_FORGET_ONE = "kb forget needs an ITEM_ID or --person PERSON_ID, not both"
+_FORGET_EVERYONE = "kb forget --everyone blocks one item's claim; it does not take --person"
+_FORGET_YES = (
+    "kb forget --person erases everything that person wrote and their account, and cannot be "
+    "undone; pass --yes"
+)
+_ERASURE_ONE = "kb erasure needs ITEM_IDs or --person PERSON_ID, not both"
+
+
 @app.command()
 def forget(
-    item_id: str,
+    item_id: Annotated[str | None, typer.Argument(show_default=False)] = None,
     everyone: Annotated[
         bool, typer.Option("--everyone", help="Also block this claim for every author")
     ] = False,
+    person: Annotated[
+        str | None,
+        typer.Option(
+            "--person",
+            metavar="PERSON_ID",
+            help="Erase a person: everything they wrote and their account",
+        ),
+    ] = None,
+    yes: Annotated[bool, typer.Option("--yes", help="Confirm a --person erasure")] = False,
+    as_json: JsonOption = False,
     directory: DirOption = Path("."),
 ) -> None:
     """Erase one item and block its author from re-adding it; with --everyone, block it for
@@ -814,48 +842,177 @@ def forget(
     re-checked, and co-contributors who read it are notified. An item merged into another is
     erased from it, its merged entry's author counting as its author. In remote mode the team
     server erases it, as you; an id it does not hold that this machine's store does (an item
-    from before you joined the team) is erased here, as without a server."""
+    from before you joined the team) is erased here, as without a server.
+
+    With --person and --yes, erase a person instead (yourself, or anyone as an admin):
+    everything they wrote, their account, keys, tokens, votes and notices. It cannot be
+    undone. Erasing yourself in remote mode also removes this machine's copies and signs
+    out. Either way it prints the erasure report: what was erased (a claim only where you
+    read it), the messages that carried it, the sources Hivewise does not own, and each
+    surface's state; --json prints the report alone."""
+    if (item_id is None) == (person is None):
+        _usage(_FORGET_ONE)
+    if person is not None:
+        if everyone:
+            _usage(_FORGET_EVERYONE)
+        if not yes:
+            _usage(_FORGET_YES)
+        _forget_person(person, as_json=as_json, directory=directory)
+        return
+    assert item_id is not None
+    forgotten = item_id
 
     def body(solo: Solo) -> int:
-        target_id = _merged_target(solo, item_id)
         with _withdrawal_classifier(solo) as classifier:
             context = team.ingest_context(solo, classifier)
-            erasure, withdrawal = forget_item(
+            report = forget_reported(
                 solo.store,
-                item_id,
+                forgotten,
                 person_id=solo.person_id,
                 everyone=everyone,
+                reader=solo.reader,
                 context=context,
                 actor=solo.person_id,
             )
-        lines = _withdrawal_lines(
-            "forgot",
-            item_id,
-            merged=target_id is not None,
-            merged_into=target_id,
-            tombstones=erasure.tombstones,
-            unlinked=erasure.unlinked,
-            restored=withdrawal.restored,
-            rechecked=len(withdrawal.rechecked),
-            notified=len(withdrawal.notified),
-            deferred=len(withdrawal.deferred),
-        )
-        for line in lines:
-            typer.echo(line)
+        _echo_report(report, as_json=as_json)
         return 0
 
     def remote_body(solo: Solo, remote: Remote) -> int:
         def on_server() -> int:
-            path = "/v1/items/" + segment(item_id) + "/forget"
+            path = "/v1/items/" + segment(forgotten) + "/forget"
             report = model(remote.post(path, {"everyone": everyone}), ErasureReportView)
-            if report.summary is not None:
-                _echo_summary("forgot", report.summary)
+            _echo_report(report, as_json=as_json)
             return 0
 
-        return _erase_remote_or_local(solo, item_id, on_server, body)
+        return _erase_remote_or_local(solo, forgotten, on_server, body)
 
-    if _with_remote(directory, remote_body, not_found=item_id):
+    if _with_remote(directory, remote_body, not_found=forgotten):
         return
+    _with_solo(directory, body)
+
+
+def _forget_person(person_id: str, *, as_json: bool, directory: Path) -> None:
+    """`kb forget --person PERSON_ID --yes`: the person erased, as the `[solo]` person, here
+    or on the team server; a member who erases themself there also erases this machine's
+    copies (`_erase_this_machine`)."""
+
+    def erase(solo: Solo) -> ErasureReportView:
+        with _withdrawal_classifier(solo) as classifier:
+            context = team.ingest_context(solo, classifier)
+            return forget_person_reported(
+                solo.store,
+                person_id,
+                runner=solo.person_id,
+                reader=solo.reader,
+                context=context,
+                actor=solo.person_id,
+            )
+
+    def body(solo: Solo) -> int:
+        _echo_report(erase(solo), as_json=as_json)
+        return 0
+
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        path = "/v1/persons/" + segment(person_id) + "/forget"
+        _echo_report(model(remote.post(path, {}), ErasureReportView), as_json=as_json)
+        if person_id != solo.person_id or solo.on_team_store:
+            return 0
+        return _erase_this_machine(solo, erase)
+
+    if _with_remote(directory, remote_body, not_found=person_id):
+        return
+    _with_solo(directory, body)
+
+
+def _erase_this_machine(solo: Solo, erase: Callable[[Solo], ErasureReportView]) -> int:
+    """After the team server erased the `[solo]` person (decision 10): their rows in the
+    local store (`erase`), every local copy of those items and every queued, refused and
+    rejected batch's items (`drop_tombstoned`: a queued batch is its items' only copy, and
+    no local row names it), then the saved session and any sign-in in progress. One stderr
+    line counts the copies and names what stays, so stdout stays the server's report.
+
+    A failure here prints its type on stderr and exits 1; the server's erasure stands.
+    """
+    try:
+        local = erase(solo)
+        ids = [view.item_id for view in local.items]
+        ids += [item.core.id for batch in queued(solo) for item in batch.items]
+        ids += [*refused_ids(solo), *rejected_ids(solo)]
+        dropped = drop_tombstoned(solo, ids)
+        forget_session(solo.directory)
+        forget_pending(solo.directory)
+    except (HivewiseError, OSError) as exc:
+        typer.echo(f"this machine's copies not removed ({type(exc).__name__})", err=True)
+        return 1
+    typer.echo(
+        f"this machine: {len(local.items) + dropped} local copies removed and signed out; "
+        "kb.toml, the device key, the needs-review records and the harvest cursors remain; "
+        "delete this directory to remove them",
+        err=True,
+    )
+    return 0
+
+
+@app.command(name="erasure")
+def erasure_command(
+    item_ids: Annotated[list[str] | None, typer.Argument(show_default=False)] = None,
+    person: Annotated[
+        str | None,
+        typer.Option(
+            "--person", metavar="PERSON_ID", help="The messages addressed to an erased person"
+        ),
+    ] = None,
+    as_json: JsonOption = False,
+    directory: DirOption = Path("."),
+) -> None:
+    """List the messages of an erasure, read again later: each message that carried one of
+    the erased items, or, with --person (an admin's), that was addressed to the erased
+    person, with its state: pending while the worker has yet to delete it, and a reference
+    to delete it by hand where it could not be deleted and you read what it named. For the
+    person who erased the items, or an admin. In remote mode the team server answers."""
+    ids = list(item_ids or [])
+    if bool(ids) == (person is not None):
+        _usage(_ERASURE_ONE)
+
+    def echo(lines: list[MessageLine]) -> None:
+        if as_json:
+            typer.echo(json.dumps([line.model_dump(mode="json") for line in lines], indent=2))
+            return
+        for line in lines:
+            typer.echo(_message_line(line))
+
+    def remote_body(solo: Solo, remote: Remote) -> int:
+        if person is not None:
+            path = "/v1/persons/" + segment(person) + "/erasure"
+            echo(models(remote.get(path), MessageLine))
+            return 0
+        found: dict[str, MessageLine] = {}
+        for item_id in ids:
+            path = "/v1/items/" + segment(item_id) + "/erasure"
+            for line in models(remote.get(path), MessageLine):
+                found.setdefault(line.id, line)
+        echo(list(found.values()))
+        return 0
+
+    named = person if person is not None else (ids[0] if len(ids) == 1 else None)
+    if _with_remote(directory, remote_body, not_found=named):
+        return
+
+    def body(solo: Solo) -> int:
+        # The context classifies nothing, so it has no spend to keep.
+        context = team.ingest_context(solo, build_classifier(solo.config))
+        lines = erasure_status(
+            solo.store,
+            item_ids=ids,
+            recipient=person,
+            person_id=solo.person_id,
+            reader=solo.reader,
+            context=context,
+            actor=solo.person_id,
+        )
+        echo(lines)
+        return 0
+
     _with_solo(directory, body)
 
 
