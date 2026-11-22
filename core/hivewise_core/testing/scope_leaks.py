@@ -74,6 +74,7 @@ from hivewise_core.questions import (
 from hivewise_core.records import (
     Dispute,
     KeyRecord,
+    MessageKind,
     MessageState,
     Notice,
     NoticeKind,
@@ -139,8 +140,13 @@ ACME = Scope(kind="org", id="acme")
 # Where every contract question is asked: a synthetic chat thread.
 ASKED_AT = "https://chat.example.test/t/leaks"
 # What an erasure report must never show a runner who reads no team: the seeded platform
-# members' claims, a team scope, a session source's link and a co-contributor's name.
-OUTSIDE = ("Thursday", "Tuesday", "team:platform", "session://", "Alice")
+# members' claims, a team scope, a session source's link, alice's name, and "Carol", the
+# co-contributor name of the entry `merge_copy` puts into the hidden item before each test
+# that probes it erases that item.
+OUTSIDE = ("Thursday", "Tuesday", "team:platform", "session://", "Alice", "Carol")
+# An UNDELETABLE kept reply's ref (`slack:<channel>:<ts>`): location metadata whose channel
+# id an admin reading no scope must never be shown (rulings R3-1 and R4-1).
+KEPT_REF = "slack:C0PLATFORM:1700000000.000100"
 
 
 @dataclass
@@ -212,6 +218,24 @@ def _stored(store: Store, item_id: str) -> Item:
     item = store.get(item_id, SOLO)
     assert item is not None
     return item
+
+
+def merge_copy(store: Store, target: Item, author: Author, *, at: datetime) -> str:
+    """A copy by `author` merged into `target`, with a session source and no corroborator,
+    so `author` is the target's one co-contributor; the copy's id."""
+    copy = make_item(claim=f"{author.display_name}'s copy of it.", author=author)
+    link = f"session://{author.person_id}"
+    source = Source(type="session", link=link, excerpt="said so", captured_at=at)
+    store.merge(
+        target.core.id,
+        copy.core.id,
+        [source],
+        None,
+        author=author,
+        content_hash=copy.content_hash,
+        actor="test",
+    )
+    return copy.core.id
 
 
 def _forgotten(
@@ -1487,52 +1511,68 @@ class ScopeLeakContract:
     def test_a_self_erasure_report_hides_what_its_runner_cannot_read(
         self, store: Store, clock: FakeClock, seeded: Seeded
     ) -> None:
-        # Dave wrote a platform item, approved by alice, in a team he is not in.
+        # Dave wrote a platform item, approved by alice, in a team he is not in; carol, a
+        # reader, merged a copy into it, so it has one co-contributor.
         daves = seeded.members["platform"][1]
+        merge_copy(store, daves, CAROL, at=clock.now)
         report = _erased(store, "p4", runner="p4", context=_context(clock))
         dumped = report.model_dump_json()
         leaked = any(text in dumped for text in OUTSIDE)
         assert not leaked
         [view] = [v for v in report.items if v.item_id == daves.core.id]
-        assert view.shown is False
+        assert view.shown is False and view.co_contributor_count == 1
         assert store.get(daves.core.id, SOLO) is None
 
     def test_an_admins_erasure_report_holds_ids_and_counts_only(
         self, store: Store, clock: FakeClock, seeded: Seeded
     ) -> None:
         # Root, an admin in no team, erases alice, whose items are in person:p1 and
-        # team:platform.
-        hers = [seeded.items["person:p1"], seeded.members["platform"][0]]
+        # team:platform. Carol merged a copy into the platform one; alice holds a candidate
+        # in her own queue; and a Slack reply alice was kept, citing her platform item, could
+        # not be deleted.
+        mine, platform = seeded.items["person:p1"], seeded.members["platform"][0]
+        merge_copy(store, platform, CAROL, at=clock.now)
+        queued = make_item(
+            Status.CANDIDATE, claim="Alice queued a platform rollback note.", author=ALICE
+        )
+        store.put_candidate(queued)
+        reply = OutboxMessage.build(
+            id=new_item_id(),
+            kind=MessageKind.APP_REPLY,
+            recipients=["p1"],
+            item_id=platform.core.id,
+            state=MessageState.UNDELETABLE,
+            created_at=clock.now,
+            not_before=clock.now,
+            transport_ref=KEPT_REF,
+            named_scopes=[str(PLATFORM)],
+        )
+        store.put_message(reply, actor="seed")
         report = _erased(store, "p1", runner="p0", context=_context(clock))
         dumped = report.model_dump_json()
-        texts = (*(item.core.claim for item in hers), "person:p1", *OUTSIDE)
-        leaked = any(text in dumped for text in texts)
+        claims = (mine.core.claim, platform.core.claim, queued.core.claim)
+        refs = (KEPT_REF, KEPT_REF.split(":")[1])  # the ref, and its channel id alone
+        leaked = any(text in dumped for text in (*claims, "person:p1", *refs, *OUTSIDE))
         assert not leaked
-        assert len(report.items) == 2 and all(not view.shown for view in report.items)
-        assert sorted(view.item_id for view in report.items) == sorted(_ids(hers))
+        hers = sorted(_ids([mine, platform, queued]))
+        assert sorted(view.item_id for view in report.items) == hers
+        assert all(not view.shown for view in report.items)
+        # An admin is never shown someone's review queue.
+        [candidate] = [v for v in report.items if v.item_id == queued.core.id]
+        assert candidate.shown is False
+        [counted] = [v for v in report.items if v.item_id == platform.core.id]
+        assert counted.co_contributor_count == 1
+        # The positive control: the reply is listed, by id and state alone.
+        [line] = [m for m in report.messages if m.id == reply.id]
+        assert line.state is MessageState.UNDELETABLE
+        assert all(m.ref is None for m in report.messages)
 
     def test_a_merged_ids_target_is_named_only_to_a_reader(
         self, store: Store, clock: FakeClock, seeded: Seeded
     ) -> None:
         target = seeded.items["team:platform"]
-
-        def merged(author: Author) -> str:
-            """A copy by `author` merged into the platform item; the copy's id."""
-            copy = make_item(claim=f"{author.display_name}'s copy of it.", author=author)
-            link = f"session://{author.person_id}"
-            source = Source(type="session", link=link, excerpt="said so", captured_at=clock.now)
-            store.merge(
-                target.core.id,
-                copy.core.id,
-                [source],
-                None,
-                author=author,
-                content_hash=copy.content_hash,
-                actor="test",
-            )
-            return copy.core.id
-
-        carols, daves = merged(CAROL), merged(DAVE)
+        carols = merge_copy(store, target, CAROL, at=clock.now)
+        daves = merge_copy(store, target, DAVE, at=clock.now)
         context = _context(clock)
         # The positive control: carol, a reader of the target, is told where hers went.
         shown = _forgotten(store, carols, person_id="p3", context=context)
@@ -1602,6 +1642,10 @@ class ScopeLeakContract:
         store.open_dispute(dispute, actor="seed")
         context = dataclasses.replace(_context(clock), owners=_deploys("p1", "p3"))
         report = _erased(store, "p1", runner=runner, context=context)
+        if runner == "p0":
+            dumped = report.model_dump_json()
+            leaked = any(text in dumped for text in (dispute.id, str(PLATFORM)))
+            assert not leaked
         # The positive control: it was rerouted, whoever ran the erasure.
         rerouted = store.get_dispute(dispute.id)
         assert rerouted is not None and rerouted.owner == "p3"
