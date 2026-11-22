@@ -39,6 +39,7 @@ from hivewise_core.disputes import reroute_open_disputes
 from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound
 from hivewise_core.ingest_context import (
     INGEST_READER,
+    KEPT_REPLY_TRANSPORT,
     IngestContext,
     audit,
     is_team_source,
@@ -641,6 +642,16 @@ _ERASURE_ACTIONS = frozenset(
 # browser and agent memory, and a team source's meetings or Slack.
 _NOT_OWNED_TYPES = frozenset({SESSION_SOURCE, MEMORY_SOURCE, *TEAM_SOURCE_TYPES})
 
+# The names a stored ref may start with, `<name>:<the transport's own ref>`: the server's
+# transports (`SlackTransport.name`, `EmailTransport.name`, which core cannot import; pinned
+# against their source by the report's tests) and a kept reply's. Any other text before a
+# ref's first `:`, such as an unchained Slack ref's channel id, is location metadata, never a
+# transport name.
+TRANSPORT_NAMES = frozenset({KEPT_REPLY_TRANSPORT, "email"})
+
+# Neither an id nor a recipient: a later read names nothing to read.
+_NOTHING_NAMED = "erasure_status takes item ids or a recipient"
+
 ItemHow = Literal["forgotten", "declined", "discarded"]
 
 
@@ -802,10 +813,13 @@ def in_own_queue(store: Store, item: Item, *, runner: str, context: IngestContex
 
 
 def _message_line(message: OutboxMessage, reader: Reader) -> MessageLine:
-    """The message as a report lists it: ids, its state and fixed words. The ref only of an
-    UNDELETABLE row whose record names some scope and every scope in it the reader reads."""
+    """The message as a report lists it: ids, its state and fixed words. `transport` is the
+    text before the ref's first `:` only when it is one of `TRANSPORT_NAMES`, else None. The
+    ref only of an UNDELETABLE row whose record names some scope and every scope in it the
+    reader reads."""
     ref = message.transport_ref
-    transport = ref.partition(":")[0] if ref is not None and ":" in ref else None
+    prefix, separator, _ = (ref or "").partition(":")
+    transport = prefix if separator and prefix in TRANSPORT_NAMES else None
     scopes = message.named_scopes
     readable = bool(scopes) and all(reader.can_read(scope) for scope in scopes or ())
     shown = ref if message.state is MessageState.UNDELETABLE and readable else None
@@ -814,7 +828,7 @@ def _message_line(message: OutboxMessage, reader: Reader) -> MessageLine:
         kind=message.kind,
         state=message.state,
         pending=message.state is MessageState.RECALL,
-        transport=None if transport is None else one_line_safe(transport),
+        transport=transport,
         ref=None if shown is None else one_line_safe(shown),
         error=None if message.error is None else one_line_safe(message.error),
     )
@@ -896,8 +910,11 @@ def _report(
     viewed: Sequence[_Viewed],
     messages: list[MessageLine],
 ) -> ErasureReportView:
-    """The report: the shown views in the order given, then every hidden one by item id, so
-    a hidden view's place tells no one what kind of row it was."""
+    """The report: the shown views in the order given, then every hidden one by item id.
+    The order alone tells no one whether a hidden view was an authored row, a merged entry
+    or a declined item; its `co_contributor_count`, which an id and counts may carry, can
+    (an entry's is always 0), so the order hides those kinds from each other only among
+    hidden views whose counts match."""
     shown = [each for each in viewed if each.view.shown]
     hidden = sorted((each for each in viewed if not each.view.shown), key=lambda e: e.view.item_id)
     return ErasureReportView(
@@ -1103,8 +1120,11 @@ def erasure_status(
     `on_behalf_of` of an audit row of that id that erased it (`_ERASURE_ACTIONS`). For
     `recipient`, an admin alone, since the person erased can no longer sign in. Anyone else
     gets `NotAuthorised`, audited `refused_erasure_status` with no item id, outside any
-    batch; an id no one erased answers the same.
+    batch; an id no one erased answers the same. A call naming neither ids nor a recipient
+    is a caller's error, `ValueError`, raised before any check or read.
     """
+    if not item_ids and recipient is None:
+        raise ValueError(_NOTHING_NAMED)
     admin = context.graph.is_admin(person_id)
     allowed = admin or (
         recipient is None and all(_erased_by(store, item_id, person_id) for item_id in item_ids)

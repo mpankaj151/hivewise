@@ -12,9 +12,11 @@ line (Review Focus 5). The later read of the messages is for the eraser or an ad
 from __future__ import annotations
 
 import dataclasses
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
@@ -654,6 +656,61 @@ def test_the_later_read_is_for_the_eraser_or_an_admin(store: Store, clock: FakeC
     with pytest.raises(NotAuthorised):  # a person's messages are an admin's alone
         status("p1", recipient="p1")
     assert store.query_audit()[-1].action == "refused_erasure_status"
+
+
+@pytest.mark.parametrize("runner", ["p0", "p3", "p4"])
+def test_a_later_read_naming_nothing_is_a_callers_error(
+    store: Store, clock: FakeClock, runner: str
+) -> None:
+    # No ids and no recipient would pass every runner's check vacuously.
+    audited = len(store.query_audit())
+    with pytest.raises(ValueError):
+        erasure_status(
+            store,
+            person_id=runner,
+            reader=team_graph().reader(runner),
+            context=context(store, clock),
+            actor=runner,
+        )
+    assert len(store.query_audit()) == audited  # refused before any check, unaudited
+
+
+@pytest.mark.parametrize(("runner", "shown"), [("p0", False), ("p1", True)])
+def test_an_unchained_ref_names_no_transport(
+    store: Store, clock: FakeClock, runner: str, shown: bool
+) -> None:
+    # A ref no chain prefixed starts with a channel id, which is location metadata.
+    item = kept(store, "Alice's platform claim.", author=ALICE)
+    notice = notice_for_item(item, kind=NoticeKind.CONTESTED, recipient="p1", now=T0)
+    store.put_notice(notice, actor="seed")
+    message = _sent(
+        store,
+        recipient="p1",
+        created=clock,
+        kind=MessageKind.NOTICE,
+        notice_id=notice.id,
+        item_id=item.core.id,
+        state=MessageState.UNDELETABLE,
+        transport_ref="C0123:1700000000.000100",
+        named_scopes=["team:platform"],
+    )
+    [line] = message_lines(store, reader=team_graph().reader(runner), item_ids=[item.core.id])
+    assert (line.id, line.transport) == (message.id, None)
+    leaked = "C0123" in line.model_dump_json()
+    assert leaked is shown  # only in the ref, and only for a reader of its scope
+    if not shown:
+        assert line.ref is None
+
+
+def test_transport_names_are_the_servers_transports() -> None:
+    # Core cannot import the server, so its transports' names are read from their source.
+    root = Path(__file__).resolve().parents[2] / "server" / "hivewise_server" / "transports"
+    names = {
+        match
+        for module in ("slack.py", "email.py")
+        for match in re.findall(r'^    name = "([a-z]+)"$', (root / module).read_text(), re.M)
+    }
+    assert names == set(erasure.TRANSPORT_NAMES)
 
 
 def _strings(value: object) -> Iterator[str]:
