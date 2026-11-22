@@ -458,9 +458,10 @@ def _erase_person_records(store: Store, erasing: PersonPlan, done: _Erasing) -> 
             store.revoke_token(token.token_id, revoked_at=team.now(), actor=actor)
         done.tokens.append(token.token_id)
     done.notices = store.delete_notices_to(person_id, actor=actor)
-    # The scope of each row this erasure may have removed, for each retired row's record.
-    removed = [*erasing.authored, *erasing.held_signed]
-    known = {item.core.id: str(item.core.scope) for item in removed}
+    # The scope of each row this erasure may have forgotten, discarded or declined, for each
+    # retired row's record.
+    touched = [*erasing.authored, *erasing.held_signed]
+    known = {item.core.id: str(item.core.scope) for item in touched}
     for message in store.list_messages(recipient=person_id, states=_RETIRED_STATES):
         if not _direct(message, person_id):
             continue

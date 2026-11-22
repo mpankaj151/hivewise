@@ -647,12 +647,30 @@ def test_notices_and_direct_messages_to_them_go(store: Store, clock: FakeClock) 
 
     noticed = dict(kind=MessageKind.NOTICE, notice_id=to_carol.id, item_id=item.core.id)
     ruled = dict(kind=MessageKind.DISPUTE_THREAD, dispute_id=new_item_id(), event="ruled")
+    failed = dict(state=MessageState.FAILED, attempts=1, error="TransportError")
     carols = [
         message("p3", sent=True, **noticed),
         message("p3", sent=False, **noticed),
         message("p3", sent=True, **ruled),
+        message("p3", sent=True, kind=MessageKind.REVIEW_QUEUE, source="standup"),
+        message("p3", sent=False, **noticed, **failed),  # tried once: it may have arrived
     ]
     alices = message("p1", sent=True, **ruled)
+    # A dispute's group thread holding her is the notifier's to settle (decision 6).
+    group = OutboxMessage(
+        id=new_item_id(),
+        kind=MessageKind.DISPUTE_THREAD,
+        dispute_id=new_item_id(),
+        event="opened",
+        recipients=["p3", "p1"],
+        created_at=T0,
+        not_before=T0,
+        state=MessageState.SENT,
+        attempts=1,
+        sent_at=T0,
+        transport_ref="thread",
+    )
+    store.put_message(group, actor="seed")
     alices_notices = store.list_notices("p1", include_dismissed=True)
 
     done = forget_person(store, "p3", runner="p0", context=context(store, clock), actor="p0")
@@ -663,8 +681,15 @@ def test_notices_and_direct_messages_to_them_go(store: Store, clock: FakeClock) 
         got = store.get_message(sent.id)
         assert got is not None
         states.append(got.state)
-    assert states == [MessageState.RECALL, MessageState.CANCELLED, MessageState.RECALL]
+    assert states == [
+        MessageState.RECALL,
+        MessageState.CANCELLED,
+        MessageState.RECALL,
+        MessageState.RECALL,
+        MessageState.UNDELETABLE,
+    ]
     assert store.get_message(alices.id) == alices
+    assert store.get_message(group.id) == group
     assert store.list_notices("p1", include_dismissed=True) == alices_notices
     assert done.notices == 2 and sorted(done.retired) == sorted(m.id for m in carols)
 
@@ -726,8 +751,23 @@ def test_a_failure_inside_the_batch_leaves_everything(  # Review Focus 3
     _key(store, "p3")
     _token(store, "person", "p3")
     store.record_vote(alices.core.id, CAROL_HUMAN, "wrong", None, actor="seed")
-    store.put_notice(
-        notice_for_item(alices, kind=NoticeKind.CONTESTED, recipient="p3", now=T0), actor="seed"
+    notice = notice_for_item(alices, kind=NoticeKind.CONTESTED, recipient="p3", now=T0)
+    store.put_notice(notice, actor="seed")
+    store.put_message(
+        OutboxMessage(
+            id=new_item_id(),
+            kind=MessageKind.NOTICE,
+            notice_id=notice.id,
+            item_id=alices.core.id,
+            recipients=["p3"],
+            created_at=T0,
+            not_before=T0,
+            state=MessageState.SENT,
+            attempts=1,
+            sent_at=T0,
+            transport_ref="r",
+        ),
+        actor="seed",
     )
     before = snapshot(store)
 

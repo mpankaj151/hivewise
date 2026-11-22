@@ -67,7 +67,8 @@ def snapshot(store: Store) -> object:
     """What an erasure of Carol touches, as the store holds it now: each of her items' id and
     status, her Person record and whether she is erased, her keys, each of her tokens'
     `revoked_at`, the votes on her items and every vote of hers, her notices (dismissed
-    included), and whether a tombstone blocks each of her claims."""
+    included), every message addressed to her, in every state, and whether a tombstone
+    blocks each of her claims."""
     person_id = "p3"
     items = sorted(
         store.items_of_person(person_id, names=["Carol C."]), key=lambda item: item.core.id
@@ -87,6 +88,7 @@ def snapshot(store: Store) -> object:
         [store.list_votes(item.core.id) for item in items],
         store.votes_of(principals, person_id=person_id),
         store.list_notices(person_id, include_dismissed=True),
+        store.list_messages(recipient=person_id),
         [blocked(store, item.core.claim, item.core.author, item.core.scope) for item in items],
     )
 

@@ -819,10 +819,10 @@ def kb_add(
     screen sees it. The candidate is put in one batch that first checks again for a
     tombstone or an erased author (`erased_person`), since either may land during the
     screen call: either is `blocked` with nothing written. The source link and `project`
-    are stored deterministically redacted
-    too, masks and all (R42), and as one safe line, since a reviewer's terminal prints
-    them; a project given as a git remote is normalised first (`normalise_project`), and
-    one that cleans to nothing is stored as none. A flagged claim waits as
+    are stored deterministically redacted too, masks and all (R42), and as one safe line,
+    since a reviewer's terminal prints them; a project given as a git remote is normalised
+    first (`normalise_project`), and one that cleans to nothing is stored as none. A
+    flagged claim waits as
     `injection_suspect`, for explicit review. Raises `ValueError` for an open_question, an
     empty claim or a link that cleans to nothing, and `BudgetExhausted`, making no screen
     call, once `screen_budget` is spent; a call that starts within it finishes (R40). A

@@ -633,13 +633,18 @@ class _SourceHarvest:
             for item in self.store.list_candidates(None, harvester_ids=[self.harvester_id])
         }
         known |= self.queued_hashes
-        # Read only when a name can match: one erased-set lookup per person.
-        unlinked = any(candidate.core.author.person_id is None for candidate in result.candidates)
-        gone = [
-            (person.person_id, normalised_names(person.identities.speaker_names))
-            for person in (persons if unlinked else ())
-            if self.store.is_erased(person.person_id)
+        # One erased-set lookup per person whose speaker names hold an unlinked author's name.
+        spoken = normalised_names(
+            candidate.core.author.display_name
+            for candidate in result.candidates
+            if candidate.core.author.person_id is None
+        )
+        named = [
+            (person.person_id, names)
+            for person in persons
+            if (names := normalised_names(person.identities.speaker_names)) & spoken
         ]
+        gone = [(person_id, names) for person_id, names in named if self.store.is_erased(person_id)]
         added: set[str] = set()
         queued = skipped = erased = 0
         for candidate in result.candidates:

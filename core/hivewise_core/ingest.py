@@ -33,9 +33,8 @@ expert who was erased is routed past, in the write batch.
 
 A rejection (steps 1 and 2, the in-flight checks, and the pre-step's id conflict) is
 audited as `reject_<reason>`, its candidate row is discarded, and it is reported in the
-result. Every
-discard here, a merge's included, is of a candidate row only when there is one: an item
-pushed to the server arrives without one.
+result. Every discard here, a merge's included, is of a candidate row only when there is
+one: an item pushed to the server arrives without one.
 
 A same-scope `duplicate` label is terminal: the candidate merges into that neighbour and is
 discarded, and no later pair is classified. Otherwise the candidate is written once, with
