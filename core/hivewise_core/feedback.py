@@ -33,6 +33,7 @@ from hivewise_core.ingest_context import (
     audit,
     audit_skipped,
     dismiss_item_notices,
+    erased_person,
     has_open_notice,
     notice_for_item,
     post_notice,
@@ -176,6 +177,22 @@ def settle_live(
     dismiss_item_notices(store, item.core.id, NoticeKind.CONTESTED, now=context.now(), actor=actor)
 
 
+# The principal-id prefixes a token's principal carries, before its token id.
+_TOKEN_PRINCIPALS = ("agent:", "bot:")
+
+
+def _gone(store: Store, principal: Principal) -> bool:
+    """Whether the principal may no longer vote: its person is erased (`erased_person`), or
+    its id is `agent:<token id>` or `bot:<token id>` of a stored token since revoked."""
+    if erased_person(store, principal.person_id):
+        return True
+    for prefix in _TOKEN_PRINCIPALS:
+        if principal.id.startswith(prefix):
+            token = store.get_token(principal.id.removeprefix(prefix))
+            return token is not None and token.revoked_at is not None
+    return False
+
+
 def _live(item: Item) -> Item:
     """The item, if it is live; StoreError naming its status otherwise."""
     if item.status not in LIVE_STATUSES:
@@ -229,7 +246,10 @@ def kb_feedback(
     may be a model call; a flagged note is stored with its vote as injection_suspect, and
     the vote still counts. The vote, the trust and, for a human's "wrong" vote that brings
     an active item's distinct human "wrong" votes to the threshold, the contest and its
-    notice are then written in one batch.
+    notice are then written in one batch. A principal gone during the screen call (its
+    person erased, or its token revoked: `_gone`, read in that batch) writes nothing: it is
+    audited `refused_feedback` after the batch and answered `NotFound`, as an unreadable
+    item is.
     """
     item = store.get(item_id, reader)
     if item is None or item.status is Status.CANDIDATE or item.core.kind is Kind.OPEN_QUESTION:
@@ -245,28 +265,35 @@ def kb_feedback(
     with store.batch():
         # Read again under the write lock: the item may have changed during the screen call.
         current = _live(_row(store, item_id))
-        store.record_vote(
-            item_id,
-            principal,
-            value,
-            stored_note,
-            flags=[INJECTION_SUSPECT] if flagged else [],
-            actor=actor,
-        )
-        votes = store.list_votes(item_id)
-        updated = store.update_state(
-            item_id,
-            trust=compute_trust(current, votes, authority=context.source_authority),
-            actor=actor,
-        )
-        if (
-            value == "wrong"
-            and principal.kind == "human"
-            and updated.status is Status.ACTIVE
-            and contested_by_votes(store, item_id, context=context)
-        ):
-            set_contested(store, updated, context=context, actor=actor)
-            updated = _row(store, item_id)
+        # A voter erased, or a token revoked, during the screen call writes nothing.
+        refused = _gone(store, principal)
+        if not refused:
+            store.record_vote(
+                item_id,
+                principal,
+                value,
+                stored_note,
+                flags=[INJECTION_SUSPECT] if flagged else [],
+                actor=actor,
+            )
+            votes = store.list_votes(item_id)
+            updated = store.update_state(
+                item_id,
+                trust=compute_trust(current, votes, authority=context.source_authority),
+                actor=actor,
+            )
+            if (
+                value == "wrong"
+                and principal.kind == "human"
+                and updated.status is Status.ACTIVE
+                and contested_by_votes(store, item_id, context=context)
+            ):
+                set_contested(store, updated, context=context, actor=actor)
+                updated = _row(store, item_id)
+    if refused:
+        # Outside any batch, so the refusal's audit stands; answered as an unreadable item.
+        audit(store, action="refused_feedback", item_id=item_id, actor=actor, now=context.now())
+        raise NotFound(item_id)
     return FeedbackResult(
         item_id=item_id,
         trust=updated.trust,

@@ -8,9 +8,15 @@ every held item their keys signed that someone else wrote, declined. A kept row 
 with tombstones under every author key of the erasure (`person_stones`, decision 3); a
 candidate or expired row goes with none (decision 4). Corroborators who read an item are told.
 
+Then the person themself goes, in the same batch: their votes (each item's trust recomputed),
+their tokens (revoked), their notices and direct messages, their keys and their Person
+record, whose id joins the store's erased-persons set, so no write in flight brings them back
+(ruling R10-1). Team sources they own are listed, not changed (decision 7).
+
 One batch holds every write, in the context of the team without the person, so no notice,
-routing or reader check names them; the re-checks run after it commits (the Erasure
-constraints' "one batch, then the model"). Authority is core's: the person, or an admin.
+routing or reader check names them; the re-checks and the reroutes of the questions and
+disputes they held run after it commits (the Erasure constraints' "one batch, then the
+model"). Authority is core's: the person, or an admin.
 """
 
 from __future__ import annotations
@@ -20,10 +26,21 @@ from collections.abc import Callable, Iterable, Sequence
 
 from pydantic import BaseModel
 
-from hivewise_core.errors import NotAuthorised, NotFound
-from hivewise_core.ingest_context import INGEST_READER, IngestContext, audit, recall_for_item
+from hivewise_core.disputes import reroute_open_disputes
+from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound
+from hivewise_core.ingest_context import (
+    INGEST_READER,
+    IngestContext,
+    audit,
+    recall_for_item,
+    retire_message,
+)
+from hivewise_core.questions import reroute_open_questions
 from hivewise_core.records import (
     KeyRecord,
+    MessageKind,
+    MessageState,
+    OutboxMessage,
     Person,
     TokenRecord,
     TombstoneKind,
@@ -33,6 +50,7 @@ from hivewise_core.records import (
 )
 from hivewise_core.schema import Author, Item, MergedSource, Status, normalise_claim
 from hivewise_core.store import Store
+from hivewise_core.trust import compute_trust
 from hivewise_core.withdrawal import (
     _co_contributor_notices,
     _decline_writes,
@@ -47,6 +65,13 @@ _NOT_THE_PERSON = "not the person or an admin"
 # A row of these statuses is someone's private review queue: removed with no tombstone.
 _UNKEPT = frozenset({Status.CANDIDATE, Status.EXPIRED})
 
+# The states of a message to the person that is retired: what may still be sent, or was sent
+# or tried.
+_RETIRED_STATES = frozenset({MessageState.PENDING, MessageState.SENT, MessageState.FAILED})
+
+# The kinds of message addressed to one person alone.
+_DIRECT_KINDS = frozenset({MessageKind.NOTICE, MessageKind.REVIEW_QUEUE})
+
 
 class PersonPlan(BaseModel):
     """What erasing the person will touch, read before anything is written."""
@@ -58,9 +83,9 @@ class PersonPlan(BaseModel):
     corroborations: list[tuple[str, str]]  # theirs, in targets that are not `authored`
     held_signed: list[Item]  # HELD, signed by a key of theirs, not `authored`
     keys: list[KeyRecord]
-    tokens: list[TokenRecord] = []  # Task 6 fills these three
-    votes: list[Vote] = []
-    sources_owned: list[str] = []
+    tokens: list[TokenRecord] = []  # owned or bound, revoked or not
+    votes: list[Vote] = []  # cast by them, or by any token of theirs (decision 5)
+    sources_owned: list[str] = []  # team sources they own or are the delegate of
 
 
 class PersonErasure(BaseModel):
@@ -79,15 +104,15 @@ class PersonErasure(BaseModel):
     rechecked: list[str]
     deferred: list[str]
     notified: list[str]  # co-contributors sent a notice, in write order
-    keys: list[str] = []  # Task 6 fills these eight
-    tokens: list[str] = []
-    votes: int = 0
-    notices: int = 0
-    retired: list[str] = []
+    keys: list[str] = []  # their keys deleted, by id
+    tokens: list[str] = []  # their tokens, every one now revoked, by id
+    votes: int = 0  # their votes deleted
+    notices: int = 0  # notices to them deleted
+    retired: list[str] = []  # their direct messages `retire_message` wrote, by id
     questions_rerouted: list[str] = []
     disputes_rerouted: list[str] = []
-    sources_owned: list[str] = []
-    reroute_deferred: bool = False  # Task 6: a reroute after the batch failed
+    sources_owned: list[str] = []  # listed, not changed (decision 7)
+    reroute_deferred: bool = False  # a reroute after the batch failed, audited
 
 
 def authorise_person_erasure(
@@ -127,6 +152,11 @@ def resolve_person(store: Store, person: Person) -> PersonPlan:
     merged into someone else's item is theirs too; `corroborations` leaves out `authored`
     targets as well. `held_signed` is each HELD item a key of theirs signed that is not
     `authored`, once, by id.
+
+    `tokens` is every token they own or are bound to. `votes` is every vote cast by them or
+    by a token of theirs (decision 5): its principal's person is theirs, or its principal id
+    is theirs, `agent:<their id>`, or `agent:<token id>` or `bot:<token id>` of one of those
+    tokens. `sources_owned` names each stored team source whose owner or delegate they are.
     """
     person_id = person.person_id
     names = person.identities.speaker_names
@@ -139,6 +169,12 @@ def resolve_person(store: Store, person: Person) -> PersonPlan:
         for item in store.items_signed_by(key.key_id):
             if item.status is Status.HELD and item.core.id not in own:
                 held.setdefault(item.core.id, item)
+    tokens = store.list_tokens(person_id)
+    principal_ids = [
+        person_id,
+        f"agent:{person_id}",
+        *(f"{prefix}:{token.token_id}" for token in tokens for prefix in ("agent", "bot")),
+    ]
     return PersonPlan(
         person=person,
         authored=authored,
@@ -151,6 +187,13 @@ def resolve_person(store: Store, person: Person) -> PersonPlan:
         ],
         held_signed=[held[item_id] for item_id in sorted(held)],
         keys=keys,
+        tokens=tokens,
+        votes=store.votes_of(principal_ids, person_id=person_id),
+        sources_owned=[
+            state.name
+            for state in store.list_source_states()
+            if person_id in (state.owner, state.delegate)
+        ],
     )
 
 
@@ -243,6 +286,11 @@ class _Erasing:
     notified: list[str] = dataclasses.field(default_factory=list)
     to_recheck: set[str] = dataclasses.field(default_factory=set)
     tombstones: int = 0
+    keys: list[str] = dataclasses.field(default_factory=list)
+    tokens: list[str] = dataclasses.field(default_factory=list)
+    votes: int = 0
+    notices: int = 0
+    retired: list[str] = dataclasses.field(default_factory=list)
 
 
 def forget_person(
@@ -268,11 +316,16 @@ def forget_person(
        corroborations there (`_erase_merged_entries`);
     3. each held item their keys signed and someone else wrote that is still held:
        declined (`_decline_writes`), with no tombstone;
-    4. (Task 6's steps);
+    4. the person themself, after every item write so that nothing written during them
+       survives (`_erase_person_records`): their votes, their tokens, their notices and
+       direct messages, their keys, then their Person record (`delete_person`);
     5. audited `forget_person` with the person's id as `related_id`.
 
     After the batch commits, every id the writes unlinked is re-checked, sorted, in that
-    same context. The Person record stays (Task 6 removes it).
+    same context. Then the open disputes and questions are routed again in it
+    (`reroute_open_disputes`, `reroute_open_questions`), each of which opens its own
+    batches; a `HivewiseError` from either is audited `reroute_deferred` outside any batch
+    and reported, never raised, since the erasure has committed.
     """
     person = authorise_person_erasure(store, person_id, runner=runner, context=context, actor=actor)
     if plan is None:
@@ -296,6 +349,7 @@ def forget_person(
             done.restored.extend(report.restored)
             done.notified.extend(report.notified)
             done.to_recheck.update(ids)
+        _erase_person_records(store, erasing, done)
         audit(
             store,
             action="forget_person",
@@ -305,6 +359,20 @@ def forget_person(
             now=team.now(),
         )
     rechecked, deferred = recheck_all(store, sorted(done.to_recheck), context=team, actor=actor)
+    rerouted = _Rerouted()
+    try:
+        rerouted.disputes = [
+            dispute.id for dispute in reroute_open_disputes(store, context=team, actor=actor)
+        ]
+    except HivewiseError:
+        _defer_reroute(store, person_id, team, actor, rerouted)
+    try:
+        rerouted.questions = [
+            question.core.id
+            for question in reroute_open_questions(store, context=team, actor=actor)
+        ]
+    except HivewiseError:
+        _defer_reroute(store, person_id, team, actor, rerouted)
     # A row an earlier withdrawal restored may be one a later step removed.
     removed = {*done.forgotten, *done.discarded, *done.declined}
     return PersonErasure(
@@ -320,6 +388,99 @@ def forget_person(
         rechecked=rechecked,
         deferred=deferred,
         notified=done.notified,
+        keys=done.keys,
+        tokens=done.tokens,
+        votes=done.votes,
+        notices=done.notices,
+        retired=done.retired,
+        questions_rerouted=rerouted.questions,
+        disputes_rerouted=rerouted.disputes,
+        sources_owned=erasing.sources_owned,
+        reroute_deferred=rerouted.deferred,
+    )
+
+
+@dataclasses.dataclass
+class _Rerouted:
+    """What the reroutes after the batch did."""
+
+    disputes: list[str] = dataclasses.field(default_factory=list)
+    questions: list[str] = dataclasses.field(default_factory=list)
+    deferred: bool = False
+
+
+def _defer_reroute(
+    store: Store, person_id: str, team: IngestContext, actor: str, rerouted: _Rerouted
+) -> None:
+    """A reroute after the batch failed: audited `reroute_deferred`, outside any batch, with
+    the person's id as `related_id`, and reported. The next reroute sweep does it."""
+    audit(
+        store,
+        action="reroute_deferred",
+        item_id=None,
+        related_id=person_id,
+        actor=actor,
+        now=team.now(),
+    )
+    rerouted.deferred = True
+
+
+def _erase_person_records(store: Store, erasing: PersonPlan, done: _Erasing) -> None:
+    """Step 4, inside the erasure's batch: the person's own records, in this order.
+
+    1. Each vote of `erasing.votes` still stored is deleted; then each item that lost one
+       and still has a row has its trust recomputed from its remaining votes. Its status is
+       not changed: a contested item stays contested.
+    2. Each of their tokens not yet revoked is revoked at the context's now.
+    3. Every notice to them is deleted, then each of their direct messages still PENDING,
+       SENT or FAILED goes through `retire_message`: a `NOTICE` or `REVIEW_QUEUE` message
+       addressed to them, and a `DISPUTE_THREAD` `ruled` message to them alone (decision 6:
+       a group thread is the notifier's).
+    4. Each key is deleted, then the Person record (`delete_person`), which adds their id to
+       the store's erased-persons set.
+    """
+    person_id = done.person.person_id
+    team, actor = done.context, done.actor
+    lost: dict[str, None] = {}
+    for vote in erasing.votes:
+        if store.delete_vote(vote.item_id, vote.principal.id, actor=actor):
+            done.votes += 1
+            lost[vote.item_id] = None
+    for item_id in lost:
+        item = store.get(item_id, INGEST_READER)
+        if item is None:
+            continue
+        trust = compute_trust(item, store.list_votes(item_id), authority=team.source_authority)
+        store.update_state(item_id, trust=trust, actor=actor)
+    for token in erasing.tokens:
+        current = store.get_token(token.token_id)
+        if current is not None and current.revoked_at is None:
+            store.revoke_token(token.token_id, revoked_at=team.now(), actor=actor)
+        done.tokens.append(token.token_id)
+    done.notices = store.delete_notices_to(person_id, actor=actor)
+    # The scope of each row this erasure may have removed, for each retired row's record.
+    removed = [*erasing.authored, *erasing.held_signed]
+    known = {item.core.id: str(item.core.scope) for item in removed}
+    for message in store.list_messages(recipient=person_id, states=_RETIRED_STATES):
+        if not _direct(message, person_id):
+            continue
+        if retire_message(store, message, now=team.now(), actor=actor, known=known) is not None:
+            done.retired.append(message.id)
+    for key in erasing.keys:
+        if store.delete_key(key.key_id, actor=actor):
+            done.keys.append(key.key_id)
+    store.delete_person(person_id, actor=actor)
+
+
+def _direct(message: OutboxMessage, person_id: str) -> bool:
+    """Whether the message is the person's own: a notice or review-queue message, or a
+    dispute's `ruled` message to them alone."""
+    if message.kind in _DIRECT_KINDS:
+        return True
+    return (
+        message.kind is MessageKind.DISPUTE_THREAD
+        and message.event == "ruled"
+        and message.recipients == [person_id]
     )
 
 

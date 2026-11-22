@@ -23,8 +23,17 @@
   wider and narrower one (never an unrelated scope), in rank order, and asks the `classify`
   role how the candidate relates to each, one pair at a time.
 
-A rejection (steps 1 and 2, and the pre-step's id conflict) is audited as
-`reject_<reason>`, its candidate row is discarded, and it is reported in the result. Every
+A write in flight across an erasure (ruling R10-1): step 1 runs in the first batch only,
+and the classify calls run before the later ones, so a person erased meanwhile would be
+written back by them. Each batch that writes checks `_in_flight_problem` first: a member
+push's signature again (a key the erasure deleted is `unknown_key`), an `erased_person`
+author or approver, and `candidate_gone` for a candidate whose row was removed meanwhile
+(an erasure by speaker name, an opt-out or a reviewer's discard). An open question's routed
+expert who was erased is routed past, in the write batch.
+
+A rejection (steps 1 and 2, the in-flight checks, and the pre-step's id conflict) is
+audited as `reject_<reason>`, its candidate row is discarded, and it is reported in the
+result. Every
 discard here, a merge's included, is of a candidate row only when there is one: an item
 pushed to the server arrives without one.
 
@@ -89,6 +98,7 @@ question state and assigned to its expert, never its asker.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 
@@ -102,6 +112,7 @@ from hivewise_core.ingest_context import (
     audit,
     audit_skipped,
     dismiss_item_notices,
+    erased_person,
     ingestion_order,
     is_kb_add,
     is_team_source,
@@ -399,6 +410,44 @@ def _signature_problem(store: Store, item: Item, approver: str) -> str | None:
     return None
 
 
+def _signed(item: Item, context: IngestContext) -> bool:
+    """Whether step 1 checks the item's signature: a member push, not approved on the
+    server, and neither a team source's nor a `kb_add` candidate."""
+    return not (context.server_side or is_team_source(item) or is_kb_add(item))
+
+
+def _queued(store: Store, item: Item) -> bool:
+    """Whether the item's own row is a candidate now: a member push has none on the server."""
+    row = store.get(item.core.id, INGEST_READER)
+    return row is not None and row.status is Status.CANDIDATE
+
+
+def _in_flight_problem(
+    store: Store, item: Item, context: IngestContext, *, signed: bool, queued: bool
+) -> str | None:
+    """Why a write that passed step 1 must not land now, or None: checked first in each
+    batch that writes, since an erasure may commit between step 1 and that batch.
+
+    With `signed`, the signature again (`_signature_problem`): a key the erasure deleted is
+    `unknown_key`. Then `erased_person`, when the item's author or its approver is erased.
+    Then `candidate_gone`, when `queued` (the item's row was a candidate when the path's
+    first batch read it) and the row is gone now: an erasure, an opt-out or a reviewer
+    discarded it meanwhile. An unlinked author named by an erased person's speaker name
+    carries no id to refuse, so only its gone row tells.
+    """
+    approval = item.core.approval
+    approver = None if approval is None else approval.approver
+    if signed and approver is not None:
+        problem = _signature_problem(store, item, approver)
+        if problem is not None:
+            return problem
+    if erased_person(store, item.core.author.person_id) or erased_person(store, approver):
+        return "erased_person"
+    if queued and store.get(item.core.id, INGEST_READER) is None:
+        return "candidate_gone"
+    return None
+
+
 def _reject(
     store: Store,
     item: Item,
@@ -460,15 +509,22 @@ def _ingest_question(
 
     The duplicate check and routing run between two batches, so no classify call runs
     under the write lock; the tombstone check runs again in the write batch, since a forget
-    may land meanwhile. A duplicate links `duplicate_of` to the earliest question it
-    repeats and is not routed; any other is assigned to its routed expert, each skipped
-    expert audited. `BudgetExhausted` propagates with nothing written.
+    may land meanwhile, and so does `_in_flight_problem`, since an erasure may. A duplicate
+    links `duplicate_of` to the earliest question it repeats and is not routed; any other is
+    assigned to its routed expert, each skipped expert audited. An expert erased since the
+    routing is routed past, in the write batch, in the graph without them, until the expert
+    is no one erased (each pass removes one person, so it ends); the question goes to that
+    expert, who may be None, and waits for `reroute_open_questions`. `BudgetExhausted`
+    propagates with nothing written.
     """
     with store.batch():
         now = context.now()
+        queued = _queued(store, item)
         settled = _known(store, item, actor=actor, now=now)
         if settled is None:
             reason = _verify_question(item, context)
+            if reason is None:
+                reason = _in_flight_problem(store, item, context, signed=False, queued=queued)
             if reason is not None:
                 settled = _reject(store, item, WriteOutcome.REJECTED, reason, actor=actor, now=now)
             elif tombstoned(store, item):
@@ -481,6 +537,9 @@ def _ingest_question(
     routing = None if earlier is not None else route_question(store, item, context=context)
     with store.batch():
         now = context.now()
+        problem = _in_flight_problem(store, item, context, signed=False, queued=queued)
+        if problem is not None:
+            return _reject(store, item, WriteOutcome.REJECTED, problem, actor=actor, now=now)
         if tombstoned(store, item):
             return _reject(store, item, WriteOutcome.BLOCKED, "tombstone", actor=actor, now=now)
         written = item.model_copy(
@@ -500,8 +559,12 @@ def _ingest_question(
         if earlier is not None:
             store.link(item.core.id, LinkType.DUPLICATE_OF, earlier.core.id, actor=actor)
         elif routing is not None:  # always, when there is no duplicate
+            routed = context
+            while routing.owner is not None and erased_person(store, routing.owner):
+                routed = dataclasses.replace(routed, graph=routed.graph.without(routing.owner))
+                routing = route_question(store, item, context=routed)
             audit_skipped(store, routing, context=context, actor=actor)
-            assign_expert(store, written, routing.owner, context=context, actor=actor)
+            assign_expert(store, written, routing.owner, context=routed, actor=actor)
     target = None if earlier is None else earlier.core.id
     return WriteResult(id=item.core.id, outcome=WriteOutcome.WRITTEN, target_id=target)
 
@@ -510,12 +573,17 @@ def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext)
     if item.core.kind is Kind.OPEN_QUESTION:
         return _ingest_question(store, item, actor=actor, context=context)
     # Each write group is one batch. The shortlist and classify calls run between them, outside
-    # any batch, so a model call never runs under the write lock.
+    # any batch, so a model call never runs under the write lock; each later batch checks
+    # `_in_flight_problem` first, since an erasure may commit between them.
+    signed = _signed(item, context)
     with store.batch():
         now = context.now()
+        queued = _queued(store, item)
         settled = _known(store, item, actor=actor, now=now)
         if settled is None:
             reason = _verify_and_authorise(store, item, context)
+            if reason is None:
+                reason = _in_flight_problem(store, item, context, signed=signed, queued=queued)
             if reason is not None:
                 settled = _reject(store, item, WriteOutcome.REJECTED, reason, actor=actor, now=now)
             else:
@@ -528,6 +596,11 @@ def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext)
     for neighbour, label in _classified(store, item, context):
         if label is ClassifyLabel.DUPLICATE and _same_scope(item, neighbour):
             with store.batch():
+                problem = _in_flight_problem(store, item, context, signed=signed, queued=queued)
+                if problem is not None:
+                    return _reject(
+                        store, item, WriteOutcome.REJECTED, problem, actor=actor, now=context.now()
+                    )
                 return _merge(
                     store, item, neighbour, actor=actor, authority=context.source_authority
                 )
@@ -538,6 +611,9 @@ def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext)
         # _write_one settles again, so a claim forgotten or written elsewhere while the pairs
         # were classified is still caught.
         now = context.now()
+        problem = _in_flight_problem(store, item, context, signed=signed, queued=queued)
+        if problem is not None:
+            return _reject(store, item, WriteOutcome.REJECTED, problem, actor=actor, now=now)
         if newer:
             ends = min(neighbour.core.valid_from for neighbour in newer)
             result = _write_one(

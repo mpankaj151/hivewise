@@ -20,6 +20,7 @@ called inside a batch.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from enum import StrEnum
@@ -36,6 +37,7 @@ from hivewise_core.ingest_context import (
     audit,
     audit_skipped,
     dismiss_item_notices,
+    erased_person,
     servable,
     tombstoned,
 )
@@ -90,7 +92,10 @@ def open_or_join(store: Store, a: Item, b: Item, *, context: IngestContext, acto
     If either is in an open dispute the other joins it, named once. Two different open
     disputes merge into the earlier-opened one, and the later is closed with no ruling.
     Otherwise a dispute opens for the owner `route` finds on both items' topics, each skipped
-    expert audited `expert_skipped`. Both items become disputed (audited `dispute`) unless
+    expert audited `expert_skipped`; while that owner is erased (`erased_person`, a person
+    erased since `context.graph` was read), it is routed again in the graph without them,
+    and the dispute opens with the owner found, who may be None and waits for
+    `reroute_open_disputes`. Both items become disputed (audited `dispute`) unless
     they already are; a contested item keeps its votes. It reads the items' states from the
     store, so callers may pass them as they were before this batch's writes.
     """
@@ -119,6 +124,11 @@ def open_or_join(store: Store, a: Item, b: Item, *, context: IngestContext, acto
     else:
         topics = [*a.core.topics, *b.core.topics]
         routing = _route(store, topics=topics, scope=scope, context=context)
+        # An owner erased since the graph was read is routed past, in the graph without
+        # them; each pass removes one person, so it ends (ruling R10-1).
+        while routing.owner is not None and erased_person(store, routing.owner):
+            context = dataclasses.replace(context, graph=context.graph.without(routing.owner))
+            routing = _route(store, topics=topics, scope=scope, context=context)
         audit_skipped(store, routing, context=context, actor=actor)
         dispute = Dispute(
             id=new_item_id(),

@@ -28,6 +28,7 @@ expert holds is listed for admins by `questions_without_expert`.
 
 from __future__ import annotations
 
+import dataclasses
 from collections import Counter
 from collections.abc import Sequence
 from datetime import datetime
@@ -51,6 +52,7 @@ from hivewise_core.ingest_context import (
     audit,
     audit_skipped,
     dismiss_item_notices,
+    erased_person,
     tombstoned,
 )
 from hivewise_core.matching import (
@@ -199,9 +201,12 @@ def kb_ask(
        question alone.
     7. A flagged question is put as an `injection_suspect` candidate in one batch, its
        `assigned_expert` the reviewer: `reviewer` when given (a bot token's owner, or the
-       solo person), else `flagged_reviewer`, whose skipped experts are audited. No notice
-       is written. Any other is approved by its asker and handed to `ingest`; an outcome
-       other than written or blocked is a `StoreError`.
+       solo person), else `flagged_reviewer`, run inside that batch and again, in the graph
+       without them, while the reviewer it finds is erased (`erased_person`); the final
+       routing's skipped experts are audited, and its reviewer may be None. No notice is
+       written. An asker erased during the screen is refused by the store (`ErasedPerson`).
+       Any other is approved by its asker and handed to `ingest`; an outcome other than
+       written or blocked is a `StoreError`.
     """
     asked_by = asker.person_id
     if asked_by is None:
@@ -264,11 +269,18 @@ def kb_ask(
     )
     item = built(chosen)
     if flagged:
-        routing = None if reviewer is not None else flagged_reviewer(store, item, context=context)
-        expert = reviewer if routing is None else routing.owner
         with store.batch():
-            if routing is not None:
+            expert = reviewer
+            if reviewer is None:
+                # Routed inside the batch, past any reviewer erased since the graph was
+                # read, each pass in the graph without them (ruling R10-1).
+                routed = context
+                routing = flagged_reviewer(store, item, context=routed)
+                while routing.owner is not None and erased_person(store, routing.owner):
+                    routed = dataclasses.replace(routed, graph=routed.graph.without(routing.owner))
+                    routing = flagged_reviewer(store, item, context=routed)
                 audit_skipped(store, routing, context=context, actor=actor)
+                expert = routing.owner
             store.put_candidate(
                 item.model_copy(
                     update={

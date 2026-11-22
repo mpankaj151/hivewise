@@ -6,37 +6,109 @@ the erasure; a candidate or expired row of theirs goes with none. Their sources 
 other items leave them, with their corroborations, and each target's trust is recomputed. A
 held item their key signed and someone else wrote is declined. Corroborators who read an item
 are told. Only the person or an admin may run it.
+
+Their Person record, keys, tokens, votes, notices and direct messages go in the same batch,
+and the questions and disputes they held are routed again after it. A write that read them
+before the erasure and commits after it writes nothing of theirs and routes nothing to them
+(Review Focus 1, ruling R10-1).
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import dataclasses
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import timedelta
+from typing import NoReturn
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from hivewise_core import erasure
+from hivewise_core.classify import ClassifyRole
+from hivewise_core.connectors import Document, Segment
+from hivewise_core.disputes import RulingOutcome, rule
 from hivewise_core.erasure import forget_person, resolve_person
-from hivewise_core.errors import NotAuthorised, NotFound
+from hivewise_core.errors import ErasedPerson, NotAuthorised, NotFound, StoreError
+from hivewise_core.feedback import kb_feedback
+from hivewise_core.ingest import WriteOutcome, ingest
+from hivewise_core.ingest_context import erased_person, notice_for_item
+from hivewise_core.keys import generate_private_key, public_key_text, sign_items
 from hivewise_core.matching import close_question
 from hivewise_core.memory_store import MemoryStore
-from hivewise_core.models import FakeEmbedder
-from hivewise_core.records import NoticeKind, Person
+from hivewise_core.models import (
+    Completer,
+    FakeCompleter,
+    FakeEmbedder,
+    OfflineCompleter,
+    TokenBudget,
+)
+from hivewise_core.owners import OwnersEntry, OwnersFile
+from hivewise_core.privacy.pipeline import INJECTION_SUSPECT, PipelineConfig
+from hivewise_core.questions import kb_ask
+from hivewise_core.records import (
+    MessageKind,
+    MessageState,
+    NoticeKind,
+    OutboxMessage,
+    Person,
+    Principal,
+    SourceState,
+)
 from hivewise_core.schema import (
     Approval,
     Author,
     Item,
     LinkType,
+    QuestionState,
     Scope,
     Source,
     Status,
     new_item_id,
 )
-from hivewise_core.store import Store
-from hivewise_core.testing.erasure import SPOKEN, blocked, context, kept
-from hivewise_core.testing.factories import ALICE, BOB, SOLO, T0, FakeClock, make_item, make_key
-from hivewise_core.testing.questions import make_question
+from hivewise_core.serving import AddResult, kb_add
+from hivewise_core.sources import harvest_source
+from hivewise_core.store import Reader, Store
+from hivewise_core.testing.erasure import (
+    SPOKEN,
+    Contradicting,
+    ErasingCompleter,
+    blocked,
+    context,
+    kept,
+    snapshot,
+)
+from hivewise_core.testing.factories import (
+    ALICE,
+    BOB,
+    BOB_HUMAN,
+    SOLO,
+    T0,
+    FakeClock,
+    agent_for,
+    make_dispute,
+    make_item,
+    make_key,
+    make_token,
+)
+from hivewise_core.testing.questions import (
+    QUESTION_LINK,
+    TEAM_PLATFORM,
+    Scripted,
+    make_question,
+    question_context,
+)
 from hivewise_core.testing.scope_leaks import ACME, CAROL
-from hivewise_core.testing.sources import speaker_persons
+from hivewise_core.testing.sources import (
+    MODELS,
+    FakeConnector,
+    graph_of,
+    meeting,
+    opted_in,
+    source_config,
+    speaker_persons,
+    team_roles,
+)
 from hivewise_core.trust import compute_trust
 from hivewise_sqlite.store import SqliteStore
 
@@ -440,3 +512,610 @@ def test_a_two_source_item_merged_into_their_row_is_stoned_once(
         assert blocked(
             store, claim, Author(person_id=None, display_name="Carol C.", harvester_id="x")
         )
+
+
+# --- the person's record, keys, tokens, votes, notices and duties -----------------------------
+
+# A fifth person in team:platform, and the deploys experts in order: Carol, then her.
+EVE = Person(person_id="p5", display_name="Eve", teams=["platform"], org="acme")
+OWNERS = OwnersFile(entries=[OwnersEntry(topic="deploys", experts=["p3", "p5"])])
+CAROL_HUMAN = Principal(id="p3", person_id="p3", kind="human")
+
+
+def _key(store: Store, person_id: str) -> tuple[Ed25519PrivateKey, str]:
+    """A fresh key of the person, enrolled; (its private key, its id)."""
+    private = generate_private_key()
+    record = make_key(person_id, public_key=public_key_text(private))
+    store.put_key(record, actor="seed")
+    return private, record.key_id
+
+
+def _token(store: Store, kind: str, owner: str) -> str:
+    """A token of `owner`, stored: a person token bound to them, or a bot they own; its id."""
+    token = (
+        make_token("person", owner) if kind == "person" else make_token("bot", None, owner=owner)
+    )
+    store.put_token(token, actor="seed")
+    return token.token_id
+
+
+def _deploys_dispute(store: Store, owner: str) -> str:
+    """An open platform dispute over two stored ALICE items on "deploys", owned by `owner`
+    (ruling PF-3: a reroute reads its members' topics); its id."""
+    a = kept(store, "Deploys go out on Tuesdays.", author=ALICE)
+    b = kept(store, "Deploys go out on Wednesdays.", author=ALICE)
+    dispute = make_dispute([a.core.id, b.core.id], owner=owner)
+    store.open_dispute(dispute, actor="seed")
+    return dispute.id
+
+
+def _assigned_question(store: Store, expert: str) -> str:
+    """An open platform question ALICE asked on "deploys", assigned to `expert`; its id."""
+    question = make_question(
+        "When is the deploy window?",
+        asker=ALICE,
+        status=Status.ACTIVE,
+        question_state=QuestionState(assigned_expert=expert),
+    )
+    store.insert([question], actor="seed")
+    return question.core.id
+
+
+def _erase(
+    store: Store, clock: FakeClock, owners: OwnersFile | None = None
+) -> Callable[[], object]:
+    """An admin's erasure of Carol, in the context read when it runs."""
+    return lambda: forget_person(
+        store, "p3", runner="p0", context=context(store, clock, owners=owners), actor="p0"
+    )
+
+
+def _audited(store: Store) -> list[tuple[str, str | None, str | None]]:
+    return [(e.action, e.item_id, e.related_id) for e in store.query_audit()]
+
+
+def test_the_person_record_keys_and_tokens_go(store: Store, clock: FakeClock) -> None:
+    keys = [_key(store, "p3")[1], _key(store, "p3")[1]]
+    tokens = [_token(store, "person", "p3"), _token(store, "bot", "p3")]
+    _, alices_key = _key(store, "p1")
+    alices_token = _token(store, "person", "p1")
+    alices = (store.list_keys("p1"), store.get_token(alices_token))
+    clock.tick(hours=1)
+
+    done = forget_person(store, "p3", runner="p0", context=context(store, clock), actor="p0")
+
+    assert store.get_person("p3") is None and store.list_keys("p3") == []
+    for token_id in tokens:
+        token = store.get_token(token_id)
+        assert token is not None and token.revoked_at == clock.now
+    assert (store.list_keys("p1"), store.get_token(alices_token)) == alices
+    assert [key.key_id for key in alices[0]] == [alices_key]
+    assert sorted(done.keys) == sorted(keys) and sorted(done.tokens) == sorted(tokens)
+    assert ("delete_person", None, "p3") in _audited(store)
+
+
+def test_their_votes_go_and_trust_is_recomputed(store: Store, clock: FakeClock) -> None:
+    item = kept(store, "Alice's platform claim.", author=ALICE)
+    token, bot = _token(store, "person", "p3"), _token(store, "bot", "p3")
+    voters = [
+        CAROL_HUMAN,
+        agent_for("p3"),
+        Principal(id=f"agent:{token}", person_id="p3", kind="agent"),
+        Principal(id=f"bot:{bot}", person_id=None, kind="agent"),
+        BOB_HUMAN,
+    ]
+    for voter in voters:
+        store.record_vote(item.core.id, voter, "wrong", None, actor="seed")
+    used = context(store, clock)
+    every = compute_trust(item, store.list_votes(item.core.id), authority=used.source_authority)
+    store.update_state(item.core.id, status=Status.CONTESTED, trust=every, actor="seed")
+
+    done = forget_person(store, "p3", runner="p0", context=used, actor="p0")
+
+    votes = store.list_votes(item.core.id)
+    assert [vote.principal for vote in votes] == [BOB_HUMAN]
+    after = _got(store, item.core.id)
+    assert after.trust == compute_trust(after, votes, authority=used.source_authority)
+    assert after.trust != every
+    assert after.status is Status.CONTESTED and done.votes == 4
+
+
+def test_notices_and_direct_messages_to_them_go(store: Store, clock: FakeClock) -> None:
+    item = kept(store, "Alice's platform claim.", author=ALICE)
+    to_carol = notice_for_item(item, kind=NoticeKind.CONTESTED, recipient="p3", now=T0)
+    dismissed = notice_for_item(item, kind=NoticeKind.HELD, recipient="p3", now=T0)
+    to_alice = notice_for_item(item, kind=NoticeKind.CONTESTED, recipient="p1", now=T0)
+    for notice in (to_carol, dismissed, to_alice):
+        store.put_notice(notice, actor="seed")
+    store.dismiss_notice(dismissed.id, dismissed_at=T0, actor="seed")
+
+    def message(recipient: str, *, sent: bool, **fields: object) -> OutboxMessage:
+        made = OutboxMessage(
+            id=new_item_id(),
+            recipients=[recipient],
+            created_at=T0,
+            not_before=T0,
+            **(
+                {"state": MessageState.SENT, "attempts": 1, "sent_at": T0, "transport_ref": "r"}
+                if sent
+                else {}
+            ),
+            **fields,  # type: ignore[arg-type]
+        )
+        store.put_message(made, actor="seed")
+        return made
+
+    noticed = dict(kind=MessageKind.NOTICE, notice_id=to_carol.id, item_id=item.core.id)
+    ruled = dict(kind=MessageKind.DISPUTE_THREAD, dispute_id=new_item_id(), event="ruled")
+    carols = [
+        message("p3", sent=True, **noticed),
+        message("p3", sent=False, **noticed),
+        message("p3", sent=True, **ruled),
+    ]
+    alices = message("p1", sent=True, **ruled)
+    alices_notices = store.list_notices("p1", include_dismissed=True)
+
+    done = forget_person(store, "p3", runner="p0", context=context(store, clock), actor="p0")
+
+    assert store.list_notices("p3", include_dismissed=True) == []
+    states = []
+    for sent in carols:
+        got = store.get_message(sent.id)
+        assert got is not None
+        states.append(got.state)
+    assert states == [MessageState.RECALL, MessageState.CANCELLED, MessageState.RECALL]
+    assert store.get_message(alices.id) == alices
+    assert store.list_notices("p1", include_dismissed=True) == alices_notices
+    assert done.notices == 2 and sorted(done.retired) == sorted(m.id for m in carols)
+
+
+def test_questions_and_disputes_they_held_are_rerouted(store: Store, clock: FakeClock) -> None:
+    store.put_person(EVE, actor="seed")
+    question_id = _assigned_question(store, "p3")
+    dispute_id = _deploys_dispute(store, "p3")
+
+    done = forget_person(
+        store, "p3", runner="p0", context=context(store, clock, owners=OWNERS), actor="p0"
+    )
+
+    state = _got(store, question_id).question_state
+    assert state is not None and state.assigned_expert == "p5"
+    dispute = store.get_dispute(dispute_id)
+    assert dispute is not None and dispute.owner == "p5"
+    assert (done.questions_rerouted, done.disputes_rerouted) == ([question_id], [dispute_id])
+    assert not done.reroute_deferred
+
+
+def test_a_failed_reroute_still_returns_the_erasure(
+    store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.put_person(EVE, actor="seed")
+    question_id = _assigned_question(store, "p3")
+    _deploys_dispute(store, "p3")
+
+    def down(*args: object, **kwargs: object) -> NoReturn:
+        raise StoreError("x")
+
+    monkeypatch.setattr(erasure, "reroute_open_disputes", down)
+    done = forget_person(
+        store, "p3", runner="p0", context=context(store, clock, owners=OWNERS), actor="p0"
+    )
+    assert done.reroute_deferred and store.get_person("p3") is None
+    assert ("reroute_deferred", None, "p3") in _audited(store)
+    assert done.questions_rerouted == [question_id] and done.disputes_rerouted == []
+
+
+def test_sources_they_own_are_listed_and_left(store: Store, clock: FakeClock) -> None:
+    store.put_source_state(
+        SourceState(name="standup", scope="team:platform", owner="p3", digest="0" * 64),
+        actor="seed",
+    )
+    before = store.get_source_state("standup")
+    done = forget_person(store, "p3", runner="p0", context=context(store, clock), actor="p0")
+    assert done.sources_owned == ["standup"]
+    assert store.get_source_state("standup") == before
+
+
+@pytest.mark.parametrize("raising", ["delete_person", "revoke_token"])
+def test_a_failure_inside_the_batch_leaves_everything(  # Review Focus 3
+    store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch, raising: str
+) -> None:
+    kept(store, "Carol's platform claim.")
+    kept(store, "Carol's org claim.", scope=ACME)
+    alices = kept(store, "Alice's platform claim.", author=ALICE)
+    _key(store, "p3")
+    _token(store, "person", "p3")
+    store.record_vote(alices.core.id, CAROL_HUMAN, "wrong", None, actor="seed")
+    store.put_notice(
+        notice_for_item(alices, kind=NoticeKind.CONTESTED, recipient="p3", now=T0), actor="seed"
+    )
+    before = snapshot(store)
+
+    def raises_runtime_error(*args: object, **kwargs: object) -> NoReturn:
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(store, raising, raises_runtime_error)
+    with pytest.raises(RuntimeError):
+        forget_person(store, "p3", runner="p0", context=context(store, clock), actor="p0")
+    assert snapshot(store) == before
+    monkeypatch.undo()
+    forget_person(store, "p3", runner="p0", context=context(store, clock), actor="p0")
+    assert store.get_person("p3") is None
+
+
+def test_a_second_run_finds_no_one(store: Store, clock: FakeClock) -> None:
+    kept(store, "Carol's platform claim.")
+    forget_person(store, "p3", runner="p3", context=context(store, clock), actor="p3")
+    for runner in ("p0", "p3"):
+        with pytest.raises(NotFound):
+            forget_person(store, "p3", runner=runner, context=context(store, clock), actor=runner)
+
+
+def test_the_audit_log_holds_ids_only(store: Store, clock: FakeClock) -> None:
+    kept(store, "Carol's platform claim.")
+    kept(store, "Said in standup by an unlinked Carol C.", author=SPOKEN)
+    target = kept(store, "Alice's platform claim.", author=ALICE)
+    carols = make_item(claim="Carol's copy, merged.", author=CAROL)
+    store.merge(
+        target.core.id,
+        carols.core.id,
+        [_source("session://carol/1")],
+        "p3",
+        author=CAROL,
+        content_hash=carols.content_hash,
+        actor="t",
+    )
+    _key(store, "p3")
+    _token(store, "person", "p3")
+    forget_person(store, "p3", runner="p0", context=context(store, clock), actor="p0")
+    texts = [
+        field
+        for e in store.query_audit()
+        for field in (e.actor, e.action, e.item_id or "", e.related_id or "", e.on_behalf_of or "")
+    ]
+    words = ("Carol", "carol c.", "platform claim", "session://")
+    leaked = any(word in text for text in texts for word in words)
+    assert not leaked
+
+
+# --- writes in flight (Review Focus 1) ---------------------------------------------------------
+# Each hook runs the erasure once, between the path's first read and its write, as its model
+# call would let it.
+
+
+def test_erased_person_reads_the_erased_set(store: Store, clock: FakeClock) -> None:
+    assert not erased_person(store, "p3") and not erased_person(store, None)
+    assert not erased_person(store, "ghost")
+    forget_person(store, "p3", runner="p0", context=context(store, clock), actor="p0")
+    assert erased_person(store, "p3")
+    store.put_person(
+        Person(person_id="p3", display_name="Carol", teams=["platform"], org="acme"),
+        actor="seed",
+        recreate=True,
+    )
+    assert not erased_person(store, "p3")  # re-created under the same id
+
+
+@pytest.mark.parametrize("kind", ["meeting", "slack"])
+def test_a_harvest_that_read_them_before_the_erasure_queues_nothing_of_theirs(
+    store: Store, clock: FakeClock, kind: str
+) -> None:
+    config = source_config()
+    opted_in(store, config)
+    said = "The deploy window is Tuesday."
+    document = (
+        meeting(("Carol C.", said))  # linked to p3 by her speaker name
+        if kind == "meeting"
+        else Document(  # p3 links no Slack id: the author is unlinked "Carol C."
+            connector="fake",
+            link="slack://C1/2026-10-01",
+            kind="slack",
+            text="",
+            segments=[Segment(speaker="Carol C.", text=said, slack_user="U0CAROL")],
+            captured_at=T0,
+        )
+    )
+    run = harvest_source(
+        store,
+        config,
+        FakeConnector([document]),
+        models=MODELS,
+        roles=team_roles(extract=ErasingCompleter(OfflineCompleter(), _erase(store, clock))),
+        pipeline=PipelineConfig(),
+        graph=graph_of(store),
+        now=T0 + timedelta(days=1),
+    )
+    assert (run.queued, run.ignored, run.stopped) == (0, 1, None)
+    assert store.list_candidates(None, harvester_ids=["source:standup"]) == []
+    assert store.items_of_person("p3", names=["Carol C."]) == []
+
+
+_TEAM_PATHS = ("team_source", "duplicate", "team_source_by_name", "duplicate_by_name")
+
+
+def _approved(candidate: Item, approver: str) -> Item:
+    approval = Approval(approver=approver, approved_at=T0)
+    return candidate.replace(core=candidate.core.model_copy(update={"approval": approval}))
+
+
+def _in_flight(store: Store, path: str) -> tuple[Item, Scripted]:
+    """The approved item `path` ingests, put as its candidate where the path queues one, and
+    the classify script that sends it to its last batch (or its duplicate merge)."""
+    claim = "Deploys happen on Tuesday."
+    if path == "member_push":
+        private, key_id = _key(store, "p3")
+        item = make_item(
+            Status.CANDIDATE,
+            claim=claim,
+            author=CAROL,
+            approval=Approval(approver="p3", approved_at=T0),
+        )
+        record = store.get_key(key_id)
+        assert record is not None
+        [signed] = sign_items([item], private, record)
+        return signed, Scripted()
+    if path == "question":
+        flagged = make_question(
+            "Who approves the deploys freeze?",
+            asker=CAROL,
+            approved=False,
+            flags=[INJECTION_SUSPECT],
+            question_state=QuestionState(assigned_expert="p1"),
+        )
+        store.put_candidate(flagged)
+        return _approved(flagged, "p1"), Scripted()
+    author = CAROL if path in ("team_source", "duplicate") else SPOKEN
+    queued = make_item(
+        Status.CANDIDATE,
+        claim=claim,
+        author=author.model_copy(update={"harvester_id": "source:standup"}),
+        sources=[Source(type="meeting", link="meeting://standup/1", excerpt="x", captured_at=T0)],
+    )
+    store.put_candidate(queued)
+    approved = _approved(queued, "p1")
+    neighbour = "Deploys go out on Tuesdays."
+    duplicates = [(claim, neighbour)] if path.startswith("duplicate") else []
+    return approved, Scripted(duplicates=duplicates)
+
+
+@pytest.mark.parametrize(
+    "path, reason",
+    [
+        ("member_push", "unknown_key"),  # signed by p3's key on a member's push
+        ("team_source", "erased_person"),  # a "standup" candidate authored CAROL
+        ("duplicate", "erased_person"),  # that candidate, a duplicate of ALICE's neighbour
+        ("question", "erased_person"),  # a flagged question p3 asked, approved by p1
+        ("team_source_by_name", "candidate_gone"),  # a "standup" candidate authored SPOKEN
+        ("duplicate_by_name", "candidate_gone"),  # that one, a duplicate of ALICE's neighbour
+    ],
+)
+def test_an_ingest_that_passed_step_1_before_the_erasure_writes_nothing_of_theirs(
+    store: Store, clock: FakeClock, path: str, reason: str
+) -> None:
+    # A live neighbour (for "question", an open question ALICE asked), so the classify role
+    # is called between the batches.
+    if path == "question":
+        store.insert([make_question(asker=ALICE, status=Status.ACTIVE)], actor="seed")
+    else:
+        kept(store, "Deploys go out on Tuesdays.", author=ALICE)
+    team = path in _TEAM_PATHS
+    if team:
+        opted_in(store)
+    item, scripted = _in_flight(store, path)
+    overrides: dict[str, object] = {}
+    if team:
+        overrides = {"sources": [source_config()], "models": MODELS}
+    elif path == "member_push":
+        overrides = {"server_side": False}
+    classifier = ClassifyRole(
+        ErasingCompleter(scripted, _erase(store, clock)), TokenBudget("classify", None)
+    )
+    used = question_context(clock, graph=graph_of(store), classifier=classifier, **overrides)
+
+    [result] = ingest(store, [item], actor="t", context=used)
+
+    assert (result.outcome, result.reason) == (WriteOutcome.REJECTED, reason)
+    assert store.items_of_person("p3", names=["Carol C."]) == []
+    assert store.merged_sources_of_person("p3", names=["Carol C."]) == []
+    assert store.corroborations_of_person("p3") == []
+    assert (f"reject_{reason}", item.core.id, None) in _audited(store)
+
+
+@pytest.mark.parametrize("principal", ["human", "bot"])
+def test_a_vote_screened_before_the_erasure_is_not_recorded(
+    store: Store, clock: FakeClock, principal: str
+) -> None:
+    item = kept(store, "Alice's platform claim.", author=ALICE)
+    bot = _token(store, "bot", "p3")
+    if principal == "human":
+        voter, reader = CAROL_HUMAN, graph_of(store).reader("p3")
+    else:
+        voter = Principal(id=f"bot:{bot}", person_id=None, kind="agent")
+        reader = Reader(person_id=voter.id, scopes=frozenset({"team:platform"}))
+    with pytest.raises(NotFound):
+        kb_feedback(
+            store,
+            item_id=item.core.id,
+            principal=voter,
+            value="wrong",
+            note="Looks stale.",
+            reader=reader,
+            screen_completer=ErasingCompleter(OfflineCompleter(), _erase(store, clock)),
+            screen_budget=TokenBudget("screen", None),
+            blocklist=[],
+            context=context(store, clock),
+            actor=voter.id,
+        )
+    assert all(vote.principal.id != voter.id for vote in store.list_votes(item.core.id))
+    last = store.query_audit()[-1]
+    assert (last.action, last.item_id) == ("refused_feedback", item.core.id)
+
+
+def test_a_kb_add_screened_before_the_erasure_queues_nothing(
+    store: Store, clock: FakeClock
+) -> None:
+    added = kb_add(
+        store,
+        claim="Deploys happen on Tuesday.",
+        source_link="https://example.test/carol/add",
+        scope=TEAM_PLATFORM,
+        author=CAROL,
+        screen_completer=ErasingCompleter(OfflineCompleter(), _erase(store, clock)),
+        screen_budget=TokenBudget("screen", None),
+        blocklist=[],
+    )
+    assert added == AddResult(id=None, outcome="blocked", flagged=False)
+    assert store.items_of_person("p3") == []
+
+
+# The round-10 paths (ruling R10-1): each routes to Carol, or notifies her, from a graph read
+# before the erasure. Eve (p5) is the next deploys expert, and the erasure's own reroutes read
+# the same owners file.
+
+
+@pytest.mark.parametrize("path", ["question", "dispute"])
+def test_a_question_or_dispute_routed_before_the_erasure_names_someone_else(
+    store: Store, clock: FakeClock, path: str
+) -> None:
+    store.put_person(EVE, actor="seed")
+    erase = _erase(store, clock, OWNERS)
+    if path == "question":
+        store.insert([make_question(asker=ALICE, status=Status.ACTIVE)], actor="seed")
+        item = make_question("Who owns the deploy freeze?", asker=ALICE)
+        completer: Completer = ErasingCompleter(Scripted(), erase)
+    else:
+        kept(store, "Deploys go out on Tuesdays.", author=ALICE)
+        item = make_item(
+            Status.CANDIDATE,
+            claim="Deploys go out on Wednesdays.",
+            approval=Approval(approver="p1", approved_at=T0),
+        )
+        completer = ErasingCompleter(Contradicting(), erase)
+    used = question_context(
+        clock,
+        graph=graph_of(store),
+        owners=OWNERS,
+        classifier=ClassifyRole(completer, TokenBudget("classify", None)),
+    )
+
+    [result] = ingest(store, [item], actor="t", context=used)
+
+    assert result.outcome is WriteOutcome.WRITTEN
+    if path == "question":
+        state = _got(store, result.id).question_state
+        assert state is not None and state.assigned_expert == "p5"
+        assigned = [
+            n
+            for n in store.list_notices("p5")
+            if (n.kind, n.item_id) == (NoticeKind.QUESTION_ASSIGNED, result.id)
+        ]
+        assert len(assigned) == 1
+    else:
+        [dispute] = store.list_disputes(item_id=result.id, open_only=True)
+        assert dispute.owner == "p5"
+    assert store.list_notices("p3", include_dismissed=True) == []
+
+
+def test_a_contest_after_the_erasure_notifies_no_one_erased(store: Store, clock: FakeClock) -> None:
+    store.put_person(EVE, actor="seed")
+    item = kept(store, "Alice's platform claim.", author=ALICE)
+    used = dataclasses.replace(context(store, clock, owners=OWNERS), contested_threshold=1)
+    alice = Principal(id="p1", person_id="p1", kind="human")
+    result = kb_feedback(
+        store,
+        item_id=item.core.id,
+        principal=alice,
+        value="wrong",
+        note="Looks stale.",
+        reader=graph_of(store).reader("p1"),
+        screen_completer=ErasingCompleter(OfflineCompleter(), _erase(store, clock, OWNERS)),
+        screen_budget=TokenBudget("screen", None),
+        blocklist=[],
+        context=used,
+        actor="p1",
+    )
+    assert result.contested
+    assert [vote.principal for vote in store.list_votes(item.core.id)] == [alice]
+    assert _got(store, item.core.id).status is Status.CONTESTED
+    assert store.list_notices("p3", include_dismissed=True) == []
+
+
+@pytest.mark.parametrize("erased", ["asker", "reviewer"])
+def test_a_kb_ask_screened_before_the_erasure_queues_nothing(
+    store: Store, clock: FakeClock, erased: str
+) -> None:
+    store.put_person(EVE, actor="seed")
+    flags = FakeCompleter([{"flagged": True, "reason": "addresses an AI"}])
+    if erased == "reviewer":
+        asked = kb_ask(
+            store,
+            question="Who approves the deploys freeze?",
+            where=QUESTION_LINK,
+            scope=TEAM_PLATFORM,
+            topics=["deploys"],
+            asker=ALICE,
+            reader=graph_of(store).reader("p1"),
+            screen_completer=ErasingCompleter(flags, _erase(store, clock, OWNERS)),
+            screen_budget=TokenBudget("screen", None),
+            blocklist=[],
+            context=context(store, clock, owners=OWNERS),
+            actor="p1",
+        )
+        assert (asked.outcome, asked.flagged) == ("queued", True) and asked.id is not None
+        state = _got(store, asked.id).question_state
+        assert state is not None and state.assigned_expert == "p5"
+        assert store.list_notices("p3", include_dismissed=True) == []
+        return
+    with pytest.raises(ErasedPerson):
+        kb_ask(
+            store,
+            question="When is the deploy window?",
+            where=QUESTION_LINK,
+            scope=TEAM_PLATFORM,
+            topics=["deploys"],
+            asker=CAROL,
+            reader=graph_of(store).reader("p3"),
+            screen_completer=ErasingCompleter(flags, _erase(store, clock)),
+            screen_budget=TokenBudget("screen", None),
+            blocklist=[],
+            context=context(store, clock),
+            actor="p3",
+        )
+    assert store.items_of_person("p3") == []
+
+
+def test_a_ruling_checked_before_the_erasure_is_not_written(
+    store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.put_person(EVE, actor="seed")
+    dispute_id = _deploys_dispute(store, "p3")
+    erase = _erase(store, clock, OWNERS)
+    real = store.batch
+    fired = False
+
+    @contextmanager
+    def batch() -> Iterator[None]:
+        # The first batch is rule's: the erasure lands just before it opens, and its own
+        # batches pass straight through.
+        nonlocal fired
+        if not fired:
+            fired = True
+            erase()
+        with real():
+            yield
+
+    monkeypatch.setattr(store, "batch", batch)
+    with pytest.raises(ErasedPerson):
+        rule(
+            store,
+            dispute_id,
+            outcome=RulingOutcome.REPLACE,
+            owner="p3",
+            claim="Deploys are on Wednesday.",
+            context=context(store, clock, owners=OWNERS),
+            blocklist=[],
+            actor="p3",
+        )
+    assert store.items_of_person("p3") == []
+    dispute = store.get_dispute(dispute_id)
+    assert dispute is not None and dispute.closed_at is None and dispute.owner == "p5"

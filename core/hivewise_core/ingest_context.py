@@ -297,14 +297,31 @@ def notice_for_item(item: Item, *, kind: NoticeKind, recipient: str, now: dateti
     )
 
 
+def erased_person(store: Store, person_id: str | None) -> bool:
+    """Whether `person_id` names a person `forget_person` erased and no one re-created:
+    `store.is_erased(person_id)`, the set Task 4's guard reads. None is never erased. A
+    re-created `[solo]` person, and every store that never erased anyone, pass.
+
+    A write that read the person before an erasure and commits after it checks this inside
+    its own batch, where it must degrade rather than let the store refuse it (ruling R10-1).
+    """
+    return person_id is not None and store.is_erased(person_id)
+
+
 def post_notice(store: Store, notice: Notice, *, graph: ScopeGraph, scope: str, actor: str) -> bool:
     """Write the notice when its recipient reads `scope`, the scope of the item it is about;
-    whether it was written.
+    whether it was written. Nothing is written, and False returned, when the recipient
+    cannot read `scope` or is erased.
 
     The one reader guard: a notice names only items its recipient can read, so every notice
-    core writes goes through here and none of its writers checks `can_read` itself.
+    core writes goes through here and none of its writers checks `can_read` itself. A
+    recipient erased since `graph` was read gets nothing (`erased_person`): the store would
+    refuse the notice, and that refusal would roll back its caller's batch, an asker's
+    question, a voter's vote or an ingest's dispute.
     """
     if not graph.can_read(notice.recipient, scope):
+        return False
+    if erased_person(store, notice.recipient):
         return False
     store.put_notice(notice, actor=actor)
     return True
