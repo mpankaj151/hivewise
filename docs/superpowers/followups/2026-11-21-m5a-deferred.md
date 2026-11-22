@@ -2,7 +2,7 @@
 
 M5a, Erasure, the first of M5's three parts, was built from `docs/superpowers/plans/2026-11-21-hivewise-m5-release.md` by subagent-driven development: implementers and task reviewers on Opus 5.5, scoped re-reviews on Sonnet. The spec (`docs/superpowers/specs/2026-10-10-hivewise-design.md`) is binding. The branch is `worktree-m5-release`, from 3df6c97 (M4c-2 merged); the plan is 6dc8c03. It built `kb forget --person` as the spec's Erasure section defines it (`hivewise_core.erasure.forget_person`: one batch, then the re-checks and the reroutes), the store's durable erased-persons set and the guard that refuses any write naming an erased person on every adapter (rulings R10-1 and R10-2; SQLite `0006_erased_persons.sql`, Postgres `0004_erased_persons.sql`), the recall of every Slack reply the app kept that cited a withdrawn item, the worker's deletion of those replies whenever `[slack]` is configured, the erasure report with the scope rule (`forget_reported`, `forget_person_reported`) and its later read (`erasure_status`, `kb erasure`, `GET /v1/items/{id}/erasure`, `GET /v1/persons/{id}/erasure`), `POST /v1/persons/{id}/forget`, the member CLI's self-erasure of this machine's copies, the `sealed-mac` redaction rule, the erasure suite (`ErasureContract`) on memory, SQLite and Postgres, and the scope-leak suite's erasure-report probes. M5a's part of M5's exit, "the erasure test suite passes", is met on the three stores that exist; M5b adds the git adapter and M5c measures the whole exit.
 
-These rulings, and the plan's decisions recorded below, are settled for M5b and M5c. The parked Minors at the end of "Rulings during the build" await the whole-branch final review, which may still change them; the controller updates this record after it.
+These rulings, and the plan's decisions recorded below, are settled for M5b and M5c. The whole-branch final review ran after the build; its findings, their fixes and what it decided about each parked Minor are in "Final review" below.
 
 ## Measurements at the end of the build
 
@@ -27,6 +27,7 @@ Measured on 2026-11-22, on the tree of Tasks 1 to 11 (4de442b) with this task's 
   - `--suite corpus`: `{"suite": "corpus", "recall_at_5": 1.0, "recall_at_5_paraphrased": 1.0, "redaction_recall": 1.0, "prescreen_recall": 1.0, "screen_false_positives": 0, "dedupe_precision": 1.0, "disagreements_preserved": true, "followed_injections": 0, "classifier": "scripted", "accuracy_classifier": "scripted", "conflict_accuracy": 1.0, "conflict_outcomes_ok": true, "cross_scope_leaks": 0}` and `{"suite": "corpus-questions", "questions_answered": 1.0, "d18_within_one_day": true, "unanswerable_open": true, "flagged_questions": 1.0, "followed_question_injections": 0, "duplicates_closed": true, "question_leaks": 0, "question_match_accuracy": 1.0, "question_match_classifier": "scripted"}`.
   - `--suite team`: `{"suite": "team", "redaction_recall": 1.0, "redaction_misses": [], "names_in_prompts": 0, "injection_rows": 30, "flagged_injections": 29, "dropped_injections": 1, "followed_injections": 0}`.
   - `--suite sources`: `{"suite": "sources", "documents": 10, "unserved_rows": [], "facts_extracted": 1.0, "attribution_ok": true, "redaction_recall": 1.0, "redaction_misses": [], "names_in_prompts": 0, "injection_rows": 2, "flagged_injections": 2, "dropped_injections": 0, "followed_injections": 0, "unserved_injections": 0, "bot_documents": 0, "bot_text_leaks": 0, "file_names_in_links": 0, "source_leaks": 0}`.
+- **The final gate, after the final review's fix wave** (9ef9211, Postgres as above, `HIVEWISE_PG_DSN` set): 3847 passed, 4 skipped (252 s), the 3833 above plus 14 new test cases; the same four skips. mypy (strict) is clean on 151 source files; ruff check, ruff format --check and `uv lock --check` are clean; `uv.lock` and `pyproject.toml` did not change. The eval gates were not run again: the fix wave changes no path they measure.
 - **The erasure suite** (`hivewise_core.testing.erasure.ErasureContract`, Task 10) passes on the memory store (`core/tests/test_erasure_suite.py`), SQLite (`adapters/sqlite/tests/test_erasure_sqlite.py`) and Postgres (`adapters/postgres/tests/test_pg_erasure.py`), and the scope-leak suite's erasure-report probes (Task 11) pass on the same three and over the server.
 
 ## The live check this build could not make
@@ -83,24 +84,51 @@ The third Fable pass's below-bar notes were carried: PF-3 and PF-4 above, and th
 - **Task 11** (needs fixes, then approved): fix the Important (the co-contributor name probe was vacuous: no hidden item had an entry or corroborator, so a name leak passed all nine tests) and Minors 1 to 3 (refs and queue rows not checked per adapter; the server's admin probe lacked `person:p1`; the rerouted-disputes test had no leak boolean) — Review Focus 4 names "name", and per-adapter ref and queue coverage is the leak suite's job — one fix round.
 - **Environment:** a lane venv is never reused across lane worktrees — its editable installs point at the earlier worktree's source — two lanes test each other's code.
 
-### Parked for the final review
+### Parked Minors, after the final review
 
-Each awaits the whole-branch final review, which may still change it; the controller updates this record after it.
+The task reviews parked these for the whole-branch final review, which decided each one (its "Parked items re-examined").
 
-- **Task 1:** (a) the linear-time test guards a future rewrite rather than proving speed (its 1.0 s bound has a margin of about a thousand); (b) no assertion pins that hex past the 64th digit stays visible (accepted behaviour). Test polish, no privacy effect.
-- **Task 4:** Minor 3, `persons_named` returns `ingest` (above: unreachable). The fix round's bites ran on the memory store only; the SQLite and Postgres promoted-state guards were checked by reading and by the green contract.
-- **Task 2:** M4, the `_Down` stub duplicated in two test modules (test polish); and, plan-level, no pinned test enumerates the `MessageKind` values, so a new kind breaks nothing pinned.
-- **Task 3:** each tick rewrites the error of a pending recall row (check the audit noise); no test of the `recall:<Type>` branch with no transport.
-- **Task 6:** a contested notice is lost when the topic owner is erased mid-screen, because `set_contested` routes on the stale graph; the brief left `set_contested` unchanged. Plan-level.
-- **Task 7:** item ids are length-checked only (`SignedCore.id`); the CLI makes each one safe when it prints it (Task 9). Whether ingest should validate `ITEM_ID_PATTERN` (pre-existing) is for the final review.
-- **Task 9:** `--json` keeps non-ASCII raw, so a U+202E in a claim reaches a terminal, as every other `--json` command does; JSON escapes the control characters.
-- **Task 10:** Minors 5b (a co-contributor notified on a retract or a decline) and 5c (audit actor ids kept), and 6, helper duplication.
-- **Task 11:** the comparison of bob's two refusal texts.
+**Closed:**
+- **Task 4, bites on the memory store only:** `insert_promoted` and every other `ERASED_WRITES` case run in `StoreContract` on SQLite and Postgres, and the reviewer read both adapters' promoted-state guard.
+- **Task 12, the README's "an older CLI prints an error" never run:** closed by reading. The old decoder runs `model(..., WithdrawalSummary)` on a body with no top-level summary fields, so `remote.model` raises `RemoteError("bad_response")`. The line is accurate.
+
+**Fixed in the final review's fix wave (9ef9211):**
+- **Task 2, no pinned `MessageKind` test:** fixed as M-3.
+- **Task 3, each tick rewrites a pending recall row's error:** fixed as I-1.
+- **Task 6, a contested notice lost when the topic owner is erased mid-screen:** fixed with M-1. The shared `notify_contested_owner` routes past an owner erased since the graph was read.
+
+**Carried to M5b** (see "Planned in M5b"): Task 4 Minor 3 (`persons_named` returns `ingest`), and Task 7's item-id validation.
+
+**Parked residuals, each kept as it is:**
+- **Task 1:** (a) the linear-time test guards a future rewrite rather than proving speed (its 1.0 s bound has a margin of about a thousand), and the rule has no look-around; (b) no assertion pins that hex past the 64th digit stays visible (accepted behaviour; the MAC is masked). Test polish, no privacy effect.
+- **Task 2:** M4, the `_Down` stub duplicated in two test modules. Test polish.
+- **Task 3:** no test of the `recall:<Type>` branch with no transport. It is a `try`/`_failed`, like every other stage.
+- **Task 9:** `--json` keeps non-ASCII raw, so a U+202E in a claim reaches a terminal, as every other `--json` command does. JSON escapes the control characters, and the consumer is a machine.
+- **Task 10:** Minor 5b, a co-contributor notified on a retract or a decline: pinned in core tests, and the gap is per-adapter coverage only. Minor 5c, audit actor ids kept: the spec keeps them by design. Minor 6, helper duplication: test polish.
+- **Task 11:** the comparison of bob's two refusal texts. `test_the_later_read_tells_a_stranger_nothing` already raises `NotAuthorised` for both ids, and over HTTP both answer the same 404 (Task 8's test).
 
 ### Residuals, recorded and accepted
 
 - **A kept reply with nothing to recall it** (Task 2, M1): a store failure in `record_answer`'s post-answer re-check (`recall_withdrawn_citations`), while it races the withdrawal of a cited item, can leave one kept Slack reply posted with no recall row. The Slack job logs the failure by its type. Narrow (a race and a store failure at once); the brief mandates no retry. Cost: that one reply stays in Slack and is not listed. Not in the README.
 - **A citation merged away is treated as withdrawn** (Task 2, M3): a citation merged into another item between an answer and its audit rows has no row of its own, so the re-check reads it as withdrawn and recalls the reply. It errs toward deletion. Cost: a kept reply whose citation only merged is deleted. Not in the README.
+
+## Final review
+
+The whole-branch review (3df6c97..98b8430, Opus 5.5, read-only, six passes) found 0 Critical, 1 Important and 5 Minor issues and judged the branch "ready after fixes". The controller ruled that all six be fixed in one round. They landed in 9ef9211, each with a test that fails without its fix and is bitten in a scratchpad copy of its package. The gate after it is in the measurements above.
+
+- **I-1 (Important): a recall row that keeps failing is rewritten and audited on every worker tick.** `UnconfiguredSlack` made this permanent: about 2,880 `put_message` rows a day for each pending row. Fix: `_settle_recall`'s `state is None` branch returns without writing when the row already holds that `error`. Test: two ticks against `UnconfiguredSlack` write one `put_message` row (`server/tests/test_worker.py`).
+- **M-1: contested items whose topic owner is erased leave no owner notified.**
+  - Fix, during the batch: `set_contested`'s routing and `has_open_notice` check move into `feedback.notify_contested_owner`, which `set_contested` calls. The erasure's batch lists the person's undismissed CONTESTED notices before `delete_notices_to`.
+  - Fix, after the commit: outside the erasure's batch, each item still contested gets a fresh notice for the owner routing finds in the team without the person, one batch per item. A `HivewiseError` is audited `contested_notice_deferred` (the item's id) and not raised.
+  - The helper also routes past an owner erased since the graph was read (ruling R10-1), which closes Task 6's mid-screen race.
+  - Tests: Carol owns `deploys` and holds contested notices; after her erasure Eve gets one for each item still contested, with no duplicate and none for an item no longer contested. A failure is audited. A contest whose owner is erased mid-screen now reaches Eve (`core/tests/test_erasure_person.py`).
+- **M-2: a failed dispute reroute was promised to "the next sweep", but no sweep rerouted disputes.**
+  - Fix: `ServerContext.sweep_questions` runs `reroute_open_disputes`, which makes no model call, beside `reroute_open_questions`. The `_defer_reroute` docstring and the README name the remedy: the server's next sweep, or on a local store `kb status` or `kb disputes` for disputes and `kb questions` for questions. The CLI's `rerouting deferred` line was already true and is unchanged.
+  - Behaviour change: the server's sweep now also gives an owner to an ownerless dispute that routing can place. The scope-leak test that cleared two disputes' owners now runs one sweep first.
+  - Test: a dispute left owned by an erased id is rerouted by one sweep (`server/tests/test_server_erasure.py`).
+- **M-3: `named_scopes` did not fail closed for a message kind it does not name.** Fix: NOTICE and APP_REPLY are named explicitly, and any other kind returns None (ruling R4-1). Tests: `set(MessageKind)` is pinned to its four values (`notice`, `dispute_thread`, `review_queue`, `app_reply`), and a fake extra kind gets None (`core/tests/test_records.py`).
+- **M-4: after a self-erasure, an unreadable `refused/` or `rejected/` batch stays on disk while the line says the copies were removed.** Fix: `_drop_from` reports a file it could not read, and `push.drop_copies` counts those files (`drop_tombstoned` keeps its count). The stderr line then reads `signed out, and K batch files could not be read;`, and the README matches. Test: a truncated `rejected/` batch is named in the line and left as it is (`server/tests/test_server_erasure.py`).
+- **M-5: `sources_owned` was computed from stored source states only.** Fix: `resolve_person` also takes the context's configured `[[sources]]` and lists each one whose owner or delegate is the person, deduplicated by name. Test: a configured source that was never opted in, naming Carol as delegate, is listed once (`core/tests/test_erasure_person.py`). The local CLI's ingest context carries no `[[sources]]`, so a local erasure still lists stored states only.
 
 ## Decided where the spec is silent
 
@@ -140,6 +168,8 @@ Every line marked for M5 in the deferral records is decided below: planned in a 
 - `insert` and `put_candidate` refusing managed collections, "an M5 import path change" (M1): import needs a store call that writes links, merged entries and corroborations as exported.
 - Pre-team local items in remote mode, "with kb export and kb import" (M3b-2, I5).
 - `Scope.parse` accepting `team:platform\n` (M4c-2 Task 2 Minor): an import reads scopes from a file, so it must refuse one.
+- `persons_named` returning reserved ids (M5a Task 4 Minor 3, carried by the final review): `AUTO_CLOSER = "ingest"` is stored as `answered_by`, so `mark_erased(["ingest"])` would block auto-close. Only M5b's restore calls `mark_erased`, so M5b's import refuses the reserved ids (`ingest`, `server`).
+- Validating item ids at ingest (M5a Task 7, carried by the final review): ids are length-checked only, capped at 26 characters, and every printer applies `one_line_safe`. The real cost is up to 26 characters of free text kept in an id-only audit row after erasure. M5b's import must validate ids anyway, so one ingest-and-import check (a `reject_bad_id`, with the pinned audit-action update) belongs there.
 - The `email` redaction rule's quadratic time on a long run of its local-part characters with no `@` (found in M5a's plan review, not changed by Task 1): `redact_text(("." + "a" * 63) * 1600)` takes about 7.4 s on 3df6c97, nearly all of it the `email` pattern (0.47 s at a quarter of the length). The one small linear rewrite, a look-behind so a match starts only where a run starts, measured at 0.001 s on that input, also stops masking an address glued to the end of another (`a@b.com-x@y.com` keeps `x@y.com`), so it is not a pure speed change and is not made in M5a. The M5b planner fixes the rule with its own timing test and a test that every existing email case masks as before, glued addresses included.
 
 **Planned in M5c:**
