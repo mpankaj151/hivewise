@@ -49,6 +49,15 @@ class ScopeGraph:
         granted = {pid: frozenset(scopes) for pid, scopes in (extra or {}).items()}
         return cls(by_id, granted)
 
+    def without(self, person_id: str) -> ScopeGraph:
+        """The same graph with that person in no scope and no longer known: not an admin, no
+        reader of any scope, and no member making a scope wider or narrower. An unknown id
+        gives an equal graph."""
+        graph = ScopeGraph({}, {})
+        graph._persons = {pid: p for pid, p in self._persons.items() if pid != person_id}
+        graph._scopes = {pid: s for pid, s in self._scopes.items() if pid != person_id}
+        return graph
+
     def reader(self, person_id: str) -> Reader:
         """The person's reader; an unknown person reads only their own person scope."""
         scopes = self._scopes.get(person_id, frozenset({f"person:{person_id}"}))

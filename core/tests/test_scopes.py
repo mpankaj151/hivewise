@@ -6,7 +6,7 @@ from hivewise_core.errors import ConfigError
 from hivewise_core.records import Person
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.store import Reader
-from hivewise_core.testing.factories import ALICE_PERSON, BOB_PERSON
+from hivewise_core.testing.factories import ALICE_PERSON, BOB_PERSON, team_graph
 
 
 def test_reader_scopes_follow_memberships_and_unknown_person_reads_only_itself() -> None:
@@ -105,3 +105,12 @@ def test_is_admin_reads_the_person_record() -> None:
     assert g.is_admin("p9")
     assert not g.is_admin("p1")
     assert not g.is_admin("zed")
+
+
+def test_without_removes_a_person_from_every_scope() -> None:
+    graph = team_graph().without("p1")
+    assert graph.readers_of("team:platform") == {"p3"}
+    assert not graph.can_read("p1", "team:platform") and not team_graph().without("p0").is_admin(
+        "p0"
+    )
+    assert team_graph().without("ghost").readers_of("org:acme") == {"p1", "p2", "p3"}
