@@ -81,16 +81,16 @@ M4b, team sources and the notifier (offline), was built from `docs/superpowers/p
   - a session advisory lock does not survive pgbouncer in transaction mode, so the worker connects directly;
   - a lock lost mid-tick can overlap at most one tick, and delivery is protected by T14-1's attempts check;
   - two narrow SIGTERM windows at start-up.
-- **An approved team candidate whose approver lost review rights** before it was written is discarded at ingest step 1, not kept for the current reviewer. This fails closed, and the review work is lost (final review M-1). (decided M4c-1: deferred to M5)
+- **An approved team candidate whose approver lost review rights** before it was written is discarded at ingest step 1, not kept for the current reviewer. This fails closed, and the review work is lost (final review M-1). (decided M4c-1: deferred to M5) (decided M5a: post-1.0, fails closed)
 - **The queue batch embeds candidates while holding the writer lock,** as ingest already does. The plan's "no model call inside a batch" wording needs refining (final review M-4). (refined M4c-1: Global Constraints)
-- **A delete that keeps failing** retries forever. M5's erasure report must list RECALL rows as pending. (decided M4c-1: deferred to M5)
+- **A delete that keeps failing** retries forever. M5's erasure report must list RECALL rows as pending. (decided M4c-1: deferred to M5) (done M5a: Task 7)
 - **A FAILED answer_proposed message** to an unreachable recipient is retried once a day (T10 Minor 2, kept as the brief has it). (kept)
 - **Core `opt_out` checks the owner outside its batch and not again inside it** (fix-wave re-review N-3). A replaced owner racing the new owner's first opt-in could clear that fresh opt-in. It can only withdraw consent, and the new owner opts in again. Fix: re-check the owner inside the batch. (done M4c-1: Task 2)
 - **The pages:**
   - the opt-out-only view is chosen by the `connector` string `(removed)` or `(owner replaced)`, which a configured connector could also hold. That is operator-controlled and fails closed. Fix: key on `ready` (N-2). (closed M4c-1: Task 2)
-  - an expired session on a POST gets a JSON 401, not a sign-in redirect (the same as `/enrol`); (decided M4c-1: deferred to M5)
-  - a removed source whose owner left can be withdrawn only by an admin through `POST /v1/sources/opt-out`; (decided M4c-1: deferred to M5)
-  - a replaced owner who is now the delegate gets no opt-out button; (decided M4c-1: deferred to M5)
-  - `kb review web --port 80` or `443` can never serve, because browsers omit the default port from Host. (decided M4c-1: deferred to M5)
+  - an expired session on a POST gets a JSON 401, not a sign-in redirect (the same as `/enrol`); (decided M4c-1: deferred to M5) (decided M5a: post-1.0, UX)
+  - a removed source whose owner left can be withdrawn only by an admin through `POST /v1/sources/opt-out`; (decided M4c-1: deferred to M5) (decided M5a: post-1.0, UX)
+  - a replaced owner who is now the delegate gets no opt-out button; (decided M4c-1: deferred to M5) (decided M5a: post-1.0, UX)
+  - `kb review web --port 80` or `443` can never serve, because browsers omit the default port from Host. (decided M4c-1: deferred to M5) (decided M5a: post-1.0, UX)
 - **Live screen on team chunks (follow-up):** add injection rows the deterministic prescreen misses and measure the live screen's own catch rate. This is the same open measurement as M4a's for questions. (done M4c-1: Task 12; the run is in the M4c-1 record)
 - **The Compose worker service, the connectors and transports, and the pilot** are M4c's, by the plan's scope. (M4c-1: connectors, transports and the Compose worker; M4c-2: the Slack app and the pilot) (done M4c-2: the Slack app; the pilot's runbook and measure)
