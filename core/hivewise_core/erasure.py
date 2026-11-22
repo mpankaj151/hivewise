@@ -17,12 +17,21 @@ One batch holds every write, in the context of the team without the person, so n
 routing or reader check names them; the re-checks and the reroutes of the questions and
 disputes they held run after it commits (the Erasure constraints' "one batch, then the
 model"). Authority is core's: the person, or an admin.
+
+The report (`forget_reported`, `forget_person_reported`) shows claim text, sources and
+co-contributor names only for an item the runner's reader reads, read before the erasure,
+and ids and counts for every other; a candidate or expired row is shown only to the person
+whose review queue it sits in. It lists each message that carried an erased item or was
+addressed to the erased person, a ref only to a reader of every scope its record names
+(rulings R3-1 and R4-1). It is never stored: `erasure_status` rebuilds its messages later
+from the outbox, for the eraser or an admin.
 """
 
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Literal
 
 from pydantic import BaseModel
 
@@ -32,9 +41,11 @@ from hivewise_core.ingest_context import (
     INGEST_READER,
     IngestContext,
     audit,
+    is_team_source,
     recall_for_item,
     retire_message,
 )
+from hivewise_core.privacy.pipeline import MEMORY_SOURCE, SESSION_SOURCE, TEAM_SOURCE_TYPES
 from hivewise_core.questions import reroute_open_questions
 from hivewise_core.records import (
     KeyRecord,
@@ -48,15 +59,28 @@ from hivewise_core.records import (
     author_keys,
     keyed_hash,
 )
-from hivewise_core.schema import Author, Item, MergedSource, Status, normalise_claim
-from hivewise_core.store import Store
+from hivewise_core.sanitize import one_line_safe
+from hivewise_core.schema import Author, Item, MergedSource, Source, Status, normalise_claim
+from hivewise_core.serving import CitationSource
+from hivewise_core.sources import reviews_candidate, sources_reviewed_by
+from hivewise_core.store import Reader, Store, in_message_order
 from hivewise_core.trust import compute_trust
+from hivewise_core.wire import (
+    ERASURE_SURFACES,
+    ErasedItemView,
+    ErasureReportView,
+    MessageLine,
+    PersonRecordsView,
+    WithdrawalSummary,
+)
 from hivewise_core.withdrawal import (
+    WithdrawalReport,
     _co_contributor_notices,
     _decline_writes,
     _forget_tombstones,
     _unmerge,
     _withdraw_writes,
+    forget_item,
     recheck_all,
 )
 
@@ -602,3 +626,504 @@ def _stone_merged(store: Store, merged_id: str, entry: MergedSource, person: Per
     entry author's keys and `person_stones`; how many were written."""
     written = _forget_tombstones(store, merged_id, entry.content_hash, entry.author, everyone=False)
     return written + person_stones(store, merged_id, entry.content_hash, person, entry.author)
+
+
+# The report (spec Erasure > Who may erase): what the runner may see of what was erased.
+
+_NOT_THE_ERASER = "not the eraser or an admin"
+
+# The audit actions that erase an id, whose actor or on_behalf_of may read its messages later.
+_ERASURE_ACTIONS = frozenset(
+    {"forget", "forget_merged", "retract", "retract_merged", "delete_item", "discard_candidate"}
+)
+
+# The source types whose copies live where Hivewise does not own them: a member's session
+# browser and agent memory, and a team source's meetings or Slack.
+_NOT_OWNED_TYPES = frozenset({SESSION_SOURCE, MEMORY_SOURCE, *TEAM_SOURCE_TYPES})
+
+ItemHow = Literal["forgotten", "declined", "discarded"]
+
+
+def readable_ids(store: Store, ids: Sequence[str], reader: Reader) -> list[str]:
+    """The ids, in order, whose rows `store.get(id, reader)` returns: the one filter a
+    report's id lists and counts pass through, so the store's scope filter decides them."""
+    return [each for each in ids if store.get(each, reader) is not None]
+
+
+def merge_target(store: Store, item_id: str, reader: Reader) -> tuple[bool, str | None]:
+    """(merged, merged_into) for an erasure of `item_id`, read before it runs, since neither
+    report carries the target and the erasure removes the entry: whether the id has no row
+    but a merged entry, and the item it was merged into when the reader reads that item,
+    else None. An author who left the target's scope, or an admin, may erase an entry merged
+    into a scope they do not read."""
+    if store.get(item_id, INGEST_READER) is not None:
+        return False, None
+    found = store.merged_entry(item_id)
+    if found is None:
+        return False, None
+    target_id = found[0]
+    return True, target_id if store.get(target_id, reader) is not None else None
+
+
+def withdrawal_summary(
+    store: Store,
+    report: WithdrawalReport,
+    *,
+    reader: Reader,
+    merge: tuple[bool, str | None],
+    tombstones: int,
+    unlinked: int,
+) -> WithdrawalSummary:
+    """The answer to a withdrawal: `restored` lists, and `rechecked` and `deferred` count,
+    only the ids whose rows the reader reads (`readable_ids`); every co-contributor notified
+    reads the item's scope (`post_notice`), so their count names nothing the reader cannot
+    see."""
+    merged, merged_into = merge
+    return WithdrawalSummary(
+        item_id=report.item_id,
+        merged=merged,
+        merged_into=merged_into,
+        tombstones=tombstones,
+        unlinked=unlinked,
+        restored=readable_ids(store, report.restored, reader),
+        rechecked=len(readable_ids(store, report.rechecked, reader)),
+        notified=len(report.notified),
+        deferred=len(readable_ids(store, report.deferred, reader)),
+    )
+
+
+def _citation_source(source: Source) -> CitationSource:
+    """The source with each text one safe line."""
+    return CitationSource(
+        type=one_line_safe(source.type),
+        link=one_line_safe(source.link),
+        excerpt=None if source.excerpt is None else one_line_safe(source.excerpt),
+        captured_at=source.captured_at,
+    )
+
+
+def _co_contributors(item: Item, persons: Mapping[str, Person]) -> tuple[list[str], int]:
+    """(names, count): the display names of the item's distinct co-contributors, each once
+    and in order, and how many there are, named or not.
+
+    A co-contributor is the author of a merged entry (by person id when linked, by
+    normalised name when not), then each corroborator with no entry, named when `persons`
+    holds them. The item's own author is none, as `_co_contributor_notices` has it: an entry
+    or corroborator whose person id is the author's when that is set, and an unlinked entry
+    whose normalised name is the author's.
+    """
+    author = item.core.author
+    author_name = normalise_claim(author.display_name)
+
+    def own(entry_author: Author) -> bool:
+        if author.person_id is not None and entry_author.person_id == author.person_id:
+            return True
+        return (
+            entry_author.person_id is None
+            and normalise_claim(entry_author.display_name) == author_name
+        )
+
+    found: dict[tuple[str, str], str | None] = {}
+    for entry in item.merged_sources:
+        if own(entry.author):
+            continue
+        linked = entry.author.person_id
+        key = ("person", linked) if linked else ("name", normalise_claim(entry.author.display_name))
+        found.setdefault(key, entry.author.display_name)
+    with_entry = {entry.author.person_id for entry in item.merged_sources}
+    for corroboration in item.corroborated_by:
+        person_id = corroboration.person_id
+        if person_id in with_entry or person_id == author.person_id:
+            continue
+        person = persons.get(person_id)
+        found.setdefault(("person", person_id), None if person is None else person.display_name)
+    names = [one_line_safe(name) for name in found.values() if name is not None]
+    return names, len(found)
+
+
+def item_view(
+    item: Item,
+    *,
+    how: ItemHow,
+    readable: bool,
+    own_queue: bool,
+    persons: Mapping[str, Person],
+) -> ErasedItemView:
+    """The view of one erased row. Shown when `readable` (the store's read for the runner,
+    made before the erasure) and, for a candidate or expired row, `own_queue` too; shown,
+    it carries the scope, the claim, the item's own sources and its co-contributors' names.
+    Not shown, it is the id and the co-contributor count, `how` "erased" whatever was done,
+    since `discarded` or `declined` would tell a non-reader the row's status."""
+    names, count = _co_contributors(item, persons)
+    shown = readable and (own_queue or item.status not in _UNKEPT)
+    if not shown:
+        return ErasedItemView(
+            item_id=item.core.id, how="erased", shown=False, co_contributor_count=count
+        )
+    return ErasedItemView(
+        item_id=item.core.id,
+        how=how,
+        shown=True,
+        scope=one_line_safe(str(item.core.scope)),
+        claim=one_line_safe(item.core.claim),
+        sources=[_citation_source(source) for source in item.core.sources],
+        co_contributors=names,
+        co_contributor_count=count,
+    )
+
+
+def entry_view(target: Item, entries: Sequence[MergedSource], *, readable: bool) -> ErasedItemView:
+    """The view of one merged item removed from `target`, `entries` being the target's
+    entries with its id. Shown when `readable` (the store's read of the target for the
+    runner, made before the erasure): the target's scope, each entry's own source in order,
+    `merged_into` the target, and no claim. Not shown, the id alone, `how` "erased"."""
+    item_id = entries[0].item_id
+    if not readable:
+        return ErasedItemView(item_id=item_id, how="erased", shown=False)
+    return ErasedItemView(
+        item_id=item_id,
+        how="merged_entry",
+        shown=True,
+        scope=one_line_safe(str(target.core.scope)),
+        merged_into=target.core.id,
+        sources=[_citation_source(entry.source) for entry in entries],
+    )
+
+
+def in_own_queue(store: Store, item: Item, *, runner: str, context: IngestContext) -> bool:
+    """Whether the row sits in the runner's own review queue, read now, in the context as
+    given: a team-source row in its source's reviewers' queue (`reviews_candidate` over the
+    sources the runner reviews), never in its speaker's, whoever its author names; any other
+    row in its author's."""
+    if is_team_source(item):
+        reviewed = sources_reviewed_by(store, runner, configs=context.sources, graph=context.graph)
+        return reviews_candidate(item, reviewed)
+    return item.core.author.person_id == runner
+
+
+def _message_line(message: OutboxMessage, reader: Reader) -> MessageLine:
+    """The message as a report lists it: ids, its state and fixed words. The ref only of an
+    UNDELETABLE row whose record names some scope and every scope in it the reader reads."""
+    ref = message.transport_ref
+    transport = ref.partition(":")[0] if ref is not None and ":" in ref else None
+    scopes = message.named_scopes
+    readable = bool(scopes) and all(reader.can_read(scope) for scope in scopes or ())
+    shown = ref if message.state is MessageState.UNDELETABLE and readable else None
+    return MessageLine(
+        id=message.id,
+        kind=message.kind,
+        state=message.state,
+        pending=message.state is MessageState.RECALL,
+        transport=None if transport is None else one_line_safe(transport),
+        ref=None if shown is None else one_line_safe(shown),
+        error=None if message.error is None else one_line_safe(message.error),
+    )
+
+
+def message_lines(
+    store: Store,
+    *,
+    reader: Reader,
+    item_ids: Sequence[str] = (),
+    recipient: str | None = None,
+) -> list[MessageLine]:
+    """Every message naming one of `item_ids`, and every one addressed to `recipient`, each
+    once, in message order, as `reader` may see it (`MessageLine`)."""
+    found: dict[str, OutboxMessage] = {}
+    for item_id in dict.fromkeys(item_ids):
+        for message in store.list_messages(names_item=item_id):
+            found.setdefault(message.id, message)
+    if recipient is not None:
+        for message in store.list_messages(recipient=recipient):
+            found.setdefault(message.id, message)
+    return [_message_line(message, reader) for message in in_message_order(found.values())]
+
+
+@dataclasses.dataclass(frozen=True)
+class _Viewed:
+    """One view as a report builds it: the view, the links of its not-owned sources (shown
+    or not, for the hidden count), and what the erasure must have done for it to stand: a
+    row's (how, item id), or an entry's ("entry", target id, merged item id)."""
+
+    view: ErasedItemView
+    unowned: list[str]
+    erased_as: tuple[str, ...]
+
+
+def _unowned(sources: Iterable[Source]) -> list[str]:
+    """The links, each one safe line, of the sources whose copies live elsewhere."""
+    return [one_line_safe(source.link) for source in sources if source.type in _NOT_OWNED_TYPES]
+
+
+def _row_viewed(
+    store: Store,
+    item: Item,
+    *,
+    how: ItemHow,
+    runner: str,
+    reader: Reader,
+    context: IngestContext,
+    persons: Mapping[str, Person],
+) -> _Viewed:
+    """The view of a row, before it is erased: readable by the store's read for `reader`."""
+    view = item_view(
+        item,
+        how=how,
+        readable=store.get(item.core.id, reader) is not None,
+        own_queue=in_own_queue(store, item, runner=runner, context=context),
+        persons=persons,
+    )
+    return _Viewed(view, _unowned(item.core.sources), (how, item.core.id))
+
+
+def _entry_viewed(
+    store: Store, target: Item, entries: Sequence[MergedSource], reader: Reader
+) -> _Viewed:
+    """The view of a merged item, before it is erased: readable by the store's read of its
+    target for `reader`."""
+    readable = store.get(target.core.id, reader) is not None
+    view = entry_view(target, entries, readable=readable)
+    erased_as = ("entry", target.core.id, entries[0].item_id)
+    return _Viewed(view, _unowned(entry.source for entry in entries), erased_as)
+
+
+def _report(
+    *,
+    command: Literal["forget", "forget_everyone", "forget_person"],
+    subject: str,
+    summary: WithdrawalSummary | None,
+    person: PersonRecordsView | None,
+    viewed: Sequence[_Viewed],
+    messages: list[MessageLine],
+) -> ErasureReportView:
+    """The report: the shown views in the order given, then every hidden one by item id, so
+    a hidden view's place tells no one what kind of row it was."""
+    shown = [each for each in viewed if each.view.shown]
+    hidden = sorted((each for each in viewed if not each.view.shown), key=lambda e: e.view.item_id)
+    return ErasureReportView(
+        command=command,
+        subject=subject,
+        summary=summary,
+        person=person,
+        items=[each.view for each in [*shown, *hidden]],
+        messages=messages,
+        not_owned=list(dict.fromkeys(link for each in shown for link in each.unowned)),
+        not_owned_hidden=sum(len(each.unowned) for each in hidden),
+        surfaces=dict(ERASURE_SURFACES),
+    )
+
+
+def forget_reported(
+    store: Store,
+    item_id: str,
+    *,
+    person_id: str,
+    everyone: bool,
+    reader: Reader,
+    context: IngestContext,
+    actor: str,
+) -> ErasureReportView:
+    """`forget_item`, and its report as `reader` may see it.
+
+    Before the erasure it reads the item, or its merged entries and their target, and the
+    stored persons, and builds the view; then `forget_item`, whose authority check, audit
+    and errors stand, so a refused runner gets nothing; then the summary
+    (`withdrawal_summary`) and every message that named the id.
+    """
+    persons = {person.person_id: person for person in store.list_persons()}
+    merge = merge_target(store, item_id, reader)
+    viewed: list[_Viewed] = []
+    item = store.get(item_id, INGEST_READER)
+    if item is not None:
+        viewed.append(
+            _row_viewed(
+                store,
+                item,
+                how="forgotten",
+                runner=person_id,
+                reader=reader,
+                context=context,
+                persons=persons,
+            )
+        )
+    else:
+        found = store.merged_entry(item_id)
+        target = None if found is None else store.get(found[0], INGEST_READER)
+        if target is not None:
+            entries = [entry for entry in target.merged_sources if entry.item_id == item_id]
+            viewed.append(_entry_viewed(store, target, entries, reader))
+    erased, report = forget_item(
+        store, item_id, person_id=person_id, everyone=everyone, context=context, actor=actor
+    )
+    summary = withdrawal_summary(
+        store,
+        report,
+        reader=reader,
+        merge=merge,
+        tombstones=erased.tombstones,
+        unlinked=erased.unlinked,
+    )
+    return _report(
+        command="forget_everyone" if everyone else "forget",
+        subject=item_id,
+        summary=summary,
+        person=None,
+        viewed=viewed,
+        messages=message_lines(store, reader=reader, item_ids=[item_id]),
+    )
+
+
+def forget_person_reported(
+    store: Store,
+    person_id: str,
+    *,
+    runner: str,
+    reader: Reader,
+    context: IngestContext,
+    actor: str,
+) -> ErasureReportView:
+    """`forget_person`, and its report as `reader` may see it.
+
+    `authorise_person_erasure` and the plan first; then, before the erasure, the view of
+    every authored row (`discarded` for a candidate or expired one), every merged group by
+    (target id, merged item id), and every held item their keys signed (`declined`). After
+    `forget_person` runs on that plan, a view stands only when the result erased it as it
+    was planned; every other id the result erased, `found_in_batch` included, gets an id-only
+    view with no count. The person's records are counted, their ids filtered by
+    `readable_ids`, and the messages are those naming any erased id or addressed to the
+    person.
+    """
+    person = authorise_person_erasure(store, person_id, runner=runner, context=context, actor=actor)
+    plan = resolve_person(store, person)
+    persons = {each.person_id: each for each in store.list_persons()}
+    before: list[_Viewed] = []
+    for item in plan.authored:
+        how: ItemHow = "discarded" if item.status in _UNKEPT else "forgotten"
+        before.append(
+            _row_viewed(
+                store,
+                item,
+                how=how,
+                runner=runner,
+                reader=reader,
+                context=context,
+                persons=persons,
+            )
+        )
+    groups = [*_groups(plan.merged).items(), *_groups(plan.merged_on_authored).items()]
+    for (target_id, _), entries in groups:
+        target = store.get(target_id, INGEST_READER)
+        if target is not None:
+            before.append(_entry_viewed(store, target, entries, reader))
+    for item in plan.held_signed:
+        before.append(
+            _row_viewed(
+                store,
+                item,
+                how="declined",
+                runner=runner,
+                reader=reader,
+                context=context,
+                persons=persons,
+            )
+        )
+
+    done = forget_person(store, person_id, runner=runner, context=context, actor=actor, plan=plan)
+
+    # What the result erased, each as a view must have planned it, with its id.
+    erased_as: dict[tuple[str, ...], str] = {
+        **{("forgotten", each): each for each in done.forgotten},
+        **{("discarded", each): each for each in done.discarded},
+        **{("declined", each): each for each in done.declined},
+        **{
+            ("entry", target_id, merged_id): merged_id
+            for target_id, merged_id in [*done.unmerged, *done.merged_forgotten]
+        },
+    }
+    standing = [each for each in before if each.erased_as in erased_as]
+    planned = {each.erased_as for each in standing}
+    viewed_ids = {each.view.item_id for each in standing}
+    others = [
+        *done.found_in_batch,
+        *(item_id for key, item_id in erased_as.items() if key not in planned),
+    ]
+    for item_id in dict.fromkeys(others):
+        if item_id not in viewed_ids:
+            hidden = ErasedItemView(item_id=item_id, how="erased", shown=False)
+            standing.append(_Viewed(hidden, [], ("erased", item_id)))
+            viewed_ids.add(item_id)
+    disputes = [store.get_dispute(dispute_id) for dispute_id in done.disputes_rerouted]
+    records = PersonRecordsView(
+        tombstones=done.tombstones,
+        restored=readable_ids(store, done.restored, reader),
+        rechecked=len(readable_ids(store, done.rechecked, reader)),
+        deferred=len(readable_ids(store, done.deferred, reader)),
+        notified=len(done.notified),
+        keys=len(done.keys),
+        tokens=len(done.tokens),
+        votes=done.votes,
+        notices=done.notices,
+        questions_rerouted=len(readable_ids(store, done.questions_rerouted, reader)),
+        disputes_rerouted=sum(
+            1 for dispute in disputes if dispute is not None and reader.can_read(dispute.scope)
+        ),
+        sources_owned=[one_line_safe(name) for name in done.sources_owned],
+        reroute_deferred=done.reroute_deferred,
+    )
+    messages = message_lines(
+        store,
+        reader=reader,
+        item_ids=list(dict.fromkeys(erased_as.values())),
+        recipient=person_id,
+    )
+    return _report(
+        command="forget_person",
+        subject=person_id,
+        summary=None,
+        person=records,
+        viewed=standing,
+        messages=messages,
+    )
+
+
+def erasure_status(
+    store: Store,
+    *,
+    item_ids: Sequence[str] = (),
+    recipient: str | None = None,
+    person_id: str,
+    reader: Reader,
+    context: IngestContext,
+    actor: str,
+) -> list[MessageLine]:
+    """The messages of an erasure, read again later (decision 11): those naming `item_ids`
+    and those addressed to `recipient`, as `reader` may see them (`message_lines`).
+
+    For `item_ids` the runner is an admin of `context.graph`, or, for every id, the actor or
+    `on_behalf_of` of an audit row of that id that erased it (`_ERASURE_ACTIONS`). For
+    `recipient`, an admin alone, since the person erased can no longer sign in. Anyone else
+    gets `NotAuthorised`, audited `refused_erasure_status` with no item id, outside any
+    batch; an id no one erased answers the same.
+    """
+    admin = context.graph.is_admin(person_id)
+    allowed = admin or (
+        recipient is None and all(_erased_by(store, item_id, person_id) for item_id in item_ids)
+    )
+    if not allowed:
+        audit(
+            store,
+            action="refused_erasure_status",
+            item_id=None,
+            actor=actor,
+            now=context.now(),
+        )
+        raise NotAuthorised(_NOT_THE_ERASER)
+    return message_lines(store, reader=reader, item_ids=item_ids, recipient=recipient)
+
+
+def _erased_by(store: Store, item_id: str, person_id: str) -> bool:
+    """Whether an audit row erased the id with the person as its actor or on whose behalf."""
+    return any(
+        event.action in _ERASURE_ACTIONS and person_id in (event.actor, event.on_behalf_of)
+        for event in store.query_audit(item_id=item_id)
+    )
