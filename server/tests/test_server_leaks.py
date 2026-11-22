@@ -45,7 +45,7 @@ from hivewise_core.serving import ANSWER_K_MAX
 from hivewise_core.store import SEARCH_MAX, Store
 from hivewise_core.testing.factories import ALICE, BOB, T0, FakeClock, make_item
 from hivewise_core.testing.oidc import FakeIssuer
-from hivewise_core.testing.scope_leaks import ACME, CAROL, FINANCE, PLATFORM, Seeded
+from hivewise_core.testing.scope_leaks import ACME, CAROL, FINANCE, OUTSIDE, PLATFORM, Seeded
 from hivewise_harvester.push import PUSH_BATCH_ITEMS, PushBatch, payload
 from hivewise_server.principals import OBO_HEADER
 from hivewise_server.routes import MAX_BODY_BYTES, MAX_JSON_NODES
@@ -53,6 +53,7 @@ from hivewise_server.routes import push as push_route
 from hivewise_server.routes.persons import TEXT_LIMIT
 from hivewise_server.routes.push import MAX_PUSH_ITEMS
 from hivewise_server.testing import (
+    Recorded,
     add_queued,
     audit_rows,
     bearer,
@@ -1172,3 +1173,36 @@ def test_notices_and_disputes_reach_only_their_readers_through_the_server(
     for response in responses:
         assert response.status_code == 200, response.text
         assert not _holds(response.text, {notice, mine, MINE_CLAIM}), response.request.url
+
+
+# --- erasure reports (spec Erasure > Who may erase; Review Focus 4) ------------------------
+
+
+def test_a_self_erasure_answer_holds_no_unreadable_text(
+    client: TestClient, store: Store, seeded: Seeded, issuer: FakeIssuer, recorded: Recorded
+) -> None:
+    # Dave erases himself; his one item sits in team:platform, which he does not read.
+    daves = seeded.members["platform"][1].core.id
+    answer = client.post("/v1/persons/p4/forget", json={}, headers=person_bearer(issuer, "p4"))
+    leaked = any(text.encode() in body for body in recorded.bodies for text in OUTSIDE)
+    assert not leaked
+    # The positive control: the answer is his report, naming his item by id alone.
+    assert answer.status_code == 200, answer.text
+    [view] = [v for v in answer.json()["data"]["items"] if v["item_id"] == daves]
+    assert view["shown"] is False
+    assert store.get(daves, INGEST_READER) is None
+
+
+def test_an_admins_erasure_answer_holds_no_unreadable_text(
+    client: TestClient, store: Store, seeded: Seeded, issuer: FakeIssuer, recorded: Recorded
+) -> None:
+    # Root, an admin in no team, erases alice, whose items are in person:p1 and team:platform.
+    hers = sorted([seeded.items["person:p1"].core.id, seeded.members["platform"][0].core.id])
+    answer = client.post("/v1/persons/p1/forget", json={}, headers=person_bearer(issuer, "p0"))
+    leaked = any(text.encode() in body for body in recorded.bodies for text in OUTSIDE)
+    assert not leaked
+    # The positive control: the answer is the report, naming her items by id alone.
+    assert answer.status_code == 200, answer.text
+    items = answer.json()["data"]["items"]
+    assert sorted(view["item_id"] for view in items) == hers
+    assert all(view["shown"] is False for view in items)
