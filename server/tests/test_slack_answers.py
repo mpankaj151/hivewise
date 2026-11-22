@@ -32,6 +32,7 @@ from hivewise_server.context import ServerContext
 from hivewise_server.handlers import AnswerArgs
 from hivewise_server.principals import Caller
 from hivewise_server.routes import slack as routes_slack
+from hivewise_server.slack import answering
 from hivewise_server.slack.replies import AskButton, ask_value, read_ask
 from hivewise_server.testing import (
     ALICE_FACT,
@@ -432,6 +433,38 @@ def test_a_reply_that_showed_claims_without_an_answer_is_recallable(
         platform_fact.core.id,
         f"slack:{direct.channel}:{direct.ts}",
     )
+
+
+def test_a_kept_reply_hands_its_post_and_citations_to_the_recall(
+    client: TestClient,
+    ctx: ServerContext,
+    store: Store,
+    seeded: Seeded,
+    slack: FakeSlack,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # record_answer passes the reply's post, so a row a withdrawal wrote between two of its
+    # audit rows is widened to every citation the reply showed.
+    with_slack(ctx, slack)
+    link_team(store)
+    platform_fact = slack_facts(store)["platform"]
+    seen: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    real = answering.recall_withdrawn_citations
+
+    def spying(*args: Any, **kwargs: Any) -> int:
+        seen.append((args, kwargs))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(answering, "recall_withdrawn_citations", spying)
+    asked(client, clock, PLATFORM_QUESTION, "U3", channel="D0A1")
+    direct = slack.posted[-1]
+    post = f"{direct.channel}:{direct.ts}"
+    assert rows(store) == [(platform_fact.core.id, "p3", post)]
+    [(args, kwargs)] = seen
+    assert args[1:] == ({platform_fact.core.id: "team:platform"},)
+    assert kwargs["post"] == post
+    assert kwargs["actor"] == "p3"
 
 
 def test_an_ephemeral_reply_without_an_answer_writes_no_row(
