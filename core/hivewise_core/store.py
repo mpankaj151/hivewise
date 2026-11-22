@@ -10,7 +10,7 @@ from typing import Literal, Protocol
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from hivewise_core.errors import StoreError
+from hivewise_core.errors import ErasedPerson, StoreError
 from hivewise_core.records import (
     AuditEvent,
     ConnectorState,
@@ -30,6 +30,7 @@ from hivewise_core.records import (
     TombstoneKind,
     Vote,
 )
+from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import (
     LIVE_STATUSES,
     Author,
@@ -43,6 +44,7 @@ from hivewise_core.schema import (
     Source,
     Status,
     canonical_signed_json,
+    normalise_claim,
 )
 
 Clock = Callable[[], datetime]
@@ -265,13 +267,98 @@ class Store(Protocol):
     # Erasure
     def forget(self, item_id: str, *, actor: str, everyone: bool = False) -> ErasureReport: ...
 
+    # Erasing a person: the lookups and deletes core's forget_person composes, as forget_item
+    # composes forget. None takes a reader: they are core's erasure checks, as items_signed_by
+    # is. The erased-persons set (rulings R10-1, R10-2): delete_person adds the id, and every
+    # write that would store an id in the set raises ErasedPerson inside its own transaction
+    # (see refuse_erased), so a refused call writes nothing, not even its audit row.
+    def items_of_person(self, person_id: str, *, names: Collection[str] = ()) -> list[Item]:
+        """Every item, of any status, by id, with every link: those `authored_by` the person
+        (`names` are their speaker names, as given), and those in scope `person:<person_id>`."""
+        ...
+
+    def merged_sources_of_person(
+        self, person_id: str, *, names: Collection[str] = ()
+    ) -> list[tuple[str, MergedSource]]:
+        """(target id, entry) of every merged source whose recorded author is `authored_by`
+        the person, in the order merge appended them across every target."""
+        ...
+
+    def corroborations_of_person(self, person_id: str) -> list[tuple[str, str]]:
+        """(target id, entry id) of every corroboration by the person, in merge order."""
+        ...
+
+    def votes_of(
+        self, principal_ids: Collection[str], *, person_id: str | None = None
+    ) -> list[Vote]:
+        """Every vote, on any item, whose principal's id is in `principal_ids` or, when
+        `person_id` is given, whose principal's person is that person; by item id, then
+        principal id. No ids and no person lists none."""
+        ...
+
+    def delete_vote(self, item_id: str, principal_id: str, *, actor: str) -> bool:
+        """Remove that one vote; whether a row went. Audited `delete_vote` with the item id,
+        only when one went."""
+        ...
+
+    def delete_notices_to(self, recipient: str, *, actor: str) -> int:
+        """Delete every notice addressed to `recipient`, dismissed or not; how many. Audited
+        `delete_notices_to` with item_id None and the recipient as related_id."""
+        ...
+
+    def delete_person(self, person_id: str, *, actor: str) -> bool:
+        """Remove the person record and, in the same transaction, add the id to the
+        erased-persons set; whether a row went (the set gains the id only then). Audited
+        `delete_person` with item_id None and the id as related_id, only when one went.
+        Nothing else is touched."""
+        ...
+
+    def is_erased(self, person_id: str) -> bool:
+        """Whether the id is in the erased-persons set: `delete_person` removed it and no
+        `put_person` has stored it since. Durable: SQLite and Postgres keep it in the
+        `erased_persons` table, the memory store in an `_erased: set[str]` state attribute,
+        which `batch` snapshots with the rest."""
+        ...
+
+    def erased_person_ids(self) -> list[str]:
+        """Every id in the erased-persons set, sorted; read under the store's own authority.
+        An operator export carries it (M5b)."""
+        ...
+
+    def mark_erased(self, person_ids: Collection[str], *, actor: str) -> int:
+        """Add each id that has no stored Person record to the erased-persons set; how many
+        were added (an id already in the set, or with a Person record, is left as it is).
+
+        Each id must be one line of 1 to 64 characters with no control or format character
+        (`one_line_safe(id) == id`). Otherwise the call raises
+        `StoreError("mark_erased refuses an id that is not one line")` before any write,
+        naming no id. Deletes nothing. Audited `mark_erased` with item_id None and the id as
+        related_id, once per id added. Only an operator restore calls it (M5b), after every
+        record and item, so the records the erasure kept arrive as exported.
+        """
+        ...
+
+    def delete_key(self, key_id: str, *, actor: str) -> bool:
+        """Remove the key record; whether a row went. Audited `delete_key` with item_id None
+        and the key id as related_id, only when one went."""
+        ...
+
     # Supporting records
     def get_cursor(self, connector: str, scope: str) -> ConnectorState | None: ...
     def set_cursor(self, connector: str, scope: str, cursor: str) -> ConnectorState: ...
     def append_audit(self, event: AuditEvent) -> None: ...
     def query_audit(
-        self, *, item_id: str | None = None, since: datetime | None = None
-    ) -> list[AuditEvent]: ...
+        self,
+        *,
+        item_id: str | None = None,
+        since: datetime | None = None,
+        related_id: str | None = None,
+    ) -> list[AuditEvent]:
+        """The audit rows, in the order they were written; with `item_id`, `since` or
+        `related_id`, only the rows holding that item id, at or after that time, or holding
+        that related id."""
+        ...
+
     def put_tombstone(self, item_id: str, keyed_hash: str, kind: TombstoneKind) -> Tombstone: ...
     def has_tombstone(self, keyed_hash: str) -> Tombstone | None: ...
     def tombstones_since(self, since: datetime) -> list[Tombstone]: ...
@@ -294,7 +381,10 @@ class Store(Protocol):
     # or takes another public key (see upserted_key). revoke_key is idempotent: the first
     # revoked_at stands, compromised_since only ever moves earlier, and None never clears a
     # stored compromised_since or reason (see revoked_key). These audit with item_id None.
-    def put_person(self, person: Person, *, actor: str) -> None: ...
+    # put_person raises ErasedPerson for an id the erased-persons set holds unless `recreate` is
+    # True, which stores the person and removes the id from the set in its own transaction
+    # (ruling R10-2). Only team.ensure_person passes it, for `[solo]`.
+    def put_person(self, person: Person, *, actor: str, recreate: bool = False) -> None: ...
     def get_person(self, person_id: str) -> Person | None: ...
     def list_persons(self) -> list[Person]:
         """Every person, by person_id."""
@@ -565,6 +655,112 @@ def refuse_managed_collections(item: Item, operation: str) -> None:
             f"{operation} refuses {item.core.id}: it carries {', '.join(carried)}, "
             "which only link() and merge() may write"
         )
+
+
+def normalised_names(names: Iterable[str]) -> frozenset[str]:
+    """Each name as `normalise_claim` gives it: the key `authored_by` compares."""
+    return frozenset(normalise_claim(name) for name in names)
+
+
+def authored_by(author: Author, person_id: str, names: frozenset[str]) -> bool:
+    """Whether the recorded author is the person: linked to their id, or unlinked and named by
+    one of `names`, which are already normalised. The one rule every adapter applies.
+
+    An author linked to another person is never matched by name.
+    """
+    if author.person_id is not None:
+        return author.person_id == person_id
+    return normalise_claim(author.display_name) in names
+
+
+def persons_named(
+    record: Item
+    | SignedCore
+    | QuestionState
+    | KeyRecord
+    | TokenRecord
+    | Dispute
+    | Vote
+    | Notice
+    | OutboxMessage
+    | SourceState
+    | None,
+) -> frozenset[str]:
+    """The person ids the record stores, None values left out; None names none.
+
+    An item gives its core's author, approver and asker, its question state's expert and
+    answerer, and every merged entry's and corroboration's person.
+    """
+    named: list[str | None]
+    if record is None:
+        named = []
+    elif isinstance(record, Item):
+        named = [
+            *persons_named(record.core),
+            *persons_named(record.question_state),
+            *(m.author.person_id for m in record.merged_sources),
+            *(c.person_id for c in record.corroborated_by),
+        ]
+    elif isinstance(record, SignedCore):
+        named = [
+            record.author.person_id,
+            None if record.approval is None else record.approval.approver,
+            None if record.question is None else record.question.asked_by,
+        ]
+    elif isinstance(record, QuestionState):
+        named = [record.assigned_expert, record.answered_by]
+    elif isinstance(record, KeyRecord):
+        named = [record.person_id]
+    elif isinstance(record, TokenRecord):
+        named = [record.owner, record.person_id]
+    elif isinstance(record, Dispute):
+        named = [record.owner]
+    elif isinstance(record, Vote):
+        named = [record.principal.person_id]
+    elif isinstance(record, Notice):
+        named = [record.recipient]
+    elif isinstance(record, OutboxMessage):
+        # Every recipient a message row is addressed to.
+        named = list(record.recipients)
+    else:
+        named = [record.owner, record.delegate]
+    return frozenset(person_id for person_id in named if person_id is not None)
+
+
+def refuse_erased(
+    store: Store, incoming: Iterable[str | None], stored: Iterable[str | None] = ()
+) -> None:
+    """Raise ErasedPerson when an id of `incoming`, other than None and the ids of `stored`,
+    is in the store's erased-persons set (ruling R10-1).
+
+    `stored` is what the record being replaced already holds, read in the same transaction, so
+    a write that keeps an id the row held before the erasure passes, but only while that
+    record still exists (ruling R10-2): a re-put of a record the erasure deleted finds none
+    and is refused. Every guarded write calls it inside its own write transaction, before
+    its first write.
+    """
+    kept = {person_id for person_id in stored if person_id is not None}
+    for person_id in dict.fromkeys(incoming):
+        if person_id is None or person_id in kept:
+            continue
+        if store.is_erased(person_id):
+            raise ErasedPerson("the write names an erased person")
+
+
+# The longest id mark_erased takes.
+ERASED_ID_MAX = 64
+
+
+def erasable_ids(person_ids: Collection[str]) -> list[str]:
+    """The ids mark_erased adds, each once, in the order given, for every adapter.
+
+    StoreError, naming no id, unless each is one line of 1 to ERASED_ID_MAX characters with
+    no control or format character.
+    """
+    for person_id in person_ids:
+        if not 1 <= len(person_id) <= ERASED_ID_MAX or one_line_safe(person_id) != person_id:
+            raise StoreError("mark_erased refuses an id that is not one line")
+    return list(dict.fromkeys(person_ids))
 
 
 def insert_outcome(

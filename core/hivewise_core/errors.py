@@ -31,6 +31,11 @@ class IdConflict(StoreError):
     """An insert named an id whose row has different signed fields."""
 
 
+class ErasedPerson(StoreError):
+    """A write names a person `forget_person` erased. Its message is fixed and names no one; a
+    route answers it as any StoreError."""
+
+
 class CandidateError(StoreError):
     """A candidate operation was applied to a non-candidate, or vice versa."""
 

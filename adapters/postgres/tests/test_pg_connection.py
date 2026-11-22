@@ -33,6 +33,7 @@ TABLES = {
     "source_states",
     "outbox",
     "needs_review",
+    "erased_persons",
 }
 READABLE = {
     "items",
@@ -77,8 +78,8 @@ def test_migrations_create_the_tables_the_role_and_the_policies_and_are_idempote
 ) -> None:
     conn = open_connection(pg_schema_dsn)
     try:
-        assert apply_migrations(conn) == 3
-        assert apply_migrations(conn) == 3
+        assert apply_migrations(conn) == 4
+        assert apply_migrations(conn) == 4
         rows = conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")
         assert {str(r["tablename"]) for r in rows} >= TABLES
         assert (
@@ -92,7 +93,7 @@ def test_migrations_create_the_tables_the_role_and_the_policies_and_are_idempote
             assert _row_security(conn, table) == (True, True), table
             expected = {f"{table}_write"} | ({f"{table}_read"} if table in READABLE else set())
             assert _policies(conn, table) == expected, table
-        assert _stored_version(conn) == "3"
+        assert _stored_version(conn) == "4"
     finally:
         conn.close()
 
@@ -100,12 +101,12 @@ def test_migrations_create_the_tables_the_role_and_the_policies_and_are_idempote
 def test_a_database_newer_than_the_migrations_is_refused(pg_schema_dsn: str) -> None:
     conn = open_connection(pg_schema_dsn)
     try:
-        assert apply_migrations(conn) == 3
+        assert apply_migrations(conn) == 4
         with conn.transaction():
             conn.execute("SELECT set_config('hivewise.scopes', '*', true)")
             conn.execute("UPDATE meta SET value = '999' WHERE key = 'db_version'")
         with pytest.raises(
-            StoreError, match=r"^db_version 999 is newer than the newest migration, 3$"
+            StoreError, match=r"^db_version 999 is newer than the newest migration, 4$"
         ):
             apply_migrations(conn)
         # Refused, never written to: the stored version stands, and no store opens on it.
@@ -216,7 +217,7 @@ def test_a_non_superuser_owner_migrates_and_reopens(pg_dsn: str) -> None:
             first.close()
         second = PgStore(dsn, FakeEmbedder(16))
         try:
-            assert _stored_version(second._conn) == "3"
+            assert _stored_version(second._conn) == "4"
             assert second.get_meta().secret == meta.secret
             assert second.get(item.core.id, SOLO) is not None
         finally:

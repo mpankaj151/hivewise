@@ -1658,6 +1658,22 @@ def test_ensure_person_follows_an_edited_display_name_and_scope(tmp_path: Path) 
         solo.store.close()
 
 
+def test_ensure_person_re_creates_an_erased_solo_person(tmp_path: Path) -> None:  # ruling R10-2
+    run("init", "--dir", str(tmp_path))
+    solo = open_solo(tmp_path)
+    try:
+        team.ensure_person(solo)
+        solo.store.delete_person("solo", actor="t")
+        assert solo.store.is_erased("solo")
+        assert team.ensure_person(solo) == Person(person_id="solo", display_name="Me", admin=True)
+        assert solo.store.get_person("solo") == Person(
+            person_id="solo", display_name="Me", admin=True
+        )
+        assert not solo.store.is_erased("solo") and _put_person_events(solo) == 2
+    finally:
+        solo.store.close()
+
+
 def test_graph_for_reads_the_configured_solo_scope(tmp_path: Path) -> None:
     run("init", "--dir", str(tmp_path))
     # An M2b kb.toml may set a scope that is not person:<person_id>; the person still reads it.

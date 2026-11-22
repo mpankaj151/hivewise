@@ -8,7 +8,8 @@ from typing import Any
 
 import pytest
 
-from hivewise_core.errors import CandidateError, NotFound, StoreError
+from hivewise_core.errors import CandidateError, ErasedPerson, NotFound, StoreError
+from hivewise_core.ingest_context import audit
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.records import (
     AuditEvent,
@@ -20,6 +21,7 @@ from hivewise_core.records import (
     NoticeKind,
     OutboxMessage,
     Person,
+    Principal,
     SourceState,
     TombstoneKind,
     Vote,
@@ -124,6 +126,166 @@ def _three_messages(
 
 def _message_ids(messages: Sequence[OutboxMessage]) -> list[str]:
     return [m.id for m in messages]
+
+
+# --- person erasure: the shared records ------------------------------------------------------
+
+# An unlinked speaker whose display name is one of Alice's speaker names.
+UNLINKED = Author(person_id=None, display_name="Alice A.", harvester_id="source:standup")
+
+# The rows _erased_setup makes before the erasure, and the new item the refused writes would
+# create, under fixed ids so _erased_write and _erased_state find them in any fresh store.
+_BOB_CANDIDATE = new_item_id()
+_BOB_QUESTION = new_item_id()
+_BOB_ITEM = new_item_id()
+_BOB_DISPUTE = new_item_id()
+_BOB_BOT = new_item_id()
+_NEW_ITEM = new_item_id()
+
+
+def _bobs(status: Status = Status.ACTIVE, **overrides: Any) -> Item:
+    """An item Bob wrote and, unless it is a candidate, approved."""
+    if status != Status.CANDIDATE:
+        overrides.setdefault("approval", Approval(approver="p2", approved_at=T0))
+    return make_item(status, author=BOB, **overrides)
+
+
+def _bobs_question(item_id: str, state: QuestionState) -> Item:
+    """An active open question Bob asked, in the state given."""
+    return _bobs(
+        id=item_id,
+        kind=Kind.OPEN_QUESTION,
+        claim="When is the deploy window?",
+        question=QuestionCore(asked_by="p2", asked_at=T0, origin_link="kb://ask/9"),
+    ).replace(question_state=state)
+
+
+def _erased_setup(store: Store) -> None:
+    """Alice's and Bob's persons, and the rows the guarded writes act on, made before Alice is
+    erased: Bob's candidate, open question and item, a dispute Bob owns, and a bot he owns."""
+    store.put_person(ALICE_PERSON, actor="t")
+    store.put_person(BOB_PERSON, actor="t")
+    store.put_candidate(_bobs(Status.CANDIDATE, id=_BOB_CANDIDATE, claim="Bob's queued claim."))
+    store.insert(
+        [
+            _bobs(id=_BOB_ITEM, claim="Bob's claim."),
+            _bobs_question(_BOB_QUESTION, QuestionState()),
+        ],
+        actor="t",
+    )
+    store.open_dispute(make_dispute([_BOB_ITEM], id=_BOB_DISPUTE, owner="p2"), actor="t")
+    store.put_token(
+        make_token("bot", None, token_id=_BOB_BOT, owner="p2", scopes=["team:platform"]),
+        actor="t",
+    )
+
+
+def _erased_state(store: Store) -> tuple[object, ...]:
+    """Every record a guarded write of _erased_write could change."""
+    return (
+        [store.get(item_id, SOLO) for item_id in (_BOB_CANDIDATE, _BOB_QUESTION, _BOB_ITEM)],
+        store.get(_NEW_ITEM, SOLO),
+        store.list_votes(_BOB_ITEM),
+        store.list_disputes(open_only=False),
+        store.list_tokens("p1"),
+        store.list_tokens("p2"),
+        store.list_keys("p1"),
+        store.list_notices("p1", include_dismissed=True),
+        store.list_messages(),
+        store.list_source_states(),
+        store.query_audit(),
+    )
+
+
+def _erased_write(store: Store, write: str, clock: FakeClock) -> None:
+    """The guarded write `write` names, each naming p1 (Alice) in its field, over the rows
+    _erased_setup made."""
+    if write == "put_candidate":
+        store.put_candidate(make_item(Status.CANDIDATE, id=_NEW_ITEM, claim="Alice's new claim."))
+    elif write == "edit_candidate":
+        stored = store.get(_BOB_CANDIDATE, SOLO)
+        assert stored is not None
+        store.edit_candidate(_BOB_CANDIDATE, stored.core.model_copy(update={"author": ALICE}))
+    elif write == "approve":
+        store.approve(_BOB_CANDIDATE, "p1")
+    elif write == "insert":
+        store.insert([make_item(id=_NEW_ITEM, claim="Alice's new claim.")], actor="t")
+    elif write in ("merge_author", "merge_corroborator"):
+        author, corroborator = (ALICE, None) if write == "merge_author" else (BOB, "p1")
+        dup = make_item(author=author, claim="Bob's claim.")
+        store.merge(
+            _BOB_ITEM,
+            dup.core.id,
+            dup.core.sources,
+            corroborator,
+            author=author,
+            content_hash=dup.content_hash,
+            actor="t",
+        )
+    elif write in ("update_question", "update_question_answered_by"):
+        question_state = (
+            QuestionState(assigned_expert="p1")
+            if write == "update_question"
+            else QuestionState(answered_by="p1")
+        )
+        store.update_question(_BOB_QUESTION, question_state, actor="t")
+    elif write == "put_key":
+        store.put_key(make_key("p1"), actor="t")
+    elif write == "put_token_owner":
+        bot = store.get_token(_BOB_BOT)
+        assert bot is not None
+        store.put_token(bot.replace(owner="p1"), actor="t")
+    elif write == "put_token_person":
+        store.put_token(make_token(person_id="p1"), actor="t")
+    elif write == "open_dispute":
+        store.open_dispute(make_dispute([_BOB_ITEM], owner="p1"), actor="t")
+    elif write == "update_dispute":
+        store.update_dispute(_BOB_DISPUTE, owner="p1", actor="t")
+    elif write == "record_vote":
+        store.record_vote(_BOB_ITEM, ALICE_HUMAN, "wrong", actor="t")
+    elif write == "put_notice":
+        store.put_notice(_notice("p1", NoticeKind.HELD, _BOB_ITEM), actor="t")
+    elif write == "put_message":
+        message = OutboxMessage.build(
+            id=new_item_id(),
+            kind=MessageKind.NOTICE,
+            recipients=["p1"],
+            notice_id=new_item_id(),
+            item_id=_BOB_ITEM,
+            created_at=clock.now,
+            not_before=clock.now,
+        )
+        store.put_message(message, actor="t")
+    elif write == "put_source_state":
+        state = SourceState.build(
+            name="standup", scope="team:platform", owner="p1", digest="d" * 64
+        )
+        store.put_source_state(state, actor="t")
+    else:  # pragma: no cover - a name ERASED_WRITES does not list
+        raise AssertionError(write)
+
+
+# Every guarded write, as _erased_write names it: one per person-naming field of the guard
+# table (rulings R10-1, R10-2).
+ERASED_WRITES = [
+    "put_candidate",
+    "edit_candidate",
+    "approve",
+    "insert",
+    "merge_author",
+    "merge_corroborator",
+    "update_question",
+    "update_question_answered_by",
+    "put_key",
+    "put_token_owner",
+    "put_token_person",
+    "open_dispute",
+    "update_dispute",
+    "record_vote",
+    "put_notice",
+    "put_message",
+    "put_source_state",
+]
 
 
 class StoreContract:
@@ -2193,6 +2355,348 @@ class StoreContract:
         )
         assert entry.source == two.core.sources[0] and entry.author == BOB
         assert store.merged_entry(new_item_id()) is None
+
+    # --- person erasure ---------------------------------------------------------------------
+
+    def test_items_of_person_finds_authored_named_and_own_scope_rows(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        mine = make_item()  # ALICE, team:platform
+        queued = make_item(Status.CANDIDATE, claim="A queued claim.")  # ALICE's candidate
+        spoken = make_item(claim="Said in standup.", author=UNLINKED)
+        namesake = make_item(
+            claim="A namesake's.",
+            author=Author(person_id="p9", display_name="Alice A.", harvester_id="h9"),
+        )
+        in_my_scope = make_item(
+            claim="In my scope.", scope=Scope(kind="person", id="p1"), author=BOB
+        )
+        bobs = make_item(claim="Bob's.", author=BOB)
+        store.put_candidate(queued)
+        store.insert([mine, spoken, namesake, in_my_scope, bobs], actor="t")
+        # The names are normalised as claims are; a namesake linked to another person never
+        # matches by name.
+        found = [i.core.id for i in store.items_of_person("p1", names=["ALICE  a."])]
+        assert found == sorted([mine.core.id, queued.core.id, spoken.core.id, in_my_scope.core.id])
+        assert [i.core.id for i in store.items_of_person("p1")] == sorted(
+            [mine.core.id, queued.core.id, in_my_scope.core.id]
+        )
+        assert store.items_of_person("nobody") == []
+        # Each item as stored, with every link.
+        store.link(mine.core.id, LinkType.RELATED, bobs.core.id, actor="t")
+        [first] = [i for i in store.items_of_person("p1") if i.core.id == mine.core.id]
+        assert first == store.get(mine.core.id, SOLO)
+        assert first.links == [Link(type=LinkType.RELATED, to_id=bobs.core.id)]
+
+    def test_items_of_person_has_no_cap(self, store: Store) -> None:
+        # More than SearchQuery's default k of 10.
+        items = [make_item(claim=f"Alice's claim number {n}.") for n in range(12)]
+        store.insert(items, actor="t")
+        assert [i.core.id for i in store.items_of_person("p1")] == sorted(i.core.id for i in items)
+
+    def test_merged_sources_and_corroborations_of_person(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        first, second = _bobs(), _bobs(claim="Retention is 30 days.")
+        store.insert([first, second], actor="t")
+
+        def merge(target: Item, author: Author, corroborator: str | None) -> list[str]:
+            dup = make_item(author=author, claim=target.core.claim)
+            return store.merge(
+                target.core.id,
+                dup.core.id,
+                dup.core.sources,
+                corroborator,
+                author=author,
+                content_hash=dup.content_hash,
+                actor="t",
+            )
+
+        carol = Author(person_id="p3", display_name="Carol", harvester_id="h3")
+        alices_first, alice_corroborates_first = merge(first, ALICE, "p1")
+        alices_second, alice_corroborates_second = merge(second, ALICE, "p1")
+        merge(second, carol, "p3")
+        [unlinked] = merge(first, UNLINKED, None)  # merged last, into the first target
+
+        def entry(target: Item, entry_id: str) -> tuple[str, MergedSource]:
+            got = store.get(target.core.id, SOLO)
+            assert got is not None
+            [found] = [m for m in got.merged_sources if m.entry_id == entry_id]
+            return target.core.id, found
+
+        assert store.merged_sources_of_person("p1") == [
+            entry(first, alices_first),
+            entry(second, alices_second),
+        ]
+        # The unlinked entry joins by name, in its merge position, not its target's.
+        assert store.merged_sources_of_person("p1", names=["Alice A."]) == [
+            entry(first, alices_first),
+            entry(second, alices_second),
+            entry(first, unlinked),
+        ]
+        assert store.merged_sources_of_person("p9", names=["alice a"]) == [entry(first, unlinked)]
+        assert store.merged_sources_of_person("nobody") == []
+        assert store.corroborations_of_person("p1") == [
+            (first.core.id, alice_corroborates_first),
+            (second.core.id, alice_corroborates_second),
+        ]
+        assert store.corroborations_of_person("nobody") == []
+
+    def test_votes_of_and_delete_vote(self, store: Store, clock: FakeClock) -> None:
+        item, other = make_item(), make_item(claim="Retention is 30 days.")
+        store.insert([item, other], actor="t")
+        bot = Principal(id="bot:TOK", person_id=None, kind="agent")
+        votes = {
+            principal.id: store.record_vote(item.core.id, principal, "wrong", actor="t")
+            for principal in (ALICE_HUMAN, agent_for("p1"), bot, BOB_HUMAN)
+        }
+        elsewhere = store.record_vote(other.core.id, ALICE_HUMAN, "helpful", actor="t")
+        # By principal id, or by the principal's person; by item id, then principal id.
+        on_item = [votes["agent:p1"], votes["bot:TOK"], votes["p1"]]
+        expected = sorted([*on_item, elsewhere], key=lambda v: (v.item_id, v.principal.id))
+        assert store.votes_of(["bot:TOK"], person_id="p1") == expected
+        assert store.votes_of(["bot:TOK"]) == [votes["bot:TOK"]]
+        assert store.votes_of([], person_id="p2") == [votes["p2"]]
+        assert store.votes_of([]) == [] and store.votes_of(["nobody"]) == []
+
+        before = len(store.query_audit())
+        assert store.delete_vote(item.core.id, "bot:TOK", actor="t") is True
+        assert store.delete_vote(item.core.id, "bot:TOK", actor="t") is False
+        assert votes["bot:TOK"] not in store.list_votes(item.core.id)
+        assert len(store.list_votes(item.core.id)) == 3
+        assert store.list_votes(other.core.id) == [elsewhere]
+        events = store.query_audit()[before:]
+        assert [(e.actor, e.action, e.item_id, e.related_id) for e in events] == [
+            ("t", "delete_vote", item.core.id, None)
+        ]
+
+    def test_delete_notices_to_delete_person_and_delete_key(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        store.put_person(ALICE_PERSON, actor="t")
+        store.put_person(BOB_PERSON, actor="t")
+        held = _notice("p1", NoticeKind.HELD, new_item_id())
+        merged = _notice("p1", NoticeKind.CO_CONTRIBUTOR, None)
+        bobs = _notice("p2", NoticeKind.CONTESTED, new_item_id())
+        for notice in (held, merged, bobs):
+            store.put_notice(notice, actor="t")
+        store.dismiss_notice(held.id, dismissed_at=clock.now, actor="p1")
+        key = make_key("p1")
+        store.put_key(key, actor="p1")
+        before = len(store.query_audit())
+
+        assert store.delete_notices_to("p1", actor="t") == 2
+        assert store.list_notices("p1", include_dismissed=True) == []
+        assert store.list_notices("p2") == [bobs]
+
+        assert store.delete_person("p1", actor="t") is True
+        assert store.delete_person("p1", actor="t") is False
+        assert store.get_person("p1") is None and store.list_persons() == [BOB_PERSON]
+        assert store.is_erased("p1") and not store.is_erased("p2")
+        assert store.delete_person("ghost", actor="t") is False
+        assert not store.is_erased("ghost")
+        # Nothing else is touched: the key stays until delete_key removes it.
+        assert store.get_key(key.key_id) == key
+
+        assert store.delete_key(key.key_id, actor="t") is True
+        assert store.delete_key(key.key_id, actor="t") is False
+        assert store.get_key(key.key_id) is None and store.list_keys("p1") == []
+
+        events = store.query_audit()[before:]
+        assert [(e.actor, e.action, e.item_id, e.related_id) for e in events] == [
+            ("t", "delete_notices_to", None, "p1"),
+            ("t", "delete_person", None, "p1"),
+            ("t", "delete_key", None, key.key_id),
+        ]
+
+    def test_query_audit_filters_by_related_id(self, store: Store, clock: FakeClock) -> None:
+        a, b = new_item_id(), new_item_id()
+        for item_id, related in ((a, "C1:1"), (b, "C1:1"), (a, "C1:2")):
+            clock.tick(minutes=1)
+            audit(
+                store,
+                action="slack_answer",
+                item_id=item_id,
+                actor="t",
+                now=clock.now,
+                related_id=related,
+            )
+        rows = store.query_audit()[-3:]
+        assert [(e.item_id, e.related_id) for e in rows] == [(a, "C1:1"), (b, "C1:1"), (a, "C1:2")]
+        assert store.query_audit(related_id="C1:1") == rows[:2]
+        assert store.query_audit(related_id="none") == []
+        assert store.query_audit(item_id=a, related_id="C1:2") == [rows[2]]
+        assert store.query_audit(item_id=b, related_id="C1:2") == []
+        assert store.query_audit(related_id="C1:1", since=rows[1].time) == [rows[1]]
+
+    def test_person_deletes_roll_back_with_their_batch(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        item = make_item()
+        store.insert([item], actor="t")
+        store.put_person(ALICE_PERSON, actor="t")
+        vote = store.record_vote(item.core.id, ALICE_HUMAN, "wrong", actor="p1")
+        notice = _notice("p1", NoticeKind.HELD, item.core.id)
+        store.put_notice(notice, actor="t")
+        key = make_key("p1")
+        store.put_key(key, actor="p1")
+        audited = store.query_audit()
+        with pytest.raises(RuntimeError), store.batch():
+            assert store.delete_vote(item.core.id, "p1", actor="t")
+            assert store.delete_notices_to("p1", actor="t") == 1
+            assert store.delete_person("p1", actor="t")
+            assert store.delete_key(key.key_id, actor="t")
+            raise RuntimeError("roll back")
+        assert store.list_votes(item.core.id) == [vote]
+        assert store.list_notices("p1") == [notice]
+        assert store.get_person("p1") == ALICE_PERSON
+        assert store.get_key(key.key_id) == key
+        assert store.query_audit() == audited
+        assert not store.is_erased("p1") and store.erased_person_ids() == []
+
+    @pytest.mark.parametrize("write", ERASED_WRITES)
+    def test_a_write_naming_an_erased_person_is_refused(
+        self, store: Store, clock: FakeClock, write: str
+    ) -> None:  # ruling R10-1
+        _erased_setup(store)
+        store.delete_person("p1", actor="t")
+        assert store.is_erased("p1")
+        before = _erased_state(store)
+        with pytest.raises(ErasedPerson) as refused:
+            _erased_write(store, write, clock)
+        # The message is fixed and names no one.
+        assert str(refused.value) == "the write names an erased person"
+        # The refused call wrote nothing, its audit row neither.
+        assert store.query_audit()[-1].action == "delete_person"
+        assert _erased_state(store) == before
+        # Inside a batch alike.
+        with pytest.raises(ErasedPerson), store.batch():
+            _erased_write(store, write, clock)
+        assert _erased_state(store) == before
+
+    def test_a_write_keeping_an_erased_persons_stored_id_passes(
+        self, store: Store, clock: FakeClock
+    ) -> None:  # ruling R10-2
+        store.put_person(ALICE_PERSON, actor="t")
+        message = OutboxMessage.build(
+            id=new_item_id(),
+            kind=MessageKind.NOTICE,
+            recipients=["p1"],
+            notice_id=new_item_id(),
+            created_at=T0,
+            not_before=T0,
+            state=MessageState.SENT,
+            sent_at=T0,
+            attempts=1,
+        )
+        store.put_message(message, actor="t")
+        assigned = QuestionState(assigned_expert="p1")
+        question = _bobs_question(new_item_id(), assigned)
+        store.insert([question], actor="t")
+        source = SourceState.build(
+            name="standup", scope="team:platform", owner="p1", digest="d" * 64
+        )
+        store.put_source_state(source, actor="t")
+        store.delete_person("p1", actor="t")
+        clock.tick(minutes=5)
+
+        recalled = message.replace(state=MessageState.RECALL)
+        store.put_message(recalled, actor="t")
+        assert store.get_message(message.id) == recalled
+        escalated = assigned.model_copy(update={"escalations": [clock.now]})
+        store.update_question(question.core.id, escalated, actor="t")
+        stored = store.get(question.core.id, SOLO)
+        assert stored is not None and stored.question_state == escalated
+        digested = source.replace(digest="e" * 64)
+        store.put_source_state(digested, actor="t")
+        assert store.get_source_state("standup") == digested
+        # A new message to them is a new write, refused.
+        with pytest.raises(ErasedPerson):
+            store.put_message(message.replace(id=new_item_id()), actor="t")
+
+    def test_a_re_put_of_a_record_the_erasure_deleted_is_refused(
+        self, store: Store, clock: FakeClock
+    ) -> None:  # ruling R10-2
+        store.put_person(ALICE_PERSON, actor="t")
+        key = make_key("p1")
+        store.put_key(key, actor="p1")
+        with store.batch():  # as forget_person's batch does
+            store.delete_key(key.key_id, actor="t")
+            store.delete_person("p1", actor="t")
+        with pytest.raises(ErasedPerson):
+            store.put_key(key, actor="p1")
+        assert store.get_key(key.key_id) is None
+
+    def test_put_person_without_recreate_is_refused(
+        self, store: Store, clock: FakeClock
+    ) -> None:  # ruling R10-2
+        store.put_person(ALICE_PERSON, actor="t")
+        store.delete_person("p1", actor="t")
+        audited = len(store.query_audit())
+        with pytest.raises(ErasedPerson):
+            store.put_person(ALICE_PERSON, actor="t")
+        assert store.get_person("p1") is None and store.is_erased("p1")
+        assert len(store.query_audit()) == audited
+
+    def test_put_person_re_creates_an_erased_person(self, store: Store, clock: FakeClock) -> None:
+        store.put_person(ALICE_PERSON, actor="t")
+        store.delete_person("p1", actor="t")
+        store.put_person(ALICE_PERSON, actor="t", recreate=True)
+        assert store.get_person("p1") == ALICE_PERSON and not store.is_erased("p1")
+        last = store.query_audit()[-1]
+        assert (last.actor, last.action, last.item_id, last.related_id) == (
+            "t",
+            "put_person",
+            None,
+            None,
+        )
+        key = make_key("p1")
+        store.put_key(key, actor="p1")
+        assert store.get_key(key.key_id) == key
+        candidate = make_item(Status.CANDIDATE)
+        store.put_candidate(candidate)
+        assert store.get(candidate.core.id, SOLO) is not None
+        assert not store.is_erased("nobody")
+        # recreate on an id never erased stores it as a plain put does.
+        store.put_person(BOB_PERSON, actor="t", recreate=True)
+        assert store.get_person("p2") == BOB_PERSON
+
+    def test_erased_person_ids_lists_the_set_and_mark_erased_restores_it(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        # On the fresh store, an operator restore marks ids that have no Person record.
+        assert store.erased_person_ids() == []
+        assert store.mark_erased(["p3", "p1"], actor="t") == 2
+        assert store.mark_erased(["p3", "p1"], actor="t") == 0
+        assert store.erased_person_ids() == ["p1", "p3"]
+        with pytest.raises(ErasedPerson):
+            store.put_key(make_key("p1"), actor="t")
+        # An id with a Person record is left as it is.
+        store.put_person(BOB_PERSON, actor="t")
+        assert store.mark_erased(["p2"], actor="t") == 0
+        assert not store.is_erased("p2")
+        events = [(e.actor, e.action, e.item_id, e.related_id) for e in store.query_audit()]
+        assert sorted(e for e in events if e[1] == "mark_erased") == [
+            ("t", "mark_erased", None, "p1"),
+            ("t", "mark_erased", None, "p3"),
+        ]
+        # An id that is not one line is refused before any write, naming no id.
+        audited = len(store.query_audit())
+        refused = r"^mark_erased refuses an id that is not one line$"
+        for bad in ("a\nb", "", "x" * 65, "a\u202eb", "p5\x00", " p5"):
+            with pytest.raises(StoreError, match=refused):
+                store.mark_erased(["p5", bad], actor="t")
+        assert store.erased_person_ids() == ["p1", "p3"] and not store.is_erased("p5")
+        assert len(store.query_audit()) == audited
+        assert store.mark_erased(["x" * 64], actor="t") == 1
+
+        # delete_person adds to the set, and put_person with recreate takes the id out again.
+        store.put_person(ALICE_PERSON, actor="t", recreate=True)
+        assert store.erased_person_ids() == ["p3", "x" * 64]
+        store.delete_person("p1", actor="t")
+        assert store.erased_person_ids() == ["p1", "p3", "x" * 64]
+        store.put_person(ALICE_PERSON, actor="t", recreate=True)
+        assert store.erased_person_ids() == ["p3", "x" * 64]
 
     # --- team records: audit and batches ------------------------------------------------------
 
