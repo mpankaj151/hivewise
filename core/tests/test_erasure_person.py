@@ -15,13 +15,22 @@ from contextlib import contextmanager
 
 import pytest
 
-from hivewise_core.erasure import forget_person
+from hivewise_core.erasure import forget_person, resolve_person
 from hivewise_core.errors import NotAuthorised, NotFound
 from hivewise_core.matching import close_question
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.records import NoticeKind, Person
-from hivewise_core.schema import Approval, Author, Item, LinkType, Scope, Source, Status
+from hivewise_core.schema import (
+    Approval,
+    Author,
+    Item,
+    LinkType,
+    Scope,
+    Source,
+    Status,
+    new_item_id,
+)
 from hivewise_core.store import Store
 from hivewise_core.testing.erasure import SPOKEN, blocked, context, kept
 from hivewise_core.testing.factories import ALICE, BOB, SOLO, T0, FakeClock, make_item, make_key
@@ -325,3 +334,109 @@ def test_only_the_person_or_an_admin_may(store: Store, clock: FakeClock) -> None
     assert _got(store, hers.core.id) == hers
     assert store.get_person("p3") is not None
     assert all(e.action != "forget_person" for e in store.query_audit())
+
+
+def test_a_notice_never_goes_to_the_person_erased(store: Store, clock: FakeClock) -> None:
+    # An admin erases Carol; Bob's note in her own scope carries her merged entry and her
+    # corroboration. With her out of the graph she reads no scope, her own included.
+    bobs = kept(
+        store, "Bob's note in Carol's own scope.", author=BOB, scope=Scope.parse("person:p3")
+    )
+    carols = make_item(claim="Bob's note in Carol's own scope.", author=CAROL)
+    store.merge(
+        bobs.core.id,
+        carols.core.id,
+        [_source("https://example.test/carol/own")],
+        "p3",
+        author=CAROL,
+        content_hash=carols.content_hash,
+        actor="t",
+    )
+    done = forget_person(store, "p3", runner="p0", context=context(store, clock), actor="p0")
+    assert bobs.core.id in done.forgotten
+    assert "p3" not in done.notified and store.list_notices("p3", include_dismissed=True) == []
+
+
+def test_restored_never_lists_a_row_the_erasure_removed(store: Store, clock: FakeClock) -> None:
+    first, second = sorted([new_item_id(), new_item_id()])
+    # B supersedes A, both Carol's, and B sorts first: B's withdrawal restores A, which the
+    # next step forgets.
+    older = make_item(
+        Status.SUPERSEDED, claim="Deploys happen on Mondays.", author=CAROL, id=second
+    )
+    newer = make_item(claim="Deploys happen on Tuesdays.", author=CAROL, id=first)
+    store.insert([older, newer], actor="seed")
+    store.link(newer.core.id, LinkType.SUPERSEDES, older.core.id, actor="t")
+    done = forget_person(store, "p3", runner="p3", context=context(store, clock), actor="p3")
+    assert done.forgotten == [first, second]
+    assert done.restored == []
+
+
+def test_a_stale_plan_erases_what_the_batch_finds(store: Store, clock: FakeClock) -> None:
+    target = kept(store, "Alice's platform claim.", author=ALICE)
+    carols = make_item(claim="Carol's copy, merged.", author=CAROL)
+    entry_ids = store.merge(
+        target.core.id,
+        carols.core.id,
+        carols.core.sources,
+        "p3",
+        author=CAROL,
+        content_hash=carols.content_hash,
+        actor="t",
+    )
+    key = make_key("p3")
+    store.put_key(key, actor="seed")
+    alices = make_item(
+        Status.HELD,
+        claim="Alice's held claim, approved on Carol's device.",
+        author=ALICE,
+        approval=Approval(approver="p3", approved_at=T0),
+    ).replace(signer_key_id=key.key_id)
+    store.insert([alices], actor="seed")
+    carol = store.get_person("p3")
+    assert carol is not None
+    plan = resolve_person(store, carol)
+    assert [e.item_id for _, e in plan.merged] == [carols.core.id]
+    assert [i.core.id for i in plan.held_signed] == [alices.core.id]
+    # Between the plan and the batch: her entry leaves the target, the held item is declined
+    # elsewhere, and a push of hers lands.
+    store.unmerge(target.core.id, entry_ids, actor="t")
+    store.delete_item(alices.core.id, actor="t")
+    late = kept(store, "Pushed after the plan was read.")
+
+    done = forget_person(
+        store, "p3", runner="p3", context=context(store, clock), actor="p3", plan=plan
+    )
+
+    assert (done.unmerged, done.declined) == ([], [])
+    assert done.found_in_batch == [late.core.id] and done.forgotten == [late.core.id]
+    forgot = [e for e in store.query_audit() if e.action == "forget_merged"]
+    assert forgot == []
+
+
+def test_a_two_source_item_merged_into_their_row_is_stoned_once(
+    store: Store, clock: FakeClock
+) -> None:
+    a = kept(store, "Carol's platform claim.")
+    b = make_item(claim="Carol's restatement, from two places.", author=CAROL)
+    store.merge(
+        a.core.id,
+        b.core.id,
+        [_source("https://example.test/carol/a"), _source("https://example.test/carol/b")],
+        None,
+        author=CAROL,
+        content_hash=b.content_hash,
+        actor="t",
+    )
+    assert [e.item_id for e in _got(store, a.core.id).merged_sources] == [b.core.id] * 2
+    done = forget_person(store, "p3", runner="p0", context=context(store, clock), actor="p0")
+    assert done.merged_forgotten == [(a.core.id, b.core.id)]
+    forgot = [(e.item_id, e.related_id) for e in store.query_audit() if e.action == "forget_merged"]
+    assert forgot == [(b.core.id, a.core.id)]
+    # Each claim: person:p3 and name:carol (the forget's own), and her speaker name "Carol C."
+    assert done.tombstones == 6
+    for claim in ("Carol's platform claim.", "Carol's restatement, from two places."):
+        assert blocked(store, claim, CAROL)
+        assert blocked(
+            store, claim, Author(person_id=None, display_name="Carol C.", harvester_id="x")
+        )

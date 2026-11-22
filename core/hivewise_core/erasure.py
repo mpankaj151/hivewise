@@ -305,6 +305,8 @@ def forget_person(
             now=team.now(),
         )
     rechecked, deferred = recheck_all(store, sorted(done.to_recheck), context=team, actor=actor)
+    # A row an earlier withdrawal restored may be one a later step removed.
+    removed = {*done.forgotten, *done.discarded, *done.declined}
     return PersonErasure(
         person_id=person_id,
         forgotten=sorted(done.forgotten),
@@ -314,7 +316,7 @@ def forget_person(
         declined=sorted(done.declined),
         found_in_batch=_found_in_batch(plan, fresh),
         tombstones=done.tombstones,
-        restored=done.restored,
+        restored=[item_id for item_id in done.restored if item_id not in removed],
         rechecked=rechecked,
         deferred=deferred,
         notified=done.notified,

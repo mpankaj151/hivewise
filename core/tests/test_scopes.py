@@ -114,3 +114,11 @@ def test_without_removes_a_person_from_every_scope() -> None:
         "p0"
     )
     assert team_graph().without("ghost").readers_of("org:acme") == {"p1", "p2", "p3"}
+
+
+def test_a_removed_person_reads_no_scope_not_even_their_own() -> None:
+    graph = team_graph().without("p3")
+    assert graph.reader("p3") == Reader(person_id="p3", scopes=frozenset())
+    assert not graph.can_read("p3", "person:p3") and graph.readers_of("person:p3") == set()
+    assert graph.can_read("p1", "person:p1") and graph.can_read("zed", "person:zed")
+    assert not team_graph().without("p1").without("p3").can_read("p1", "person:p1")
