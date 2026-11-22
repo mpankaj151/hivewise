@@ -270,8 +270,9 @@ class ServerContext:
 
     def sweep_questions(self) -> None:
         """Route again every open or flagged question whose expert can no longer read its
-        scope (`reroute_open_questions`) and every open dispute whose owner can no longer
-        read its scope (`reroute_open_disputes`, which makes no model call), then escalate
+        scope (`reroute_open_questions`) and every open dispute that has no owner or whose
+        owner can no longer read its scope (`reroute_open_disputes`, which makes no model
+        call), then escalate
         every open question left with its expert past `[questions] escalate_days`
         (`escalate_due`), with one ingest context. So a reroute an erasure deferred is done
         by the next sweep.

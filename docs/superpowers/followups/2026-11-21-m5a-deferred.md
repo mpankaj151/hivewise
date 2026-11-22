@@ -111,6 +111,7 @@ The task reviews parked these for the whole-branch final review, which decided e
 
 - **A kept reply with nothing to recall it** (Task 2, M1): a store failure in `record_answer`'s post-answer re-check (`recall_withdrawn_citations`), while it races the withdrawal of a cited item, can leave one kept Slack reply posted with no recall row. The Slack job logs the failure by its type. Narrow (a race and a store failure at once); the brief mandates no retry. Cost: that one reply stays in Slack and is not listed. Not in the README.
 - **A citation merged away is treated as withdrawn** (Task 2, M3): a citation merged into another item between an answer and its audit rows has no row of its own, so the re-check reads it as withdrawn and recalls the reply. It errs toward deletion. Cost: a kept reply whose citation only merged is deleted. Not in the README.
+- **A lone unreadable push-queue file goes uncounted** (final re-review, M-4): `drop_copies` returns early when it is given no ids, so a member's self-erasure that finds no local copy to drop does not count an unreadable `refused/` or `rejected/` batch file in its stderr line. Cost: the line says no copies were removed while one unreadable file may still hold one; the README already tells the member to delete the install directory to remove everything. Carried to M5b, which rewrites the push queue's export path.
 
 ## Final review
 
