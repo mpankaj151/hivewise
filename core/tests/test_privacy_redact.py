@@ -1,5 +1,7 @@
 """Deterministic redaction. Every value in this file is synthetic."""
 
+import time
+
 import pytest
 
 from hivewise_core.errors import RedactionError
@@ -18,6 +20,8 @@ from hivewise_core.schema import new_item_id
 
 SHA = "3031ee38" + "c0ffee12" + "34abcdef" + "5678dead" + "beef9012"  # 40 hex
 DIGEST = "9f86d081" * 8  # 64 hex
+MAC = "0123456789abcdef" * 4  # synthetic
+SEALED = "eyJwIjoicDEifQ." + MAC  # a payload, a dot, the MAC
 
 
 def assert_stable(text: str) -> None:
@@ -415,6 +419,7 @@ def test_rules_are_ordered_and_labelled() -> None:
         "url-credentials",
         "basic-auth",
         "jwt",
+        "sealed-mac",
         "private-key-block",
         "assigned-secret",
         "assigned-hex",
@@ -433,6 +438,35 @@ def test_rules_are_ordered_and_labelled() -> None:
         "assigned-secret",
         "assigned-hex",
     }
+
+
+def test_a_sealed_values_mac_is_masked() -> None:
+    out = redact_text(f"my link code is {SEALED} thanks")
+    leaked = MAC in out.text
+    assert not leaked
+    assert out.counts["sealed-mac"] == 1
+    assert redact_text(out.text).text == out.text  # idempotent
+
+
+def test_a_sealed_value_glued_to_more_hex_is_still_masked() -> None:
+    out = redact_text(f"x.{MAC}abc")
+    leaked = MAC in out.text
+    assert not leaked
+
+
+def test_a_named_digest_is_still_readable() -> None:
+    text = f"commit: {MAC}"
+    assert redact_text(text).text == text  # no dot before it
+
+
+def test_sealed_mac_is_linear_on_hostile_input() -> None:
+    # The rule's own pattern alone, never redact_text: the email rule is quadratic on this
+    # input (carried to M5b).
+    rule = next(r for r in RULES if r.label == "sealed-mac")
+    text = ("." + "a" * 63) * 1600  # ~100k characters, no match
+    started = time.monotonic()
+    assert rule.pattern.search(text) is None
+    assert time.monotonic() - started < 1.0
 
 
 def test_redact_line_is_the_one_reason_rule() -> None:
