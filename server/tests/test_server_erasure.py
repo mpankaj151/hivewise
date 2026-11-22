@@ -13,13 +13,15 @@ import html
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import httpx
 import pytest
 from starlette.testclient import TestClient
 
+from hivewise_core import erasure
 from hivewise_core.erasure import forget_person
+from hivewise_core.errors import StoreError
 from hivewise_core.ingest_context import INGEST_READER, notice_for_item
 from hivewise_core.keys import (
     generate_private_key,
@@ -344,6 +346,35 @@ def test_a_key_or_token_made_across_the_erasure_is_not_stored(  # Review Focus 1
     assert store.get_person("p3") is None
 
 
+def test_one_sweep_reroutes_a_dispute_the_erasure_left(  # final review M-2
+    ctx: ServerContext,
+    store: Store,
+    seeded: Seeded,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The erasure's own dispute reroute fails, so the dispute still names Carol's erased
+    id; the next question sweep routes it again, with no model call."""
+    dispute = seeded.disputes["platform"]
+    store.update_dispute(dispute.id, owner="p3", actor="test")
+
+    def down(*args: object, **kwargs: object) -> list[object]:
+        raise StoreError("x")
+
+    monkeypatch.setattr(erasure, "reroute_open_disputes", down)
+    done = forget_person(store, "p3", runner="p0", context=ctx.ingest_context(), actor="p0")
+    assert done.reroute_deferred
+    left = store.get_dispute(dispute.id)
+    assert left is not None and left.closed_at is None and left.owner == "p3"
+
+    clock.tick(minutes=11)
+    ctx.sweep_questions()
+
+    rerouted = store.get_dispute(dispute.id)
+    assert rerouted is not None and rerouted.owner not in (None, "p3")
+    assert ctx._questions_swept_at == clock.now
+
+
 def test_the_later_read_is_for_the_eraser_or_an_admin(
     client: TestClient, store: Store, seeded: Seeded, issuer: FakeIssuer
 ) -> None:
@@ -545,6 +576,32 @@ def test_a_member_who_erases_themself_cleans_this_machine(  # decision 10
     assert load_status(directory).tombstones_until == T0
 
 
+def test_an_unreadable_kept_batch_is_named_in_the_line(  # final review M-4
+    client: TestClient,
+    store: Store,
+    signed_in: Callable[..., Person],
+    recorded: Recorded,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: UnclosedClient(client))
+    kb, alice, _ = _member_with_copies(client, signed_in, recorded, tmp_path)
+    rejected = kb.directory / PUSH_QUEUE_DIR / REJECTED_DIR
+    [whole] = rejected.glob("*.json")
+    truncated = rejected / f"{new_item_id()}.json"
+    truncated.write_bytes(whole.read_bytes()[:40])
+
+    out = kb("forget", "--person", alice.person_id, "--yes")
+    assert out.stderr.splitlines()[-1] == (
+        "this machine: 5 local copies removed and signed out, and 1 batch files could not be "
+        "read; kb.toml, the device key, the needs-review records and the harvest cursors "
+        "remain; delete this directory to remove them"
+    )
+    assert store.get_person(alice.person_id) is None
+    assert truncated.exists() and not whole.exists()
+    assert load_session(kb.directory) is None
+
+
 def test_a_failed_local_erasure_still_signs_out(  # ruling T9-1
     client: TestClient,
     store: Store,
@@ -558,10 +615,10 @@ def test_a_failed_local_erasure_still_signs_out(  # ruling T9-1
     directory = kb.directory
     save_pending(directory, PendingLogin(server_url=TEST_ORIGIN, created_at=T0, verifier="v" * 43))
 
-    def fails(solo: Any, item_ids: Any) -> int:
+    def fails(solo: Any, item_ids: Any) -> NoReturn:
         raise OSError("disk full")
 
-    monkeypatch.setattr(cli, "drop_tombstoned", fails)
+    monkeypatch.setattr(cli, "drop_copies", fails)
     out = kb("forget", "--person", alice.person_id, "--yes", code=1)
     assert out.stderr.splitlines()[-1] == (
         "this machine's copies not all removed (OSError); delete this directory to remove them"

@@ -15,8 +15,9 @@ record, whose id joins the store's erased-persons set, so no write in flight bri
 
 One batch holds every write, in the context of the team without the person, so no notice,
 routing or reader check names them; the re-checks and the reroutes of the questions and
-disputes they held run after it commits (the Erasure constraints' "one batch, then the
-model"). Authority is core's: the person, or an admin.
+disputes they held, and a fresh `contested` notice to the next topic owner for each item
+still contested whose notice they held, run after it commits (the Erasure constraints' "one
+batch, then the model"). Authority is core's: the person, or an admin.
 
 The report (`forget_reported`, `forget_person_reported`) shows claim text, sources and
 co-contributor names only for an item the runner's reader reads, read before the erasure,
@@ -35,8 +36,10 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from hivewise_core.config import SourceConfig
 from hivewise_core.disputes import reroute_open_disputes
 from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound
+from hivewise_core.feedback import notify_contested_owner
 from hivewise_core.ingest_context import (
     INGEST_READER,
     KEPT_REPLY_TRANSPORT,
@@ -52,6 +55,7 @@ from hivewise_core.records import (
     KeyRecord,
     MessageKind,
     MessageState,
+    NoticeKind,
     OutboxMessage,
     Person,
     TokenRecord,
@@ -168,7 +172,9 @@ def authorise_person_erasure(
     return person
 
 
-def resolve_person(store: Store, person: Person) -> PersonPlan:
+def resolve_person(
+    store: Store, person: Person, *, sources: Sequence[SourceConfig] = ()
+) -> PersonPlan:
     """What erasing `person` touches, as the store holds it now; it only reads.
 
     `authored` is `items_of_person` under their speaker names. One
@@ -181,7 +187,9 @@ def resolve_person(store: Store, person: Person) -> PersonPlan:
     `tokens` is every token they own or are bound to. `votes` is every vote cast by them or
     by a token of theirs (decision 5): its principal's person is theirs, or its principal id
     is theirs, `agent:<their id>`, or `agent:<token id>` or `bot:<token id>` of one of those
-    tokens. `sources_owned` names each stored team source whose owner or delegate they are.
+    tokens. `sources_owned` names each stored team source whose owner or delegate they are,
+    then each of `sources` (the configured `[[sources]]`) not named yet whose owner or
+    delegate they are, so a source never opted in, with no stored state, is listed too.
     """
     person_id = person.person_id
     names = person.identities.speaker_names
@@ -214,11 +222,22 @@ def resolve_person(store: Store, person: Person) -> PersonPlan:
         keys=keys,
         tokens=tokens,
         votes=store.votes_of(principal_ids, person_id=person_id),
-        sources_owned=[
-            state.name
-            for state in store.list_source_states()
-            if person_id in (state.owner, state.delegate)
-        ],
+        sources_owned=list(
+            dict.fromkeys(
+                [
+                    *(
+                        state.name
+                        for state in store.list_source_states()
+                        if person_id in (state.owner, state.delegate)
+                    ),
+                    *(
+                        config.name
+                        for config in sources
+                        if person_id in (config.owner, config.delegate)
+                    ),
+                ]
+            )
+        ),
     )
 
 
@@ -316,6 +335,7 @@ class _Erasing:
     votes: int = 0
     notices: int = 0
     retired: list[str] = dataclasses.field(default_factory=list)
+    contested: list[str] = dataclasses.field(default_factory=list)  # their contested notices
 
 
 def forget_person(
@@ -350,14 +370,16 @@ def forget_person(
     same context. Then the open disputes and questions are routed again in it
     (`reroute_open_disputes`, `reroute_open_questions`), each of which opens its own
     batches; a `HivewiseError` from either is audited `reroute_deferred` outside any batch
-    and reported, never raised, since the erasure has committed.
+    and reported, never raised, since the erasure has committed. Last, each item an
+    undismissed `contested` notice to them was about that is still contested gets a fresh
+    one for the topic owner routing now finds (`_renotify_contested`).
     """
     person = authorise_person_erasure(store, person_id, runner=runner, context=context, actor=actor)
     if plan is None:
-        plan = resolve_person(store, person)
+        plan = resolve_person(store, person, sources=context.sources)
     team = dataclasses.replace(context, graph=context.graph.without(person_id))
     with store.batch():
-        fresh = resolve_person(store, _stored_person(store, person_id))
+        fresh = resolve_person(store, _stored_person(store, person_id), sources=context.sources)
         erasing = union_plans(plan, fresh)
         done = _Erasing(person=fresh.person, runner=runner, context=team, actor=actor)
         for planned in sorted(erasing.authored, key=lambda item: item.core.id):
@@ -398,6 +420,7 @@ def forget_person(
         ]
     except HivewiseError:
         _defer_reroute(store, person_id, team, actor, rerouted)
+    _renotify_contested(store, done.contested, team, actor)
     # A row an earlier withdrawal restored may be one a later step removed.
     removed = {*done.forgotten, *done.discarded, *done.declined}
     return PersonErasure(
@@ -438,7 +461,10 @@ def _defer_reroute(
     store: Store, person_id: str, team: IngestContext, actor: str, rerouted: _Rerouted
 ) -> None:
     """A reroute after the batch failed: audited `reroute_deferred`, outside any batch, with
-    the person's id as `related_id`, and reported. The next reroute sweep does it."""
+    the person's id as `related_id`, and reported. The server's next question sweep
+    (`ServerContext.sweep_questions`, on a request or a worker tick) routes both again; on a
+    local store, `kb status` and `kb disputes` route the disputes and `kb questions` the
+    questions."""
     audit(
         store,
         action="reroute_deferred",
@@ -450,6 +476,32 @@ def _defer_reroute(
     rerouted.deferred = True
 
 
+def _renotify_contested(
+    store: Store, item_ids: Sequence[str], team: IngestContext, actor: str
+) -> None:
+    """After the batch: for each item still contested, a `contested` notice to the topic
+    owner routing finds in `team` (`notify_contested_owner`), each in its own batch that
+    reads the item again; an item erased or no longer contested is skipped. A
+    `HivewiseError` is audited `contested_notice_deferred`, with the item's id and outside
+    any batch, and never raised, since the erasure has committed. The item stays contested,
+    as `kb status` shows."""
+    for item_id in item_ids:
+        try:
+            with store.batch():
+                item = store.get(item_id, INGEST_READER)
+                if item is not None and item.status is Status.CONTESTED:
+                    notify_contested_owner(store, item, context=team, actor=actor)
+        except HivewiseError:
+            audit(
+                store,
+                action="contested_notice_deferred",
+                item_id=item_id,
+                related_id=None,
+                actor=actor,
+                now=team.now(),
+            )
+
+
 def _erase_person_records(store: Store, erasing: PersonPlan, done: _Erasing) -> None:
     """Step 4, inside the erasure's batch: the person's own records, in this order.
 
@@ -457,10 +509,11 @@ def _erase_person_records(store: Store, erasing: PersonPlan, done: _Erasing) -> 
        and still has a row has its trust recomputed from its remaining votes. Its status is
        not changed: a contested item stays contested.
     2. Each of their tokens not yet revoked is revoked at the context's now.
-    3. Every notice to them is deleted, then each of their direct messages still PENDING,
-       SENT or FAILED goes through `retire_message`: a `NOTICE` or `REVIEW_QUEUE` message
-       addressed to them, and a `DISPUTE_THREAD` `ruled` message to them alone (decision 6:
-       a group thread is the notifier's).
+    3. The items their undismissed `contested` notices are about are noted, for
+       `_renotify_contested` after the batch. Every notice to them is deleted, then each of
+       their direct messages still PENDING, SENT or FAILED goes through `retire_message`: a
+       `NOTICE` or `REVIEW_QUEUE` message addressed to them, and a `DISPUTE_THREAD` `ruled`
+       message to them alone (decision 6: a group thread is the notifier's).
     4. Each key is deleted, then the Person record (`delete_person`), which adds their id to
        the store's erased-persons set.
     """
@@ -482,6 +535,13 @@ def _erase_person_records(store: Store, erasing: PersonPlan, done: _Erasing) -> 
         if current is not None and current.revoked_at is None:
             store.revoke_token(token.token_id, revoked_at=team.now(), actor=actor)
         done.tokens.append(token.token_id)
+    done.contested = sorted(
+        {
+            notice.item_id
+            for notice in store.list_notices(person_id)
+            if notice.kind is NoticeKind.CONTESTED and notice.item_id is not None
+        }
+    )
     done.notices = store.delete_notices_to(person_id, actor=actor)
     # The scope of each row this erasure may have forgotten, discarded or declined, for each
     # retired row's record.
@@ -1011,7 +1071,7 @@ def forget_person_reported(
     person.
     """
     person = authorise_person_erasure(store, person_id, runner=runner, context=context, actor=actor)
-    plan = resolve_person(store, person)
+    plan = resolve_person(store, person, sources=context.sources)
     persons = {each.person_id: each for each in store.list_persons()}
     before: list[_Viewed] = []
     for item in plan.authored:

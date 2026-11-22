@@ -115,7 +115,7 @@ from hivewise_harvester.keys import (
     sign_items,
 )
 from hivewise_harvester.push import (
-    drop_tombstoned,
+    drop_copies,
     queue_sink,
     queued,
     refused_count,
@@ -927,9 +927,10 @@ def _forget_person(person_id: str, *, as_json: bool, directory: Path) -> None:
 def _erase_this_machine(solo: Solo, erase: Callable[[Solo], ErasureReportView]) -> int:
     """After the team server erased the `[solo]` person (decision 10): their rows in the
     local store (`erase`), every local copy of those items and every queued, refused and
-    rejected batch's items (`drop_tombstoned`: a queued batch is its items' only copy, and
-    no local row names it), then the saved session and any sign-in in progress. One stderr
-    line counts the copies and names what stays, so stdout stays the server's report.
+    rejected batch's items (`drop_copies`: a queued batch is its items' only copy, and no
+    local row names it), then the saved session and any sign-in in progress. One stderr
+    line counts the copies, and the refused or rejected batch files that could not be read
+    and so stay, and names what stays, so stdout stays the server's report.
 
     A failure here prints its type on stderr and exits 1; the server's erasure stands. The
     session and the sign-in in progress are removed even then (ruling T9-1): a rerun cannot
@@ -941,7 +942,7 @@ def _erase_this_machine(solo: Solo, erase: Callable[[Solo], ErasureReportView]) 
             ids = [view.item_id for view in local.items]
             ids += [item.core.id for batch in queued(solo) for item in batch.items]
             ids += [*refused_ids(solo), *rejected_ids(solo)]
-            dropped = drop_tombstoned(solo, ids)
+            dropped = drop_copies(solo, ids)
         finally:
             forget_session(solo.directory)
             forget_pending(solo.directory)
@@ -952,9 +953,13 @@ def _erase_this_machine(solo: Solo, erase: Callable[[Solo], ErasureReportView]) 
             err=True,
         )
         return 1
+    unread = (
+        f", and {dropped.unreadable} batch files could not be read" if dropped.unreadable else ""
+    )
     typer.echo(
-        f"this machine: {len(local.items) + dropped} local copies removed and signed out; "
-        "kb.toml, the device key, the needs-review records and the harvest cursors remain; "
+        f"this machine: {len(local.items) + dropped.removed} local copies removed and signed "
+        f"out{unread}; kb.toml, the device key, the needs-review records and the harvest "
+        "cursors remain; "
         "delete this directory to remove them",
         err=True,
     )

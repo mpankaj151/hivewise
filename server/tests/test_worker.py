@@ -1241,6 +1241,36 @@ def test_a_missing_token_leaves_a_kept_reply_pending_until_it_is_set(
     worker.close_built({}, recall)
 
 
+def test_a_recall_that_keeps_failing_is_written_once_not_every_tick(
+    ctx: ServerContext,
+    store: Store,
+    slack: FakeSlack,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Final review I-1: an unchanged `error` writes nothing, so a worker with no bot token
+    adds no audit row per tick."""
+    message = _kept_reply(store, slack, clock)
+    ctx.config.slack = SlackConfig()
+    monkeypatch.delenv("HIVEWISE_SLACK_BOT_TOKEN", raising=False)
+    recall = build_recall_transport(ctx, None)
+    before = len(store.query_audit(related_id=message.id))
+
+    for _ in range(2):
+        report = tick(ctx, connectors={}, transport=None, recall=recall)
+        assert report.errors == [] and report.recalled == 0
+
+    rows = store.query_audit(related_id=message.id)[before:]
+    assert [row.action for row in rows] == ["put_message"]
+    pending = store.get_message(message.id)
+    assert pending is not None
+    assert (pending.state, pending.error) == (
+        MessageState.RECALL,
+        "TransportError:slack:not_configured",
+    )
+    worker.close_built({}, recall)
+
+
 def test_run_builds_the_recall_transport_and_closes_its_client(
     ctx: ServerContext, slack: FakeSlack, monkeypatch: pytest.MonkeyPatch
 ) -> None:

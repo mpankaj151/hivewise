@@ -281,6 +281,9 @@ def test_status_and_tombstones_never_count_or_name_other_scopes(
     mine = seeded.items["person:p1"].core.id
     platform = seeded.items["team:platform"].core.id
     platform_dispute, finance_dispute = seeded.disputes["platform"], seeded.disputes["finance"]
+    # One request runs the server's sweep first, which routes an ownerless dispute again
+    # (final review M-2); the owners cleared after it stay clear until the next sweep is due.
+    assert client.get("/v1/status", headers=root).status_code == 200
     for dispute in (platform_dispute, finance_dispute):
         store.update_dispute(dispute.id, owner="clear", actor="test")
     hidden = {mine, platform, platform_dispute.id, *(m.core.id for m in seeded.members["platform"])}

@@ -1115,13 +1115,16 @@ def _settle_recall(
 ) -> bool:
     """In one batch that reads the message again: while it is still RECALL, write `state`
     (DELETED or UNDELETABLE, audited `message_deleted` or `message_undeletable`) with
-    `error` (None by default), or, with `state` None, only its `error`. Whether it was
-    written."""
+    `error` (None by default), or, with `state` None, only its `error`, and nothing when it
+    already holds that `error`, so a delete that keeps failing writes no row per run.
+    Whether it was written."""
     with store.batch():
         current = store.get_message(message_id)
         if current is None or current.state is not MessageState.RECALL:
             return False
         if state is None:
+            if current.error == error:
+                return False
             store.put_message(current.replace(error=error), actor=actor)
             return True
         store.put_message(current.replace(state=state, error=error), actor=actor)

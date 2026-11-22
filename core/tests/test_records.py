@@ -7,6 +7,9 @@ import pytest
 from pydantic import ValidationError
 
 from hivewise_core.errors import StoreError
+from hivewise_core.ingest_context import named_scopes
+from hivewise_core.memory_store import MemoryStore
+from hivewise_core.models import FakeEmbedder
 from hivewise_core.records import (
     AuditEvent,
     Dispute,
@@ -445,6 +448,33 @@ def test_a_stored_message_without_named_scopes_reads_as_none() -> None:
     stored = json.loads(notice.model_dump_json())
     del stored["named_scopes"]
     assert OutboxMessage.model_validate_json(json.dumps(stored)).named_scopes is None
+
+
+def test_the_message_kinds_are_pinned() -> None:
+    """A new kind breaks this test, so whoever adds one names it in `named_scopes` (ruling
+    R4-1) and in every reader of `kind`."""
+    assert {kind.value for kind in MessageKind} == {
+        "notice",
+        "dispute_thread",
+        "review_queue",
+        "app_reply",
+    }
+
+
+def test_named_scopes_fails_closed_for_a_kind_it_does_not_name() -> None:
+    store = MemoryStore(FakeEmbedder(16))
+    notice = OutboxMessage.build(
+        id=new_item_id(),
+        kind=MessageKind.NOTICE,
+        recipients=["p1"],
+        notice_id=new_item_id(),
+        created_at=T0,
+        not_before=T0,
+    )
+    assert named_scopes(store, notice, known={}) == []
+    # A kind added later, not yet named there, shows its ref to no one.
+    later = notice.model_copy(update={"kind": "export_notice"})
+    assert named_scopes(store, later, known={}) is None
 
 
 def test_a_source_state_round_trips() -> None:

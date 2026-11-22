@@ -730,6 +730,59 @@ def test_a_failed_reroute_still_returns_the_erasure(
     assert done.questions_rerouted == [question_id] and done.disputes_rerouted == []
 
 
+def _contested_notices(store: Store, recipient: str) -> list[str]:
+    """The item ids of the recipient's undismissed `contested` notices."""
+    return [
+        n.item_id or "" for n in store.list_notices(recipient) if n.kind is NoticeKind.CONTESTED
+    ]
+
+
+def test_the_next_owner_is_told_of_what_they_held_contested(  # final review M-1
+    store: Store, clock: FakeClock
+) -> None:
+    """Carol owns `deploys` and holds contested notices; after her erasure Eve, next in the
+    owners file, gets one for each item still contested, and no second one where she already
+    holds one. A notice about an item no longer contested passes to no one."""
+    store.put_person(EVE, actor="seed")
+    contested = kept(store, "Deploys go out on Tuesdays.", author=ALICE, status=Status.CONTESTED)
+    known = kept(store, "Deploys go out at noon.", author=ALICE, status=Status.CONTESTED)
+    settled = kept(store, "Deploys freeze on Fridays.", author=ALICE)
+    for item in (contested, known, settled):
+        notice = notice_for_item(item, kind=NoticeKind.CONTESTED, recipient="p3", now=T0)
+        store.put_notice(notice, actor="seed")
+    evens = notice_for_item(known, kind=NoticeKind.CONTESTED, recipient="p5", now=T0)
+    store.put_notice(evens, actor="seed")
+    assert _contested_notices(store, "p5") == [known.core.id]
+
+    forget_person(
+        store, "p3", runner="p0", context=context(store, clock, owners=OWNERS), actor="p0"
+    )
+
+    assert sorted(_contested_notices(store, "p5")) == sorted([contested.core.id, known.core.id])
+    assert _got(store, contested.core.id).status is Status.CONTESTED
+    assert store.list_notices("p3", include_dismissed=True) == []
+
+
+def test_a_failed_contested_notice_is_audited_not_raised(
+    store: Store, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.put_person(EVE, actor="seed")
+    contested = kept(store, "Deploys go out on Tuesdays.", author=ALICE, status=Status.CONTESTED)
+    notice = notice_for_item(contested, kind=NoticeKind.CONTESTED, recipient="p3", now=T0)
+    store.put_notice(notice, actor="seed")
+
+    def down(*args: object, **kwargs: object) -> NoReturn:
+        raise StoreError("x")
+
+    monkeypatch.setattr(erasure, "notify_contested_owner", down)
+    done = forget_person(
+        store, "p3", runner="p0", context=context(store, clock, owners=OWNERS), actor="p0"
+    )
+    assert store.get_person("p3") is None and not done.reroute_deferred
+    assert ("contested_notice_deferred", contested.core.id, None) in _audited(store)
+    assert _contested_notices(store, "p5") == []
+
+
 def test_sources_they_own_are_listed_and_left(store: Store, clock: FakeClock) -> None:
     store.put_source_state(
         SourceState(name="standup", scope="team:platform", owner="p3", digest="0" * 64),
@@ -739,6 +792,28 @@ def test_sources_they_own_are_listed_and_left(store: Store, clock: FakeClock) ->
     done = forget_person(store, "p3", runner="p0", context=context(store, clock), actor="p0")
     assert done.sources_owned == ["standup"]
     assert store.get_source_state("standup") == before
+
+
+def test_a_configured_source_never_opted_in_is_listed_too(  # final review M-5
+    store: Store, clock: FakeClock
+) -> None:
+    """A `[[sources]]` table naming Carol as delegate, with no stored state, is listed once;
+    one with a stored state is not listed twice, and one naming someone else not at all."""
+    store.put_source_state(
+        SourceState(name="standup", scope="team:platform", owner="p3", digest="0" * 64),
+        actor="seed",
+    )
+    configured = [
+        source_config("standup", owner="p3", delegate=None),
+        source_config("retro"),  # owner p1, delegate p3, never opted in
+        source_config("planning", delegate="p2"),
+    ]
+    used = dataclasses.replace(context(store, clock), sources=configured)
+    assert store.get_source_state("retro") is None
+
+    done = forget_person(store, "p3", runner="p0", context=used, actor="p0")
+
+    assert done.sources_owned == ["standup", "retro"]
 
 
 @pytest.mark.parametrize("raising", ["delete_person", "revoke_token"])
@@ -1078,6 +1153,8 @@ def test_a_contest_after_the_erasure_notifies_no_one_erased(store: Store, clock:
     assert [vote.principal for vote in store.list_votes(item.core.id)] == [alice]
     assert _got(store, item.core.id).status is Status.CONTESTED
     assert store.list_notices("p3", include_dismissed=True) == []
+    # Routed past Carol, erased during the screen, to Eve (final review M-1, Task 6's race).
+    assert _contested_notices(store, "p5") == [item.core.id]
 
 
 @pytest.mark.parametrize("erased", ["asker", "reviewer"])

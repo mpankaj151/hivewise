@@ -428,8 +428,9 @@ def named_scopes(
     source. A NOTICE and an APP_REPLY are about the item their item_id names, and a NOTICE
     of a co-contributor notice names none.
 
-    None as soon as one id or record has no scope, so an unknown scope fails closed; `[]`
-    for a message naming no item and no scoped record, which shows its ref to no one.
+    None as soon as one id or record has no scope, so an unknown scope fails closed, and
+    for any other kind, so a kind added later shows its ref to no one until it is named here;
+    `[]` for a message naming no item and no scoped record, which shows its ref to no one.
     """
     scopes: set[str] = set()
     named = [message.item_id, *message.included]
@@ -445,8 +446,10 @@ def named_scopes(
     elif message.kind is MessageKind.REVIEW_QUEUE:
         state = None if message.source is None else store.get_source_state(message.source)
         about = None if state is None else state.scope
-    else:
+    elif message.kind in (MessageKind.NOTICE, MessageKind.APP_REPLY):
         return sorted(scopes)
+    else:  # a kind this function does not name yet fails closed (ruling R4-1)
+        return None
     if about is None:
         return None
     return sorted({*scopes, about})

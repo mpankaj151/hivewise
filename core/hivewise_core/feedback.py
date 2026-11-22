@@ -21,6 +21,7 @@ module top without a cycle.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Sequence
 from typing import Literal
 
@@ -107,7 +108,8 @@ def set_contested(
     valid_to: Literal["clear"] | None = None,
     flags: Sequence[str] | None = None,
 ) -> None:
-    """Make the item contested, audited `audit_action`, and notify its topic owner.
+    """Make the item contested, audited `audit_action`, and notify its topic owner
+    (`notify_contested_owner`).
 
     The one way an item becomes contested: each caller calls it exactly when
     `contested_by_votes` holds. `valid_to` and `flags`, when given, are written in the same
@@ -125,7 +127,23 @@ def set_contested(
         audit_action=audit_action,
         actor=actor,
     )
+    notify_contested_owner(store, item, context=context, actor=actor)
+
+
+def notify_contested_owner(store: Store, item: Item, *, context: IngestContext, actor: str) -> None:
+    """Tell the contested item's topic owner, as `set_contested` does.
+
+    The owner is the one `route` finds for the item's topics in its scope, and each expert
+    routing skipped is audited `expert_skipped`. An owner erased since the graph was read is
+    routed past, in the graph without them (ruling R10-1). No notice is written with no
+    owner, or when an undismissed `contested` notice about the item already waits for the
+    owner. It opens no batch.
+    """
     routing = _routing(store, item, context)
+    # Each pass removes one person, so it ends.
+    while routing.owner is not None and erased_person(store, routing.owner):
+        context = dataclasses.replace(context, graph=context.graph.without(routing.owner))
+        routing = _routing(store, item, context)
     audit_skipped(store, routing, context=context, actor=actor)
     owner = routing.owner
     if owner is None or has_open_notice(store, item.core.id, NoticeKind.CONTESTED, recipient=owner):
