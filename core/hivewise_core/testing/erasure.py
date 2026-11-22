@@ -33,6 +33,7 @@ from hivewise_core.erasure import (
     forget_person_reported,
     forget_reported,
     message_lines,
+    resolve_person,
 )
 from hivewise_core.errors import ErasedPerson, NotAuthorised, NotFound
 from hivewise_core.ingest import WriteOutcome, WriteResult, ingest
@@ -569,27 +570,85 @@ class ErasureContract:
         assert done.merged_forgotten == [(a.core.id, b.core.id)]
         assert ("forget_merged", b.core.id, a.core.id) in _audited(store)
 
+    def test_they_are_removed_from_every_corroborated_by_list(
+        self, store: Store, team: Team, clock: FakeClock
+    ) -> None:
+        # Controller ruling T10-1: the spec's "removes the person from every corroborated_by
+        # list". Bob's entry, not carol's, is merged into alice's item with carol as its
+        # corroborator, so only the corroboration step can take her off it.
+        used = _context(store, clock, team)
+        target = kept(store, "Alice's platform claim.", author=ALICE)
+        bobs = _merged(store, target, BOB, "p3", "https://example.test/bob/corroborated")
+        before = _got(store, target.core.id)
+        assert [c.person_id for c in before.corroborated_by] == ["p3"]
+        carol = store.get_person("p3")
+        assert carol is not None
+        plan = resolve_person(store, carol)
+        assert [target_id for target_id, _ in plan.corroborations] == [target.core.id]
+        assert plan.merged == []  # the entry is bob's, not hers
+        trust_before = compute_trust(before, [], authority=used.source_authority)
+
+        _erase(store, used)
+
+        after = _got(store, target.core.id)
+        assert "p3" not in [c.person_id for c in after.corroborated_by]
+        assert [entry.item_id for entry in after.merged_sources] == [bobs.core.id]  # kept
+        trust = compute_trust(after, [], authority=used.source_authority)
+        assert after.trust == trust and trust != trust_before
+
     def test_their_record_keys_tokens_votes_and_notices_go(
         self, store: Store, team: Team, clock: FakeClock
     ) -> None:
+        used = _context(store, clock, team)
         alices = kept(store, "Alice's platform claim.", author=ALICE)
+        contested = kept(store, "Alice's contested platform claim.", author=ALICE)
         person_token, bot = make_token("person", "p3"), make_token("bot", None, owner="p3")
         for token in (person_token, bot):
             store.put_token(token, actor="seed")
-        store.record_vote(alices.core.id, CAROL_HUMAN, "wrong", None, actor="seed")
+        # Her own vote, and her tokens' (one bound to her, one she owns), beside bob's.
+        theirs = {
+            alices.core.id: [CAROL_HUMAN],
+            contested.core.id: [
+                Principal(id=f"agent:{person_token.token_id}", person_id="p3", kind="agent"),
+                Principal(id=f"bot:{bot.token_id}", person_id=None, kind="agent"),
+            ],
+        }
+        for item_id, voters in theirs.items():
+            for voter in voters:
+                store.record_vote(item_id, voter, "wrong", None, actor="seed")
+        bob = Principal(id="p2", person_id="p2", kind="human")
+        store.record_vote(contested.core.id, bob, "wrong", None, actor="seed")
+        trust_before: dict[str, float] = {}
+        for item in (alices, contested):
+            votes = store.list_votes(item.core.id)
+            trust_before[item.core.id] = compute_trust(item, votes, authority=used.source_authority)
+            status = Status.CONTESTED if item is contested else None
+            store.update_state(
+                item.core.id, status=status, trust=trust_before[item.core.id], actor="seed"
+            )
         notify(store, alices, NoticeKind.CONTESTED, "p3")
         alices_keys = store.list_keys("p1")
         assert [key.key_id for key in alices_keys] == [team.keys["p1"][1].key_id]
         clock.tick(hours=1)
 
-        done = _erase(store, _context(store, clock, team))
+        done = _erase(store, used)
 
         assert store.get_person("p3") is None and store.is_erased("p3")
         assert store.list_keys("p3") == [] and done.keys == [team.keys["p3"][1].key_id]
         for token in (person_token, bot):
             stored = store.get_token(token.token_id)
             assert stored is not None and stored.revoked_at == clock.now
-        assert store.list_votes(alices.core.id) == [] and done.votes == 1
+        # Every vote of hers or her tokens' goes; bob's stays; trust is recomputed on each
+        # item that lost one, and a contested item stays contested.
+        assert done.votes == 3
+        assert store.list_votes(alices.core.id) == []
+        assert [vote.principal for vote in store.list_votes(contested.core.id)] == [bob]
+        for item in (alices, contested):
+            after = _got(store, item.core.id)
+            votes = store.list_votes(item.core.id)
+            trust = compute_trust(after, votes, authority=used.source_authority)
+            assert after.trust == trust and trust != trust_before[item.core.id], item.core.claim
+        assert _got(store, contested.core.id).status is Status.CONTESTED
         assert store.list_notices("p3", include_dismissed=True) == [] and done.notices == 1
         assert store.list_keys("p1") == alices_keys
         # The store refuses any write naming her again (ruling R10-1).
@@ -705,11 +764,24 @@ class ErasureContract:
     def test_who_may_run_each_command(self, store: Store, team: Team, clock: FakeClock) -> None:
         used = _context(store, clock, team)
 
-        def refused(call: Callable[[], object], action: str, actor: str) -> None:
+        def refused(
+            call: Callable[[], object], action: str, actor: str, item_id: str | None
+        ) -> None:
+            """The call is refused, with exactly one audit row: `action` by `actor`, naming
+            `item_id` (None for `--person`, whose row names the stored person instead)."""
+            audited = len(store.query_audit())
             with pytest.raises(NotAuthorised):
                 call()
-            last = store.query_audit()[-1]
-            assert (last.action, last.actor) == (action, actor)
+            rows = store.query_audit()
+            assert len(rows) == audited + 1
+            last = rows[-1]
+            related = "p3" if item_id is None else None
+            assert (last.action, last.actor, last.item_id, last.related_id) == (
+                action,
+                actor,
+                item_id,
+                related,
+            )
 
         alices = _item(store, "Alice's deploys claim.", author=ALICE)
         carols = [_item(store, f"Carol's deploys claim number {n}.") for n in range(4)]
@@ -736,14 +808,15 @@ class ErasureContract:
         def erases(runner: str) -> Callable[[], object]:
             return lambda: _erase(store, used, runner=runner)
 
-        refused(forgets(billing, "p3"), "refused_forget", "p3")  # the routing fallback
-        refused(forgets(alices, "p3"), "refused_forget", "p3")  # another reader
-        refused(forgets(alices, "p2"), "refused_forget", "p2")  # nor one who reads nothing
+        forget = "refused_forget"
+        refused(forgets(billing, "p3"), forget, "p3", billing.core.id)  # the routing fallback
+        refused(forgets(alices, "p3"), forget, "p3", alices.core.id)  # another reader
+        refused(forgets(alices, "p2"), forget, "p2", alices.core.id)  # one who reads nothing
         # --everyone: neither the author nor the person of a person scope.
         for item, runner in ((carols[0], "p3"), (bobs_in_hers, "p3"), (alices, "p3")):
-            refused(forgets(item, runner, everyone=True), "refused_forget", runner)
+            refused(forgets(item, runner, everyone=True), forget, runner, item.core.id)
         for runner in ("p1", "p2", "p4"):  # --person: no one but carol or an admin
-            refused(erases(runner), "refused_forget_person", runner)
+            refused(erases(runner), "refused_forget_person", runner, None)
         for item in (alices, billing, carols[0], bobs_in_hers):
             assert _got(store, item.core.id) == item
         assert store.get_person("p3") is not None
@@ -825,7 +898,7 @@ class ErasureContract:
         retracted = kept(store, "Carol's claim, retracted by her.")
         target = kept(store, "Alice's claim, with merged copies.", author=ALICE)
         bobs = _merged(store, target, BOB, "p2", "https://example.test/bob/copy")
-        _merged(store, target, CAROL, "p3", "session://carol/copy")
+        carols = _merged(store, target, CAROL, "p3", "session://carol/copy")
         spoken = kept(store, "Said in standup by an unlinked Carol C.", author=SPOKEN)
         store.put_token(make_token("person", "p3"), actor="seed")
         clock.tick(hours=1)
@@ -836,27 +909,39 @@ class ErasureContract:
         _forget(store, bobs.core.id, "p2", used)  # a merged id
         _erase(store, used)
 
+        # Every erasure is in the log, by id, so an empty log cannot pass.
+        expected = {
+            ("forget", forgotten.core.id, None),
+            ("forget", everyone.core.id, None),
+            ("retract", retracted.core.id, None),
+            ("forget_merged", bobs.core.id, target.core.id),
+            ("forget", spoken.core.id, None),
+            ("forget_merged", carols.core.id, target.core.id),
+            ("forget_person", None, "p3"),
+            ("delete_person", None, "p3"),
+        }
+        assert expected <= set(_audited(store)), expected - set(_audited(store))
         stones = [stone.keyed_hash for stone in store.tombstones_since(T0 - timedelta(days=1))]
         assert stones
-        rows = (forgotten, everyone, retracted, target, bobs, spoken)
+        rows = (forgotten, everyone, retracted, target, bobs, carols, spoken)
         words = [
             *(item.core.claim for item in rows),
             *(item.content_hash for item in rows),
             *stones,
-            "Carol",
+            "carol",  # her normalised name, which every spelling below contains
             "carol c.",
-            "Alice",
-            "Bob",
+            "alice",
+            "bob",
             "https://",
             "session://",
         ]
         texts = [
-            field
+            field.casefold()
             for e in store.query_audit()
             for field in (e.actor, e.action, e.item_id, e.related_id, e.on_behalf_of)
             if field is not None
         ]
-        leaked = any(word in text for text in texts for word in words)
+        leaked = any(word.casefold() in text for text in texts for word in words)
         assert not leaked
 
     def test_a_report_shows_text_only_for_scopes_its_runner_reads(
@@ -948,10 +1033,16 @@ class ErasureContract:
             _erase(store, used)
         monkeypatch.undo()
         assert store.get_person("p3") is not None and not store.is_erased("p3")
+        [sent] = store.list_messages(recipient="p3")
+        assert (sent.kind, sent.state) == (MessageKind.NOTICE, MessageState.SENT)
 
         done = _erase(store, used)
 
         assert len(done.forgotten) == 2 and done.votes == 1 and done.notices == 1
+        # Her delivered direct message is retired: recalled, for the worker to delete.
+        retired = store.get_message(sent.id)
+        assert retired is not None and retired.state is MessageState.RECALL
+        assert done.retired == [sent.id]
         assert store.get_person("p3") is None and store.is_erased("p3")
         assert store.items_of_person("p3", names=["Carol C."]) == []
         assert store.list_votes(alices.core.id) == []
