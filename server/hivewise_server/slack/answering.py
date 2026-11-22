@@ -21,7 +21,14 @@ import re
 from hivewise_connectors.slack_channel import slack_plain
 from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound, QuestionNotOpen
 from hivewise_core.identities import person_for_slack_user
-from hivewise_core.ingest_context import audit
+from hivewise_core.ingest_context import (
+    SLACK_ANSWER,
+    SLACK_DISPUTED,
+    SLACK_FLAGGED,
+    SLACK_SHOWN,
+    audit,
+    recall_withdrawn_citations,
+)
 from hivewise_core.notifier import Action, apply_action
 from hivewise_core.questions import QUESTION_MAX
 from hivewise_core.sanitize import one_line_safe
@@ -66,10 +73,6 @@ from hivewise_server.slack.replies import (
 )
 from hivewise_server.transports.slack import read_action
 
-SLACK_ANSWER = "slack_answer"
-SLACK_DISPUTED = "slack_disputed"
-# A reply whose answer was replaced by FLAGGED_ANSWER: no cited answer (ruling T7-1).
-SLACK_FLAGGED = "slack_flagged"
 # The sharing flags `conversations.info` must show, each exactly False, for a thread reply.
 SHARING_FLAGS = ("is_shared", "is_ext_shared", "is_org_shared", "is_pending_ext_shared")
 # How many pages of MEMBERS_PER_PAGE ids a channel's member list may take: a channel of more
@@ -84,23 +87,37 @@ _RECORDED = {"answered": SLACK_ANSWER, "disputed": SLACK_DISPUTED}
 
 
 def record_answer(ctx: ServerContext, answer: Answer, *, person_id: str, sent: Sent) -> None:
-    """One audit row, ids only, per citation an answered or disputed reply showed (the first
-    SHOWN_CITATIONS): SLACK_ANSWER or SLACK_DISPUTED, or SLACK_FLAGGED when the reply's
-    answer was replaced by FLAGGED_ANSWER; the citation's id, the asker as actor, and
-    `sent.post` as the related id. Written outside any acting block or batch."""
+    """One audit row, ids only, per citation the reply showed (the first SHOWN_CITATIONS):
+    the citation's id, the asker as actor, and `sent.post` as the related id. Written outside
+    any acting block or batch.
+
+    An answered or disputed reply writes SLACK_ANSWER or SLACK_DISPUTED, or SLACK_FLAGGED
+    when its answer was replaced by FLAGGED_ANSWER. Any other (`unknown` or `unavailable`)
+    still listed its citations' claims, flagged or not, so a reply Slack keeps (`sent.post`
+    set) writes SLACK_SHOWN, and an ephemeral one nothing. Then, for a kept reply, whatever
+    its status, every citation withdrawn since the answer was read has the reply recalled
+    (`recall_withdrawn_citations`): a withdrawal that committed before these rows found
+    nothing to recall.
+    """
+    shown = answer.citations[:SHOWN_CITATIONS]
     action = _RECORDED.get(answer.status)
-    if action is None:
-        return
-    if flagged(answer):
+    if action is not None and flagged(answer):
         action = SLACK_FLAGGED
-    for citation in answer.citations[:SHOWN_CITATIONS]:
-        audit(
-            ctx.store,
-            action=action,
-            item_id=citation.id,
-            actor=person_id,
-            related_id=sent.post,
-            now=ctx.clock(),
+    if action is None and sent.post is not None:
+        action = SLACK_SHOWN
+    if action is not None:
+        for citation in shown:
+            audit(
+                ctx.store,
+                action=action,
+                item_id=citation.id,
+                actor=person_id,
+                related_id=sent.post,
+                now=ctx.clock(),
+            )
+    if sent.post is not None:
+        recall_withdrawn_citations(
+            ctx.store, {c.id: c.scope for c in shown}, now=ctx.clock(), actor=person_id
         )
 
 
@@ -235,7 +252,7 @@ def answer_mention(ctx: ServerContext, app: SlackApp, mention: Mention) -> None:
     read as that scope alone; an answered or disputed one goes in the thread only when
     `thread_scope` names the same scope again right before it is sent, and privately
     otherwise. With no thread scope the question is answered privately from what the person
-    can read. Each reply Slack took of an answered or disputed answer is audited.
+    can read. Each reply Slack took is audited (`record_answer`).
     """
     if mention.user == app.client.identity().user_id:
         return
@@ -279,7 +296,9 @@ def answer_mention(ctx: ServerContext, app: SlackApp, mention: Mention) -> None:
         answer = handlers.answer(ctx, caller, args)
     message = answer_message(answer, question=question, ask_scope=scope)
     if answer.status not in _RECORDED:
-        _private(app, mention, message)
+        shown = _private(app, mention, message)
+        if shown is not None:
+            record_answer(ctx, answer, person_id=person_id, sent=shown)
         return
     sent = None
     if thread_scope(ctx, app, channel=mention.channel, asker=person_id) == scope:

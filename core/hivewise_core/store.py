@@ -721,8 +721,11 @@ def persons_named(
     elif isinstance(record, Notice):
         named = [record.recipient]
     elif isinstance(record, OutboxMessage):
-        # Every recipient a message row is addressed to.
-        named = list(record.recipients)
+        # Every recipient a message row is addressed to, but none of an APP_REPLY's: a kept
+        # reply's recall row only recalls a post already made, deleted by its transport_ref
+        # alone, and its recipient, the asker, is already kept in the reply's audit rows.
+        # Refusing it for an erased asker would roll back the withdrawal of someone else's item.
+        named = [] if record.kind is MessageKind.APP_REPLY else list(record.recipients)
     else:
         named = [record.owner, record.delegate]
     return frozenset(person_id for person_id in named if person_id is not None)

@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -356,6 +357,7 @@ def test_an_outbox_message_holds_ids_and_times_only() -> None:
         "conversation",
         "included",
         "error",
+        "named_scopes",  # a scope is an identifier, not text
     }
     notice = OutboxMessage.build(
         id=new_item_id(),
@@ -400,6 +402,49 @@ def test_an_outbox_message_holds_ids_and_times_only() -> None:
         with pytest.raises(StoreError) as refused:
             OutboxMessage.build(**{**base, **bad})
         assert str(refused.value) == "invalid OutboxMessage: ValidationError"
+
+
+def test_an_app_reply_names_its_item_ref_and_one_recipient() -> None:
+    reply = OutboxMessage.build(
+        id=new_item_id(),
+        kind=MessageKind.APP_REPLY,
+        recipients=["p1"],
+        item_id=new_item_id(),
+        included=[new_item_id()],
+        state=MessageState.RECALL,
+        created_at=T0,
+        not_before=T0,
+        transport_ref="slack:C0PLATFORM:1700000000.000100",
+    )
+    assert reply.kind == "app_reply"
+    for state in (MessageState.DELETED, MessageState.UNDELETABLE):
+        assert reply.replace(state=state).state is state
+    base = reply.model_dump()
+    for bad in (
+        {"item_id": None},
+        {"transport_ref": None},
+        {"recipients": ["p1", "p3"]},
+        {"state": MessageState.PENDING},
+        {"state": MessageState.SENT},
+    ):
+        with pytest.raises(StoreError) as refused:
+            OutboxMessage.build(**{**base, **bad})
+        assert str(refused.value) == "invalid OutboxMessage: ValidationError"
+
+
+def test_a_stored_message_without_named_scopes_reads_as_none() -> None:
+    notice = OutboxMessage.build(
+        id=new_item_id(),
+        kind=MessageKind.NOTICE,
+        recipients=["p1"],
+        notice_id=new_item_id(),
+        created_at=T0,
+        not_before=T0,
+        named_scopes=["team:platform"],
+    )
+    stored = json.loads(notice.model_dump_json())
+    del stored["named_scopes"]
+    assert OutboxMessage.model_validate_json(json.dumps(stored)).named_scopes is None
 
 
 def test_a_source_state_round_trips() -> None:

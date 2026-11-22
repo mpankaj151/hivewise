@@ -19,8 +19,10 @@ import httpx2
 import pytest
 from starlette.testclient import TestClient
 
+from hivewise_core.errors import HivewiseError
+from hivewise_core.models import Completion
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
-from hivewise_core.records import Person
+from hivewise_core.records import MessageKind, MessageState, Person
 from hivewise_core.schema import Scope
 from hivewise_core.serving import Answer
 from hivewise_core.slack import slack_escape
@@ -30,6 +32,7 @@ from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import Seeded
 from hivewise_core.testing.slack import PRIVATE_UNSHARED, FakeSlack, command_body, mention_body
 from hivewise_core.testing.sources import RecordingCompleter, addressed
+from hivewise_core.withdrawal import forget_item
 from hivewise_server import handlers
 from hivewise_server.context import ServerContext
 from hivewise_server.handlers import AnswerArgs
@@ -474,6 +477,72 @@ def test_a_member_who_joins_while_the_answer_is_written_makes_it_private(
     assert methods(slack).count("conversations.info") == 2
     # The scoped answer was given privately: audited, kept by no one.
     assert rows(store) == [(facts["platform"].core.id, "p3", None)]
+
+
+def test_a_thread_reply_posted_across_a_forget_is_recalled(
+    client: TestClient,
+    ctx: ServerContext,
+    store: Store,
+    seeded: Seeded,
+    slack: FakeSlack,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    facts = _ready(ctx, store, slack)
+    fact = facts["platform"]
+    real = handlers.answer
+
+    def forgetting(ctx: ServerContext, caller: Caller, args: AnswerArgs) -> Answer:
+        # The forget commits after the answer was read and before record_answer's rows.
+        answer = real(ctx, caller, args)
+        forget_item(
+            store,
+            fact.core.id,
+            person_id="p1",
+            everyone=False,
+            context=ctx.ingest_context(),
+            actor="p1",
+        )
+        return answer
+
+    monkeypatch.setattr(handlers, "answer", forgetting)
+    mentioned(client, clock, PLATFORM_QUESTION, "U3")
+    [reply] = slack.posted
+    [row] = store.list_messages(kind=MessageKind.APP_REPLY)
+    assert (row.state, row.item_id, row.transport_ref, row.recipients) == (
+        MessageState.RECALL,
+        fact.core.id,
+        f"slack:C0PLATFORM:{reply.ts}",
+        ["p3"],
+    )
+    assert row.named_scopes == ["team:platform"]
+
+
+class _Down:
+    """An answer model that cannot be reached."""
+
+    model_id = "down"
+
+    def complete_json(self, prompt: str, schema: dict[str, Any]) -> Completion:
+        raise HivewiseError("down")
+
+
+def test_a_mention_that_showed_claims_without_an_answer_is_recallable(
+    client: TestClient,
+    ctx: ServerContext,
+    store: Store,
+    seeded: Seeded,
+    slack: FakeSlack,
+    clock: FakeClock,
+) -> None:
+    # The channel is thread-ready, so answer_mention's own unrecorded branch runs.
+    fact = _ready(ctx, store, slack)["platform"]
+    ctx.answerer = _Down()  # "unavailable", its citations kept
+    slack.fail["chat.postEphemeral"] = [refused("user_not_in_channel")]
+    mentioned(client, clock, PLATFORM_QUESTION, "U3")
+    direct = slack.posted[-1]
+    assert rows(store, "slack_shown") == [(fact.core.id, "p3", f"{direct.channel}:{direct.ts}")]
+    assert rows(store) == []
 
 
 def test_a_channel_shared_while_the_answer_is_written_makes_it_private(

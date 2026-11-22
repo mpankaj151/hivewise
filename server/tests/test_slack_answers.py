@@ -18,6 +18,7 @@ from hivewise_core.errors import HivewiseError
 from hivewise_core.models import Completion
 from hivewise_core.notifier import Action
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
+from hivewise_core.records import MessageKind, MessageState
 from hivewise_core.serving import Answer
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import T0, FakeClock, make_item
@@ -25,6 +26,7 @@ from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import Seeded
 from hivewise_core.testing.slack import SIGNING_SECRET, FakeSlack, command_body
 from hivewise_core.testing.sources import RecordingCompleter, addressed
+from hivewise_core.withdrawal import forget_item
 from hivewise_server import handlers
 from hivewise_server.context import ServerContext
 from hivewise_server.handlers import AnswerArgs
@@ -396,6 +398,57 @@ def test_ephemeral_falls_back_to_a_direct_message(
     assert again.channel == conversation
     assert rows(store)[-1] == (platform_fact.core.id, "p3", f"{conversation}:{again.ts}")
     assert len(rows(store)) == 2
+
+
+def test_a_reply_that_showed_claims_without_an_answer_is_recallable(
+    client: TestClient,
+    ctx: ServerContext,
+    store: Store,
+    seeded: Seeded,
+    slack: FakeSlack,
+    clock: FakeClock,
+) -> None:
+    with_slack(ctx, slack)
+    link_team(store)
+    platform_fact = slack_facts(store)["platform"]
+    ctx.answerer = _Down()
+    asked(client, clock, PLATFORM_QUESTION, "U3", channel="D0A1")
+    direct = slack.posted[-1]
+    assert rows(store, "slack_shown") == [
+        (platform_fact.core.id, "p3", f"{direct.channel}:{direct.ts}")
+    ]
+    assert rows(store) == []  # the pilot still counts slack_answer only
+    forget_item(
+        store,
+        platform_fact.core.id,
+        person_id="p1",
+        everyone=False,
+        context=ctx.ingest_context(),
+        actor="p1",
+    )
+    [row] = store.list_messages(kind=MessageKind.APP_REPLY)
+    assert (row.state, row.item_id, row.transport_ref) == (
+        MessageState.RECALL,
+        platform_fact.core.id,
+        f"slack:{direct.channel}:{direct.ts}",
+    )
+
+
+def test_an_ephemeral_reply_without_an_answer_writes_no_row(
+    client: TestClient,
+    ctx: ServerContext,
+    store: Store,
+    seeded: Seeded,
+    slack: FakeSlack,
+    clock: FakeClock,
+) -> None:
+    with_slack(ctx, slack)
+    link_team(store)
+    slack_facts(store)
+    ctx.answerer = _Down()
+    asked(client, clock, PLATFORM_QUESTION, "U3")
+    assert len(slack.ephemeral) == 1
+    assert rows(store, "slack_shown") == []
 
 
 @pytest.mark.parametrize(

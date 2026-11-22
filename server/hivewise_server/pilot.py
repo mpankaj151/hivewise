@@ -13,12 +13,11 @@ from pathlib import Path
 
 from hivewise_core.config import load_config
 from hivewise_core.errors import ConfigError
-from hivewise_core.ingest_context import INGEST_READER
+from hivewise_core.ingest_context import INGEST_READER, SLACK_ANSWER
 from hivewise_core.privacy.pipeline import SESSION_SOURCE
 from hivewise_core.schema import Item
 from hivewise_core.store import Store
 from hivewise_postgres import open_pg_store
-from hivewise_server.slack.answering import SLACK_ANSWER
 
 SUITE = "pilot-d18"
 ONE_DAY = timedelta(days=1)
