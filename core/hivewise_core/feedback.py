@@ -21,6 +21,7 @@ module top without a cycle.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Sequence
 from typing import Literal
 
@@ -33,6 +34,7 @@ from hivewise_core.ingest_context import (
     audit,
     audit_skipped,
     dismiss_item_notices,
+    erased_person,
     has_open_notice,
     notice_for_item,
     post_notice,
@@ -106,7 +108,8 @@ def set_contested(
     valid_to: Literal["clear"] | None = None,
     flags: Sequence[str] | None = None,
 ) -> None:
-    """Make the item contested, audited `audit_action`, and notify its topic owner.
+    """Make the item contested, audited `audit_action`, and notify its topic owner
+    (`notify_contested_owner`).
 
     The one way an item becomes contested: each caller calls it exactly when
     `contested_by_votes` holds. `valid_to` and `flags`, when given, are written in the same
@@ -124,7 +127,23 @@ def set_contested(
         audit_action=audit_action,
         actor=actor,
     )
+    notify_contested_owner(store, item, context=context, actor=actor)
+
+
+def notify_contested_owner(store: Store, item: Item, *, context: IngestContext, actor: str) -> None:
+    """Tell the contested item's topic owner, as `set_contested` does.
+
+    The owner is the one `route` finds for the item's topics in its scope, and each expert
+    routing skipped is audited `expert_skipped`. An owner erased since the graph was read is
+    routed past, in the graph without them (ruling R10-1). No notice is written with no
+    owner, or when an undismissed `contested` notice about the item already waits for the
+    owner. It opens no batch.
+    """
     routing = _routing(store, item, context)
+    # Each pass removes one person, so it ends.
+    while routing.owner is not None and erased_person(store, routing.owner):
+        context = dataclasses.replace(context, graph=context.graph.without(routing.owner))
+        routing = _routing(store, item, context)
     audit_skipped(store, routing, context=context, actor=actor)
     owner = routing.owner
     if owner is None or has_open_notice(store, item.core.id, NoticeKind.CONTESTED, recipient=owner):
@@ -174,6 +193,22 @@ def settle_live(
             actor=actor,
         )
     dismiss_item_notices(store, item.core.id, NoticeKind.CONTESTED, now=context.now(), actor=actor)
+
+
+# The principal-id prefixes a token's principal carries, before its token id.
+_TOKEN_PRINCIPALS = ("agent:", "bot:")
+
+
+def _gone(store: Store, principal: Principal) -> bool:
+    """Whether the principal may no longer vote: its person is erased (`erased_person`), or
+    its id is `agent:<token id>` or `bot:<token id>` of a stored token since revoked."""
+    if erased_person(store, principal.person_id):
+        return True
+    for prefix in _TOKEN_PRINCIPALS:
+        if principal.id.startswith(prefix):
+            token = store.get_token(principal.id.removeprefix(prefix))
+            return token is not None and token.revoked_at is not None
+    return False
 
 
 def _live(item: Item) -> Item:
@@ -229,7 +264,10 @@ def kb_feedback(
     may be a model call; a flagged note is stored with its vote as injection_suspect, and
     the vote still counts. The vote, the trust and, for a human's "wrong" vote that brings
     an active item's distinct human "wrong" votes to the threshold, the contest and its
-    notice are then written in one batch.
+    notice are then written in one batch. A principal gone during the screen call (its
+    person erased, or its token revoked: `_gone`, read in that batch) writes nothing: it is
+    audited `refused_feedback` after the batch and answered `NotFound`, as an unreadable
+    item is.
     """
     item = store.get(item_id, reader)
     if item is None or item.status is Status.CANDIDATE or item.core.kind is Kind.OPEN_QUESTION:
@@ -245,28 +283,35 @@ def kb_feedback(
     with store.batch():
         # Read again under the write lock: the item may have changed during the screen call.
         current = _live(_row(store, item_id))
-        store.record_vote(
-            item_id,
-            principal,
-            value,
-            stored_note,
-            flags=[INJECTION_SUSPECT] if flagged else [],
-            actor=actor,
-        )
-        votes = store.list_votes(item_id)
-        updated = store.update_state(
-            item_id,
-            trust=compute_trust(current, votes, authority=context.source_authority),
-            actor=actor,
-        )
-        if (
-            value == "wrong"
-            and principal.kind == "human"
-            and updated.status is Status.ACTIVE
-            and contested_by_votes(store, item_id, context=context)
-        ):
-            set_contested(store, updated, context=context, actor=actor)
-            updated = _row(store, item_id)
+        # A voter erased, or a token revoked, during the screen call writes nothing.
+        refused = _gone(store, principal)
+        if not refused:
+            store.record_vote(
+                item_id,
+                principal,
+                value,
+                stored_note,
+                flags=[INJECTION_SUSPECT] if flagged else [],
+                actor=actor,
+            )
+            votes = store.list_votes(item_id)
+            updated = store.update_state(
+                item_id,
+                trust=compute_trust(current, votes, authority=context.source_authority),
+                actor=actor,
+            )
+            if (
+                value == "wrong"
+                and principal.kind == "human"
+                and updated.status is Status.ACTIVE
+                and contested_by_votes(store, item_id, context=context)
+            ):
+                set_contested(store, updated, context=context, actor=actor)
+                updated = _row(store, item_id)
+    if refused:
+        # Outside any batch, so the refusal's audit stands; answered as an unreadable item.
+        audit(store, action="refused_feedback", item_id=item_id, actor=actor, now=context.now())
+        raise NotFound(item_id)
     return FeedbackResult(
         item_id=item_id,
         trust=updated.trust,

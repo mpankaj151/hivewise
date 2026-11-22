@@ -20,6 +20,7 @@ from hivewise_core.errors import NotFound, failure_type
 from hivewise_core.owners import OwnersFile, Routing
 from hivewise_core.records import (
     AuditEvent,
+    MessageKind,
     MessageState,
     Notice,
     NoticeKind,
@@ -53,6 +54,21 @@ SOURCE_PREFIX = "source:"
 DISAGREEMENT = "disagreement"
 
 WIDER_CONFLICT = "wider_conflict"  # the flag on the narrower item of a cross-scope conflict
+
+# The audit actions of a Slack reply the app kept, one row per citation it showed, the asker
+# as actor and the reply's `<channel>:<ts>` as related_id (None for an ephemeral reply,
+# which Slack keeps for no one; ruling R2-2): an answered reply, a disputed one, one whose
+# answer was replaced by the flagged-answer line (ruling T7-1), and one whose answer is
+# `unknown` or `unavailable`, which still showed its citations' claims under "Sources:".
+SLACK_ANSWER = "slack_answer"
+SLACK_DISPUTED = "slack_disputed"
+SLACK_FLAGGED = "slack_flagged"
+SLACK_SHOWN = "slack_shown"
+KEPT_REPLY_ACTIONS: frozenset[str] = frozenset(
+    {SLACK_ANSWER, SLACK_DISPUTED, SLACK_FLAGGED, SLACK_SHOWN}
+)
+# The transport a kept reply's recall row names in its transport_ref: `slack:<channel>:<ts>`.
+KEPT_REPLY_TRANSPORT = "slack"
 
 
 class WriteOutcome(StrEnum):
@@ -281,14 +297,31 @@ def notice_for_item(item: Item, *, kind: NoticeKind, recipient: str, now: dateti
     )
 
 
+def erased_person(store: Store, person_id: str | None) -> bool:
+    """Whether `person_id` names a person `forget_person` erased and no one re-created:
+    `store.is_erased(person_id)`, the set Task 4's guard reads. None is never erased. A
+    re-created `[solo]` person, and every store that never erased anyone, pass.
+
+    A write that read the person before an erasure and commits after it checks this inside
+    its own batch, where it must degrade rather than let the store refuse it (ruling R10-1).
+    """
+    return person_id is not None and store.is_erased(person_id)
+
+
 def post_notice(store: Store, notice: Notice, *, graph: ScopeGraph, scope: str, actor: str) -> bool:
     """Write the notice when its recipient reads `scope`, the scope of the item it is about;
-    whether it was written.
+    whether it was written. Nothing is written, and False returned, when the recipient
+    cannot read `scope` or is erased.
 
     The one reader guard: a notice names only items its recipient can read, so every notice
-    core writes goes through here and none of its writers checks `can_read` itself.
+    core writes goes through here and none of its writers checks `can_read` itself. A
+    recipient erased since `graph` was read gets nothing (`erased_person`): the store would
+    refuse the notice, and that refusal would roll back its caller's batch, an asker's
+    question, a voter's vote or an ingest's dispute.
     """
     if not graph.can_read(notice.recipient, scope):
+        return False
+    if erased_person(store, notice.recipient):
         return False
     store.put_notice(notice, actor=actor)
     return True
@@ -370,8 +403,65 @@ def dismiss_item_notices(
 _UNREACHABLE = "RecipientUnreachable"
 
 
+def _scope_of(store: Store, item_id: str, known: Mapping[str, str]) -> str | None:
+    """The item's scope: `known`'s, else its row's, else its merged entry's target's; None
+    when none of them has one."""
+    if item_id in known:
+        return known[item_id]
+    item = store.get(item_id, INGEST_READER)
+    if item is not None:
+        return str(item.core.scope)
+    found = store.merged_entry(item_id)
+    if found is None:
+        return None
+    target = store.get(found[0], INGEST_READER)
+    return None if target is None else str(target.core.scope)
+
+
+def named_scopes(
+    store: Store, message: OutboxMessage, *, known: Mapping[str, str]
+) -> list[str] | None:
+    """The readability record of the message (rulings R3-1 and R4-1): the sorted, distinct
+    scopes of every item it names (its item_id and each id in `included`), each `known`'s,
+    else its row's, else its merged entry's target's; and of the record it is about: a
+    DISPUTE_THREAD's dispute (`opened`, `closed` and `ruled` alike), a REVIEW_QUEUE's
+    source. A NOTICE and an APP_REPLY are about the item their item_id names, and a NOTICE
+    of a co-contributor notice names none.
+
+    None as soon as one id or record has no scope, so an unknown scope fails closed, and
+    for any other kind, so a kind added later shows its ref to no one until it is named here;
+    `[]` for a message naming no item and no scoped record, which shows its ref to no one.
+    """
+    scopes: set[str] = set()
+    named = [message.item_id, *message.included]
+    for item_id in dict.fromkeys(i for i in named if i is not None):
+        scope = _scope_of(store, item_id, known)
+        if scope is None:
+            return None
+        scopes.add(scope)
+    about: str | None
+    if message.kind is MessageKind.DISPUTE_THREAD:
+        dispute = None if message.dispute_id is None else store.get_dispute(message.dispute_id)
+        about = None if dispute is None else dispute.scope
+    elif message.kind is MessageKind.REVIEW_QUEUE:
+        state = None if message.source is None else store.get_source_state(message.source)
+        about = None if state is None else state.scope
+    elif message.kind in (MessageKind.NOTICE, MessageKind.APP_REPLY):
+        return sorted(scopes)
+    else:  # a kind this function does not name yet fails closed (ruling R4-1)
+        return None
+    if about is None:
+        return None
+    return sorted({*scopes, about})
+
+
 def retire_message(
-    store: Store, message: OutboxMessage, *, now: datetime, actor: str
+    store: Store,
+    message: OutboxMessage,
+    *,
+    now: datetime,
+    actor: str,
+    known: Mapping[str, str] | None = None,
 ) -> MessageState | None:
     """Withdraw the message: the one step every write that withdraws a message goes
     through, and the only writer of CANCELLED. The state written, or None.
@@ -389,7 +479,9 @@ def retire_message(
     - Any other row (FAILED by RecipientUnreachable on its one attempt; CANCELLED, RECALL,
       DELETED or UNDELETABLE already) is left as stored.
 
-    Each audit row names the message's item_id and its id as related_id, at `now`.
+    Each audit row names the message's item_id and its id as related_id, at `now`. The row
+    written records `named_scopes`, `known` giving the scope of an item that may have no row
+    by then (one the caller's batch erased).
     """
     state = message.state
     action: str | None = None
@@ -407,7 +499,8 @@ def retire_message(
         written, action = MessageState.UNDELETABLE, "message_undeletable"
     else:
         return None
-    store.put_message(message.replace(state=written), actor=actor)
+    scopes = named_scopes(store, message, known=known or {})
+    store.put_message(message.replace(state=written, named_scopes=scopes), actor=actor)
     if action is not None:
         audit(
             store,
@@ -424,7 +517,9 @@ def retire_message(
 _RECALLABLE = frozenset({MessageState.PENDING, MessageState.SENT, MessageState.FAILED})
 
 
-def recall_for_item(store: Store, item_id: str, *, now: datetime, actor: str) -> int:
+def recall_for_item(
+    store: Store, item_id: str, *, now: datetime, actor: str, scope: str | None = None
+) -> int:
     """Retire every message that names the item, by item_id or in what an attempt carried
     (`included`), and is PENDING, SENT or FAILED: each through `retire_message`, inside the
     caller's batch; how many were written.
@@ -432,11 +527,133 @@ def recall_for_item(store: Store, item_id: str, *, now: datetime, actor: str) ->
     A SENT one becomes RECALL, for `recall_due` to delete; a PENDING one never attempted,
     CANCELLED; one that may have been delivered and holds no ref, UNDELETABLE, for the
     erasure report; a FAILED one by RecipientUnreachable, never delivered, is left as stored.
+    `scope`, when given, is the item's, read before its row may have gone, for each row's
+    `named_scopes`.
     """
+    known = {} if scope is None else {item_id: scope}
     written = 0
     for message in store.list_messages(names_item=item_id, states=_RECALLABLE):
-        if retire_message(store, message, now=now, actor=actor) is not None:
+        if retire_message(store, message, now=now, actor=actor, known=known) is not None:
             written += 1
+    return written
+
+
+def recall_kept_replies(
+    store: Store, item_id: str, *, now: datetime, actor: str, scope: str | None = None
+) -> int:
+    """Write one APP_REPLY row in RECALL for each Slack reply the app kept that showed the
+    item, for `recall_due` to delete through the transport (ruling R2-2); how many it wrote.
+    It opens no batch: a withdrawal calls it inside its own.
+
+    A kept reply is a distinct related_id among the item's audit rows whose action is in
+    KEPT_REPLY_ACTIONS, in audit order; a row with none is an ephemeral reply, which Slack
+    keeps for no one, and is skipped. One whose ref an APP_REPLY row naming the item already
+    holds is skipped too, so a rerun, or the withdrawal of a second item the reply cited,
+    writes no second row. The row goes to the reply's asker (its row's actor), names the item
+    and, in `included`, every item the reply showed (each once, in audit order), and records
+    `named_scopes` over them, `scope` being the item's when given. It is never sent: its
+    `sent_at` stays None and its attempts 0, so no rate limit counts it.
+    """
+    known = {} if scope is None else {item_id: scope}
+    held = {
+        message.transport_ref
+        for message in store.list_messages(names_item=item_id, kind=MessageKind.APP_REPLY)
+    }
+    written = 0
+    for event in store.query_audit(item_id=item_id):
+        post = event.related_id
+        if event.action not in KEPT_REPLY_ACTIONS or post is None:
+            continue
+        ref = f"{KEPT_REPLY_TRANSPORT}:{post}"
+        if ref in held:
+            continue
+        cited = [
+            shown.item_id
+            for shown in store.query_audit(related_id=post)
+            if shown.action in KEPT_REPLY_ACTIONS and shown.item_id is not None
+        ]
+        message = OutboxMessage.build(
+            id=new_item_id(),
+            kind=MessageKind.APP_REPLY,
+            recipients=[event.actor],
+            item_id=item_id,
+            included=list(dict.fromkeys(cited)),
+            state=MessageState.RECALL,
+            created_at=now,
+            not_before=now,
+            transport_ref=ref,
+        )
+        scopes = named_scopes(store, message, known=known)
+        store.put_message(message.replace(named_scopes=scopes), actor=actor)
+        held.add(ref)
+        written += 1
+    return written
+
+
+# The statuses of a row whose kept replies are recalled; a row that is gone is recalled too.
+_WITHDRAWN = frozenset({Status.RETRACTED, Status.HELD})
+
+
+def _widen_kept_reply(store: Store, post: str, *, known: Mapping[str, str], actor: str) -> None:
+    """Widen each APP_REPLY row already written for the reply `post` to every item the
+    reply showed, as its audit rows now hold them, and record `named_scopes` again over
+    them (`known` giving the scope each citation showed; None when one stays unknown).
+
+    A withdrawal that committed between two of the reply's audit rows wrote a row naming
+    only the citations recorded by then, so its `named_scopes` left the later ones' scopes
+    out (ruling R3-1) and a later withdrawal of one of them would not find it. Called inside
+    the caller's batch, after every audit row of the reply; it writes no new row.
+    """
+    ref = f"{KEPT_REPLY_TRANSPORT}:{post}"
+    cited = [
+        shown.item_id
+        for shown in store.query_audit(related_id=post)
+        if shown.action in KEPT_REPLY_ACTIONS and shown.item_id is not None
+    ]
+    rows: dict[str, OutboxMessage] = {}
+    for item_id in dict.fromkeys(cited):
+        for message in store.list_messages(names_item=item_id, kind=MessageKind.APP_REPLY):
+            if message.transport_ref == ref:
+                rows[message.id] = message
+    for message in rows.values():
+        included = list(dict.fromkeys([*message.included, *cited]))
+        if included == message.included:
+            continue
+        widened = message.replace(included=included)
+        scopes = named_scopes(store, widened, known=known)
+        store.put_message(widened.replace(named_scopes=scopes), actor=actor)
+
+
+def recall_withdrawn_citations(
+    store: Store,
+    cited: Mapping[str, str],
+    *,
+    now: datetime,
+    actor: str,
+    post: str | None = None,
+) -> int:
+    """Recall the kept replies of each citation a reply showed that is withdrawn now; how
+    many APP_REPLY rows it wrote. `cited` maps each citation id to the scope it showed, and
+    `post` is the reply's `<channel>:<ts>`, when it is known.
+
+    In one batch, for each id in order whose row is gone, retracted or held,
+    `recall_kept_replies` with the row's scope when it has one, else `cited`'s. It closes the
+    race in which a withdrawal from another process commits between the answer's read and
+    the reply's audit rows, so the withdrawal's own batch found no reply to recall; the
+    "already holds" check keeps one that committed after those rows from writing a second.
+    Then, given `post`, a row a withdrawal wrote between two of the reply's audit rows is
+    widened to every citation the reply showed (`_widen_kept_reply`), in the same batch.
+    """
+    written = 0
+    with store.batch():
+        for item_id, shown in cited.items():
+            item = store.get(item_id, INGEST_READER)
+            if item is not None and item.status not in _WITHDRAWN:
+                continue
+            scope = shown if item is None else str(item.core.scope)
+            written += recall_kept_replies(store, item_id, now=now, actor=actor, scope=scope)
+        if post is not None:
+            _widen_kept_reply(store, post, known=cited, actor=actor)
     return written
 
 

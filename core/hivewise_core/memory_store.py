@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
 
-from hivewise_core.errors import CandidateError, NotFound, StoreError
+from hivewise_core.errors import CandidateError, ErasedPerson, NotFound, StoreError
 from hivewise_core.models import Embedder
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.ranking import boost, cosine, reciprocal_rank_fusion
@@ -69,11 +69,16 @@ from hivewise_core.store import (
     SearchHit,
     SearchQuery,
     Store,
+    authored_by,
     closed_dispute,
+    erasable_ids,
     in_chunk_order,
     in_message_order,
     insert_outcome,
     message_matches,
+    normalised_names,
+    persons_named,
+    refuse_erased,
     refuse_managed_collections,
     revoked_key,
     revoked_token,
@@ -126,6 +131,9 @@ class MemoryStore(ActingFor):
         self._source_states: dict[str, SourceState] = {}
         self._outbox: dict[str, OutboxMessage] = {}
         self._needs_review: dict[str, NeedsReviewChunk] = {}
+        # The erased-persons set (see Store.is_erased): delete_person adds an id, a put_person
+        # with recreate takes it out.
+        self._erased: set[str] = set()
         # Every stored merged-source and corroboration entry id, in the order merge appended
         # it across all targets: SQLite's rowid order, which per-row lists cannot give.
         self._merge_order: list[str] = []
@@ -226,6 +234,7 @@ class MemoryStore(ActingFor):
         refuse_managed_collections(item, "put_candidate")
         if item.core.id in self._rows:
             raise CandidateError(f"{item.core.id} already exists")
+        refuse_erased(self, persons_named(item))
         self._rows[item.core.id] = _Row(item=item, vector=self._embed(item))
         self._audit_write(
             item.core.author.person_id or item.core.author.harvester_id,
@@ -241,6 +250,7 @@ class MemoryStore(ActingFor):
             raise CandidateError("edit_candidate cannot change the id")
         if core.approval is not None:
             raise CandidateError("edit_candidate cannot set an approval; use approve")
+        refuse_erased(self, persons_named(core), persons_named(row.item.core))
         edited = row.item.model_copy(update={"core": core})
         vector = self._embed(edited)
         row.item, row.vector = edited, vector
@@ -296,6 +306,7 @@ class MemoryStore(ActingFor):
         row = self._row(item_id)
         if row.item.status != Status.CANDIDATE or row.item.core.approval is not None:
             raise CandidateError("approve takes an unapproved candidate")
+        refuse_erased(self, [approver])
         core = row.item.core.model_copy(
             update={"approval": Approval(approver=approver, approved_at=self._clock())}
         )
@@ -318,11 +329,15 @@ class MemoryStore(ActingFor):
             results.append(InsertResult(id=item.core.id, outcome=outcome, reason=reason))
             if outcome == InsertOutcome.CREATED:
                 refuse_managed_collections(item, "insert")
+                refuse_erased(self, persons_named(item))
                 staged[item.core.id] = item.model_copy(update={"ingested_at": now})
                 actions.append(("insert", item.core.id))
             elif outcome == InsertOutcome.PROMOTED:
                 # The stored row's collections stand; the incoming copy's are ignored.
                 kept = self._rows[item.core.id].item
+                refuse_erased(
+                    self, persons_named(item.question_state), persons_named(kept.question_state)
+                )
                 staged[item.core.id] = item.model_copy(
                     update={
                         "ingested_at": now,
@@ -565,6 +580,7 @@ class MemoryStore(ActingFor):
         row = self._row(item_id)
         if row.item.core.kind is not Kind.OPEN_QUESTION:
             raise StoreError("update_question takes an open_question item")
+        refuse_erased(self, persons_named(state), persons_named(row.item.question_state))
         row.item = row.item.replace(question_state=state)
         self._audit_write(actor, "update_question", item_id)
         return row.item
@@ -617,12 +633,18 @@ class MemoryStore(ActingFor):
         self._audit.append(self._stamped(event))
 
     def query_audit(
-        self, *, item_id: str | None = None, since: datetime | None = None
+        self,
+        *,
+        item_id: str | None = None,
+        since: datetime | None = None,
+        related_id: str | None = None,
     ) -> list[AuditEvent]:
         return [
             e
             for e in self._audit
-            if (item_id is None or e.item_id == item_id) and (since is None or e.time >= since)
+            if (item_id is None or e.item_id == item_id)
+            and (since is None or e.time >= since)
+            and (related_id is None or e.related_id == related_id)
         ]
 
     def get_meta(self) -> KBMeta:
@@ -661,6 +683,7 @@ class MemoryStore(ActingFor):
         row = self._row(target_id)
         if any(m.item_id == item_id for m in row.item.merged_sources):
             return []
+        refuse_erased(self, [corroborator, author.person_id])
         now = self._clock()
         new_sources = [
             MergedSource(
@@ -766,7 +789,11 @@ class MemoryStore(ActingFor):
 
     # --- persons and keys ----------------------------------------------------------------
 
-    def put_person(self, person: Person, *, actor: str) -> None:
+    def put_person(self, person: Person, *, actor: str, recreate: bool = False) -> None:
+        if person.person_id in self._erased:
+            if not recreate:
+                raise ErasedPerson("the write names an erased person")
+            self._erased.discard(person.person_id)
         self._persons[person.person_id] = person
         self._audit_write(actor, "put_person", None)
 
@@ -777,7 +804,9 @@ class MemoryStore(ActingFor):
         return [self._persons[person_id] for person_id in sorted(self._persons)]
 
     def put_key(self, key: KeyRecord, *, actor: str) -> None:
-        self._keys[key.key_id] = upserted_key(self._keys.get(key.key_id), key)
+        stored = self._keys.get(key.key_id)
+        refuse_erased(self, persons_named(key), persons_named(stored))
+        self._keys[key.key_id] = upserted_key(stored, key)
         self._audit_write(actor, "put_key", None, related_id=key.key_id)
 
     def get_key(self, key_id: str) -> KeyRecord | None:
@@ -811,7 +840,9 @@ class MemoryStore(ActingFor):
     # --- tokens --------------------------------------------------------------------------
 
     def put_token(self, token: TokenRecord, *, actor: str) -> None:
-        self._tokens[token.token_id] = upserted_token(self._tokens.get(token.token_id), token)
+        stored = self._tokens.get(token.token_id)
+        refuse_erased(self, persons_named(token), persons_named(stored))
+        self._tokens[token.token_id] = upserted_token(stored, token)
         self._audit_write(actor, "put_token", None, related_id=token.token_id)
 
     def get_token(self, token_id: str) -> TokenRecord | None:
@@ -843,6 +874,7 @@ class MemoryStore(ActingFor):
     def open_dispute(self, dispute: Dispute, *, actor: str) -> None:
         if dispute.id in self._disputes:
             raise StoreError(f"dispute {dispute.id} already exists")
+        refuse_erased(self, persons_named(dispute))
         self._disputes[dispute.id] = dispute
         self._audit_write(actor, "open_dispute", None)
 
@@ -854,7 +886,9 @@ class MemoryStore(ActingFor):
         owner: str | None | Literal["clear"] = None,
         actor: str,
     ) -> Dispute:
-        updated = updated_dispute(self._dispute(dispute_id), item_ids=item_ids, owner=owner)
+        stored = self._dispute(dispute_id)
+        refuse_erased(self, [None if owner == "clear" else owner], persons_named(stored))
+        updated = updated_dispute(stored, item_ids=item_ids, owner=owner)
         self._disputes[dispute_id] = updated
         self._audit_write(actor, "update_dispute", None)
         return updated
@@ -902,6 +936,11 @@ class MemoryStore(ActingFor):
         actor: str,
     ) -> Vote:
         self._row(item_id)
+        refuse_erased(
+            self,
+            [principal.person_id],
+            persons_named(self._votes.get(item_id, {}).get(principal.id)),
+        )
         vote = Vote.build(
             item_id=item_id,
             principal=principal,
@@ -936,6 +975,7 @@ class MemoryStore(ActingFor):
     # --- notices -------------------------------------------------------------------------
 
     def put_notice(self, notice: Notice, *, actor: str) -> None:
+        refuse_erased(self, persons_named(notice), persons_named(self._notices.get(notice.id)))
         self._notices[notice.id] = notice
         self._audit_write(actor, "put_notice", notice.item_id)
 
@@ -971,6 +1011,9 @@ class MemoryStore(ActingFor):
     # --- team sources, the outbox and the needs-review bucket ----------------------------
 
     def put_source_state(self, state: SourceState, *, actor: str) -> None:
+        refuse_erased(
+            self, persons_named(state), persons_named(self._source_states.get(state.name))
+        )
         self._source_states[state.name] = state
         self._audit_write(actor, "put_source_state", None)
 
@@ -981,6 +1024,7 @@ class MemoryStore(ActingFor):
         return [self._source_states[name] for name in sorted(self._source_states)]
 
     def put_message(self, message: OutboxMessage, *, actor: str) -> None:
+        refuse_erased(self, persons_named(message), persons_named(self._outbox.get(message.id)))
         self._outbox[message.id] = message
         self._audit_write(actor, "put_message", message.item_id, message.id)
 
@@ -1107,6 +1151,99 @@ class MemoryStore(ActingFor):
             return None
         _, target_id, entry = min(found, key=lambda f: f[0])
         return target_id, entry
+
+    # --- erasing a person ----------------------------------------------------------------
+
+    def items_of_person(self, person_id: str, *, names: Collection[str] = ()) -> list[Item]:
+        wanted = normalised_names(names)
+        own = f"person:{person_id}"
+        return self._ingest_view(
+            lambda item: (
+                authored_by(item.core.author, person_id, wanted) or str(item.core.scope) == own
+            )
+        )
+
+    def merged_sources_of_person(
+        self, person_id: str, *, names: Collection[str] = ()
+    ) -> list[tuple[str, MergedSource]]:
+        wanted = normalised_names(names)
+        position = {entry_id: n for n, entry_id in enumerate(self._merge_order)}
+        found = sorted(
+            (position[m.entry_id], r.item.core.id, m)
+            for r in self._rows.values()
+            for m in r.item.merged_sources
+            if authored_by(m.author, person_id, wanted)
+        )
+        return [(target_id, entry) for _, target_id, entry in found]
+
+    def corroborations_of_person(self, person_id: str) -> list[tuple[str, str]]:
+        position = {entry_id: n for n, entry_id in enumerate(self._merge_order)}
+        found = sorted(
+            (position[c.entry_id], r.item.core.id, c.entry_id)
+            for r in self._rows.values()
+            for c in r.item.corroborated_by
+            if c.person_id == person_id
+        )
+        return [(target_id, entry_id) for _, target_id, entry_id in found]
+
+    def votes_of(
+        self, principal_ids: Collection[str], *, person_id: str | None = None
+    ) -> list[Vote]:
+        ids = set(principal_ids)
+        return sorted(
+            (
+                vote
+                for by_principal in self._votes.values()
+                for vote in by_principal.values()
+                if vote.principal.id in ids
+                or (person_id is not None and vote.principal.person_id == person_id)
+            ),
+            key=lambda v: (v.item_id, v.principal.id),
+        )
+
+    def delete_vote(self, item_id: str, principal_id: str, *, actor: str) -> bool:
+        if self._votes.get(item_id, {}).pop(principal_id, None) is None:
+            return False
+        self._audit_write(actor, "delete_vote", item_id)
+        return True
+
+    def delete_notices_to(self, recipient: str, *, actor: str) -> int:
+        doomed = [n.id for n in self._notices.values() if n.recipient == recipient]
+        for notice_id in doomed:
+            del self._notices[notice_id]
+        if doomed:
+            self._audit_write(actor, "delete_notices_to", None, recipient)
+        return len(doomed)
+
+    def delete_person(self, person_id: str, *, actor: str) -> bool:
+        if self._persons.pop(person_id, None) is None:
+            return False
+        self._erased.add(person_id)
+        self._audit_write(actor, "delete_person", None, person_id)
+        return True
+
+    def is_erased(self, person_id: str) -> bool:
+        return person_id in self._erased
+
+    def erased_person_ids(self) -> list[str]:
+        return sorted(self._erased)
+
+    def mark_erased(self, person_ids: Collection[str], *, actor: str) -> int:
+        added = [
+            person_id
+            for person_id in erasable_ids(person_ids)
+            if person_id not in self._erased and person_id not in self._persons
+        ]
+        events = [self._audit_event(actor, "mark_erased", None, p) for p in added]
+        self._erased.update(added)
+        self._audit.extend(events)
+        return len(added)
+
+    def delete_key(self, key_id: str, *, actor: str) -> bool:
+        if self._keys.pop(key_id, None) is None:
+            return False
+        self._audit_write(actor, "delete_key", None, key_id)
+        return True
 
 
 if TYPE_CHECKING:

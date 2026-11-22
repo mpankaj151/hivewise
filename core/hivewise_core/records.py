@@ -258,6 +258,9 @@ class MessageKind(StrEnum):
     NOTICE = "notice"
     DISPUTE_THREAD = "dispute_thread"
     REVIEW_QUEUE = "review_queue"
+    # A Slack reply the app kept (a thread reply or a direct message) that cited an item since
+    # withdrawn: written only to be recalled, never sent (ruling R2-2).
+    APP_REPLY = "app_reply"
 
 
 class MessageState(StrEnum):
@@ -270,6 +273,10 @@ class MessageState(StrEnum):
     UNDELETABLE = "undeletable"
 
 
+# The states an APP_REPLY row may hold: it is written to be recalled, then settled.
+_APP_REPLY_STATES = frozenset({MessageState.RECALL, MessageState.DELETED, MessageState.UNDELETABLE})
+
+
 class OutboxMessage(_Record):
     """A message the notifier sends. It holds ids and times only, never text: the text is
     rendered from the store, as it then is, when the message is sent.
@@ -278,6 +285,12 @@ class OutboxMessage(_Record):
     before each attempt; `error` is `errors.failure_reason` of the last failure, an
     exception's type name and, for a transport's, its fixed word
     (`RecipientUnreachable:slack:no_address`), or a word of the notifier's own.
+
+    `named_scopes` is the readability record (rulings R3-1 and R4-1): the sorted, distinct
+    scopes of every item the message names (its `item_id` and each id in `included`) and of
+    the scoped record it is about (a dispute thread's dispute, a review queue's source),
+    written when a withdrawal retires it, while those scopes are still known. None means not
+    recorded, or not known; `[]` that it names nothing scoped.
     """
 
     id: str = Field(min_length=26, max_length=26)
@@ -299,12 +312,15 @@ class OutboxMessage(_Record):
     conversation: str | None = None
     included: list[str] = Field(default_factory=list)
     error: str | None = None
+    named_scopes: list[str] | None = None
 
     @model_validator(mode="after")
     def _names_what_it_is_about(self) -> OutboxMessage:
         """A NOTICE names its notice and goes to one person; a DISPUTE_THREAD names its
         dispute and event, and a `ruled` one goes to one person; a REVIEW_QUEUE names its
-        source and goes to one person."""
+        source and goes to one person; an APP_REPLY names its item and the reply's
+        transport_ref, goes to one person, and is only ever recalled (RECALL, DELETED or
+        UNDELETABLE)."""
         if self.kind is MessageKind.NOTICE:
             named = self.notice_id is not None and len(self.recipients) == 1
         elif self.kind is MessageKind.DISPUTE_THREAD:
@@ -315,6 +331,13 @@ class OutboxMessage(_Record):
             )
         elif self.kind is MessageKind.REVIEW_QUEUE:
             named = self.source is not None and len(self.recipients) == 1
+        elif self.kind is MessageKind.APP_REPLY:
+            named = (
+                self.item_id is not None
+                and self.transport_ref is not None
+                and len(self.recipients) == 1
+                and self.state in _APP_REPLY_STATES
+            )
         else:
             named = False  # a kind no rule names fails closed
         if not named:

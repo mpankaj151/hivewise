@@ -21,7 +21,13 @@ import httpx2
 import pytest
 from starlette.testclient import TestClient
 
-from hivewise_core.ingest_context import INGEST_READER
+from hivewise_core.ingest_context import (
+    INGEST_READER,
+    SLACK_ANSWER,
+    SLACK_DISPUTED,
+    SLACK_FLAGGED,
+    SLACK_SHOWN,
+)
 from hivewise_core.models import Completion, OfflineCompleter, Usage, data_payload
 from hivewise_core.notifier import Action
 from hivewise_core.schema import Item, Scope, Status
@@ -44,7 +50,6 @@ from hivewise_server import handlers
 from hivewise_server.context import ServerContext
 from hivewise_server.handlers import AnswerArgs
 from hivewise_server.principals import Caller
-from hivewise_server.slack.answering import SLACK_ANSWER, SLACK_DISPUTED, SLACK_FLAGGED
 from hivewise_server.slack.replies import ASK_FORBIDDEN, NOT_FOUND, ask_value
 from hivewise_server.testing import link_team, person_bearer, slack_post, with_slack
 from hivewise_server.transports.slack import action_value
@@ -67,7 +72,7 @@ NOT_LINKED_SENT = (
 )
 CHANNEL = "C0PLATFORM"
 # Every audit action a Slack reply writes, one row per citation it showed.
-SLACK_ACTIONS = frozenset({SLACK_ANSWER, SLACK_DISPUTED, SLACK_FLAGGED})
+SLACK_ACTIONS = frozenset({SLACK_ANSWER, SLACK_DISPUTED, SLACK_FLAGGED, SLACK_SHOWN})
 ROOT = "p0"
 EVENT_IDS = itertools.count(1)
 

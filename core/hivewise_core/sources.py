@@ -46,6 +46,7 @@ from hivewise_core.errors import (
 )
 from hivewise_core.ingest_context import (
     audit,
+    erased_person,
     knowledge_holders,
     recall_for_item,
     source_harvester_id,
@@ -57,7 +58,7 @@ from hivewise_core.privacy.pipeline import DocumentResult, PipelineConfig, Roles
 from hivewise_core.records import NeedsReviewChunk, Person, SourceState
 from hivewise_core.schema import Item, Scope, new_item_id
 from hivewise_core.scopes import ScopeGraph
-from hivewise_core.store import Store
+from hivewise_core.store import Store, authored_by, normalised_names
 
 # Every model role that sees a team source's text: extract, redact and screen in the
 # harvest, embed when a candidate is stored, classify at ingest, answer when an accepted item
@@ -355,7 +356,8 @@ class SourceRun(BaseModel):
     queued: int = 0
     skipped_known: int = 0
     needs_review: int = 0
-    # Items the connector skipped and documents core refused (DocumentTooLarge): seen, passed.
+    # Items the connector skipped, documents core refused (DocumentTooLarge), and candidates
+    # of a person erased while their document was in flight: seen, passed.
     ignored: int = 0
     # The most files one fetch of the run could not read, each tried again next run.
     retrying: int = 0
@@ -581,18 +583,20 @@ class _SourceHarvest:
             # A pydantic ValidationError from build_candidate, a provider client's own error:
             # the type only, never its message.
             return _Stop(f"error:{type(exc).__name__}", resumable=True)
-        return self._queue(result)
+        return self._queue(result, persons)
 
-    def _queue(self, result: DocumentResult) -> _Stop | None:
+    def _queue(self, result: DocumentResult, persons: Sequence[Person]) -> _Stop | None:
         """One batch: the readiness check again, then each candidate not yet known and each
         extraction failure not yet kept. A stop writes nothing. A `store:` or `error:` stop is
-        resumable (ruling T6-1): the documents queued before this one reach no model again."""
+        resumable (ruling T6-1): the documents queued before this one reach no model again.
+        `persons` is what `_document` read before the pipeline's model calls; a candidate of
+        one of them erased since is not put and counts in `SourceRun.ignored`."""
         try:
             with self.store.batch():
                 reason = self._ready(self.store.list_persons())
                 if reason is not None:
                     return _Stop(reason, kind="ready")
-                queued, skipped, added = self._put_candidates(result)
+                queued, skipped, erased, added = self._put_candidates(result, persons)
                 self._put_failures(result)
         except HivewiseError as exc:
             return _Stop(f"store:{type(exc).__name__}", resumable=True)
@@ -604,14 +608,24 @@ class _SourceHarvest:
         self.run.documents += 1
         self.run.queued += queued
         self.run.skipped_known += skipped
+        self.run.ignored += erased
         self.run.needs_review += len(result.failures)
         self.dropped_chunks += result.dropped_chunks
         self.flagged_chunks += result.flagged_chunks
         return None
 
-    def _put_candidates(self, result: DocumentResult) -> tuple[int, int, set[str]]:
-        """Put each candidate whose claim is not queued, live or forgotten: (queued, skipped,
-        the hashes queued)."""
+    def _put_candidates(
+        self, result: DocumentResult, persons: Sequence[Person]
+    ) -> tuple[int, int, int, set[str]]:
+        """Put each candidate whose claim is not queued, live or forgotten, and whose author
+        was not erased while the document was in flight: (queued, skipped, erased, the hashes
+        queued).
+
+        A candidate is erased, and not put, when its author's person is erased, or when its
+        author is unlinked and named by a confirmed speaker name of one of `persons` (read
+        before the model calls) who is erased now: once the Person record is gone, nothing
+        stored holds those names, and the store's guard has no id to refuse.
+        """
         scope = self.config.scope
         # A core check that serves nothing: listed with reader=None.
         known = {
@@ -619,9 +633,28 @@ class _SourceHarvest:
             for item in self.store.list_candidates(None, harvester_ids=[self.harvester_id])
         }
         known |= self.queued_hashes
+        # One erased-set lookup per person whose speaker names hold an unlinked author's name.
+        spoken = normalised_names(
+            candidate.core.author.display_name
+            for candidate in result.candidates
+            if candidate.core.author.person_id is None
+        )
+        named = [
+            (person.person_id, names)
+            for person in persons
+            if (names := normalised_names(person.identities.speaker_names)) & spoken
+        ]
+        gone = [(person_id, names) for person_id, names in named if self.store.is_erased(person_id)]
         added: set[str] = set()
-        queued = skipped = 0
+        queued = skipped = erased = 0
         for candidate in result.candidates:
+            author = candidate.core.author
+            if erased_person(self.store, author.person_id) or (
+                author.person_id is None
+                and any(authored_by(author, person_id, names) for person_id, names in gone)
+            ):
+                erased += 1
+                continue
             content_hash = candidate.content_hash
             if (
                 content_hash in known
@@ -634,7 +667,7 @@ class _SourceHarvest:
             known.add(content_hash)
             added.add(content_hash)
             queued += 1
-        return queued, skipped, added
+        return queued, skipped, erased, added
 
     def _put_failures(self, result: DocumentResult) -> None:
         """Keep each extraction failure in the needs-review bucket once per link, chunk and

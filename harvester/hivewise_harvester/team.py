@@ -35,7 +35,8 @@ def ensure_person(solo: Solo) -> Person:
     a member of the `[solo] scope`'s team or org. A stored one is rewritten only when its
     display name differs from `[solo]`'s or it lacks the scope's team or org: the display
     name is taken, the team added to the teams it keeps and the org set. Otherwise nothing is
-    written.
+    written. An erased `[solo]` id is re-created, and leaves the erased-persons set (ruling
+    R10-2): the one caller of put_person that passes `recreate`.
     """
     person_id = solo.person_id
     display_name = solo.config.solo.display_name
@@ -62,7 +63,7 @@ def ensure_person(solo: Solo) -> Person:
         )
         if person == stored:
             return stored
-    solo.store.put_person(person, actor=person.person_id)
+    solo.store.put_person(person, actor=person.person_id, recreate=True)
     return person
 
 

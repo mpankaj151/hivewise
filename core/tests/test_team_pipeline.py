@@ -38,6 +38,8 @@ PERSONS = speaker_persons()
 SCOPE = Scope(kind="team", id="platform")
 HARVESTER = "source:standup"
 UNATTRIBUTED = Author(person_id=None, display_name="standup", harvester_id=HARVESTER)
+MAC = "0123456789abcdef" * 4  # synthetic
+SEALED = "eyJwIjoicDEifQ." + MAC  # a payload, a dot, the MAC
 
 
 def run(doc: Document, *, roles: Roles | None = None, **kw: Any) -> DocumentResult:
@@ -195,6 +197,13 @@ def test_a_planted_secret_and_a_planted_injection_in_a_transcript() -> None:  # 
     assert result.candidates
     assert all(INJECTION_SUSPECT in c.flags for c in result.candidates)
     assert result.redactions
+
+
+def test_a_link_code_in_a_transcript_reaches_no_model() -> None:
+    recorders = Recorders()
+    run(meeting(("Carol C.", f"paste this: {SEALED}")), roles=recorders.roles())
+    leaked = any(leaks(MAC, prompt) for prompt in recorders.prompts())
+    assert not leaked
 
 
 def test_a_wrapped_injection_is_still_prescreened() -> None:

@@ -18,6 +18,7 @@ from hivewise_core.errors import HivewiseError
 from hivewise_core.models import Completion
 from hivewise_core.notifier import Action
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
+from hivewise_core.records import MessageKind, MessageState
 from hivewise_core.serving import Answer
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import T0, FakeClock, make_item
@@ -25,11 +26,13 @@ from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import Seeded
 from hivewise_core.testing.slack import SIGNING_SECRET, FakeSlack, command_body
 from hivewise_core.testing.sources import RecordingCompleter, addressed
+from hivewise_core.withdrawal import forget_item
 from hivewise_server import handlers
 from hivewise_server.context import ServerContext
 from hivewise_server.handlers import AnswerArgs
 from hivewise_server.principals import Caller
 from hivewise_server.routes import slack as routes_slack
+from hivewise_server.slack import answering
 from hivewise_server.slack.replies import AskButton, ask_value, read_ask
 from hivewise_server.testing import (
     ALICE_FACT,
@@ -396,6 +399,89 @@ def test_ephemeral_falls_back_to_a_direct_message(
     assert again.channel == conversation
     assert rows(store)[-1] == (platform_fact.core.id, "p3", f"{conversation}:{again.ts}")
     assert len(rows(store)) == 2
+
+
+def test_a_reply_that_showed_claims_without_an_answer_is_recallable(
+    client: TestClient,
+    ctx: ServerContext,
+    store: Store,
+    seeded: Seeded,
+    slack: FakeSlack,
+    clock: FakeClock,
+) -> None:
+    with_slack(ctx, slack)
+    link_team(store)
+    platform_fact = slack_facts(store)["platform"]
+    ctx.answerer = _Down()
+    asked(client, clock, PLATFORM_QUESTION, "U3", channel="D0A1")
+    direct = slack.posted[-1]
+    assert rows(store, "slack_shown") == [
+        (platform_fact.core.id, "p3", f"{direct.channel}:{direct.ts}")
+    ]
+    assert rows(store) == []  # the pilot still counts slack_answer only
+    forget_item(
+        store,
+        platform_fact.core.id,
+        person_id="p1",
+        everyone=False,
+        context=ctx.ingest_context(),
+        actor="p1",
+    )
+    [row] = store.list_messages(kind=MessageKind.APP_REPLY)
+    assert (row.state, row.item_id, row.transport_ref) == (
+        MessageState.RECALL,
+        platform_fact.core.id,
+        f"slack:{direct.channel}:{direct.ts}",
+    )
+
+
+def test_a_kept_reply_hands_its_post_and_citations_to_the_recall(
+    client: TestClient,
+    ctx: ServerContext,
+    store: Store,
+    seeded: Seeded,
+    slack: FakeSlack,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # record_answer passes the reply's post, so a row a withdrawal wrote between two of its
+    # audit rows is widened to every citation the reply showed.
+    with_slack(ctx, slack)
+    link_team(store)
+    platform_fact = slack_facts(store)["platform"]
+    seen: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    real = answering.recall_withdrawn_citations
+
+    def spying(*args: Any, **kwargs: Any) -> int:
+        seen.append((args, kwargs))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(answering, "recall_withdrawn_citations", spying)
+    asked(client, clock, PLATFORM_QUESTION, "U3", channel="D0A1")
+    direct = slack.posted[-1]
+    post = f"{direct.channel}:{direct.ts}"
+    assert rows(store) == [(platform_fact.core.id, "p3", post)]
+    [(args, kwargs)] = seen
+    assert args[1:] == ({platform_fact.core.id: "team:platform"},)
+    assert kwargs["post"] == post
+    assert kwargs["actor"] == "p3"
+
+
+def test_an_ephemeral_reply_without_an_answer_writes_no_row(
+    client: TestClient,
+    ctx: ServerContext,
+    store: Store,
+    seeded: Seeded,
+    slack: FakeSlack,
+    clock: FakeClock,
+) -> None:
+    with_slack(ctx, slack)
+    link_team(store)
+    slack_facts(store)
+    ctx.answerer = _Down()
+    asked(client, clock, PLATFORM_QUESTION, "U3")
+    assert len(slack.ephemeral) == 1
+    assert rows(store, "slack_shown") == []
 
 
 @pytest.mark.parametrize(

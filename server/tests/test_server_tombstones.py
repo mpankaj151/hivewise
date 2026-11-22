@@ -212,7 +212,7 @@ def test_tombstone_sync_names_only_the_callers_own_items(
     assert (merged.outcome, merged.target_id) == (WriteOutcome.MERGED, kept.id)
     forgot = client.post(_forget_path(merged.id), json={}, headers=p1)
     assert forgot.status_code == 200, forgot.text
-    assert forgot.json()["data"]["merged"] is True
+    assert forgot.json()["data"]["summary"]["merged"] is True
     assert ("forget_merged", "p1") in _rows(store, merged.id)
     assert ("insert", "p1") not in _rows(store, merged.id)  # its own forget is its only row
     # A second pair, whose merged id p1 retracts instead.

@@ -73,6 +73,7 @@ __all__ = [
     "queue_sink",
     "queued",
     "refused_count",
+    "refused_ids",
     "rejected_ids",
     "team_mode",
 ]
@@ -230,7 +231,19 @@ def rejected_ids(solo: Solo) -> list[str]:
     """The ids of the items kept in push-queue/rejected, which the server rejected for good:
     by file name, then in each file's order. A file that cannot be read as a batch is
     skipped, logged by its error type."""
-    folder = _folder(solo) / REJECTED_DIR
+    return _kept_ids(_folder(solo) / REJECTED_DIR, "rejected")
+
+
+def refused_ids(solo: Solo) -> list[str]:
+    """The ids of the items of the batches in push-queue/refused, which the server refused
+    as invalid: by file name, then in each file's order. A file that cannot be read as a
+    batch is skipped, logged by its error type."""
+    return _kept_ids(_folder(solo) / REFUSED_DIR, "refused")
+
+
+def _kept_ids(folder: Path, what: str) -> list[str]:
+    """The ids of the items of the batch files in `folder`, by file name, then in each
+    file's order; an unreadable file is skipped, logged as `what` items by its error type."""
     if not folder.is_dir():
         return []
     ids: list[str] = []
@@ -240,7 +253,7 @@ def rejected_ids(solo: Solo) -> list[str]:
         try:
             batch = _read(path)
         except HivewiseError as exc:  # StoreError included
-            logger.warning("rejected items unreadable (%s)", type(exc).__name__)
+            logger.warning("%s items unreadable (%s)", what, type(exc).__name__)
             continue
         if batch is not None:
             ids.extend(item.core.id for item in batch.items)
@@ -248,6 +261,20 @@ def rejected_ids(solo: Solo) -> list[str]:
 
 
 def drop_tombstoned(solo: Solo, item_ids: Collection[str]) -> int:
+    """`drop_copies`' count of the copies that went."""
+    return drop_copies(solo, item_ids).removed
+
+
+@dataclass(frozen=True)
+class Dropped:
+    """What `drop_copies` did: how many copies went, and how many batch files it could not
+    read and so left as they are."""
+
+    removed: int
+    unreadable: int
+
+
+def drop_copies(solo: Solo, item_ids: Collection[str]) -> Dropped:
     """Remove every local copy carrying one of `item_ids`, forgotten or retracted on the team
     server; how many copies went, each counted once: a local candidate row (discarded), a
     local expired row (deleted, with no tombstone: a returned candidate keeps its id, so it
@@ -257,12 +284,12 @@ def drop_tombstoned(solo: Solo, item_ids: Collection[str]) -> int:
 
     The ids are also pruned from harvest-status.json's returned-for-review list, which only
     names a returned candidate row, so they are not counted. A batch file that cannot be read
-    is left as it is, logged by its error type.
+    is left as it is, logged by its error type, and counted in `unreadable`.
     """
     wanted = set(item_ids)
     if not wanted:
-        return 0
-    removed = 0
+        return Dropped(removed=0, unreadable=0)
+    removed = unreadable = 0
     for item_id in sorted(wanted):
         row = solo.store.get(item_id, INGEST_READER)
         if row is None:
@@ -279,23 +306,28 @@ def drop_tombstoned(solo: Solo, item_ids: Collection[str]) -> int:
         *_batch_files(folder / REFUSED_DIR),
         *_batch_files(folder / REJECTED_DIR),
     ]:
-        removed += _drop_from(path, wanted)
+        dropped = _drop_from(path, wanted)
+        if dropped is None:
+            unreadable += 1
+        else:
+            removed += dropped
     status = load_status(solo.directory)
     kept = [item_id for item_id in status.returned_for_review if item_id not in wanted]
     if kept != status.returned_for_review:
         status.returned_for_review = kept
         save_status(solo.directory, status)
-    return removed
+    return Dropped(removed=removed, unreadable=unreadable)
 
 
-def _drop_from(path: Path, wanted: set[str]) -> int:
+def _drop_from(path: Path, wanted: set[str]) -> int | None:
     """Rewrite the batch in `path` without the items `wanted` names, or remove it when none
-    is left; how many items went. A file another push removed meanwhile counts none."""
+    is left; how many items went. A file another push removed meanwhile counts none, and
+    one that cannot be read is left as it is: None."""
     try:
         batch = _read(path)
     except HivewiseError as exc:  # StoreError included
         logger.warning("push batch not checked for forgotten items (%s)", type(exc).__name__)
-        return 0
+        return None
     if batch is None:
         return 0
     left = [item for item in batch.items if item.core.id not in wanted]

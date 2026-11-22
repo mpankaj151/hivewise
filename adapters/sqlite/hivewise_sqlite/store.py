@@ -49,7 +49,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import sqlite_vec
 
-from hivewise_core.errors import CandidateError, NotFound, StoreError
+from hivewise_core.errors import CandidateError, ErasedPerson, NotFound, StoreError
 from hivewise_core.models import Embedder
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.ranking import boost, reciprocal_rank_fusion
@@ -104,10 +104,15 @@ from hivewise_core.store import (
     SearchHit,
     SearchQuery,
     Store,
+    authored_by,
     closed_dispute,
+    erasable_ids,
     in_chunk_order,
     in_message_order,
     insert_outcome,
+    normalised_names,
+    persons_named,
+    refuse_erased,
     refuse_managed_collections,
     revoked_key,
     revoked_token,
@@ -379,6 +384,7 @@ class SqliteStore(ActingFor):
         with self._tx():
             if self._fetch(item.core.id) is not None:
                 raise CandidateError(f"{item.core.id} already exists")
+            refuse_erased(self, persons_named(item))
             self._write(item, vector)
             self._audit_write(
                 item.core.author.person_id or item.core.author.harvester_id,
@@ -402,6 +408,7 @@ class SqliteStore(ActingFor):
                 raise CandidateError("edit_candidate cannot change the id")
             if core.approval is not None:
                 raise CandidateError("edit_candidate cannot set an approval; use approve")
+            refuse_erased(self, persons_named(core), persons_named(item.core))
             edited = item.model_copy(update={"core": core})
             self._write(edited, vector)
             self._audit_write(
@@ -476,6 +483,7 @@ class SqliteStore(ActingFor):
             item = self._candidate(item_id)
             if item.core.approval is not None:
                 raise CandidateError("approve takes an unapproved candidate")
+            refuse_erased(self, [approver])
             core = item.core.model_copy(
                 update={"approval": Approval(approver=approver, approved_at=self._now())}
             )
@@ -498,6 +506,15 @@ class SqliteStore(ActingFor):
         vectors = self._vectors_by_id(self._plan_insert(items, now).created)
         with self._tx():
             plan = self._plan_insert(items, now)
+            refuse_erased(self, [p for i in plan.created.values() for p in persons_named(i)])
+            for promoted in plan.promoted:
+                # A promotion writes the incoming question state over the stored one.
+                kept = self._load(self._require(promoted.core.id), None)
+                refuse_erased(
+                    self,
+                    persons_named(promoted.question_state),
+                    persons_named(kept.question_state),
+                )
             missing = {k: item for k, item in plan.created.items() if k not in vectors}
             vectors |= self._vectors_by_id(missing)
             # Event validation runs before any write; a failure anywhere rolls the batch back.
@@ -610,6 +627,7 @@ class SqliteStore(ActingFor):
             item = self._load(self._require(item_id), None)
             if item.core.kind is not Kind.OPEN_QUESTION:
                 raise StoreError("update_question takes an open_question item")
+            refuse_erased(self, persons_named(state), persons_named(item.question_state))
             changed = item.replace(question_state=state)
             self._write(changed)
             self._audit_write(actor, "update_question", item_id)
@@ -844,6 +862,7 @@ class SqliteStore(ActingFor):
             ).fetchone()
             if already:
                 return []
+            refuse_erased(self, [corroborator, author.person_id])
             for source in sources:
                 entry_id = uuid.uuid4().hex
                 self._conn.execute(
@@ -958,7 +977,11 @@ class SqliteStore(ActingFor):
             self._audit_row(stamped)
 
     def query_audit(
-        self, *, item_id: str | None = None, since: datetime | None = None
+        self,
+        *,
+        item_id: str | None = None,
+        since: datetime | None = None,
+        related_id: str | None = None,
     ) -> list[AuditEvent]:
         where: list[str] = ["1 = 1"]
         params: list[Any] = []
@@ -968,6 +991,9 @@ class SqliteStore(ActingFor):
         if since is not None:
             where.append("time >= ?")
             params.append(dt_to_s(since))
+        if related_id is not None:
+            where.append("related_id = ?")
+            params.append(related_id)
         rows = self._conn.execute(
             f"SELECT * FROM audit WHERE {' AND '.join(where)} ORDER BY seq", params
         )
@@ -1074,8 +1100,14 @@ class SqliteStore(ActingFor):
 
     # --- persons and keys ------------------------------------------------------------------
 
-    def put_person(self, person: Person, *, actor: str) -> None:
+    def put_person(self, person: Person, *, actor: str, recreate: bool = False) -> None:
         with self._tx():
+            if self.is_erased(person.person_id):
+                if not recreate:
+                    raise ErasedPerson("the write names an erased person")
+                self._conn.execute(
+                    "DELETE FROM erased_persons WHERE person_id = ?", (person.person_id,)
+                )
             self._conn.execute(
                 "INSERT INTO persons(person_id, record_json) VALUES (?, ?) "
                 "ON CONFLICT(person_id) DO UPDATE SET record_json = excluded.record_json",
@@ -1104,7 +1136,9 @@ class SqliteStore(ActingFor):
 
     def put_key(self, key: KeyRecord, *, actor: str) -> None:
         with self._tx():
-            self._write_key(upserted_key(self.get_key(key.key_id), key))
+            stored = self.get_key(key.key_id)
+            refuse_erased(self, persons_named(key), persons_named(stored))
+            self._write_key(upserted_key(stored, key))
             self._audit_write(actor, "put_key", None, related_id=key.key_id)
 
     def get_key(self, key_id: str) -> KeyRecord | None:
@@ -1161,7 +1195,9 @@ class SqliteStore(ActingFor):
 
     def put_token(self, token: TokenRecord, *, actor: str) -> None:
         with self._tx():
-            self._write_token(upserted_token(self.get_token(token.token_id), token))
+            stored = self.get_token(token.token_id)
+            refuse_erased(self, persons_named(token), persons_named(stored))
+            self._write_token(upserted_token(stored, token))
             self._audit_write(actor, "put_token", None, related_id=token.token_id)
 
     def get_token(self, token_id: str) -> TokenRecord | None:
@@ -1216,6 +1252,7 @@ class SqliteStore(ActingFor):
         with self._tx():
             if self.get_dispute(dispute.id) is not None:
                 raise StoreError(f"dispute {dispute.id} already exists")
+            refuse_erased(self, persons_named(dispute))
             self._write_dispute(dispute)
             self._audit_write(actor, "open_dispute", None)
 
@@ -1228,9 +1265,9 @@ class SqliteStore(ActingFor):
         actor: str,
     ) -> Dispute:
         with self._tx():
-            updated = updated_dispute(
-                self._require_dispute(dispute_id), item_ids=item_ids, owner=owner
-            )
+            stored = self._require_dispute(dispute_id)
+            refuse_erased(self, [None if owner == "clear" else owner], persons_named(stored))
+            updated = updated_dispute(stored, item_ids=item_ids, owner=owner)
             self._write_dispute(updated)
             self._audit_write(actor, "update_dispute", None)
         return updated
@@ -1305,6 +1342,9 @@ class SqliteStore(ActingFor):
         )
         with self._tx():
             self._require(item_id)
+            refuse_erased(
+                self, [principal.person_id], persons_named(self._vote(item_id, principal.id))
+            )
             self._conn.execute(
                 "INSERT INTO votes(item_id, principal_id, record_json) VALUES (?, ?, ?) "
                 "ON CONFLICT(item_id, principal_id) DO UPDATE SET "
@@ -1313,6 +1353,13 @@ class SqliteStore(ActingFor):
             )
             self._audit_write(actor, "record_vote", item_id)
         return vote
+
+    def _vote(self, item_id: str, principal_id: str) -> Vote | None:
+        row = self._conn.execute(
+            "SELECT record_json FROM votes WHERE item_id = ? AND principal_id = ?",
+            (item_id, principal_id),
+        ).fetchone()
+        return None if row is None else Vote.model_validate_json(row["record_json"])
 
     def clear_votes(self, item_id: str, *, actor: str) -> None:
         with self._tx():
@@ -1358,6 +1405,7 @@ class SqliteStore(ActingFor):
 
     def put_notice(self, notice: Notice, *, actor: str) -> None:
         with self._tx():
+            refuse_erased(self, persons_named(notice), persons_named(self.get_notice(notice.id)))
             self._write_notice(notice)
             self._audit_write(actor, "put_notice", notice.item_id)
 
@@ -1401,6 +1449,9 @@ class SqliteStore(ActingFor):
 
     def put_source_state(self, state: SourceState, *, actor: str) -> None:
         with self._tx():
+            refuse_erased(
+                self, persons_named(state), persons_named(self.get_source_state(state.name))
+            )
             self._conn.execute(
                 "INSERT INTO source_states(name, record_json) VALUES (?, ?) "
                 "ON CONFLICT(name) DO UPDATE SET record_json = excluded.record_json",
@@ -1420,6 +1471,7 @@ class SqliteStore(ActingFor):
 
     def put_message(self, message: OutboxMessage, *, actor: str) -> None:
         with self._tx():
+            refuse_erased(self, persons_named(message), persons_named(self.get_message(message.id)))
             self._conn.execute(
                 "INSERT INTO outbox(id, state, created_at, sent_at, record_json) "
                 "VALUES (?, ?, ?, ?, ?) "
@@ -1601,6 +1653,134 @@ class SqliteStore(ActingFor):
             "SELECT * FROM merged_sources WHERE item_id = ? ORDER BY rowid LIMIT 1", (item_id,)
         ).fetchone()
         return None if row is None else (row["target_id"], self._merged_source(row))
+
+    # --- erasing a person ----------------------------------------------------------------
+
+    def items_of_person(self, person_id: str, *, names: Collection[str] = ()) -> list[Item]:
+        # The linked and own-scope rows are selected in the query; an unlinked row (no
+        # author_person_id) only when there are names, and authored_by decides each in Python,
+        # since its key is normalise_claim's.
+        wanted = normalised_names(names)
+        own = f"person:{person_id}"
+        where = "author_person_id = ? OR scope = ?"
+        if wanted:
+            where += " OR author_person_id IS NULL"
+        rows = self._conn.execute(
+            "SELECT *, json_extract(core_json, '$.author') AS author_obj FROM items "
+            f"WHERE {where} ORDER BY id",
+            (person_id, own),
+        ).fetchall()
+        return [
+            self._load(r, None)
+            for r in rows
+            if r["scope"] == own
+            or authored_by(Author.model_validate_json(r["author_obj"]), person_id, wanted)
+        ]
+
+    def merged_sources_of_person(
+        self, person_id: str, *, names: Collection[str] = ()
+    ) -> list[tuple[str, MergedSource]]:
+        wanted = normalised_names(names)
+        where = "json_extract(author_json, '$.person_id') = ?"
+        if wanted:
+            where += " OR json_extract(author_json, '$.person_id') IS NULL"
+        rows = self._conn.execute(
+            f"SELECT * FROM merged_sources WHERE {where} ORDER BY rowid", (person_id,)
+        )
+        found: list[tuple[str, MergedSource]] = []
+        for r in rows:
+            entry = self._merged_source(r)
+            if authored_by(entry.author, person_id, wanted):
+                found.append((r["target_id"], entry))
+        return found
+
+    def corroborations_of_person(self, person_id: str) -> list[tuple[str, str]]:
+        rows = self._conn.execute(
+            "SELECT target_id, entry_id FROM corroborations WHERE person_id = ? ORDER BY rowid",
+            (person_id,),
+        )
+        return [(r["target_id"], r["entry_id"]) for r in rows]
+
+    def votes_of(
+        self, principal_ids: Collection[str], *, person_id: str | None = None
+    ) -> list[Vote]:
+        ids = sorted(set(principal_ids))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if ids:
+            clauses.append(f"principal_id IN ({_marks(len(ids))})")
+            params.extend(ids)
+        if person_id is not None:
+            clauses.append("json_extract(record_json, '$.principal.person_id') = ?")
+            params.append(person_id)
+        if not clauses:
+            return []
+        rows = self._conn.execute(
+            f"SELECT record_json FROM votes WHERE {' OR '.join(clauses)}", params
+        )
+        return sorted(
+            (Vote.model_validate_json(r["record_json"]) for r in rows),
+            key=lambda v: (v.item_id, v.principal.id),
+        )
+
+    def delete_vote(self, item_id: str, principal_id: str, *, actor: str) -> bool:
+        with self._tx():
+            cursor = self._conn.execute(
+                "DELETE FROM votes WHERE item_id = ? AND principal_id = ?",
+                (item_id, principal_id),
+            )
+            removed = cursor.rowcount > 0
+            if removed:
+                self._audit_write(actor, "delete_vote", item_id)
+        return removed
+
+    def delete_notices_to(self, recipient: str, *, actor: str) -> int:
+        with self._tx():
+            cursor = self._conn.execute("DELETE FROM notices WHERE recipient = ?", (recipient,))
+            if cursor.rowcount > 0:
+                self._audit_write(actor, "delete_notices_to", None, recipient)
+        return cursor.rowcount
+
+    def delete_person(self, person_id: str, *, actor: str) -> bool:
+        with self._tx():
+            cursor = self._conn.execute("DELETE FROM persons WHERE person_id = ?", (person_id,))
+            removed = cursor.rowcount > 0
+            if removed:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO erased_persons(person_id) VALUES (?)", (person_id,)
+                )
+                self._audit_write(actor, "delete_person", None, person_id)
+        return removed
+
+    def is_erased(self, person_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM erased_persons WHERE person_id = ?", (person_id,)
+        ).fetchone()
+        return row is not None
+
+    def erased_person_ids(self) -> list[str]:
+        rows = self._conn.execute("SELECT person_id FROM erased_persons")
+        return sorted(str(r["person_id"]) for r in rows)
+
+    def mark_erased(self, person_ids: Collection[str], *, actor: str) -> int:
+        ids = erasable_ids(person_ids)
+        added = 0
+        with self._tx():
+            for person_id in ids:
+                if self.is_erased(person_id) or self.get_person(person_id) is not None:
+                    continue
+                self._conn.execute("INSERT INTO erased_persons(person_id) VALUES (?)", (person_id,))
+                self._audit_write(actor, "mark_erased", None, person_id)
+                added += 1
+        return added
+
+    def delete_key(self, key_id: str, *, actor: str) -> bool:
+        with self._tx():
+            cursor = self._conn.execute("DELETE FROM keys WHERE key_id = ?", (key_id,))
+            removed = cursor.rowcount > 0
+            if removed:
+                self._audit_write(actor, "delete_key", None, key_id)
+        return removed
 
 
 if TYPE_CHECKING:

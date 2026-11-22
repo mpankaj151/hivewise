@@ -16,6 +16,12 @@ author, and names compare normalised, as the push binding compares them. One ano
 person holds, as a display name or a confirmed speaker name, is that person's (the push
 binding refuses it to anyone else), so only an admin confirms it. Nor does an admin rename
 anyone to it: display names stay unique, as sign-in makes them.
+
+A person is erased over HTTP (`POST /v1/persons/{person_id}/forget`, spec Erasure >
+`kb forget --person`) by themself or an admin, and the messages that were addressed to them
+read again later by an admin alone (`GET /v1/persons/{person_id}/erasure`, decision 11). Both
+are human-only, and their authority is core's (`authorise_person_erasure`,
+`erasure_status`): anyone else is audited there and answered as an unknown id is.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from hivewise_core.disputes import reroute_open_disputes
+from hivewise_core.erasure import erasure_status, forget_person_reported
 from hivewise_core.errors import ConfigError, NotFound
 from hivewise_core.identities import link_slack
 from hivewise_core.ingest_context import audit
@@ -38,10 +45,17 @@ from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import normalise_claim
 from hivewise_core.scopes import ScopeGraph
 from hivewise_server.context import ServerContext
-from hivewise_server.handlers import refuse_nul
+from hivewise_server.handlers import EmptyArgs, refuse_nul
 from hivewise_server.identity import DISPLAY_NAME_LIMIT, name_held
 from hivewise_server.principals import Caller, forbid, resolve_caller
-from hivewise_server.routes import RouteSpec, ctx_of, envelope, run_handler
+from hivewise_server.routes import (
+    RouteSpec,
+    _human,
+    ctx_of,
+    envelope,
+    json_body,
+    run_handler,
+)
 
 # What a refusal of text holding U+0000 names, on every persons route.
 PERSONS_API_TEXT = "persons API text"
@@ -448,10 +462,67 @@ async def unlink_speaker_name(request: Request) -> Response:
     return await run_handler(request, SpeakerNameBody, partial(_unlink, person_id=person_id))
 
 
+def _path_person(
+    ctx: ServerContext, caller: Caller, request: Request, action: str
+) -> tuple[str, str]:
+    """(the path's person id, the caller in person) for an erasure route: the id read raw,
+    as every route here reads it, and text holding U+0000 refused first; then anyone but a
+    person in person refused `humans_only`, audited `refused_<action>` on the id only when it
+    is a stored person's (`_humans_only`'s rule), so no other path text reaches the ids-only
+    log."""
+    person_id: str = request.path_params["person_id"]
+    refuse_nul(PERSONS_API_TEXT, (person_id,))
+    stored = ctx.store.get_person(person_id) is not None
+    return person_id, _human(ctx, caller, action, person_id if stored else None)
+
+
+async def erase_person(request: Request) -> Response:
+    """POST /v1/persons/{person_id}/forget, body `{}`: `{"data": ErasureReportView}`, the
+    person erased (`forget_person_reported`) and the report as the caller's reader may see
+    it. The person themself or an admin runs it; anyone else, and an unknown id, answer 404
+    alike, audited `refused_forget_person` by core."""
+    ctx = ctx_of(request)
+    caller = resolve_caller(request, ctx=ctx)
+    person_id, runner = _path_person(ctx, caller, request, "forget_person")
+    await json_body(request, EmptyArgs)
+    with caller.acting(ctx.store):
+        report = forget_person_reported(
+            ctx.store,
+            person_id,
+            runner=runner,
+            reader=caller.reader,
+            context=ctx.ingest_context(),
+            actor=caller.actor,
+        )
+    return envelope(report)
+
+
+async def person_erasure(request: Request) -> Response:
+    """GET /v1/persons/{person_id}/erasure: `{"data": [MessageLine, ...]}`, each message that
+    was addressed to the person, as the caller's reader may see it. An admin's alone, since
+    an erased person can no longer sign in; anyone else is audited `refused_erasure_status`
+    by core and answered as an unknown id is. A GET has no body, so nothing is awaited."""
+    ctx = ctx_of(request)
+    caller = resolve_caller(request, ctx=ctx)
+    person_id, runner = _path_person(ctx, caller, request, "erasure_status")
+    with caller.acting(ctx.store):
+        lines = erasure_status(
+            ctx.store,
+            recipient=person_id,
+            person_id=runner,
+            reader=caller.reader,
+            context=ctx.ingest_context(),
+            actor=caller.actor,
+        )
+    return envelope(lines)
+
+
 ROUTES: list[RouteSpec] = [
     ("/v1/persons", ["GET"], list_persons),
     ("/v1/persons/{person_id}", ["GET"], get_person),
     ("/v1/persons/{person_id}", ["PATCH"], update),
     ("/v1/persons/{person_id}/speaker-names", ["POST"], confirm_speaker_name),
     ("/v1/persons/{person_id}/speaker-names", ["DELETE"], unlink_speaker_name),
+    ("/v1/persons/{person_id}/forget", ["POST"], erase_person),
+    ("/v1/persons/{person_id}/erasure", ["GET"], person_erasure),
 ]

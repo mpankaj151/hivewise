@@ -28,6 +28,8 @@ class ScopeGraph:
             )
             for pid, p in self._persons.items()
         }
+        # Ids `without` removed: each reads no scope at all, not even its own person scope.
+        self._removed: frozenset[str] = frozenset()
 
     @classmethod
     def from_persons(
@@ -49,8 +51,22 @@ class ScopeGraph:
         granted = {pid: frozenset(scopes) for pid, scopes in (extra or {}).items()}
         return cls(by_id, granted)
 
+    def without(self, person_id: str) -> ScopeGraph:
+        """The same graph with that person in no scope and no longer known: not an admin, no
+        reader of any scope, their own person scope included, and no member making a scope
+        wider or narrower. For an unknown id every known person reads as before, and the id
+        itself reads nothing (fail closed: an erased person is never a reader)."""
+        graph = ScopeGraph({}, {})
+        graph._persons = {pid: p for pid, p in self._persons.items() if pid != person_id}
+        graph._scopes = {pid: s for pid, s in self._scopes.items() if pid != person_id}
+        graph._removed = self._removed | {person_id}
+        return graph
+
     def reader(self, person_id: str) -> Reader:
-        """The person's reader; an unknown person reads only their own person scope."""
+        """The person's reader; an unknown person reads only their own person scope, and one
+        `without` removed reads none."""
+        if person_id in self._removed:
+            return Reader(person_id=person_id, scopes=frozenset())
         scopes = self._scopes.get(person_id, frozenset({f"person:{person_id}"}))
         return Reader(person_id=person_id, scopes=scopes)
 

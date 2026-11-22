@@ -56,6 +56,7 @@ from hivewise_core.ingest_context import (
     notice_for_source,
     post_notice,
     recall_for_item,
+    recall_kept_replies,
     tombstoned,
 )
 from hivewise_core.matching import drop_proposals, match_deferring, reopen_question
@@ -180,8 +181,10 @@ def _withdraw_writes[T](
     item's links both ways, each other end's status and the items it superseded
     (`superseded_predecessors`), then calls `remove()`, the caller's status change or
     deletion, whose result it never inspects. Right after it, in the same batch, every
-    message naming the item is recalled (`recall_for_item`), for every withdrawal: a forget,
-    a retraction, a hold and a decline. Then the spec's steps:
+    message naming the item is recalled (`recall_for_item`), and so is every Slack reply the
+    app kept that showed it (`recall_kept_replies`), for every withdrawal: a forget, a
+    retraction, a hold and a decline. Both record the item's scope as read before `remove()`
+    in each row's `named_scopes`. Then the spec's steps:
 
     1. Unlink: every link left to or from the item is removed (`store.forget` and
        `delete_item` drop a removed row's links themselves), and the item leaves every open
@@ -225,7 +228,9 @@ def _withdraw_writes[T](
     before = {end_id: _status(store, end_id) for end_id in ends}
     predecessors = superseded_predecessors(store, item)
     result = remove()
-    recall_for_item(store, item_id, now=context.now(), actor=actor)
+    scope = str(item.core.scope)  # read before remove(): a forget's row is gone by now
+    recall_for_item(store, item_id, now=context.now(), actor=actor, scope=scope)
+    recall_kept_replies(store, item_id, now=context.now(), actor=actor, scope=scope)
     unlinked = _unlink_remaining(store, item_id, actor=actor)
     left, closed = leave_open_disputes(store, item_id, context=context, actor=actor)
     for question_id in answered:

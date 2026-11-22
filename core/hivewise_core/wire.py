@@ -9,9 +9,9 @@ from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, Field
 
-from hivewise_core.records import TombstoneKind
+from hivewise_core.records import MessageKind, MessageState, TombstoneKind
 from hivewise_core.schema import Status
-from hivewise_core.serving import Citation
+from hivewise_core.serving import Citation, CitationSource
 
 
 class DisputeMember(BaseModel):
@@ -78,6 +78,90 @@ class WithdrawalSummary(BaseModel):
     rechecked: int
     notified: int
     deferred: int
+
+
+# What each surface of the spec's Erasure table is, after an erasure. M5b adds two.
+ERASURE_SURFACES: dict[str, str] = {
+    "store_rows_and_indexes": "removed",
+    "audit_log": "kept_ids_only",
+    "notifier_messages": "see_messages",
+    "slack_replies": "see_messages",
+    "member_copies": "removed_on_next_sync",
+    "erased_persons_machines": "kept_until_deleted_there",
+    "sources_not_owned": "listed",
+    "needs_review_and_cursors": "not_searched",
+    "model_providers": "out_of_reach",
+    "copies_taken_elsewhere": "out_of_reach",
+}
+
+
+class ErasedItemView(BaseModel):
+    """One row, merged entry or queue row an erasure removed, as its runner may see it.
+    `shown` False means id and counts only: `how` is "erased", `scope`, `claim` and
+    `merged_into` are None and `sources` and `co_contributors` empty. Every text is one
+    safe line."""
+
+    item_id: str
+    how: Literal["forgotten", "merged_entry", "declined", "discarded", "erased"]
+    shown: bool
+    scope: str | None = None
+    claim: str | None = None
+    merged_into: str | None = None
+    sources: list[CitationSource] = []
+    co_contributors: list[str] = []  # display names
+    co_contributor_count: int = 0
+
+
+class MessageLine(BaseModel):
+    """One outbox row that carried an erased item or was addressed to an erased person:
+    ids, a state and fixed words only. `pending` is a RECALL row the worker has yet to
+    delete; `ref` is set only for an UNDELETABLE row that has one, to delete by hand, and
+    only when the row's `named_scopes` is neither None nor empty and the runner's reader
+    reads every scope in it (rulings R3-1 and R4-1); otherwise None, for an admin too."""
+
+    id: str
+    kind: MessageKind
+    state: MessageState
+    pending: bool
+    transport: str | None
+    ref: str | None
+    error: str | None
+
+
+class PersonRecordsView(BaseModel):
+    """A person's erasure beyond their items: counts, and ids the runner reads.
+    `rechecked` and `deferred` count only ids the runner reads, as `withdrawal_summary`
+    does; `questions_rerouted` counts only questions `store.get(id, reader)` returns, and
+    `disputes_rerouted` only disputes whose `get_dispute(id).scope` the reader reads."""
+
+    tombstones: int
+    restored: list[str]
+    rechecked: int
+    deferred: int
+    notified: int
+    keys: int
+    tokens: int
+    votes: int
+    notices: int
+    questions_rerouted: int
+    disputes_rerouted: int
+    sources_owned: list[str]
+    reroute_deferred: bool
+
+
+class ErasureReportView(BaseModel):
+    """What one `kb forget` or `kb forget --person` did, as its runner may see it (spec
+    Erasure > Who may erase). Never stored: it exists in the command's output only."""
+
+    command: Literal["forget", "forget_everyone", "forget_person"]
+    subject: str  # the item id, or the person id
+    summary: WithdrawalSummary | None  # an item's forget; None for a person's
+    person: PersonRecordsView | None  # a person's; None for an item's
+    items: list[ErasedItemView]
+    messages: list[MessageLine]
+    not_owned: list[str]  # source links of shown items, each one safe line
+    not_owned_hidden: int  # such sources on items not shown
+    surfaces: dict[str, str]  # ERASURE_SURFACES
 
 
 class HeldView(BaseModel):

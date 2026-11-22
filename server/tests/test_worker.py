@@ -51,6 +51,7 @@ from hivewise_server import worker
 from hivewise_server.context import ServerContext
 from hivewise_server.testing import (
     TEST_ORIGIN,
+    FakeSmtp,
     person_bearer,
     seed_source_queue,
     wall_clock,
@@ -59,7 +60,14 @@ from hivewise_server.testing import (
 from hivewise_server.transports.chain import ChainTransport
 from hivewise_server.transports.email import EmailTransport
 from hivewise_server.transports.slack import SlackTransport
-from hivewise_server.worker import build_transport, run, run_loop, tick
+from hivewise_server.worker import (
+    UnconfiguredSlack,
+    build_recall_transport,
+    build_transport,
+    run,
+    run_loop,
+    tick,
+)
 
 DOC = meeting(("Priya Shah", "Rollbacks need two approvals."), link="meeting://standup/1")
 DOC2 = meeting(("Priya Shah", "Deploys need a change ticket."), link="meeting://standup/2")
@@ -888,6 +896,7 @@ def test_run_closes_every_slack_client_it_built(
     assert set(kw["connectors"]) == {"chat"}
     assert kw["unbuilt"] == {"bad": "config:slack:channel"}  # final review I-2
     assert isinstance(kw["transport"], ChainTransport)
+    assert kw["recall"] is kw["transport"]  # it holds slack: no second client
     assert len(made) == 2
     assert all(client.is_closed for client in made)
 
@@ -1026,3 +1035,266 @@ def test_a_transport_outage_leaves_the_message_pending_and_the_harvest_running( 
 
     told = fake.token in caplog.text or "boom-detail" in caplog.text
     assert not told
+
+
+# --- M5a: kept Slack replies are recalled whenever [slack] is configured -------------------
+
+RECALL_WARNING = "slack replies are not recalled until HIVEWISE_SLACK_BOT_TOKEN is set"
+
+
+def _kept_reply(store: Store, slack: FakeSlack, clock: FakeClock) -> OutboxMessage:
+    """A reply the app posted in C0PLATFORM, then recalled: its APP_REPLY row in RECALL,
+    as a withdrawal writes it. The post's call is cleared from `slack.calls`."""
+    client = slack.client()
+    posted = client.call("chat.postMessage", channel="C0PLATFORM", text="Deploys need a ticket.")
+    client.close()
+    slack.calls.clear()
+    message = OutboxMessage.build(
+        id=new_item_id(),
+        kind=MessageKind.APP_REPLY,
+        recipients=["p1"],
+        item_id=new_item_id(),
+        state=MessageState.RECALL,
+        created_at=clock(),
+        not_before=clock(),
+        transport_ref=f"slack:{posted['channel']}:{posted['ts']}",
+    )
+    store.put_message(message, actor="t")
+    return message
+
+
+def _email_chain(ctx: ServerContext, smtp: FakeSmtp, clock: FakeClock) -> ChainTransport:
+    """The notifier on email alone, over `smtp`, with `[notifier.email]` set to match."""
+    email = EmailConfig(host="smtp.example.test", sender="kb@example.test")
+    ctx.config.notifier.email = email
+    ctx.config.notifier.transports = ["email"]
+    transport = EmailTransport(
+        email, ctx.store, domain="kb.example.test", connect=smtp.connect, clock=clock
+    )
+    return ChainTransport([transport])
+
+
+def _with_slack_config(
+    ctx: ServerContext, slack: FakeSlack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`[slack]` configured, its token set, and every client `open_slack` builds answering
+    as `slack`."""
+    ctx.config.slack = SlackConfig()
+    monkeypatch.setenv("HIVEWISE_SLACK_BOT_TOKEN", FakeSlack.token)
+    _fake_slack_http(monkeypatch, slack)
+
+
+def test_a_kept_reply_is_deleted_with_the_notifier_off(
+    ctx: ServerContext,
+    store: Store,
+    slack: FakeSlack,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    message = _kept_reply(store, slack, clock)
+    _with_slack_config(ctx, slack, monkeypatch)
+    assert ctx.config.notifier.transports == []
+    assert build_transport(ctx) is None
+    recall = build_recall_transport(ctx, None)
+
+    report = tick(ctx, connectors={}, transport=None, recall=recall)
+
+    assert report.errors == []
+    assert report.recalled == 1
+    recalled = store.get_message(message.id)
+    assert recalled is not None and recalled.state is MessageState.DELETED
+    [posted] = slack.posted
+    assert slack.deleted == [(posted.channel, posted.ts)]
+    assert report.enqueued == 0 and report.delivered is None
+    worker.close_built({}, recall)
+
+
+def test_an_email_only_notifier_still_deletes_slack_replies(
+    ctx: ServerContext,
+    store: Store,
+    slack: FakeSlack,
+    clock: FakeClock,
+    seeded: Seeded,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The recall chain is [email, slack]; a notice still goes out through email alone. Bob,
+    linked in Slack with no email, could be reached through the recall chain only: his
+    notice is never sent, and nothing is posted."""
+    for dispute in seeded.disputes.values():
+        store.close_dispute(dispute.id, closed_at=clock(), ruling_id=None, actor="t")
+    addressed(store, "p1", slack="U1", email="alice@example.test")
+    addressed(store, "p2", slack="U2")
+    message = _kept_reply(store, slack, clock)
+    _with_slack_config(ctx, slack, monkeypatch)
+    smtp = FakeSmtp()
+    email_chain = _email_chain(ctx, smtp, clock)
+    recall = build_recall_transport(ctx, email_chain)
+    assert isinstance(recall, ChainTransport)
+    assert [t.name for t in recall.transports] == ["email", "slack"]
+    assert recall.transports[0] is email_chain.transports[0]
+    built = recall.transports[1]
+    assert isinstance(built, SlackTransport) and built.buttons is False
+
+    report = tick(ctx, connectors={}, transport=email_chain, recall=recall)
+
+    assert report.errors == []
+    assert report.recalled == 1
+    recalled = store.get_message(message.id)
+    assert recalled is not None and recalled.state is MessageState.DELETED
+    [posted] = slack.posted
+    assert slack.deleted == [(posted.channel, posted.ts)]
+    assert [method for method, _ in slack.calls] == ["chat.delete"]
+    assert report.delivered is not None and len(report.delivered.sent) == 1
+    [to_alice] = store.list_messages(notice_id=seeded.notices["p1"].id)
+    assert to_alice.state is MessageState.SENT
+    assert to_alice.transport_ref is not None and to_alice.transport_ref.startswith("email:")
+    assert len(smtp.sent) == 1
+    [to_bob] = store.list_messages(notice_id=seeded.notices["p2"].id)
+    assert to_bob.state is not MessageState.SENT
+    worker.close_built({}, recall)
+
+
+def test_a_chain_that_holds_slack_is_returned_as_it_is(
+    ctx: ServerContext, slack: FakeSlack, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    email_chain = _email_chain(ctx, FakeSmtp(), clock)
+    assert build_recall_transport(ctx, None) is None  # no [slack]
+    assert build_recall_transport(ctx, email_chain) is email_chain
+
+    _with_slack_config(ctx, slack, monkeypatch)
+    ctx.config.notifier.transports = ["email", "slack"]
+    transport = build_transport(ctx)
+    assert isinstance(transport, ChainTransport)
+    assert build_recall_transport(ctx, transport) is transport
+    worker.close_built({}, transport)
+
+
+def test_no_token_means_a_stand_in_and_one_warning(
+    ctx: ServerContext,
+    slack: FakeSlack,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ctx.config.slack = SlackConfig()  # the config is set; only the variable is missing
+    monkeypatch.delenv("HIVEWISE_SLACK_BOT_TOKEN", raising=False)
+
+    with caplog.at_level(logging.INFO, logger="hivewise_server.worker"):
+        recall = build_recall_transport(ctx, None)
+
+    assert isinstance(recall, ChainTransport)
+    [stand_in] = recall.transports
+    assert isinstance(stand_in, UnconfiguredSlack) and stand_in.name == "slack"
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings == [RECALL_WARNING]
+    with pytest.raises(TransportError, match="^slack:not_configured$") as deleting:
+        stand_in.delete("C0PLATFORM:1800000000.000001")
+    assert not isinstance(deleting.value, RecipientUnreachable)
+    with pytest.raises(RecipientUnreachable, match="^slack:not_configured$"):
+        stand_in.send(["p1"], Rendered(title="t", lines=["x"]), key=new_item_id())
+
+    monkeypatch.setenv("HIVEWISE_SLACK_BOT_TOKEN", FakeSlack.token)
+    _fake_slack_http(monkeypatch, slack)
+    recall = build_recall_transport(ctx, None)
+    assert isinstance(recall, ChainTransport)
+    [built] = recall.transports
+    assert isinstance(built, SlackTransport) and built.buttons is False
+    worker.close_built({}, recall)
+
+
+def test_a_missing_token_leaves_a_kept_reply_pending_until_it_is_set(
+    ctx: ServerContext,
+    store: Store,
+    slack: FakeSlack,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    message = _kept_reply(store, slack, clock)
+    ctx.config.slack = SlackConfig()
+    monkeypatch.delenv("HIVEWISE_SLACK_BOT_TOKEN", raising=False)
+    email_chain = _email_chain(ctx, FakeSmtp(), clock)
+
+    recall = build_recall_transport(ctx, email_chain)
+    assert isinstance(recall, ChainTransport)
+    assert [type(t) for t in recall.transports] == [EmailTransport, UnconfiguredSlack]
+    report = tick(ctx, connectors={}, transport=email_chain, recall=recall)
+
+    assert report.errors == []
+    assert report.recalled == 0
+    pending = store.get_message(message.id)
+    assert pending is not None
+    assert (pending.state, pending.error) == (
+        MessageState.RECALL,
+        "TransportError:slack:not_configured",
+    )
+    assert slack.deleted == [] and slack.calls == []
+
+    monkeypatch.setenv("HIVEWISE_SLACK_BOT_TOKEN", FakeSlack.token)
+    _fake_slack_http(monkeypatch, slack)
+    recall = build_recall_transport(ctx, email_chain)
+    report = tick(ctx, connectors={}, transport=email_chain, recall=recall)
+
+    assert report.recalled == 1
+    deleted = store.get_message(message.id)
+    assert deleted is not None and deleted.state is MessageState.DELETED
+    [posted] = slack.posted
+    assert slack.deleted == [(posted.channel, posted.ts)]
+    worker.close_built({}, recall)
+
+
+def test_a_recall_that_keeps_failing_is_written_once_not_every_tick(
+    ctx: ServerContext,
+    store: Store,
+    slack: FakeSlack,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Final review I-1: an unchanged `error` writes nothing, so a worker with no bot token
+    adds no audit row per tick."""
+    message = _kept_reply(store, slack, clock)
+    ctx.config.slack = SlackConfig()
+    monkeypatch.delenv("HIVEWISE_SLACK_BOT_TOKEN", raising=False)
+    recall = build_recall_transport(ctx, None)
+    before = len(store.query_audit(related_id=message.id))
+
+    for _ in range(2):
+        report = tick(ctx, connectors={}, transport=None, recall=recall)
+        assert report.errors == [] and report.recalled == 0
+
+    rows = store.query_audit(related_id=message.id)[before:]
+    assert [row.action for row in rows] == ["put_message"]
+    pending = store.get_message(message.id)
+    assert pending is not None
+    assert (pending.state, pending.error) == (
+        MessageState.RECALL,
+        "TransportError:slack:not_configured",
+    )
+    worker.close_built({}, recall)
+
+
+def test_run_builds_the_recall_transport_and_closes_its_client(
+    ctx: ServerContext, slack: FakeSlack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With `[slack]` and the notifier off, `run` hands `tick` a recall transport of its own
+    and closes its Slack client when the run ends."""
+    made = _fake_slack_http(monkeypatch, slack)
+    monkeypatch.setenv("HIVEWISE_SLACK_BOT_TOKEN", FakeSlack.token)
+    ctx.config.worker.enabled = True
+    ctx.config.slack = SlackConfig()
+    handed: list[dict[str, Any]] = []
+    monkeypatch.setattr(worker.logging, "basicConfig", lambda **kw: None)
+    for name in ("hivewise_server", "hivewise_core"):
+        monkeypatch.setattr(logging.getLogger(name), "level", logging.getLogger(name).level)
+    monkeypatch.setattr(worker.ServerContext, "open", lambda directory: ctx)
+    monkeypatch.setattr(worker, "open_worker_lock", lambda config: FakeLock())
+    monkeypatch.setattr(worker, "tick", lambda ctx, **kw: handed.append(kw))
+    monkeypatch.setattr(ctx, "close", lambda: None)
+
+    run(Path("unused"), once=True)
+
+    [kw] = handed
+    assert kw["transport"] is None
+    recall = kw["recall"]
+    assert isinstance(recall, ChainTransport)
+    [built] = recall.transports
+    assert isinstance(built, SlackTransport)
+    assert len(made) == 1 and made[0].is_closed

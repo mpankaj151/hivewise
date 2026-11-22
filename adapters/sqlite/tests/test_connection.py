@@ -3,9 +3,9 @@ from pathlib import Path
 
 import pytest
 
-from hivewise_core.errors import EmbedderMismatch, StoreError
+from hivewise_core.errors import EmbedderMismatch, ErasedPerson, StoreError
 from hivewise_core.models import FakeEmbedder
-from hivewise_core.testing.factories import ALICE_PERSON, SOLO, make_item, make_token
+from hivewise_core.testing.factories import ALICE_PERSON, SOLO, make_item, make_key, make_token
 from hivewise_sqlite import connection
 from hivewise_sqlite.connection import apply_migrations, ensure_meta, open_connection
 from hivewise_sqlite.store import SqliteStore
@@ -36,7 +36,7 @@ def test_open_turns_on_secure_delete(tmp_path: Path, where: str) -> None:
 
 def test_migrations_create_tables_and_are_idempotent(tmp_path: Path) -> None:
     conn = open_connection(tmp_path / "kb.sqlite")
-    assert apply_migrations(conn) == 5
+    assert apply_migrations(conn) == 6
     assert {
         "meta",
         "items",
@@ -57,9 +57,10 @@ def test_migrations_create_tables_and_are_idempotent(tmp_path: Path) -> None:
         "source_states",
         "outbox",
         "needs_review",
+        "erased_persons",
     } <= tables(conn)
-    assert apply_migrations(conn) == 5
-    assert conn.execute("select value from meta where key='db_version'").fetchone()[0] == "5"
+    assert apply_migrations(conn) == 6
+    assert conn.execute("select value from meta where key='db_version'").fetchone()[0] == "6"
 
 
 def test_a_version_1_store_upgrades_in_place(
@@ -70,6 +71,8 @@ def test_a_version_1_store_upgrades_in_place(
     first = [entry for entry in connection._migrations() if entry[0] == 1]
     assert [file.name for _, file in first] == ["0001_init.sql"]
     monkeypatch.setattr(connection, "_migrations", lambda: first)
+    # M2b's writes read no erased-persons set: that table is version 6's.
+    monkeypatch.setattr(SqliteStore, "is_erased", lambda self, person_id: False)
     old = SqliteStore(path, FakeEmbedder(dimension=16))
     item = make_item()
     old.insert([item], actor="ingest")
@@ -87,7 +90,7 @@ def test_a_version_1_store_upgrades_in_place(
         upgraded._conn
     )
     assert (
-        upgraded._conn.execute("select value from meta where key='db_version'").fetchone()[0] == "5"
+        upgraded._conn.execute("select value from meta where key='db_version'").fetchone()[0] == "6"
     )
     upgraded.put_person(ALICE_PERSON, actor="p1")
     assert upgraded.list_persons() == [ALICE_PERSON]
@@ -104,8 +107,25 @@ def test_a_version_2_store_gains_the_tokens_table(
     monkeypatch.setattr(connection, "_migrations", lambda: up_to_2)
     assert apply_migrations(conn) == 2 and "tokens" not in tables(conn)
     monkeypatch.undo()
-    assert apply_migrations(conn) == 5 and "tokens" in tables(conn)
-    assert conn.execute("select value from meta where key='db_version'").fetchone()[0] == "5"
+    assert apply_migrations(conn) == 6 and "tokens" in tables(conn)
+    assert conn.execute("select value from meta where key='db_version'").fetchone()[0] == "6"
+
+
+def test_the_erased_persons_set_survives_a_reopen(tmp_path: Path) -> None:  # ruling R10-1
+    path = tmp_path / "kb.sqlite"
+    store = SqliteStore(path, FakeEmbedder(dimension=16))
+    store.put_person(ALICE_PERSON, actor="t")
+    assert store.delete_person("p1", actor="t")
+    store.close()
+
+    reopened = SqliteStore(path, FakeEmbedder(dimension=16))
+    try:
+        assert reopened.is_erased("p1")
+        with pytest.raises(ErasedPerson):
+            reopened.put_key(make_key("p1"), actor="t")
+        assert reopened.list_keys("p1") == []
+    finally:
+        reopened.close()
 
 
 def test_ensure_meta_creates_then_verifies(tmp_path: Path) -> None:

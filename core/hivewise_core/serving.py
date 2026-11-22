@@ -58,6 +58,7 @@ from hivewise_core.ingest import check_person_input
 from hivewise_core.ingest_context import (
     DISAGREEMENT,
     KB_ADD_HARVESTER_ID,
+    erased_person,
     in_scope,
     is_kb_ask,
     is_team_source,
@@ -200,7 +201,8 @@ class Brief(BaseModel):
 
 class AddResult(BaseModel):
     """A kb_add result: the queued candidate's id; for `present`, the id of the live item or
-    queued candidate that already holds the claim; or blocked by a tombstone with no id."""
+    queued candidate that already holds the claim; or blocked by a tombstone or an erased
+    author with no id."""
 
     id: str | None
     outcome: Literal["queued", "blocked", "present"]
@@ -814,10 +816,13 @@ def kb_add(
     stored. A claim a live item in `scope`, or a candidate in `author`'s queue, already
     holds (by content hash, as `kb add` checks) is `present`, so a retry queues nothing and
     costs no screen call. A tombstoned claim is blocked before any write and before the
-    screen sees it. The source link and `project` are stored deterministically redacted
-    too, masks and all (R42), and as one safe line, since a reviewer's terminal prints
-    them; a project given as a git remote is normalised first (`normalise_project`), and
-    one that cleans to nothing is stored as none. A flagged claim waits as
+    screen sees it. The candidate is put in one batch that first checks again for a
+    tombstone or an erased author (`erased_person`), since either may land during the
+    screen call: either is `blocked` with nothing written. The source link and `project`
+    are stored deterministically redacted too, masks and all (R42), and as one safe line,
+    since a reviewer's terminal prints them; a project given as a git remote is normalised
+    first (`normalise_project`), and one that cleans to nothing is stored as none. A
+    flagged claim waits as
     `injection_suspect`, for explicit review. Raises `ValueError` for an open_question, an
     empty claim or a link that cleans to nothing, and `BudgetExhausted`, making no screen
     call, once `screen_budget` is spent; a call that starts within it finishes (R40). A
@@ -860,5 +865,12 @@ def kb_add(
     if screen_budget.exhausted:
         raise BudgetExhausted("screen")
     flagged = screen_chunk(redacted, completer=screen_completer, budget=screen_budget).flagged
-    store.put_candidate(item.model_copy(update={"flags": [INJECTION_SUSPECT] if flagged else []}))
+    with store.batch():
+        # Checked again under the write lock: an erasure or a forget may have landed during
+        # the screen call.
+        if erased_person(store, author.person_id) or tombstoned(store, item):
+            return AddResult(id=None, outcome="blocked", flagged=False)
+        store.put_candidate(
+            item.model_copy(update={"flags": [INJECTION_SUSPECT] if flagged else []})
+        )
     return AddResult(id=core.id, outcome="queued", flagged=flagged)

@@ -25,7 +25,7 @@ from hivewise_core.store import Store
 from hivewise_core.testing.factories import ALICE, T0, make_item, make_key
 from hivewise_core.testing.oidc import FakeIssuer
 from hivewise_core.testing.scope_leaks import ACME, CAROL, Seeded
-from hivewise_core.wire import WithdrawalSummary
+from hivewise_core.wire import ErasureReportView, WithdrawalSummary
 from hivewise_harvester.solo import open_solo
 from hivewise_server.context import ServerContext
 from hivewise_server.testing import (
@@ -49,6 +49,10 @@ PLANTED = "AKIASYNTHETIC0000008"
 MASKED = "[REDACTED:aws-key]"
 NOT_FOUND = {"error": "not found"}
 HUMANS_ONLY = {"error": "humans_only"}
+# What a remote forget and retract print on stderr after withdrawing this machine's copy
+# alone (ruling T9-2).
+FORGOT_HERE_ONLY = "forgot on this machine only: the server holds no such item for you"
+RETRACTED_HERE_ONLY = "retracted on this machine only: the server holds no such item for you"
 # The offset message kb key revoke exits 2 with.
 NEEDS_OFFSET = "--compromised-since needs a time with a UTC offset, e.g. 2026-10-27T09:00:00+00:00"
 
@@ -128,7 +132,7 @@ def test_forget_and_retract_over_http_follow_the_erasure_authority(
     # Alice forgets her own person:p1 item: a stone under each of her two keys.
     forgot = client.post(_forget_path(mine.core.id), json={}, headers=alice)
     assert forgot.status_code == 200, forgot.text
-    assert forgot.json() == _summary(mine.core.id, tombstones=2)
+    assert forgot.json()["data"]["summary"] == _summary(mine.core.id, tombstones=2)["data"]
     assert store.get(mine.core.id, INGEST_READER) is None
 
     # A re-ingest of that claim by alice, signed by her seeded key, is blocked.
@@ -205,7 +209,10 @@ def test_forget_names_the_merge_target_only_after_authority_passes(
     # Alice, its author, reads team:platform, so the answer names the target.
     forgot = client.post(_forget_path(entry), json={}, headers=alice)
     assert forgot.status_code == 200, forgot.text
-    assert forgot.json() == _summary(entry, merged=True, merged_into=target.core.id, tombstones=2)
+    assert (
+        forgot.json()["data"]["summary"]
+        == _summary(entry, merged=True, merged_into=target.core.id, tombstones=2)["data"]
+    )
     assert store.merged_entry(entry) is None
 
     # A retraction on a merged id is answered the same way. Carol's entry, since a retraction
@@ -226,7 +233,7 @@ def test_forget_names_the_merge_target_only_after_authority_passes(
     assert moved.status_code == 200, moved.text
     left = client.post(_forget_path(later), json={}, headers=alice)
     assert left.status_code == 200, left.text
-    assert left.json() == _summary(later, merged=True, tombstones=2)
+    assert left.json()["data"]["summary"] == _summary(later, merged=True, tombstones=2)["data"]
     named = target.core.id in left.text
     assert not named
     assert store.merged_entry(later) is None
@@ -250,7 +257,9 @@ def test_a_summary_names_only_readable_restored_ids(
     # answer names it nowhere and counts it in no list.
     forgot = client.post(_forget_path(org.core.id), json={}, headers=root)
     assert forgot.status_code == 200, forgot.text
-    assert forgot.json() == _summary(org.core.id, tombstones=2, unlinked=1)
+    assert (
+        forgot.json()["data"]["summary"] == _summary(org.core.id, tombstones=2, unlinked=1)["data"]
+    )
     assert _stored(store, mine.core.id).status is Status.ACTIVE
     named = mine.core.id in forgot.text
     assert not named
@@ -263,9 +272,10 @@ def test_a_summary_names_only_readable_restored_ids(
     store.link(newer.core.id, LinkType.SUPERSEDES, older.core.id, actor="test")
     own = client.post(_forget_path(newer.core.id), json={}, headers=person_bearer(issuer, "p1"))
     assert own.status_code == 200, own.text
-    assert own.json() == _summary(
+    expected = _summary(
         newer.core.id, tombstones=2, unlinked=1, restored=[older.core.id], rechecked=1
     )
+    assert own.json()["data"]["summary"] == expected["data"]
     assert _stored(store, older.core.id).status is Status.ACTIVE
 
 
@@ -365,10 +375,10 @@ def test_remote_forget_retract_and_keys_from_the_member_cli(
 
     # kb forget and kb retract print the local lines.
     forgotten, retracted = (item.core.id for item in items)
-    assert kb("forget", forgotten).stdout.splitlines() == [
+    assert kb("forget", forgotten).stdout.splitlines()[0] == (
         f"forgot {forgotten}: 2 tombstones, 0 links removed, restored nothing, rechecked 0, "
         "notified 0"
-    ]
+    )
     assert store.get(forgotten, INGEST_READER) is None
     assert kb("retract", retracted).stdout.splitlines() == [
         f"retracted {retracted}: 0 links removed, restored nothing, rechecked 0, notified 0"
@@ -430,10 +440,11 @@ def test_remote_forget_and_retract_erase_a_pre_team_local_item(
     # the local erasure audited as the local path audits it.
     since = len(kb.requests)
     out = kb("forget", forgotten.core.id)
-    assert out.stdout.splitlines() == [
+    assert out.stdout.splitlines()[0] == (
         f"forgot {forgotten.core.id}: 2 tombstones, 0 links removed, restored nothing, "
         "rechecked 0, notified 0"
-    ]
+    )
+    assert out.stderr.splitlines()[-1] == FORGOT_HERE_ONLY
     assert [path for path, _ in kb.requests[since:]] == [_forget_path(forgotten.core.id)]
     local = open_solo(directory)
     try:
@@ -450,6 +461,7 @@ def test_remote_forget_and_retract_erase_a_pre_team_local_item(
     assert out.stdout.splitlines() == [
         f"retracted {retracted.core.id}: 0 links removed, restored nothing, rechecked 0, notified 0"
     ]
+    assert out.stderr.splitlines()[-1] == RETRACTED_HERE_ONLY
     assert [path for path, _ in kb.requests[since:]] == [_retract_path(retracted.core.id)]
 
     # An id held in neither place keeps the server's not found, after one request each.
@@ -473,3 +485,54 @@ def test_remote_forget_and_retract_erase_a_pre_team_local_item(
         local.store.close()
     assert status is Status.ACTIVE
     assert retracted_row is not None and retracted_row.status is Status.RETRACTED
+
+
+def test_a_refused_remote_forget_erases_only_this_machines_copy(
+    client: TestClient,
+    store: Store,
+    signed_in: Callable[..., Person],
+    recorded: Recorded,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server holds the id in a scope the member may not erase, so it answers 404, and
+    this machine holds a copy: the copy is erased, the server's row stands, and stderr's
+    last line says the erasure was this machine's alone, so stdout stays the report."""
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: UnclosedClient(client))
+    alice = signed_in("sub-alice", name="Alice")
+    directory = member_directory(tmp_path, alice)
+    kb = MemberKb(directory, client, recorded)
+    cli_login(kb, client, signed_in, "sub-alice")
+    finance = Scope(kind="team", id="finance")
+    bob = Author(person_id="p2", display_name="Bob", harvester_id="h2")
+    plain, as_json = (
+        make_item(Status.ACTIVE, claim=claim, scope=finance, author=bob)
+        for claim in ("Finance closes on the fifth.", "Finance pays on Fridays.")
+    )
+    store.insert([plain, as_json], actor="test")
+    local = open_solo(directory)
+    try:
+        local.store.insert([plain, as_json], actor="test")
+    finally:
+        local.store.close()
+
+    out = kb("forget", plain.core.id)
+    assert out.stdout.splitlines()[0].startswith(f"forgot {plain.core.id}: 2 tombstones, ")
+    assert out.stderr.splitlines()[-1] == FORGOT_HERE_ONLY
+    out = kb("forget", as_json.core.id, "--json")
+    report = ErasureReportView.model_validate_json(out.stdout)
+    assert (report.command, report.subject) == ("forget", as_json.core.id)
+    assert out.stderr.splitlines()[-1] == FORGOT_HERE_ONLY
+
+    assert [path for path, _ in kb.requests if "/v1/items/" in path] == [
+        _forget_path(plain.core.id),
+        _forget_path(as_json.core.id),
+    ]
+    for item in (plain, as_json):
+        assert store.get(item.core.id, INGEST_READER) is not None  # the server's row stands
+    local = open_solo(directory)
+    try:
+        copies = [local.store.get(item.core.id, INGEST_READER) for item in (plain, as_json)]
+    finally:
+        local.store.close()
+    assert copies == [None, None]

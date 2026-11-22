@@ -149,6 +149,10 @@ RULES: tuple[Rule, ...] = (
         re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
         False,
     ),
+    # The MAC half of a sealed value (`session.seal`: base64url, a ".", 64 lowercase hex),
+    # which `_NOT_SECRET` would spare as a digest: a link, enrol or CLI code, a session
+    # cookie, an on-behalf-of grant. Hex after the 64th digit is left. No look-around.
+    Rule("sealed-mac", re.compile(r"\.[0-9a-f]{64}"), False),
     # Header line through footer line, or through the end of the text when the footer is
     # missing (a truncated log); non-greedy, so two keys give two masks.
     Rule(

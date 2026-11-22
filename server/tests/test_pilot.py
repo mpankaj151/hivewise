@@ -10,14 +10,13 @@ import pytest
 import hivewise_server.pilot
 from hivewise_core.config import CONFIG_FILENAME, Config, default_config_toml
 from hivewise_core.errors import ConfigError
-from hivewise_core.ingest_context import audit
+from hivewise_core.ingest_context import SLACK_ANSWER, SLACK_DISPUTED, SLACK_FLAGGED, audit
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.schema import Author, Item, Source
 from hivewise_core.store import Store
 from hivewise_core.testing.factories import ALICE, T0, FakeClock, make_item
 from hivewise_server.pilot import d18_observed, run
-from hivewise_server.slack.answering import SLACK_ANSWER, SLACK_DISPUTED, SLACK_FLAGGED
 
 NOTHING = {
     "suite": "pilot-d18",

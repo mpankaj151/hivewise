@@ -4,7 +4,9 @@ Each tick runs the review queue's expiry sweep and the open questions' sweep, ha
 due team source, and, while a transport is configured, enqueues, recalls and delivers the
 notifier's messages (spec Architecture: "`kb server` runs ingest, the team-source
 harvester, auth, notifier, and serving"; Data flows: "Team-source harvest. On the server
-schedule").
+schedule"). Recalls also run while only `[slack]` is configured, through
+`build_recall_transport`, so a kept Slack reply of a withdrawn item is deleted with the
+notifier on email or off.
 
 It cannot share the server's event loop: the store is used from one thread and stamps
 `acting_for` store-wide, and a harvest's model calls take seconds. Every write it makes is a
@@ -57,9 +59,11 @@ from hivewise_core.config import (
     missing_transport_section,
 )
 from hivewise_core.connectors import Connector
-from hivewise_core.errors import ConfigError
+from hivewise_core.errors import ConfigError, RecipientUnreachable, TransportError
 from hivewise_core.notifier import (
+    Delivery,
     DeliveryReport,
+    Rendered,
     Transport,
     deliver_due,
     enqueue_dispute_threads,
@@ -177,6 +181,56 @@ def build_transport(ctx: ServerContext) -> Transport | None:
     return ChainTransport([built[name] for name in names])
 
 
+class UnconfiguredSlack:
+    """The Slack transport of a worker whose `[slack]` bot token variable is unset. A
+    `delete` raises `TransportError`, so a `slack:` RECALL row stays RECALL, with error
+    `TransportError:slack:not_configured`, until a worker holding the token deletes it; a
+    chain's `delete` would answer False for a name it lacks, writing it UNDELETABLE. A
+    `send` raises `RecipientUnreachable`, so a chain falls past it."""
+
+    name = "slack"
+
+    def send(
+        self,
+        recipients: Sequence[str],
+        rendered: Rendered,
+        *,
+        key: str,
+        conversation: str | None = None,
+    ) -> Delivery:
+        raise RecipientUnreachable("slack:not_configured")
+
+    def delete(self, ref: str) -> bool:
+        raise TransportError("slack:not_configured")
+
+
+def build_recall_transport(ctx: ServerContext, transport: Transport | None) -> Transport | None:
+    """What `recall_due` deletes through: `transport` as given without `[slack]`, or when it
+    already holds a transport named `slack`; else `transport`'s own transports (none when it
+    is None) followed by a `SlackTransport` of its own client, without buttons, since it
+    only deletes. So a kept Slack reply is deleted with the notifier on email or off.
+
+    It never raises for an unset bot token, so a worker that needed no Slack token before
+    still starts: the Slack transport is then `UnconfiguredSlack`, and one WARNING names
+    the variable, never a value."""
+    slack = ctx.config.slack
+    if slack is None:
+        return transport
+    own: tuple[Transport, ...] = ()
+    if isinstance(transport, ChainTransport):
+        own = transport.transports
+    elif transport is not None:
+        own = (transport,)
+    if any(t.name == SlackTransport.name for t in own):
+        return transport
+    try:
+        client = open_slack(slack)
+    except ConfigError:
+        logger.warning("slack replies are not recalled until %s is set", slack.bot_token_env)
+        return ChainTransport([*own, UnconfiguredSlack()])
+    return ChainTransport([*own, SlackTransport(client, ctx.store, buttons=False)])
+
+
 def _slack_clients(
     connectors: Mapping[str, Connector], transport: Transport | None
 ) -> list[SlackClient]:
@@ -277,10 +331,13 @@ def _harvest(
             _failed(report, "harvest", exc, source.name)
 
 
-def _notify(ctx: ServerContext, report: TickReport, transport: Transport) -> None:
-    """Enqueue every message due, recall what was withdrawn, then deliver. Review-queue
-    recipients follow the current `[[sources]]`, as review rights do. Each enqueue is
-    counted as it returns, so the messages a later failing call leaves written are counted."""
+def _notify(
+    ctx: ServerContext, report: TickReport, transport: Transport, recall: Transport
+) -> None:
+    """Enqueue every message due, recall what was withdrawn through `recall`, then deliver
+    through `transport`. Review-queue recipients follow the current `[[sources]]`, as review
+    rights do. Each enqueue is counted as it returns, so the messages a later failing call
+    leaves written are counted."""
     store, configs = ctx.store, ctx.config.sources
     report.enqueued += len(enqueue_notices(store, now=ctx.clock(), actor=ACTOR))
     report.enqueued += len(
@@ -291,7 +348,7 @@ def _notify(ctx: ServerContext, report: TickReport, transport: Transport) -> Non
             store, configs=configs, graph=ctx.graph(), now=ctx.clock(), actor=ACTOR
         )
     )
-    report.recalled = len(recall_due(store, transport, now=ctx.clock(), actor=ACTOR))
+    report.recalled = len(recall_due(store, recall, now=ctx.clock(), actor=ACTOR))
     report.delivered = deliver_due(
         store,
         transport,
@@ -310,12 +367,16 @@ def tick(
     transport: Transport | None,
     log: Callable[[str], None] = logger.info,
     unbuilt: Mapping[str, str] | None = None,
+    recall: Transport | None = None,
 ) -> TickReport:
     """One pass of the schedule: the sweeps, the harvest, then, only with a transport, the
-    notifier. Each stage runs in its own `try`; an exception is added to `errors` by its
-    type and logged once, and the next stage runs. It never raises. With no transport
-    nothing is enqueued, so no backlog builds while the notifier is off. `log` takes the
-    harvest's INFO lines; `unbuilt` is `build_connectors`' `failures`."""
+    notifier, which recalls through `recall` when given, else through `transport`. Each
+    stage runs in its own `try`; an exception is added to `errors` by its type and logged
+    once, and the next stage runs. It never raises. With no transport nothing is enqueued,
+    so no backlog builds while the notifier is off, but a `recall` (`build_recall_transport`)
+    still runs `recall_due` alone, as the `recall` stage. Nothing is enqueued or delivered
+    through `recall`. `log` takes the harvest's INFO lines; `unbuilt` is
+    `build_connectors`' `failures`."""
     report = TickReport()
     try:
         _sweeps(ctx)
@@ -327,9 +388,14 @@ def tick(
         _failed(report, "harvest", exc)
     if transport is not None:
         try:
-            _notify(ctx, report, transport)
+            _notify(ctx, report, transport, recall or transport)
         except Exception as exc:
             _failed(report, "notify", exc)
+    elif recall is not None:
+        try:
+            report.recalled = len(recall_due(ctx.store, recall, now=ctx.clock(), actor=ACTOR))
+        except Exception as exc:
+            _failed(report, "recall", exc)
     return report
 
 
@@ -350,9 +416,11 @@ def run_loop(
     sleep: Callable[[float], None] = time.sleep,
     lock: ScheduleLock | None = None,
     unbuilt: Mapping[str, str] | None = None,
+    recall: Transport | None = None,
 ) -> None:
     """Tick, then sleep `[worker] tick_seconds`, until `once` or a KeyboardInterrupt (which
-    SIGTERM raises under `run`). `ConfigError` unless `[worker] enabled`.
+    SIGTERM raises under `run`). `ConfigError` unless `[worker] enabled`. Each tick gets
+    `recall`, the recall transport.
 
     With a `lock`, it is taken first (`ConfigError` when another worker holds it) and
     released however the loop ends. Each tick first checks that it is still held, taking it
@@ -365,7 +433,13 @@ def run_loop(
             raise ConfigError(LOCK_HELD)
         while True:
             if lock is None or lock.ensure():
-                tick(ctx, connectors=connectors, transport=transport, unbuilt=unbuilt)
+                tick(
+                    ctx,
+                    connectors=connectors,
+                    transport=transport,
+                    unbuilt=unbuilt,
+                    recall=recall,
+                )
             else:
                 logger.warning("worker lock not held: tick skipped")
             if once:
@@ -385,8 +459,9 @@ def _interrupt(signum: int, frame: FrameType | None) -> None:
 
 def run(directory: Path, *, once: bool = False) -> None:
     """Run the schedule of the server whose kb.toml is in `directory` under the worker lock,
-    then release the lock, close every Slack client its connectors and transport hold, and
-    close the store, on SIGTERM too, and when building the transport fails.
+    then release the lock, close every Slack client its connectors, transport and recall
+    transport hold, and close the store, on SIGTERM too, and when building the transport
+    fails.
 
     The root logger stays at WARNING, and only Hivewise's server and core loggers are raised
     to INFO, so the INFO lines of `tick` and `harvest_source` (both written to this module's
@@ -405,9 +480,11 @@ def run(directory: Path, *, once: bool = False) -> None:
     connectors: dict[str, Connector] = {}
     transport: Transport | None = None
     unbuilt: dict[str, str] = {}
+    recall: Transport | None = None
     try:
         connectors = build_connectors(ctx.config.sources, slack=ctx.config.slack, failures=unbuilt)
         transport = build_transport(ctx)
+        recall = build_recall_transport(ctx, transport)
         run_loop(
             ctx,
             connectors=connectors,
@@ -415,6 +492,7 @@ def run(directory: Path, *, once: bool = False) -> None:
             once=once,
             lock=open_worker_lock(ctx.config),
             unbuilt=unbuilt,
+            recall=recall,
         )
     finally:
         # Each step runs whatever the one before raised: callbacks run last-in, first-out.
@@ -422,3 +500,7 @@ def run(directory: Path, *, once: bool = False) -> None:
             closing.callback(ctx.close)
             closing.callback(signal.signal, signal.SIGTERM, previous)
             closing.callback(close_built, connectors, transport)
+            if recall is not transport:
+                # A chain of its own: the only Slack client it holds is its own, since a
+                # transport that held one is used as it is.
+                closing.callback(close_built, {}, recall)
