@@ -379,6 +379,36 @@ def test_a_reply_recorded_after_the_withdrawal_is_recalled(
     assert recall_withdrawn_citations(store, cited_scopes, now=clock.now, actor="t") == 0
 
 
+def test_a_withdrawal_between_a_replys_rows_is_widened_to_all_it_cited(
+    store: Store, clock: FakeClock, context: IngestContext
+) -> None:  # ruling R3-1
+    first = kept(store, "Deploys happen on Tuesday.")  # team:platform
+    second = kept(store, "Acme deploys need a change ticket.", scope=ACME)
+    cited(store, first, THREAD, clock=clock)  # record_answer's first row
+    forget(store, first, context)  # commits before the second row
+    [row] = app_replies(store)
+    assert (row.included, row.named_scopes) == ([first.core.id], ["team:platform"])
+    cited(store, second, THREAD, clock=clock)  # the second row
+    shown = {first.core.id: "team:platform", second.core.id: "org:acme"}
+    assert recall_withdrawn_citations(store, shown, now=clock.now, actor="t", post=THREAD) == 0
+    [widened] = app_replies(store)
+    assert widened.id == row.id and widened.state is MessageState.RECALL
+    assert widened.included == [first.core.id, second.core.id]
+    assert widened.named_scopes == ["org:acme", "team:platform"]
+    forget(store, second, context)  # the "already holds" check now finds it
+    assert [m.id for m in app_replies(store)] == [row.id]
+    # A citation whose scope cannot be resolved makes the widened row fail closed.
+    other = kept(store, "Deploys need two approvals.")
+    cited(store, other, DIRECT, clock=clock)
+    forget(store, other, context)
+    cited_id(store, new_item_id(), DIRECT, clock)
+    recall_withdrawn_citations(
+        store, {other.core.id: "team:platform"}, now=clock.now, actor="t", post=DIRECT
+    )
+    [ghostly] = [m for m in app_replies(store) if m.transport_ref == f"slack:{DIRECT}"]
+    assert len(ghostly.included) == 2 and ghostly.named_scopes is None
+
+
 def test_a_reply_citing_only_live_items_recalls_nothing(
     store: Store, clock: FakeClock, context: IngestContext
 ) -> None:

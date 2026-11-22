@@ -97,7 +97,8 @@ def record_answer(ctx: ServerContext, answer: Answer, *, person_id: str, sent: S
     set) writes SLACK_SHOWN, and an ephemeral one nothing. Then, for a kept reply, whatever
     its status, every citation withdrawn since the answer was read has the reply recalled
     (`recall_withdrawn_citations`): a withdrawal that committed before these rows found
-    nothing to recall.
+    nothing to recall, and one that committed between two of them recalled the reply over
+    the citations recorded by then, so its row is widened to them all.
     """
     shown = answer.citations[:SHOWN_CITATIONS]
     action = _RECORDED.get(answer.status)
@@ -117,7 +118,11 @@ def record_answer(ctx: ServerContext, answer: Answer, *, person_id: str, sent: S
             )
     if sent.post is not None:
         recall_withdrawn_citations(
-            ctx.store, {c.id: c.scope for c in shown}, now=ctx.clock(), actor=person_id
+            ctx.store,
+            {c.id: c.scope for c in shown},
+            now=ctx.clock(),
+            actor=person_id,
+            post=sent.post,
         )
 
 

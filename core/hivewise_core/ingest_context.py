@@ -574,17 +574,55 @@ def recall_kept_replies(
 _WITHDRAWN = frozenset({Status.RETRACTED, Status.HELD})
 
 
+def _widen_kept_reply(store: Store, post: str, *, known: Mapping[str, str], actor: str) -> None:
+    """Widen each APP_REPLY row already written for the reply `post` to every item the
+    reply showed, as its audit rows now hold them, and record `named_scopes` again over
+    them (`known` giving the scope each citation showed; None when one stays unknown).
+
+    A withdrawal that committed between two of the reply's audit rows wrote a row naming
+    only the citations recorded by then, so its `named_scopes` left the later ones' scopes
+    out (ruling R3-1) and a later withdrawal of one of them would not find it. Called inside
+    the caller's batch, after every audit row of the reply; it writes no new row.
+    """
+    ref = f"{KEPT_REPLY_TRANSPORT}:{post}"
+    cited = [
+        shown.item_id
+        for shown in store.query_audit(related_id=post)
+        if shown.action in KEPT_REPLY_ACTIONS and shown.item_id is not None
+    ]
+    rows: dict[str, OutboxMessage] = {}
+    for item_id in dict.fromkeys(cited):
+        for message in store.list_messages(names_item=item_id, kind=MessageKind.APP_REPLY):
+            if message.transport_ref == ref:
+                rows[message.id] = message
+    for message in rows.values():
+        included = list(dict.fromkeys([*message.included, *cited]))
+        if included == message.included:
+            continue
+        widened = message.replace(included=included)
+        scopes = named_scopes(store, widened, known=known)
+        store.put_message(widened.replace(named_scopes=scopes), actor=actor)
+
+
 def recall_withdrawn_citations(
-    store: Store, cited: Mapping[str, str], *, now: datetime, actor: str
+    store: Store,
+    cited: Mapping[str, str],
+    *,
+    now: datetime,
+    actor: str,
+    post: str | None = None,
 ) -> int:
     """Recall the kept replies of each citation a reply showed that is withdrawn now; how
-    many APP_REPLY rows it wrote. `cited` maps each citation id to the scope it showed.
+    many APP_REPLY rows it wrote. `cited` maps each citation id to the scope it showed, and
+    `post` is the reply's `<channel>:<ts>`, when it is known.
 
     In one batch, for each id in order whose row is gone, retracted or held,
     `recall_kept_replies` with the row's scope when it has one, else `cited`'s. It closes the
     race in which a withdrawal from another process commits between the answer's read and
     the reply's audit rows, so the withdrawal's own batch found no reply to recall; the
     "already holds" check keeps one that committed after those rows from writing a second.
+    Then, given `post`, a row a withdrawal wrote between two of the reply's audit rows is
+    widened to every citation the reply showed (`_widen_kept_reply`), in the same batch.
     """
     written = 0
     with store.batch():
@@ -594,6 +632,8 @@ def recall_withdrawn_citations(
                 continue
             scope = shown if item is None else str(item.core.scope)
             written += recall_kept_replies(store, item_id, now=now, actor=actor, scope=scope)
+        if post is not None:
+            _widen_kept_reply(store, post, known=cited, actor=actor)
     return written
 
 
