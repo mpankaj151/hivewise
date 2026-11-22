@@ -507,6 +507,14 @@ class SqliteStore(ActingFor):
         with self._tx():
             plan = self._plan_insert(items, now)
             refuse_erased(self, [p for i in plan.created.values() for p in persons_named(i)])
+            for promoted in plan.promoted:
+                # A promotion writes the incoming question state over the stored one.
+                kept = self._load(self._require(promoted.core.id), None)
+                refuse_erased(
+                    self,
+                    persons_named(promoted.question_state),
+                    persons_named(kept.question_state),
+                )
             missing = {k: item for k, item in plan.created.items() if k not in vectors}
             vectors |= self._vectors_by_id(missing)
             # Event validation runs before any write; a failure anywhere rolls the batch back.
@@ -1729,7 +1737,8 @@ class SqliteStore(ActingFor):
     def delete_notices_to(self, recipient: str, *, actor: str) -> int:
         with self._tx():
             cursor = self._conn.execute("DELETE FROM notices WHERE recipient = ?", (recipient,))
-            self._audit_write(actor, "delete_notices_to", None, recipient)
+            if cursor.rowcount > 0:
+                self._audit_write(actor, "delete_notices_to", None, recipient)
         return cursor.rowcount
 
     def delete_person(self, person_id: str, *, actor: str) -> bool:

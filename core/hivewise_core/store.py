@@ -303,7 +303,8 @@ class Store(Protocol):
 
     def delete_notices_to(self, recipient: str, *, actor: str) -> int:
         """Delete every notice addressed to `recipient`, dismissed or not; how many. Audited
-        `delete_notices_to` with item_id None and the recipient as related_id."""
+        `delete_notices_to` with item_id None and the recipient as related_id, only when one
+        went."""
         ...
 
     def delete_person(self, person_id: str, *, actor: str) -> bool:
@@ -755,8 +756,11 @@ def erasable_ids(person_ids: Collection[str]) -> list[str]:
     """The ids mark_erased adds, each once, in the order given, for every adapter.
 
     StoreError, naming no id, unless each is one line of 1 to ERASED_ID_MAX characters with
-    no control or format character.
+    no control or format character. A bare string is refused too, not read as its
+    characters.
     """
+    if isinstance(person_ids, str):
+        raise StoreError("mark_erased refuses an id that is not one line")
     for person_id in person_ids:
         if not 1 <= len(person_id) <= ERASED_ID_MAX or one_line_safe(person_id) != person_id:
             raise StoreError("mark_erased refuses an id that is not one line")

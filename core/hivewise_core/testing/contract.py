@@ -140,6 +140,7 @@ _BOB_QUESTION = new_item_id()
 _BOB_ITEM = new_item_id()
 _BOB_DISPUTE = new_item_id()
 _BOB_BOT = new_item_id()
+_BOB_ASKED = new_item_id()
 _NEW_ITEM = new_item_id()
 
 
@@ -150,19 +151,23 @@ def _bobs(status: Status = Status.ACTIVE, **overrides: Any) -> Item:
     return make_item(status, author=BOB, **overrides)
 
 
-def _bobs_question(item_id: str, state: QuestionState) -> Item:
-    """An active open question Bob asked, in the state given."""
+def _bobs_question(
+    item_id: str, state: QuestionState | None, status: Status = Status.ACTIVE, asker: str = "p2"
+) -> Item:
+    """An open question Bob wrote, asked by `asker` (Bob by default), in the state given."""
     return _bobs(
+        status,
         id=item_id,
         kind=Kind.OPEN_QUESTION,
         claim="When is the deploy window?",
-        question=QuestionCore(asked_by="p2", asked_at=T0, origin_link="kb://ask/9"),
+        question=QuestionCore(asked_by=asker, asked_at=T0, origin_link="kb://ask/9"),
     ).replace(question_state=state)
 
 
 def _erased_setup(store: Store) -> None:
     """Alice's and Bob's persons, and the rows the guarded writes act on, made before Alice is
-    erased: Bob's candidate, open question and item, a dispute Bob owns, and a bot he owns."""
+    erased: Bob's candidate, open question and item, a dispute Bob owns, a bot he owns, and
+    a candidate question he asked and approved, which an insert would promote."""
     store.put_person(ALICE_PERSON, actor="t")
     store.put_person(BOB_PERSON, actor="t")
     store.put_candidate(_bobs(Status.CANDIDATE, id=_BOB_CANDIDATE, claim="Bob's queued claim."))
@@ -178,12 +183,17 @@ def _erased_setup(store: Store) -> None:
         make_token("bot", None, token_id=_BOB_BOT, owner="p2", scopes=["team:platform"]),
         actor="t",
     )
+    store.put_candidate(_bobs_question(_BOB_ASKED, None, Status.CANDIDATE))
+    store.approve(_BOB_ASKED, "p2")
 
 
 def _erased_state(store: Store) -> tuple[object, ...]:
     """Every record a guarded write of _erased_write could change."""
     return (
-        [store.get(item_id, SOLO) for item_id in (_BOB_CANDIDATE, _BOB_QUESTION, _BOB_ITEM)],
+        [
+            store.get(item_id, SOLO)
+            for item_id in (_BOB_CANDIDATE, _BOB_QUESTION, _BOB_ITEM, _BOB_ASKED)
+        ],
         store.get(_NEW_ITEM, SOLO),
         store.list_votes(_BOB_ITEM),
         store.list_disputes(open_only=False),
@@ -202,6 +212,20 @@ def _erased_write(store: Store, write: str, clock: FakeClock) -> None:
     _erased_setup made."""
     if write == "put_candidate":
         store.put_candidate(make_item(Status.CANDIDATE, id=_NEW_ITEM, claim="Alice's new claim."))
+    elif write == "put_candidate_asker":
+        # Bob's unapproved candidate question that Alice asked: only its asker names her.
+        store.put_candidate(_bobs_question(_NEW_ITEM, None, Status.CANDIDATE, asker="p1"))
+    elif write == "insert_question_state":
+        # A new question of Bob's whose state alone names her.
+        store.insert([_bobs_question(_NEW_ITEM, QuestionState(assigned_expert="p1"))], actor="t")
+    elif write == "insert_promoted":
+        # Promoting Bob's approved candidate question with a state that names her.
+        asked = store.get(_BOB_ASKED, SOLO)
+        assert asked is not None
+        promoted = Item(
+            core=asked.core, status=Status.ACTIVE, question_state=QuestionState(answered_by="p1")
+        )
+        store.insert([promoted], actor="t")
     elif write == "edit_candidate":
         stored = store.get(_BOB_CANDIDATE, SOLO)
         assert stored is not None
@@ -269,9 +293,12 @@ def _erased_write(store: Store, write: str, clock: FakeClock) -> None:
 # table (rulings R10-1, R10-2).
 ERASED_WRITES = [
     "put_candidate",
+    "put_candidate_asker",
     "edit_candidate",
     "approve",
     "insert",
+    "insert_question_state",
+    "insert_promoted",
     "merge_author",
     "merge_corroborator",
     "update_question",
@@ -2486,6 +2513,9 @@ class StoreContract:
         before = len(store.query_audit())
 
         assert store.delete_notices_to("p1", actor="t") == 2
+        # A delete that removes nothing writes no audit row, so no id reaches the log.
+        assert store.delete_notices_to("p1", actor="t") == 0
+        assert store.delete_notices_to("nobody", actor="t") == 0
         assert store.list_notices("p1", include_dismissed=True) == []
         assert store.list_notices("p2") == [bobs]
 
@@ -2686,6 +2716,9 @@ class StoreContract:
         for bad in ("a\nb", "", "x" * 65, "a\u202eb", "p5\x00", " p5"):
             with pytest.raises(StoreError, match=refused):
                 store.mark_erased(["p5", bad], actor="t")
+        # A bare string is refused, never read as one id per character.
+        with pytest.raises(StoreError, match=refused):
+            store.mark_erased("p5", actor="t")
         assert store.erased_person_ids() == ["p1", "p3"] and not store.is_erased("p5")
         assert len(store.query_audit()) == audited
         assert store.mark_erased(["x" * 64], actor="t") == 1

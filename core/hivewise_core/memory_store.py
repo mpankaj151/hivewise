@@ -335,6 +335,9 @@ class MemoryStore(ActingFor):
             elif outcome == InsertOutcome.PROMOTED:
                 # The stored row's collections stand; the incoming copy's are ignored.
                 kept = self._rows[item.core.id].item
+                refuse_erased(
+                    self, persons_named(item.question_state), persons_named(kept.question_state)
+                )
                 staged[item.core.id] = item.model_copy(
                     update={
                         "ingested_at": now,
@@ -1208,7 +1211,8 @@ class MemoryStore(ActingFor):
         doomed = [n.id for n in self._notices.values() if n.recipient == recipient]
         for notice_id in doomed:
             del self._notices[notice_id]
-        self._audit_write(actor, "delete_notices_to", None, recipient)
+        if doomed:
+            self._audit_write(actor, "delete_notices_to", None, recipient)
         return len(doomed)
 
     def delete_person(self, person_id: str, *, actor: str) -> bool:
