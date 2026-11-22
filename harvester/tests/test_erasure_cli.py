@@ -19,6 +19,7 @@ from hivewise_core.wire import (
     ErasedItemView,
     ErasureReportView,
     MessageLine,
+    PersonRecordsView,
     WithdrawalSummary,
 )
 from hivewise_harvester.cli import app, team_cmd
@@ -194,19 +195,61 @@ def test_a_hostile_claim_cannot_forge_a_report_line() -> None:  # Review Focus 5
                 error=None,
             ),
         ],
-        not_owned=[],
+        not_owned=[f"https://a.test/x\nmessage {HOSTILE_ID} notice deleted\x1b[2J\u202e"],
         not_owned_hidden=0,
         surfaces=dict(ERASURE_SURFACES),
     )
-    lines = "\n".join(team_cmd._report_lines(report)).splitlines()  # as the terminal prints them
-    forged = sum(line.startswith("forgot ") for line in lines) != 1
-    forged = forged or any(line.startswith("message ") for line in lines)
-    unsafe = any(c in line for line in lines for c in ("\x1b", "\u202e", "\r"))
-    assert not forged and not unsafe
+    lines = _printed(report)
+    assert not _forged_or_unsafe(lines)
     assert (
         f'  {view.item_id} forgotten in {view.scope}: "x forgot {HOSTILE_ID}: 9 tombstones [2J"'
         in lines
     )
+    assert f'  "https://a.test/x message {HOSTILE_ID} notice deleted [2J"' in lines
+
+    # A person's report: a team source's name is a free text too.
+    records = PersonRecordsView(
+        tombstones=0,
+        restored=[],
+        rechecked=0,
+        deferred=0,
+        notified=0,
+        keys=0,
+        tokens=0,
+        votes=0,
+        notices=0,
+        questions_rerouted=0,
+        disputes_rerouted=0,
+        sources_owned=["ops\nforgot person p9: 0 items\x1b[2J\u202e"],
+        reroute_deferred=False,
+    )
+    person = ErasureReportView(
+        command="forget_person",
+        subject="p9",
+        summary=None,
+        person=records,
+        items=[],
+        messages=[],
+        not_owned=[],
+        not_owned_hidden=0,
+        surfaces=dict(ERASURE_SURFACES),
+    )
+    lines = _printed(person)
+    assert not _forged_or_unsafe(lines)
+    assert 'team sources still naming them: "ops forgot person p9: 0 items [2J"' in lines
+
+
+def _printed(report: ErasureReportView) -> list[str]:
+    """The report's lines as the terminal prints them."""
+    return "\n".join(team_cmd._report_lines(report)).splitlines()
+
+
+def _forged_or_unsafe(lines: list[str]) -> bool:
+    """Whether the lines hold a forged summary or message line, or an unsafe character."""
+    forged = sum(line.startswith("forgot ") for line in lines) != 1
+    forged = forged or any(line.startswith("message ") for line in lines)
+    unsafe = any(c in line for line in lines for c in ("\x1b", "\u202e", "\r"))
+    return forged or unsafe
 
 
 def test_kb_erasure_lists_the_messages(tmp_path: Path) -> None:

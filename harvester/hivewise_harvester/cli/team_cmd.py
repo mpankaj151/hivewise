@@ -539,7 +539,7 @@ def kb_retract(item_id: str, directory: DirOption = Path(".")) -> None:
             _echo_summary("retracted", model(remote.post(path, {}), WithdrawalSummary))
             return 0
 
-        return _erase_remote_or_local(solo, item_id, on_server, body)
+        return _erase_remote_or_local(solo, item_id, on_server, body, verb="retracted")
 
     if _with_remote(directory, remote_body, not_found=item_id):
         return

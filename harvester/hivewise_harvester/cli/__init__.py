@@ -884,7 +884,7 @@ def forget(
             _echo_report(report, as_json=as_json)
             return 0
 
-        return _erase_remote_or_local(solo, forgotten, on_server, body)
+        return _erase_remote_or_local(solo, forgotten, on_server, body, verb="forgot")
 
     if _with_remote(directory, remote_body, not_found=forgotten):
         return
@@ -931,18 +931,26 @@ def _erase_this_machine(solo: Solo, erase: Callable[[Solo], ErasureReportView]) 
     no local row names it), then the saved session and any sign-in in progress. One stderr
     line counts the copies and names what stays, so stdout stays the server's report.
 
-    A failure here prints its type on stderr and exits 1; the server's erasure stands.
+    A failure here prints its type on stderr and exits 1; the server's erasure stands. The
+    session and the sign-in in progress are removed even then (ruling T9-1): a rerun cannot
+    reach this step, since the server no longer holds the person.
     """
     try:
-        local = erase(solo)
-        ids = [view.item_id for view in local.items]
-        ids += [item.core.id for batch in queued(solo) for item in batch.items]
-        ids += [*refused_ids(solo), *rejected_ids(solo)]
-        dropped = drop_tombstoned(solo, ids)
-        forget_session(solo.directory)
-        forget_pending(solo.directory)
+        try:
+            local = erase(solo)
+            ids = [view.item_id for view in local.items]
+            ids += [item.core.id for batch in queued(solo) for item in batch.items]
+            ids += [*refused_ids(solo), *rejected_ids(solo)]
+            dropped = drop_tombstoned(solo, ids)
+        finally:
+            forget_session(solo.directory)
+            forget_pending(solo.directory)
     except (HivewiseError, OSError) as exc:
-        typer.echo(f"this machine's copies not removed ({type(exc).__name__})", err=True)
+        typer.echo(
+            f"this machine's copies not all removed ({type(exc).__name__}); "
+            "delete this directory to remove them",
+            err=True,
+        )
         return 1
     typer.echo(
         f"this machine: {len(local.items) + dropped} local copies removed and signed out; "

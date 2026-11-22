@@ -46,9 +46,25 @@ from hivewise_core.testing.questions import make_question, propose
 from hivewise_core.testing.scope_leaks import CAROL, Seeded
 from hivewise_core.testing.slack import FakeSlack, action_body
 from hivewise_core.wire import WithdrawalSummary
-from hivewise_harvester.keys import enrolment_url
-from hivewise_harvester.push import REFUSED_DIR, PushBatch, enqueue, payload, queued, refused_ids
-from hivewise_harvester.remote import load_session
+from hivewise_harvester import cli
+from hivewise_harvester.harvest import (
+    NEEDS_REVIEW_DIR,
+    HarvestStatus,
+    load_status,
+    save_status,
+)
+from hivewise_harvester.keys import DEVICE_KEY_FILENAME, enrolment_url, ensure_device_key
+from hivewise_harvester.push import (
+    REFUSED_DIR,
+    REJECTED_DIR,
+    PushBatch,
+    enqueue,
+    payload,
+    queued,
+    refused_ids,
+    rejected_ids,
+)
+from hivewise_harvester.remote import PendingLogin, load_pending, load_session, save_pending
 from hivewise_harvester.solo import PUSH_QUEUE_DIR, open_solo
 from hivewise_server.context import ServerContext
 from hivewise_server.routes import enrol, tokens
@@ -452,15 +468,16 @@ def test_the_printed_report_holds_no_unreadable_text(  # Review Focus 4
     assert f"  {daves.core.id} erased: not readable here" in printed
 
 
-def test_a_member_who_erases_themself_cleans_this_machine(  # decision 10
+def _member_with_copies(
     client: TestClient,
-    store: Store,
     signed_in: Callable[..., Person],
     recorded: Recorded,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: UnclosedClient(client))
+) -> tuple[MemberKb, Person, list[Item]]:
+    """Alice's member install, signed in, holding a copy of her items in every place decision
+    10 names: two local rows, one queued batch (whose item is no local row), one refused and
+    one rejected batch; and what stays: the device key, a needs-review record and the harvest
+    status with its tombstone cursor. Her kb, her person and the two rows."""
     alice = signed_in("sub-alice", name="Alice")
     directory = member_directory(tmp_path, alice)
     kb = MemberKb(directory, client, recorded)
@@ -471,25 +488,45 @@ def test_a_member_who_erases_themself_cleans_this_machine(  # decision 10
         make_item(Status.ACTIVE, claim=claim, scope=scope, author=author)
         for claim in ("Alice's laptop runs the nightly build.", "Alice pairs on Tuesdays.")
     ]
-    queued_item, refused_item = (
+    queued_item, refused_item, rejected_item = (
         make_item(Status.ACTIVE, claim=claim, scope=scope, author=author)
-        for claim in ("Alice reviews on Fridays.", "Alice ships on Mondays.")
+        for claim in ("Alice reviews on Fridays.", "Alice ships on Mondays.", "Alice pins go.")
     )
     local = open_solo(directory)
     try:
         local.store.insert(rows, actor="test")
+        ensure_device_key(local)
         enqueue(local, [queued_item], key_id="k-alice")  # its only copy: no local row
-        refused = directory / PUSH_QUEUE_DIR / REFUSED_DIR
-        refused.mkdir()
-        batch = PushBatch(id=new_item_id(), key_id="k-alice", created_at=T0, items=[refused_item])
-        (refused / f"{batch.id}.json").write_text(batch.model_dump_json())
+        for folder, item in ((REFUSED_DIR, refused_item), (REJECTED_DIR, rejected_item)):
+            kept = directory / PUSH_QUEUE_DIR / folder
+            kept.mkdir()
+            batch = PushBatch(id=new_item_id(), key_id="k-alice", created_at=T0, items=[item])
+            (kept / f"{batch.id}.json").write_text(batch.model_dump_json())
         assert len(queued(local)) == 1 and refused_ids(local) == [refused_item.core.id]
+        assert rejected_ids(local) == [rejected_item.core.id]
     finally:
         local.store.close()
+    (directory / NEEDS_REVIEW_DIR).mkdir()
+    (directory / NEEDS_REVIEW_DIR / "chunk-0.json").write_text("{}")
+    save_status(directory, HarvestStatus(tombstones_until=T0))
+    return kb, alice, rows
+
+
+def test_a_member_who_erases_themself_cleans_this_machine(  # decision 10
+    client: TestClient,
+    store: Store,
+    signed_in: Callable[..., Person],
+    recorded: Recorded,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: UnclosedClient(client))
+    kb, alice, rows = _member_with_copies(client, signed_in, recorded, tmp_path)
+    directory = kb.directory
 
     out = kb("forget", "--person", alice.person_id, "--yes")
     assert out.stderr.splitlines()[-1] == (
-        "this machine: 4 local copies removed and signed out; kb.toml, the device key, the "
+        "this machine: 5 local copies removed and signed out; kb.toml, the device key, the "
         "needs-review records and the harvest cursors remain; delete this directory to "
         "remove them"
     )
@@ -497,8 +534,38 @@ def test_a_member_who_erases_themself_cleans_this_machine(  # decision 10
     local = open_solo(directory)
     try:
         assert [local.store.get(row.core.id, INGEST_READER) for row in rows] == [None, None]
-        assert (queued(local), refused_ids(local)) == ([], [])
+        assert (queued(local), refused_ids(local), rejected_ids(local)) == ([], [], [])
     finally:
         local.store.close()
     assert load_session(directory) is None
+    # What decision 10 leaves, named in the line.
     assert (directory / "kb.toml").exists()
+    assert (directory / DEVICE_KEY_FILENAME).exists()
+    assert (directory / NEEDS_REVIEW_DIR / "chunk-0.json").exists()
+    assert load_status(directory).tombstones_until == T0
+
+
+def test_a_failed_local_erasure_still_signs_out(  # ruling T9-1
+    client: TestClient,
+    store: Store,
+    signed_in: Callable[..., Person],
+    recorded: Recorded,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: UnclosedClient(client))
+    kb, alice, _ = _member_with_copies(client, signed_in, recorded, tmp_path)
+    directory = kb.directory
+    save_pending(directory, PendingLogin(server_url=TEST_ORIGIN, created_at=T0, verifier="v" * 43))
+
+    def fails(solo: Any, item_ids: Any) -> int:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli, "drop_tombstoned", fails)
+    out = kb("forget", "--person", alice.person_id, "--yes", code=1)
+    assert out.stderr.splitlines()[-1] == (
+        "this machine's copies not all removed (OSError); delete this directory to remove them"
+    )
+    # The server's erasure stands, and no rerun could reach this step: signed out anyway.
+    assert store.get_person(alice.person_id) is None
+    assert (load_session(directory), load_pending(directory)) == (None, None)

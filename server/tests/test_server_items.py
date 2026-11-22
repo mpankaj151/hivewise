@@ -49,8 +49,10 @@ PLANTED = "AKIASYNTHETIC0000008"
 MASKED = "[REDACTED:aws-key]"
 NOT_FOUND = {"error": "not found"}
 HUMANS_ONLY = {"error": "humans_only"}
-# What a remote forget prints on stderr after it erased this machine's copy alone.
-THIS_MACHINE_ONLY = "erased on this machine only: the server holds no such item for you"
+# What a remote forget and retract print on stderr after withdrawing this machine's copy
+# alone (ruling T9-2).
+FORGOT_HERE_ONLY = "forgot on this machine only: the server holds no such item for you"
+RETRACTED_HERE_ONLY = "retracted on this machine only: the server holds no such item for you"
 # The offset message kb key revoke exits 2 with.
 NEEDS_OFFSET = "--compromised-since needs a time with a UTC offset, e.g. 2026-10-27T09:00:00+00:00"
 
@@ -442,6 +444,7 @@ def test_remote_forget_and_retract_erase_a_pre_team_local_item(
         f"forgot {forgotten.core.id}: 2 tombstones, 0 links removed, restored nothing, "
         "rechecked 0, notified 0"
     )
+    assert out.stderr.splitlines()[-1] == FORGOT_HERE_ONLY
     assert [path for path, _ in kb.requests[since:]] == [_forget_path(forgotten.core.id)]
     local = open_solo(directory)
     try:
@@ -458,6 +461,7 @@ def test_remote_forget_and_retract_erase_a_pre_team_local_item(
     assert out.stdout.splitlines() == [
         f"retracted {retracted.core.id}: 0 links removed, restored nothing, rechecked 0, notified 0"
     ]
+    assert out.stderr.splitlines()[-1] == RETRACTED_HERE_ONLY
     assert [path for path, _ in kb.requests[since:]] == [_retract_path(retracted.core.id)]
 
     # An id held in neither place keeps the server's not found, after one request each.
@@ -514,11 +518,11 @@ def test_a_refused_remote_forget_erases_only_this_machines_copy(
 
     out = kb("forget", plain.core.id)
     assert out.stdout.splitlines()[0].startswith(f"forgot {plain.core.id}: 2 tombstones, ")
-    assert out.stderr.splitlines()[-1] == THIS_MACHINE_ONLY
+    assert out.stderr.splitlines()[-1] == FORGOT_HERE_ONLY
     out = kb("forget", as_json.core.id, "--json")
     report = ErasureReportView.model_validate_json(out.stdout)
     assert (report.command, report.subject) == ("forget", as_json.core.id)
-    assert out.stderr.splitlines()[-1] == THIS_MACHINE_ONLY
+    assert out.stderr.splitlines()[-1] == FORGOT_HERE_ONLY
 
     assert [path for path, _ in kb.requests if "/v1/items/" in path] == [
         _forget_path(plain.core.id),

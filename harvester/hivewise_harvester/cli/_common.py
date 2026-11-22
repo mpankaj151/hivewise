@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -36,8 +36,12 @@ DirOption = Annotated[
 JsonOption = Annotated[bool, typer.Option("--json", help="Machine-readable output")]
 
 _BLOCKED = "blocked: this claim was forgotten and cannot be re-added by this author"
-# What a remote erasure prints on stderr when it erased this machine's copy alone.
-_THIS_MACHINE_ONLY = "erased on this machine only: the server holds no such item for you"
+
+
+def _this_machine_only(verb: Literal["forgot", "retracted"]) -> str:
+    """What a remote `kb forget` ("forgot") or `kb retract` ("retracted") prints on stderr
+    when it withdrew this machine's copy alone."""
+    return f"{verb} on this machine only: the server holds no such item for you"
 
 
 def _ensure_solo_person(solo: Solo) -> None:
@@ -90,6 +94,8 @@ def _erase_remote_or_local(
     item_id: str,
     remote_erase: Callable[[], int],
     local_erase: Callable[[Solo], int],
+    *,
+    verb: Literal["forgot", "retracted"],
 ) -> int:
     """A remote `kb forget` or `kb retract` of `item_id`: `remote_erase()`, the team server's
     erasure; and when the server answers not found but this machine's own store holds the
@@ -98,8 +104,8 @@ def _erase_remote_or_local(
     Those are a member's pre-team items, which live only here, and a person can always erase
     their own (spec Erasure). No further request is sent, and the store is the member's own,
     so no existence oracle arises. An id held in neither place keeps the server's not found.
-    A local erasure that succeeds then says so on stderr (`_THIS_MACHINE_ONLY`), so stdout
-    stays the erasure's own output, one JSON document under --json.
+    A local erasure that succeeds then says so on stderr (`_this_machine_only(verb)`), so
+    stdout stays the erasure's own output, one JSON document under --json.
     """
     try:
         return remote_erase()
@@ -108,7 +114,7 @@ def _erase_remote_or_local(
             raise
     code = _run_local(solo, local_erase)
     if code == 0:
-        typer.echo(_THIS_MACHINE_ONLY, err=True)
+        typer.echo(_this_machine_only(verb), err=True)
     return code
 
 
