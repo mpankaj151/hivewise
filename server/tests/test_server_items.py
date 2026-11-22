@@ -128,7 +128,7 @@ def test_forget_and_retract_over_http_follow_the_erasure_authority(
     # Alice forgets her own person:p1 item: a stone under each of her two keys.
     forgot = client.post(_forget_path(mine.core.id), json={}, headers=alice)
     assert forgot.status_code == 200, forgot.text
-    assert forgot.json() == _summary(mine.core.id, tombstones=2)
+    assert forgot.json()["data"]["summary"] == _summary(mine.core.id, tombstones=2)["data"]
     assert store.get(mine.core.id, INGEST_READER) is None
 
     # A re-ingest of that claim by alice, signed by her seeded key, is blocked.
@@ -205,7 +205,10 @@ def test_forget_names_the_merge_target_only_after_authority_passes(
     # Alice, its author, reads team:platform, so the answer names the target.
     forgot = client.post(_forget_path(entry), json={}, headers=alice)
     assert forgot.status_code == 200, forgot.text
-    assert forgot.json() == _summary(entry, merged=True, merged_into=target.core.id, tombstones=2)
+    assert (
+        forgot.json()["data"]["summary"]
+        == _summary(entry, merged=True, merged_into=target.core.id, tombstones=2)["data"]
+    )
     assert store.merged_entry(entry) is None
 
     # A retraction on a merged id is answered the same way. Carol's entry, since a retraction
@@ -226,7 +229,7 @@ def test_forget_names_the_merge_target_only_after_authority_passes(
     assert moved.status_code == 200, moved.text
     left = client.post(_forget_path(later), json={}, headers=alice)
     assert left.status_code == 200, left.text
-    assert left.json() == _summary(later, merged=True, tombstones=2)
+    assert left.json()["data"]["summary"] == _summary(later, merged=True, tombstones=2)["data"]
     named = target.core.id in left.text
     assert not named
     assert store.merged_entry(later) is None
@@ -250,7 +253,9 @@ def test_a_summary_names_only_readable_restored_ids(
     # answer names it nowhere and counts it in no list.
     forgot = client.post(_forget_path(org.core.id), json={}, headers=root)
     assert forgot.status_code == 200, forgot.text
-    assert forgot.json() == _summary(org.core.id, tombstones=2, unlinked=1)
+    assert (
+        forgot.json()["data"]["summary"] == _summary(org.core.id, tombstones=2, unlinked=1)["data"]
+    )
     assert _stored(store, mine.core.id).status is Status.ACTIVE
     named = mine.core.id in forgot.text
     assert not named
@@ -263,9 +268,10 @@ def test_a_summary_names_only_readable_restored_ids(
     store.link(newer.core.id, LinkType.SUPERSEDES, older.core.id, actor="test")
     own = client.post(_forget_path(newer.core.id), json={}, headers=person_bearer(issuer, "p1"))
     assert own.status_code == 200, own.text
-    assert own.json() == _summary(
+    expected = _summary(
         newer.core.id, tombstones=2, unlinked=1, restored=[older.core.id], rechecked=1
     )
+    assert own.json()["data"]["summary"] == expected["data"]
     assert _stored(store, older.core.id).status is Status.ACTIVE
 
 

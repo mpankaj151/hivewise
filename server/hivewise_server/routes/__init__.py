@@ -7,8 +7,9 @@ review route answers through `run_handler`, which keeps the order every JSON rou
 and `envelope`, the `data` envelope every serving answer is in. A human-only POST on one id
 in its path answers through `run_path_handler`, which refuses a non-human first and answers a
 malformed path id as an absent one (`path_id`); a human-only GET answers through
-`run_read_handler`, which refuses a non-human the same way. The cookie-only HTML pages share
-`PAGE_CSP_HEADERS`, `bearer_refused` and `read_form`.
+`run_read_handler`, which refuses a non-human the same way, and one on an item id in its path
+through `run_path_read_handler`. The cookie-only HTML pages share `PAGE_CSP_HEADERS`,
+`bearer_refused` and `read_form`.
 """
 
 from __future__ import annotations
@@ -281,3 +282,26 @@ async def run_path_handler[M: BaseModel](
     with caller.acting(ctx.store):
         result = handler(ctx, caller, person, target, args)
     return envelope(result, status_code=status_code)
+
+
+async def run_path_read_handler(
+    request: Request,
+    handler: Callable[[ServerContext, Caller, str, str], Result],
+    *,
+    param: str,
+    human_action: str,
+) -> Response:
+    """Answer a human-only GET on the item id in path parameter `param` with
+    `handler(ctx, caller, person, id)`'s result, in `run_path_handler`'s order without a body:
+    resolve the caller; refuse anyone but a person in person `humans_only`, audited
+    `refused_<human_action>` naming the path id only when it has an item id's shape, in its
+    own acting block; answer a path id without that shape as an absent one (`path_id`); then
+    call the handler in the caller's one acting block. A GET has no body, so nothing is
+    awaited. `path_id` admits an item id's shape only, so a person id is no `param` here."""
+    ctx = ctx_of(request)
+    caller = resolve_caller(request, ctx=ctx)
+    person = _human(ctx, caller, human_action, _id_shaped(request, param))
+    target = path_id(request, param)
+    with caller.acting(ctx.store):
+        result = handler(ctx, caller, person, target)
+    return envelope(result)

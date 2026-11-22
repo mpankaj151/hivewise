@@ -59,11 +59,11 @@ from hivewise_core.schema import (
 from hivewise_core.serving import Citation, _shadowed, kb_brief
 from hivewise_core.store import SearchQuery
 from hivewise_core.wire import (
+    ErasureReportView,
     OutboxCounts,
     QuestionCounts,
     SourceStatus,
     TeamStatus,
-    WithdrawalSummary,
 )
 from hivewise_core.withdrawal import forget_item, orphaned_held
 from hivewise_harvester import team
@@ -847,8 +847,9 @@ def forget(
     def remote_body(solo: Solo, remote: Remote) -> int:
         def on_server() -> int:
             path = "/v1/items/" + segment(item_id) + "/forget"
-            summary = model(remote.post(path, {"everyone": everyone}), WithdrawalSummary)
-            _echo_summary("forgot", summary)
+            report = model(remote.post(path, {"everyone": everyone}), ErasureReportView)
+            if report.summary is not None:
+                _echo_summary("forgot", report.summary)
             return 0
 
         return _erase_remote_or_local(solo, item_id, on_server, body)
