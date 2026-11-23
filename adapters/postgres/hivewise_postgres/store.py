@@ -43,9 +43,9 @@ reopens the connection in the store's own session settings (UTC, the pinned sear
 ROLE to the store's role) before it begins; a connection lost inside a batch fails the batch.
 
 The embedder never runs while the write lock is held on the common path, as in the SQLite
-adapter: `put_candidate` and `edit_candidate` embed before `_tx()`, and `insert` plans its
-batch once in a read transaction to embed the claims it would create, then plans again under
-the lock to decide. Inside a batch the planning pass runs under the batch's lock.
+adapter: `put_candidate`, `edit_candidate` and `restore` embed before `_tx()`, and `insert`
+plans its batch once in a read transaction to embed the claims it would create, then plans
+again under the lock to decide. Inside a batch the planning pass runs under the batch's lock.
 
 Erasure: a forgotten row is deleted with its index entries (its items_vec row by the foreign
 key's cascade), but no secure_delete equivalent exists: its text can remain in dead tuples
@@ -111,6 +111,7 @@ from hivewise_core.schema import (
     search_phrases,
 )
 from hivewise_core.store import (
+    RESTORE_NEEDS_AN_EMPTY_STORE,
     SUPERSEDE_CHAIN,
     ActingFor,
     Capabilities,
@@ -130,11 +131,13 @@ from hivewise_core.store import (
     in_chunk_order,
     in_message_order,
     insert_outcome,
+    merged_in_order,
     normalised_names,
     persons_named,
     refuse_erased,
     refuse_managed_collections,
     refuse_review_queue,
+    restore_checks,
     revoked_key,
     revoked_token,
     still_superseded,
@@ -181,6 +184,30 @@ ON CONFLICT (id) DO UPDATE SET
 # The notices naming one item, for notices_for and delete_notices_for alike. item_id is not a
 # column; a co-contributor notice's is JSON null, ->> gives SQL NULL, and it never matches.
 _NOTICE_NAMES_ITEM = "record_json ->> 'item_id' = %s"
+
+# Every table restore needs empty: all but meta, keys and audit (what `kb init` leaves), and
+# items_vec, which follows items.
+_RESTORE_EMPTY = (
+    "items",
+    "links",
+    "merged_sources",
+    "corroborations",
+    "persons",
+    "tokens",
+    "disputes",
+    "dispute_items",
+    "votes",
+    "notices",
+    "source_states",
+    "outbox",
+    "needs_review",
+    "tombstones",
+    "cursors",
+    "erased_persons",
+)
+_HOLDS_RECORDS = (
+    "SELECT " + " OR ".join(f"EXISTS (SELECT 1 FROM {t})" for t in _RESTORE_EMPTY) + " AS held"
+)
 
 
 def _in_notice_order(rows: Iterable[_Row]) -> list[Notice]:
@@ -1074,11 +1101,10 @@ class PgStore(ActingFor):
                     predecessor = self._load(row, None).replace(status=Status.ACTIVE, valid_to=None)
                     self._write(predecessor)
                     restored.append(predecessor_id)
+            secret = self._secret()
             for key in keys:
                 self._put_tombstone_row(
-                    item_id,
-                    keyed_hash(self._meta.secret, item.content_hash, key),
-                    TombstoneKind.FORGET,
+                    item_id, keyed_hash(secret, item.content_hash, key), TombstoneKind.FORGET
                 )
             self._audit_write(actor, "forget", item_id)
         return ErasureReport(
@@ -1207,8 +1233,151 @@ class PgStore(ActingFor):
             ).fetchall()
         return [self._tombstone(r) for r in rows]
 
+    def _secret(self) -> str:
+        """The KB secret, read from the meta row each time it is used, so a store opened
+        before a restore keys every tombstone under the restored secret. Inside a write it
+        reads in that write's transaction."""
+        with self._tx(write=False):
+            row = self._conn.execute("SELECT value FROM meta WHERE key = 'secret'").fetchone()
+        if row is None:
+            raise StoreError("the knowledge base holds no secret")
+        return str(row["value"])
+
     def get_meta(self) -> KBMeta:
-        return self._meta
+        return self._meta.replace(secret=self._secret())
+
+    def _holds_records(self) -> bool:
+        """Whether the schema holds anything but key records and audit rows, in the caller's
+        transaction."""
+        row = self._conn.execute(_HOLDS_RECORDS).fetchone()
+        return row is not None and bool(row["held"])
+
+    def _insert_many(self, statement: str, rows: Sequence[Sequence[Any]]) -> None:
+        """Run the statement once per row, in order, inside the caller's transaction."""
+        if rows:
+            with self._conn.cursor() as cursor:
+                cursor.executemany(statement, rows)
+
+    def restore(self, snapshot: StoreSnapshot, *, actor: str, secret: str | None = None) -> None:
+        if self._in_batch:
+            raise StoreError(RESTORE_NEEDS_AN_EMPTY_STORE)
+        # A fail-fast check before the embedding; the one that counts runs under the lock.
+        with self._tx(write=False):
+            held = self._holds_records()
+        if held:
+            raise StoreError(RESTORE_NEEDS_AN_EMPTY_STORE)
+        restore_checks(snapshot, secret)
+        vectors = self._vectors([item.core.claim for item in snapshot.items])
+        merged, corroborations = merged_in_order(snapshot)
+        # Under the writer lock, as the store's own authority.
+        with self._tx(write=True):
+            # After pg_advisory_xact_lock, so no write another connection commits slips past.
+            if self._holds_records():
+                raise StoreError(RESTORE_NEEDS_AN_EMPTY_STORE)
+            for item, vector in zip(snapshot.items, vectors, strict=True):
+                self._write(item, vector)
+            # The seq columns follow insertion order: links in list order, the merged
+            # sources and corroborations in merged_in_order.
+            self._insert_many(
+                "INSERT INTO links(from_id, type, to_id) VALUES (%s, %s, %s) "
+                "ON CONFLICT DO NOTHING",
+                [
+                    (item.core.id, link.type.value, link.to_id)
+                    for item in snapshot.items
+                    for link in item.links
+                ],
+            )
+            self._insert_many(
+                "INSERT INTO merged_sources(entry_id, target_id, item_id, author_json, "
+                "content_hash, signer_key_id, ingested_at, source_json) "
+                "VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s, %s::jsonb)",
+                [
+                    (
+                        entry.entry_id,
+                        target_id,
+                        entry.item_id,
+                        entry.author.model_dump_json(),
+                        entry.content_hash,
+                        entry.signer_key_id,
+                        entry.ingested_at,
+                        entry.source.model_dump_json(),
+                    )
+                    for target_id, entry in merged
+                ],
+            )
+            self._insert_many(
+                "INSERT INTO corroborations(entry_id, target_id, person_id, signer_key_id, "
+                "ingested_at) VALUES (%s, %s, %s, %s, %s)",
+                [
+                    (
+                        entry.entry_id,
+                        target_id,
+                        entry.person_id,
+                        entry.signer_key_id,
+                        entry.ingested_at,
+                    )
+                    for target_id, entry in corroborations
+                ],
+            )
+            self._insert_many(
+                "INSERT INTO votes(item_id, principal_id, record_json) VALUES (%s, %s, %s::jsonb)",
+                [(v.item_id, v.principal.id, v.model_dump_json()) for v in snapshot.votes],
+            )
+            # Each tombstone with its exported time, not _put_tombstone_row's clock.
+            self._insert_many(
+                "INSERT INTO tombstones(keyed_hash, item_id, kind, time) VALUES (%s, %s, %s, %s)",
+                [(t.keyed_hash, t.item_id, t.kind.value, t.time) for t in snapshot.tombstones],
+            )
+            self._insert_many(
+                "INSERT INTO cursors(connector, scope, cursor, updated_at) VALUES (%s, %s, %s, %s)",
+                [(c.connector, c.scope, c.cursor, c.updated_at) for c in snapshot.cursors],
+            )
+            self._insert_many(
+                "INSERT INTO persons(person_id, record_json) VALUES (%s, %s::jsonb)",
+                [(p.person_id, p.model_dump_json()) for p in snapshot.persons],
+            )
+            # An upsert: a key the store holds under one of these ids is replaced.
+            for key in snapshot.keys:
+                self._write_key(key)
+            for token in snapshot.tokens:
+                self._write_token(token)
+            for dispute in snapshot.disputes:
+                self._write_dispute(dispute)
+            for notice in snapshot.notices:
+                self._write_notice(notice)
+            self._insert_many(
+                "INSERT INTO source_states(name, record_json) VALUES (%s, %s::jsonb)",
+                [(s.name, s.model_dump_json()) for s in snapshot.source_states],
+            )
+            self._insert_many(
+                "INSERT INTO outbox(id, state, created_at, sent_at, record_json) "
+                "VALUES (%s, %s, %s, %s, %s::jsonb)",
+                [
+                    (m.id, m.state.value, m.created_at, m.sent_at, m.model_dump_json())
+                    for m in snapshot.messages
+                ],
+            )
+            self._insert_many(
+                "INSERT INTO needs_review(id, source, scope, created_at, record_json) "
+                "VALUES (%s, %s, %s, %s, %s::jsonb)",
+                [
+                    (c.id, c.source, c.scope, c.created_at, c.model_dump_json())
+                    for c in snapshot.needs_review
+                ],
+            )
+            # As given, after the rows the store holds: not through _stamped.
+            for event in snapshot.audit:
+                self._audit_row(event)
+            # Last, so no erased-person guard runs on the records the erasure kept.
+            self._insert_many(
+                "INSERT INTO erased_persons(person_id) VALUES (%s)",
+                [(person_id,) for person_id in snapshot.erased],
+            )
+            # The one place the secret changes; the app role's grant on every table covers it.
+            if secret is not None:
+                self._conn.execute("UPDATE meta SET value = %s WHERE key = 'secret'", (secret,))
+            # The clock is read once, here, after every other record is written.
+            self._audit_write(actor, "restore", None)
 
     def snapshot(self) -> StoreSnapshot:
         # A write transaction that writes nothing: its outermost one takes the writer lock,

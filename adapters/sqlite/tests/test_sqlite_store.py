@@ -7,13 +7,21 @@ from typing import Any
 import pytest
 
 from hivewise_core.errors import CandidateError, StoreError
+from hivewise_core.ingest_context import tombstoned
+from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.records import AuditEvent, TombstoneKind
 from hivewise_core.schema import LIVE_STATUSES, Status
 from hivewise_core.store import InsertOutcome, SearchQuery, Store
 from hivewise_core.testing.contract import StoreContract
 from hivewise_core.testing.factories import SOLO, FakeClock, make_item
-from hivewise_core.testing.portability import seed_everything
+from hivewise_core.testing.portability import (
+    forgotten_claim,
+    keyed_under_secret_of,
+    restore_under_secret_of,
+    same_secret,
+    seed_everything,
+)
 from hivewise_sqlite.store import SqliteStore
 
 
@@ -37,13 +45,15 @@ def test_reopen_sees_the_same_items(tmp_path: Path) -> None:
     first = SqliteStore(path, FakeEmbedder(16))
     item = make_item()
     first.insert([item], actor="ingest")
+    # Read before the close: get_meta reads the KB secret from the file each time.
+    meta = first.get_meta()
     first.close()
     second = SqliteStore(path, FakeEmbedder(16))
     assert second.get(item.core.id, SOLO) is not None
     assert [h.item.core.id for h in second.search(SearchQuery(text=item.core.claim), SOLO)] == [
         item.core.id
     ]
-    assert second.get_meta() == first.get_meta()
+    assert second.get_meta() == meta
 
 
 def test_find_by_content_hash_returns_live_items_in_the_scope_only() -> None:
@@ -259,6 +269,32 @@ def test_a_forget_on_another_connection_never_lands_inside_a_snapshot(
     finally:
         a.close()
         b.close()
+
+
+def test_a_store_opened_before_a_restore_keys_by_the_restored_secret(tmp_path: Path) -> None:
+    clock = FakeClock()
+    embedder = FakeEmbedder(16)
+    path = tmp_path / "kb.sqlite"
+    # A kb server, worker or serve that opened the file before the restore.
+    early = SqliteStore(path, embedder, clock=clock)
+    target = SqliteStore(path, embedder, clock=clock)
+    try:
+        source = MemoryStore(embedder, clock=clock)
+        seed_everything(source, clock)
+        snap = source.snapshot()
+        restore_under_secret_of(target, snap, source)
+
+        blocked = tombstoned(early, forgotten_claim())
+        assert blocked
+        [a] = [item for item in snap.items if item.core.claim == "Deploys are tagged on Monday."]
+        early.forget(a.core.id, actor="p1")
+        found = target.has_tombstone(keyed_under_secret_of(source, a, "person:p1")) is not None
+        assert found
+        same = same_secret(early, source)
+        assert same
+    finally:
+        early.close()
+        target.close()
 
 
 def test_a_message_the_query_filters_out_is_never_parsed() -> None:

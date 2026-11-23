@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
@@ -34,6 +36,7 @@ from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import (
     LIVE_STATUSES,
     Author,
+    Corroboration,
     Item,
     Kind,
     LinkType,
@@ -158,6 +161,17 @@ class StoreSnapshot(BaseModel):
     messages: list[OutboxMessage]  # by created_at, then id
     needs_review: list[NeedsReviewChunk]  # by created_at, then id
     erased: list[str]  # sorted
+
+
+# The ids no person may hold in the erased-persons set: `ingest` is stored as `answered_by` by
+# auto-close (matching.AUTO_CLOSER), and `server` is the actor of the server's own sweeps.
+RESERVED_PERSON_IDS: frozenset[str] = frozenset({"ingest", "server"})
+
+# A KB secret: 32 random bytes as lowercase hex, as every adapter mints it.
+KB_SECRET_PATTERN = r"^[0-9a-f]{64}$"
+
+# What restore answers for a store that holds a record, or a call inside a batch.
+RESTORE_NEEDS_AN_EMPTY_STORE = "restore takes a store that holds nothing yet"
 
 
 class Store(Protocol):
@@ -364,7 +378,8 @@ class Store(Protocol):
         Each id must be one line of 1 to 64 characters with no control or format character
         (`one_line_safe(id) == id`). Otherwise the call raises
         `StoreError("mark_erased refuses an id that is not one line")` before any write,
-        naming no id. Deletes nothing. Audited `mark_erased` with item_id None and the id as
+        naming no id; and `StoreError("mark_erased refuses a reserved id")` for an id in
+        RESERVED_PERSON_IDS. Deletes nothing. Audited `mark_erased` with item_id None and the id as
         related_id, once per id added. Only an operator restore calls it (M5b), after every
         record and item, so the records the erasure kept arrive as exported.
         """
@@ -400,6 +415,27 @@ class Store(Protocol):
         authority, which no write commits inside (BEGIN IMMEDIATE on SQLite, the writer lock
         on Postgres). It takes no reader: only an operator export calls it, and core checks
         that runner."""
+        ...
+
+    def restore(self, snapshot: StoreSnapshot, *, actor: str, secret: str | None = None) -> None:
+        """Write every record of `snapshot` as given, in one transaction, into a store that
+        holds nothing but key records and audit rows (what `kb init` leaves).
+
+        StoreError("restore takes a store that holds nothing yet") when it holds an item, a
+        person, a token, a dispute, a vote, a notice, a source state, a message, a
+        needs-review chunk, a tombstone, a cursor or an erased id; and inside a batch.
+        The emptiness check runs inside the restore's own write transaction (an earlier
+        one, before the embedding, may stay as a fail-fast). `restore_checks` runs before
+        any write. Items are written with their status,
+        valid_to, trust, flags, ingested_at, question state, signature, links (in list
+        order), merged sources and corroborations (in `merged_in_order`), each claim embedded
+        by this store's embedder before the transaction opens. Tombstones keep their times
+        and audit rows theirs and their on_behalf_of, after any row the store already holds.
+        A key the store holds under an id the snapshot also holds is replaced. No erased-
+        person guard runs: the erased set is written last. With `secret`, the store's KB
+        secret becomes it. Then one audit row `restore` (item_id None), stamped by the clock:
+        the clock is read once, for that row, after every other record is written and inside
+        the transaction. A failure writes nothing."""
         ...
 
     def counts_by_status(self, reader: Reader | None = None) -> dict[str, int]:
@@ -804,15 +840,90 @@ def erasable_ids(person_ids: Collection[str]) -> list[str]:
     """The ids mark_erased adds, each once, in the order given, for every adapter.
 
     StoreError, naming no id, unless each is one line of 1 to ERASED_ID_MAX characters with
-    no control or format character. A bare string is refused too, not read as its
-    characters.
+    no control or format character, and none is in RESERVED_PERSON_IDS. A bare string is
+    refused too, not read as its characters.
     """
     if isinstance(person_ids, str):
         raise StoreError("mark_erased refuses an id that is not one line")
     for person_id in person_ids:
         if not 1 <= len(person_id) <= ERASED_ID_MAX or one_line_safe(person_id) != person_id:
             raise StoreError("mark_erased refuses an id that is not one line")
+        if person_id in RESERVED_PERSON_IDS:
+            raise StoreError("mark_erased refuses a reserved id")
     return list(dict.fromkeys(person_ids))
+
+
+def _shares_an_id(ids: Iterable[str]) -> bool:
+    return any(count > 1 for count in Counter(ids).values())
+
+
+def restore_checks(snapshot: StoreSnapshot, secret: str | None) -> None:
+    """StoreError, with a fixed message naming no value, unless the snapshot can be written:
+    `secret` is None or `re.fullmatch(KB_SECRET_PATTERN, secret)` holds; no two items,
+    persons, keys, tokens, disputes, notices, messages or chunks share an id; every vote
+    names an item the snapshot holds; `erasable_ids(snapshot.erased)` accepts the erased
+    ids; no erased id has a Person in the snapshot. The one rule every adapter's restore runs
+    first."""
+    if secret is not None and re.fullmatch(KB_SECRET_PATTERN, secret) is None:
+        raise StoreError("restore refuses a KB secret that is not 64 hex digits")
+    keyed: list[Iterable[str]] = [
+        (item.core.id for item in snapshot.items),
+        (person.person_id for person in snapshot.persons),
+        (key.key_id for key in snapshot.keys),
+        (token.token_id for token in snapshot.tokens),
+        (dispute.id for dispute in snapshot.disputes),
+        (notice.id for notice in snapshot.notices),
+        (message.id for message in snapshot.messages),
+        (chunk.id for chunk in snapshot.needs_review),
+    ]
+    if any(_shares_an_id(ids) for ids in keyed):
+        raise StoreError("restore refuses two records under one id")
+    held = {item.core.id for item in snapshot.items}
+    if any(vote.item_id not in held for vote in snapshot.votes):
+        raise StoreError("restore refuses a vote for an item it does not hold")
+    erased = erasable_ids(snapshot.erased)
+    if not {person.person_id for person in snapshot.persons}.isdisjoint(erased):
+        raise StoreError("restore refuses an erased id that has a person record")
+
+
+def _in_entry_order[Entry: (MergedSource, Corroboration)](
+    found: Iterable[tuple[str, int, Entry]], order: Sequence[str]
+) -> list[tuple[str, Entry]]:
+    """(target id, entry) of each (target id, list position, entry), the entries `order` names
+    first, in its order, and then the rest, by target id and list position."""
+    position = {entry_id: n for n, entry_id in enumerate(order)}
+
+    def key(entry: tuple[str, int, Entry]) -> tuple[int, int, str, int]:
+        target_id, index, record = entry
+        named = position.get(record.entry_id)
+        return (0, named, "", 0) if named is not None else (1, 0, target_id, index)
+
+    return [(target_id, record) for target_id, _, record in sorted(found, key=key)]
+
+
+def merged_in_order(
+    snapshot: StoreSnapshot,
+) -> tuple[list[tuple[str, MergedSource]], list[tuple[str, Corroboration]]]:
+    """(target id, entry) of every merged source, in `merged_order`, and of every
+    corroboration, in `corroboration_order`; an entry its order does not name follows, by
+    target id and list position."""
+    merged = _in_entry_order(
+        (
+            (item.core.id, n, entry)
+            for item in snapshot.items
+            for n, entry in enumerate(item.merged_sources)
+        ),
+        snapshot.merged_order,
+    )
+    corroborations = _in_entry_order(
+        (
+            (item.core.id, n, entry)
+            for item in snapshot.items
+            for n, entry in enumerate(item.corroborated_by)
+        ),
+        snapshot.corroboration_order,
+    )
+    return merged, corroborations
 
 
 def insert_outcome(

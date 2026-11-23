@@ -8,13 +8,21 @@ import pytest
 from psycopg.rows import dict_row
 
 from hivewise_core.errors import StoreError
+from hivewise_core.ingest_context import tombstoned
+from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.records import Tombstone, TombstoneKind
 from hivewise_core.schema import LIVE_STATUSES, new_item_id
 from hivewise_core.store import SearchQuery, Store
 from hivewise_core.testing.contract import StoreContract
 from hivewise_core.testing.factories import SOLO, FakeClock, make_dispute, make_item
-from hivewise_core.testing.portability import seed_everything
+from hivewise_core.testing.portability import (
+    forgotten_claim,
+    keyed_under_secret_of,
+    restore_under_secret_of,
+    same_secret,
+    seed_everything,
+)
 from hivewise_postgres.store import PgStore
 from hivewise_postgres.testing import require_dsn
 
@@ -250,6 +258,32 @@ def test_a_forget_on_another_connection_lands_wholly_after_the_snapshot(
         watcher.close()
         a.close()
         b.close()
+
+
+def test_a_store_opened_before_a_restore_keys_by_the_restored_secret(
+    pg_schema_dsn: str, clock: FakeClock
+) -> None:
+    embedder = FakeEmbedder(16)
+    # A kb server, worker or serve that opened the schema before the restore.
+    early = PgStore(pg_schema_dsn, embedder, clock=clock)
+    target = PgStore(pg_schema_dsn, embedder, clock=clock)
+    try:
+        source = MemoryStore(embedder, clock=clock)
+        seed_everything(source, clock)
+        snap = source.snapshot()
+        restore_under_secret_of(target, snap, source)
+
+        blocked = tombstoned(early, forgotten_claim())
+        assert blocked
+        [a] = [item for item in snap.items if item.core.claim == "Deploys are tagged on Monday."]
+        early.forget(a.core.id, actor="p1")
+        found = target.has_tombstone(keyed_under_secret_of(source, a, "person:p1")) is not None
+        assert found
+        same = same_secret(early, source)
+        assert same
+    finally:
+        early.close()
+        target.close()
 
 
 def test_every_postgres_test_skips_cleanly_without_a_dsn(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -3,11 +3,14 @@ synthetic KB secret."""
 
 from __future__ import annotations
 
+import hmac
+from collections.abc import Sequence
 from datetime import timedelta
 
 from hivewise_core.ingest_context import audit
 from hivewise_core.records import (
     AuditEvent,
+    KeyRecord,
     MessageKind,
     MessageState,
     NeedsReviewChunk,
@@ -34,7 +37,7 @@ from hivewise_core.schema import (
     Status,
     new_item_id,
 )
-from hivewise_core.store import Store
+from hivewise_core.store import Store, StoreSnapshot
 from hivewise_core.testing.factories import (
     ALICE,
     ALICE_HUMAN,
@@ -385,3 +388,47 @@ def seed_everything(store: Store, clock: FakeClock) -> dict[str, list[str]]:
         "needs_review": [chunk.id for chunk in chunks],
         "erased": ["p9"],
     }
+
+
+def restore_under_secret_of(target: Store, snapshot: StoreSnapshot, source: Store) -> None:
+    """Restore the snapshot into `target`, setting its KB secret to the source store's."""
+    __tracebackhide__ = True
+    target.restore(snapshot, actor="op", secret=source.get_meta().secret)
+
+
+def keyed_under_secret_of(source: Store, item: Item, author_key: str | None) -> str:
+    """The keyed hash of the item's claim under the author key and the source store's KB
+    secret: what a tombstone keyed under that secret holds."""
+    __tracebackhide__ = True
+    return keyed_hash(source.get_meta().secret, item.content_hash, author_key)
+
+
+def same_secret(store: Store, other: Store) -> bool:
+    """Whether the two stores hold one KB secret, compared in constant time."""
+    __tracebackhide__ = True
+    return hmac.compare_digest(store.get_meta().secret, other.get_meta().secret)
+
+
+def assert_restored(
+    source: StoreSnapshot,
+    target: Store,
+    *,
+    before: int = 0,
+    extra_keys: Sequence[KeyRecord] = (),
+) -> None:
+    """Assert that `target.snapshot()` equals `source` field by field, except that
+    `audit[before:]` is `source.audit` followed by exactly one row whose action is `restore`,
+    and that `keys` is `source.keys` plus `extra_keys`, by key id.
+
+    `before` is how many audit rows the target held before the restore."""
+    restored = target.snapshot()
+    for name in StoreSnapshot.model_fields:
+        if name in ("audit", "keys"):
+            continue
+        assert getattr(restored, name) == getattr(source, name), name
+    keys = sorted([*source.keys, *extra_keys], key=lambda key: key.key_id)
+    assert restored.keys == keys
+    written = restored.audit[before:]
+    assert written[:-1] == source.audit
+    assert len(written) == len(source.audit) + 1
+    assert written[-1].action == "restore"
