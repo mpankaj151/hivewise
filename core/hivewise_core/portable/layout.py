@@ -45,7 +45,7 @@ import stat
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
-from typing import Any, Literal, overload
+from typing import Annotated, Any, Literal, overload
 
 import rfc8785
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, StrictStr, TypeAdapter
@@ -194,15 +194,17 @@ class Homes:
         return f"person:{min(message.recipients)}"
 
     def _audit(self, event: AuditEvent) -> str | None:
-        """The narrowest of the held items it names and the message its related_id names;
-        otherwise, for a row naming an item (a forgotten one's), the person it acted for;
-        otherwise None."""
+        """The narrowest of the held items it names, and the message or source state its
+        related_id names (rulings M5b-R7-1 and M5b-R5-1: `source_opted_in`, `refused_opt_in`
+        and `refused_opt_out` name a source); otherwise, for a row naming an item (a forgotten
+        one's), the person it acted for; otherwise None."""
         found = [
             homes[key]
             for key, homes in (
                 (event.item_id, self._items),
                 (event.related_id, self._items),
                 (event.related_id, self._messages),
+                (event.related_id, self._sources),
             )
             if key is not None and key in homes
         ]
@@ -443,6 +445,14 @@ def item_paths(paths: Iterable[str]) -> list[str]:
 # --- the manifest --------------------------------------------------------------------------
 
 
+# Bounds a manifest read from a file must meet, so nothing that consumes it fails on a value:
+# an integer JSON represents exactly (rfc8785 refuses a larger one), and hex digests only
+# (`hmac.compare_digest` refuses a non-ASCII str).
+_Count = Annotated[StrictInt, Field(ge=0, le=2**53 - 1)]
+_HEX64 = r"^[0-9a-f]{64}$"
+_Digest = Annotated[str, Field(pattern=_HEX64)]
+
+
 class Manifest(BaseModel):
     """What an export holds: its kind, when it was made, the counts, and the SHA-256 of each
     file's bytes. `check` is the MAC under the KB secret, which covers every other field."""
@@ -453,10 +463,10 @@ class Manifest(BaseModel):
     layout: Literal[1]
     kind: Literal["operator", "fallback"]
     created_at: AwareDatetime
-    schema_version: int
-    counts: dict[str, int]
-    files: dict[str, str]  # relative path -> sha256 hex of the file's bytes
-    check: str | None = None
+    schema_version: _Count
+    counts: dict[str, _Count]
+    files: dict[str, _Digest]  # relative path -> sha256 hex of the file's bytes
+    check: _Digest | None = None
 
 
 def manifest_mac(secret: str, manifest: Manifest) -> str:
@@ -572,11 +582,13 @@ def replace_tree(root: Path, files: Mapping[str, str], manifest: Manifest) -> No
     `<name>.old-<8 hex>`, the new one renamed in, and the old one removed. PortableError, with
     nothing renamed or deleted, for an existing `root` that is not a directory holding a
     `fallback` manifest: a regular file, a symlink, a directory of anything else, or an
-    operator export.
+    operator export. After the guard it removes the leftovers of a crashed run
+    (`clear_leftovers`), so callers serialise regenerations of one root: a second run at once
+    would remove the first's partial tree.
     """
-    clear_leftovers(root)
     if os.path.lexists(root) and not _holds_fallback(root):
         raise PortableError("the path holds something that is not a plain-file export")
+    clear_leftovers(root)
     partial = _build(root, files, manifest)
     if not os.path.lexists(root):
         _move_in(partial, root)
@@ -620,9 +632,11 @@ def _open_root(root: Path) -> int:
     return fd
 
 
-def _read_at(root_fd: int, relative: str, limit: int) -> bytes:
-    """The bytes of a regular file of at most `limit` bytes at `relative` under the root's
-    descriptor, opened one segment at a time without following a link or blocking."""
+def _read_at(root_fd: int, relative: str, limit: int) -> tuple[bytes, tuple[int, int]]:
+    """The bytes and the `(st_dev, st_ino)` of a regular file of at most `limit` bytes at
+    `relative` under the root's descriptor, opened one segment at a time without following a
+    link or blocking. A file with more than one name is refused: a hard link can name a file
+    from outside the archive, or one file many times."""
     *parts, name = relative.split("/")
     descriptors: list[int] = []
     try:
@@ -637,10 +651,12 @@ def _read_at(root_fd: int, relative: str, limit: int) -> bytes:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise _Refused
+        if info.st_nlink != 1:
+            raise _Refused
         data = _read(fd, limit + 1)
         if len(data) > limit:
             raise _Refused
-        return data
+        return data, (info.st_dev, info.st_ino)
     finally:
         for descriptor in reversed(descriptors):
             os.close(descriptor)
@@ -662,7 +678,7 @@ def read_manifest(root: Path) -> Manifest:
 def _read_manifest(root: Path) -> Manifest:
     root_fd = _open_root(root)
     try:
-        data = _read_at(root_fd, MANIFEST, MAX_MANIFEST_BYTES)
+        data, _ = _read_at(root_fd, MANIFEST, MAX_MANIFEST_BYTES)
     finally:
         os.close(root_fd)
     return Manifest.model_validate_json(data)
@@ -676,7 +692,9 @@ def read_tree(
     Every listed path is checked before any is opened. PortableError("the archive is
     damaged"), raised outside every handler, for a path that could leave the archive, a file
     that is missing, a link, not regular, over `MAX_FILE_BYTES`, not UTF-8, or whose SHA-256
-    is not the manifest's.
+    is not the manifest's, and for a file with another name or read twice (a hard link, or
+    one file reached by two paths), so the tree reads at most `MAX_FILE_BYTES` per listed
+    file, each a distinct file.
     """
     try:
         files: dict[str, str] | None = _read_tree(root, manifest, only)
@@ -694,10 +712,14 @@ def _read_tree(root: Path, manifest: Manifest, only: Collection[str] | None) -> 
     root_fd = _open_root(root)
     try:
         files: dict[str, str] = {}
+        seen: set[tuple[int, int]] = set()
         for path, expected in manifest.files.items():
             if chosen is not None and path not in chosen:
                 continue
-            data = _read_at(root_fd, path, MAX_FILE_BYTES)
+            data, identity = _read_at(root_fd, path, MAX_FILE_BYTES)
+            if identity in seen:
+                raise _Refused
+            seen.add(identity)
             if hashlib.sha256(data).hexdigest() != expected:
                 raise _Refused
             files[path] = data.decode("utf-8")

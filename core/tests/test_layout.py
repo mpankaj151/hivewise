@@ -344,6 +344,19 @@ def test_scoped_records_sit_in_their_scope_directory() -> None:  # ruling M5b-R7
     seed_note = next(n for n, e in seqs.items() if e.action == "seed_note")
     assert put_keys and all(where[n] == "records/audit/000000.jsonl" for n in put_keys)
     assert where[seed_note] == "records/audit/000000.jsonl"
+    opted_in = AuditEvent(
+        time=T0,
+        actor="p1",
+        on_behalf_of=None,
+        action="source_opted_in",
+        item_id=None,
+        related_id="standup",
+    )
+    with_source_row = tree_files(snap.model_copy(update={"audit": [*snap.audit, opted_in]}))
+    assert homes.of(opted_in) == "team:platform"  # standup's scope (ruling M5b-R5-1)
+    assert _audit_homes(with_source_row)[len(snap.audit)] == (
+        "scopes/team/platform/audit/000000.jsonl"
+    )
 
     # Cursors and source states under their own scope.
     for cursor in snap.cursors:
@@ -539,6 +552,56 @@ def test_a_symlink_or_an_oversized_file_is_refused(
     assert str(no_manifest.value) == "not a hivewise export"
 
 
+def test_a_hard_link_is_refused(tmp_path: Path) -> None:
+    root, manifest, _ = _small_archive(tmp_path)
+    secret_file = tmp_path / "elsewhere"
+    secret_file.write_text("outside text\n")
+    os.link(secret_file, root / "hard.json")
+    _damaged(root, manifest, {"hard.json": hashlib.sha256(b"outside text\n").hexdigest()})
+
+    twin = b"one file, two names\n"
+    (root / "twin-a.json").write_bytes(twin)
+    os.link(root / "twin-a.json", root / "twin-b.json")
+    digest = hashlib.sha256(twin).hexdigest()
+    _damaged(root, manifest, {"twin-a.json": digest, "twin-b.json": digest})
+    assert read_tree(root, manifest) == {"records/erased.json": "[]\n"}
+
+
+def test_a_manifest_out_of_bounds_is_refused(tmp_path: Path) -> None:
+    root, manifest, _ = _small_archive(tmp_path)
+    valid = json.loads((root / MANIFEST).read_text())
+    huge = 2**60
+    for change in (
+        {"counts": {"a": huge}},
+        {"counts": {"a": 2**53}},
+        {"counts": {"a": -1}},
+        {"counts": {"a": 1.0}},
+        {"counts": {"a": "1"}},
+        {"counts": {"a": True}},
+        {"schema_version": huge},
+        {"schema_version": -1},
+        {"check": "\u00e9" * 64},
+        {"check": "A" * 64},
+        {"check": "a" * 63},
+        {"files": {"records/erased.json": "\u00e9" * 64}},
+        {"files": {"records/erased.json": "0" * 65}},
+    ):
+        (root / MANIFEST).write_text(json.dumps(valid | change))
+        with pytest.raises(PortableError) as caught:
+            read_manifest(root)
+        leaked = str(huge) in str(caught.value)
+        assert not leaked
+        assert str(caught.value) == "not a hivewise export", change
+        assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+    # At the bounds: read, and its MAC computes.
+    edge = valid | {"counts": {"a": 2**53 - 1, "b": 0}, "check": "f" * 64}
+    (root / MANIFEST).write_text(json.dumps(edge))
+    read = read_manifest(root)
+    assert read.counts == {"a": 2**53 - 1, "b": 0}
+    assert re.fullmatch(r"[0-9a-f]{64}", _mac(SYNTHETIC_SECRET, read))
+
+
 # --- the MAC -------------------------------------------------------------------------------
 
 
@@ -605,8 +668,10 @@ def test_replace_tree_swaps_and_keeps_no_history(tmp_path: Path) -> None:
     plain = tmp_path / "plain"
     plain.mkdir()
     (plain / "notes.txt").write_text("mine")
+    (tmp_path / "plain.partial-0123abcd").mkdir()
     refuses(plain)
     assert (plain / "notes.txt").read_text() == "mine"
+    assert (tmp_path / "plain.partial-0123abcd").is_dir()
 
     operator = tmp_path / "operator"
     write_tree(operator, old_files, _manifest(old_files, "operator"))
