@@ -379,9 +379,10 @@ class Store(Protocol):
         (`one_line_safe(id) == id`). Otherwise the call raises
         `StoreError("mark_erased refuses an id that is not one line")` before any write,
         naming no id; and `StoreError("mark_erased refuses a reserved id")` for an id in
-        RESERVED_PERSON_IDS. Deletes nothing. Audited `mark_erased` with item_id None and the id as
-        related_id, once per id added. Only an operator restore calls it (M5b), after every
-        record and item, so the records the erasure kept arrive as exported.
+        RESERVED_PERSON_IDS. Deletes nothing. Audited `mark_erased` with item_id None and the
+        id as related_id, once per id added. No restore calls it: `restore` writes the erased
+        set itself, last in its own transaction, under the same id rule (`erasable_ids`, run
+        by `restore_checks`), and audits it only through the snapshot's own rows.
         """
         ...
 
@@ -853,7 +854,7 @@ def erasable_ids(person_ids: Collection[str]) -> list[str]:
     return list(dict.fromkeys(person_ids))
 
 
-def _shares_an_id(ids: Iterable[str]) -> bool:
+def _shares_an_id(ids: Iterable[object]) -> bool:
     return any(count > 1 for count in Counter(ids).values())
 
 
@@ -863,10 +864,16 @@ def restore_checks(snapshot: StoreSnapshot, secret: str | None) -> None:
     persons, keys, tokens, disputes, notices, messages or chunks share an id; every vote
     names an item the snapshot holds; `erasable_ids(snapshot.erased)` accepts the erased
     ids; no erased id has a Person in the snapshot. The one rule every adapter's restore runs
-    first."""
+    first.
+
+    No two records share a key either where a store keeps one per key: votes by item and
+    principal, tombstones by keyed_hash, cursors by connector and scope, source states by
+    name, merged-source and corroboration entries by entry id (across both kinds), and the
+    erased ids. So every adapter refuses such a snapshot alike, before any write, rather than
+    keep one of the two or fail on its own constraint."""
     if secret is not None and re.fullmatch(KB_SECRET_PATTERN, secret) is None:
         raise StoreError("restore refuses a KB secret that is not 64 hex digits")
-    keyed: list[Iterable[str]] = [
+    keyed: list[Iterable[object]] = [
         (item.core.id for item in snapshot.items),
         (person.person_id for person in snapshot.persons),
         (key.key_id for key in snapshot.keys),
@@ -875,6 +882,19 @@ def restore_checks(snapshot: StoreSnapshot, secret: str | None) -> None:
         (notice.id for notice in snapshot.notices),
         (message.id for message in snapshot.messages),
         (chunk.id for chunk in snapshot.needs_review),
+        ((vote.item_id, vote.principal.id) for vote in snapshot.votes),
+        (stone.keyed_hash for stone in snapshot.tombstones),
+        ((cursor.connector, cursor.scope) for cursor in snapshot.cursors),
+        (state.name for state in snapshot.source_states),
+        (
+            entry_id
+            for item in snapshot.items
+            for entry_id in [
+                *(entry.entry_id for entry in item.merged_sources),
+                *(entry.entry_id for entry in item.corroborated_by),
+            ]
+        ),
+        snapshot.erased,
     ]
     if any(_shares_an_id(ids) for ids in keyed):
         raise StoreError("restore refuses two records under one id")

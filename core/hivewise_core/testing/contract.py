@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -351,6 +351,43 @@ def _secret_probe(store: Store) -> str:
 def _by_claim(snap: StoreSnapshot, claim: str) -> Item:
     [item] = [item for item in snap.items if item.core.claim == claim]
     return item
+
+
+# One write per record kind a store can hold alone, each of which makes a restore refuse it.
+# A vote, a link or a merged entry cannot be held without its item, which refuses already.
+_HOLD_ONE: dict[str, Callable[[Store], object]] = {
+    "person": lambda store: store.put_person(ALICE_PERSON, actor="x"),
+    "item": lambda store: store.insert([make_item()], actor="x"),
+    "token": lambda store: store.put_token(make_token(), actor="x"),
+    "dispute": lambda store: store.open_dispute(make_dispute(), actor="x"),
+    "notice": lambda store: store.put_notice(
+        _notice("p1", NoticeKind.CO_CONTRIBUTOR, None), actor="x"
+    ),
+    "source state": lambda store: store.put_source_state(
+        SourceState.build(name="standup", scope="team:platform", owner="p1", digest="d" * 64),
+        actor="x",
+    ),
+    "message": lambda store: store.put_message(
+        _three_messages(new_item_id(), new_item_id(), new_item_id(), new_item_id())[0],
+        actor="x",
+    ),
+    "needs-review chunk": lambda store: store.put_needs_review(
+        NeedsReviewChunk.build(
+            id=new_item_id(),
+            source="standup",
+            scope="team:platform",
+            link="meeting://standup/1",
+            chunk_index=0,
+            text='{"speaker": "S1", "text": "Rollbacks need two approvals."}',
+            error="ValidationError",
+            created_at=T0,
+        ),
+        actor="x",
+    ),
+    "tombstone": lambda store: store.put_tombstone(new_item_id(), "f" * 64, TombstoneKind.FORGET),
+    "cursor": lambda store: store.set_cursor("sessions", "person:p1", "c1"),
+    "erased id": lambda store: store.mark_erased(["p7"], actor="x"),
+}
 
 
 class StoreContract:
@@ -3215,12 +3252,17 @@ class StoreContract:
         assert store.query_audit()[:2] == held
         assert store.get_key(seeded.key_id) == seeded != clash
 
+    @pytest.mark.parametrize("kind", sorted(_HOLD_ONE))
     def test_restore_refuses_a_store_that_holds_a_record(
-        self, store: Store, embedder: FakeEmbedder, clock: FakeClock
+        self, store: Store, embedder: FakeEmbedder, clock: FakeClock, kind: str
     ) -> None:
         _, snap = _seeded_source(embedder, clock)
-        store.put_person(ALICE_PERSON, actor="x")
+        empty = store.snapshot()
+        _HOLD_ONE[kind](store)
         before = store.snapshot()
+        # The positive control: the one write made the store hold something beyond what
+        # `kb init` leaves (key records and audit rows).
+        assert before.model_copy(update={"audit": empty.audit, "keys": empty.keys}) != empty
         with pytest.raises(StoreError, match=r"^restore takes a store that holds nothing yet$"):
             store.restore(snap, actor="op")
         assert store.snapshot() == before
@@ -3334,6 +3376,48 @@ class StoreContract:
         assert store.snapshot() == empty
         kept = _secret_probe(store) == probe
         assert kept
+
+    def test_restore_refuses_two_records_under_one_key(
+        self, store: Store, embedder: FakeEmbedder, clock: FakeClock
+    ) -> None:
+        _, snap = _seeded_source(embedder, clock)
+        empty = store.snapshot()
+        b = _by_claim(snap, "Rollbacks need a ticket.")
+        merged, corroboration = b.merged_sources[0], b.corroborated_by[0]
+
+        def with_b(**update: object) -> StoreSnapshot:
+            # The snapshot with B's entries replaced.
+            twin = b.model_copy(update=update)
+            items = [twin if item.core.id == b.core.id else item for item in snap.items]
+            return snap.model_copy(update={"items": items})
+
+        # Each a key a store keeps one record under; restore_checks refuses each alike on
+        # every adapter, before any write, rather than keep one or fail on a constraint.
+        doubled = {
+            "vote": snap.model_copy(update={"votes": [*snap.votes, snap.votes[0]]}),
+            "tombstone": snap.model_copy(
+                update={"tombstones": [*snap.tombstones, snap.tombstones[0]]}
+            ),
+            "cursor": snap.model_copy(update={"cursors": [*snap.cursors, snap.cursors[0]]}),
+            "source state": snap.model_copy(
+                update={"source_states": [*snap.source_states, snap.source_states[0]]}
+            ),
+            "merged entry": with_b(merged_sources=[*b.merged_sources, merged]),
+            "entry of both kinds": with_b(
+                corroborated_by=[
+                    corroboration.model_copy(update={"entry_id": merged.entry_id}),
+                    *b.corroborated_by[1:],
+                ]
+            ),
+            "erased id": snap.model_copy(update={"erased": [*snap.erased, *snap.erased]}),
+        }
+        for kind, bad in doubled.items():
+            with pytest.raises(StoreError, match=r"^restore refuses two records under one id$"):
+                store.restore(bad, actor="op")
+            assert store.snapshot() == empty, kind
+        # The control: the snapshot itself restores.
+        store.restore(snap, actor="op")
+        assert_restored(snap, store)
 
     def test_mark_erased_refuses_a_reserved_id(self, store: Store) -> None:
         for person_ids in (["ingest"], ["p9", "server"]):

@@ -1123,6 +1123,15 @@ class SqliteStore(ActingFor):
             # After BEGIN IMMEDIATE, so no write another connection commits slips past it.
             if self._holds_records():
                 raise StoreError(RESTORE_NEEDS_AN_EMPTY_STORE)
+            # Tombstones before any item, each with its exported time, not
+            # _put_tombstone_row's clock.
+            self._conn.executemany(
+                "INSERT INTO tombstones(keyed_hash, item_id, kind, time) VALUES (?, ?, ?, ?)",
+                [
+                    (t.keyed_hash, t.item_id, t.kind.value, dt_to_s(t.time))
+                    for t in snapshot.tombstones
+                ],
+            )
             # The item writer writes each row's FTS and vector entries too.
             for item, vector in zip(snapshot.items, vectors, strict=True):
                 self._write(item, vector)
@@ -1170,14 +1179,6 @@ class SqliteStore(ActingFor):
             self._conn.executemany(
                 "INSERT INTO votes(item_id, principal_id, record_json) VALUES (?, ?, ?)",
                 [(v.item_id, v.principal.id, v.model_dump_json()) for v in snapshot.votes],
-            )
-            # Each tombstone with its exported time, not _put_tombstone_row's clock.
-            self._conn.executemany(
-                "INSERT INTO tombstones(keyed_hash, item_id, kind, time) VALUES (?, ?, ?, ?)",
-                [
-                    (t.keyed_hash, t.item_id, t.kind.value, dt_to_s(t.time))
-                    for t in snapshot.tombstones
-                ],
             )
             self._conn.executemany(
                 "INSERT INTO cursors(connector, scope, cursor, updated_at) VALUES (?, ?, ?, ?)",

@@ -1274,6 +1274,12 @@ class PgStore(ActingFor):
             # After pg_advisory_xact_lock, so no write another connection commits slips past.
             if self._holds_records():
                 raise StoreError(RESTORE_NEEDS_AN_EMPTY_STORE)
+            # Tombstones before any item, each with its exported time, not
+            # _put_tombstone_row's clock.
+            self._insert_many(
+                "INSERT INTO tombstones(keyed_hash, item_id, kind, time) VALUES (%s, %s, %s, %s)",
+                [(t.keyed_hash, t.item_id, t.kind.value, t.time) for t in snapshot.tombstones],
+            )
             for item, vector in zip(snapshot.items, vectors, strict=True):
                 self._write(item, vector)
             # The seq columns follow insertion order: links in list order, the merged
@@ -1322,11 +1328,6 @@ class PgStore(ActingFor):
             self._insert_many(
                 "INSERT INTO votes(item_id, principal_id, record_json) VALUES (%s, %s, %s::jsonb)",
                 [(v.item_id, v.principal.id, v.model_dump_json()) for v in snapshot.votes],
-            )
-            # Each tombstone with its exported time, not _put_tombstone_row's clock.
-            self._insert_many(
-                "INSERT INTO tombstones(keyed_hash, item_id, kind, time) VALUES (%s, %s, %s, %s)",
-                [(t.keyed_hash, t.item_id, t.kind.value, t.time) for t in snapshot.tombstones],
             )
             self._insert_many(
                 "INSERT INTO cursors(connector, scope, cursor, updated_at) VALUES (%s, %s, %s, %s)",
