@@ -1,13 +1,18 @@
 """Deterministic redaction. Every value in this file is synthetic."""
 
 import random
+import re
+import string
 import time
+from collections.abc import Iterator
 
 import pytest
 
 from hivewise_core.errors import RedactionError
 from hivewise_core.privacy import redact
 from hivewise_core.privacy.redact import (
+    _EMAIL,
+    _EMAIL_LOCAL,
     RULES,
     _email_matches,
     iban_ok,
@@ -339,7 +344,7 @@ def test_rule_failure_raises_redaction_error_without_the_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class Exploding:
-        def finditer(self, *args: object, **kwargs: object) -> str:
+        def finditer(self, *args: object, **kwargs: object) -> Iterator[re.Match[str]]:
             raise RuntimeError("boom <secret>")
 
     monkeypatch.setattr(redact, "RULES", (RULES[0]._replace(pattern=Exploding()), *RULES[1:]))
@@ -486,15 +491,26 @@ EMAIL_CASES = [
     "a@b..com",
     "a@-b.com.",
     "a@b.cd.ef-gh.ij",
-    "é@b.com x@é.com",
+    "\u00e9@b.com x@\u00e9.com",
 ]
+
+
+def test_the_email_walk_rests_on_the_pattern_as_written() -> None:
+    # `_email_matches` gives finditer's matches only while "@" is in neither character
+    # class, the local-part set is the pattern's own class, and no flag is set.
+    assert "@" not in _EMAIL_LOCAL
+    assert frozenset(string.ascii_letters + string.digits + "._%+-") == _EMAIL_LOCAL
+    assert _EMAIL.pattern.pattern == r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+    assert _EMAIL.pattern.flags == re.UNICODE
 
 
 def test_email_matches_are_the_patterns_own() -> None:
     rule = next(r for r in RULES if r.label == "email")
     rng = random.Random(7)
-    alphabet = "ab.@-_%+1 Z\né"
-    drawn = ["".join(rng.choice(alphabet) for _ in range(rng.randint(0, 24))) for _ in range(2000)]
+    # The Kelvin sign and the long s match [A-Za-z] only under IGNORECASE, and the
+    # Arabic-Indic one matches only \d: the pattern uses neither, so all three are outside.
+    alphabet = [*"ab.@-_%+1 Z\n\u00e9[:", "@@", "\u212a", "\u017f", "\u0661"]
+    drawn = ["".join(rng.choice(alphabet) for _ in range(rng.randint(0, 60))) for _ in range(2000)]
     for text in [*EMAIL_CASES, *drawn]:
         found = [m.span() for m in _email_matches(text)]
         assert found == [m.span() for m in rule.pattern.finditer(text)], text
@@ -508,14 +524,16 @@ def test_glued_addresses_are_both_masked() -> None:
 
 def test_redact_text_is_linear_on_a_run_with_no_at() -> None:
     # 7.5 s before the email rule walked the @s, 0.05 s after (measured 2026-11-22).
+    def seconds(text: str) -> float:
+        started = time.monotonic()
+        assert redact_text(text).text == text
+        return time.monotonic() - started
+
     text = ("." + "a" * 63) * 1600  # ~100k characters, no match
-    started = time.monotonic()
-    assert redact_text(text).text == text
-    assert time.monotonic() - started < 1.0
-    longer = text * 4  # four times the length stays under 2.0 s
-    started = time.monotonic()
-    assert redact_text(longer).text == longer
-    assert time.monotonic() - started < 2.0
+    once = seconds(text)
+    assert once < 1.0
+    # Four times the length: linear takes about 4x, quadratic 16x; 10x plus 0.1 s is slack.
+    assert seconds(text * 4) < 10 * once + 0.1
 
 
 def test_redact_line_is_the_one_reason_rule() -> None:
