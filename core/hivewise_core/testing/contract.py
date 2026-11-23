@@ -2971,6 +2971,38 @@ class StoreContract:
 
         assert snap.audit == store.query_audit()
 
+        # Every other record as the store's public readers give it, field for field.
+        assert snap.persons == store.list_persons()
+        assert snap.keys == [store.get_key(key.key_id) for key in snap.keys]
+        assert snap.keys == sorted(
+            (key for person_id in ("p1", "p2") for key in store.list_keys(person_id)),
+            key=lambda k: k.key_id,
+        )
+        assert snap.tokens == [store.get_token(token.token_id) for token in snap.tokens]
+        assert snap.disputes == store.list_disputes(open_only=False)
+        recipients = sorted({notice.recipient for notice in snap.notices})
+        assert snap.notices == sorted(
+            (
+                notice
+                for recipient in recipients
+                for notice in store.list_notices(recipient, include_dismissed=True)
+            ),
+            key=lambda n: (n.created_at, n.id),
+        )
+        assert snap.source_states == store.list_source_states()
+        assert snap.messages == store.list_messages()
+        assert snap.needs_review == store.list_needs_review("standup")
+        assert snap.cursors == [store.get_cursor(c.connector, c.scope) for c in snap.cursors]
+        assert snap.tombstones == sorted(
+            store.tombstones_since(T0), key=lambda t: (t.time, t.keyed_hash)
+        )
+        assert snap.tombstones == [store.has_tombstone(t.keyed_hash) for t in snap.tombstones]
+        assert snap.votes == sorted(
+            (vote for item in snap.items for vote in store.list_votes(item.core.id)),
+            key=lambda v: (v.item_id, v.principal.id),
+        )
+        assert snap.erased == store.erased_person_ids()
+
         # Every item as an unrestricted get gives it: links, merged entries, corroborations
         # and question state included, each held by some item.
         unrestricted = Reader(person_id="store", scopes=None)

@@ -211,6 +211,7 @@ def test_a_forget_on_another_connection_lands_wholly_after_the_snapshot(
 
         thread = threading.Thread(target=forget_from_b, daemon=True)
         original = a._snapshot_tombstones
+        waited: list[bool] = []
 
         def hooked() -> list[Tombstone]:
             # Between the snapshot's item read and its tombstone read, B forgets A: B waits on
@@ -220,12 +221,15 @@ def test_a_forget_on_another_connection_lands_wholly_after_the_snapshot(
             pid = b._conn.info.backend_pid
             while thread.is_alive() and time.monotonic() < deadline:
                 if _waits_now(watcher, pid):
+                    waited.append(True)
                     break
                 time.sleep(0.05)
             return original()
 
         monkeypatch.setattr(a, "_snapshot_tombstones", hooked)
         snap = a.snapshot()
+        # B came to wait on the writer lock the snapshot held, before it read anything.
+        assert waited == [True]
         thread.join(10)
         assert not thread.is_alive() and raised == []
 

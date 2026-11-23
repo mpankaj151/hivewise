@@ -57,6 +57,7 @@ Thread use: one connection, used by one thread at a time.
 from __future__ import annotations
 
 import uuid
+from collections import defaultdict
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -398,19 +399,20 @@ class PgStore(ActingFor):
         )
         return [self._merged_source(r) for r in rows]
 
+    @staticmethod
+    def _corroboration(row: _Row) -> Corroboration:
+        return Corroboration(
+            entry_id=row["entry_id"],
+            person_id=row["person_id"],
+            signer_key_id=row["signer_key_id"],
+            ingested_at=row["ingested_at"],
+        )
+
     def _corroborations(self, item_id: str) -> list[Corroboration]:
         rows = self._conn.execute(
             "SELECT * FROM corroborations WHERE target_id = %s ORDER BY seq", (item_id,)
         )
-        return [
-            Corroboration(
-                entry_id=r["entry_id"],
-                person_id=r["person_id"],
-                signer_key_id=r["signer_key_id"],
-                ingested_at=r["ingested_at"],
-            )
-            for r in rows
-        ]
+        return [self._corroboration(r) for r in rows]
 
     def _scope_of(self, item_id: str) -> str | None:
         row = self._conn.execute("SELECT scope FROM items WHERE id = %s", (item_id,)).fetchone()
@@ -421,6 +423,40 @@ class PgStore(ActingFor):
         return row_to_item(
             row, self._links(item_id, reader), self._merged(item_id), self._corroborations(item_id)
         )
+
+    def _load_many(self, rows: Sequence[_Row], reader: Reader | None) -> list[Item]:
+        """Each row as `_load` gives it, in the order given, with one query each for every
+        row's links, merged sources and corroborations rather than three per row."""
+        ids = [row["id"] for row in rows]
+        if not ids:
+            return []
+        links: defaultdict[str, list[Link]] = defaultdict(list)
+        for r in self._conn.execute(
+            "SELECT l.from_id, l.type, l.to_id, i.scope FROM links l "
+            "JOIN items i ON i.id = l.to_id "
+            "WHERE l.from_id = ANY(%s::text[]) ORDER BY l.from_id, l.seq",
+            (ids,),
+        ):
+            if reader is None or reader.can_read(str(r["scope"])):
+                links[r["from_id"]].append(Link(type=LinkType(r["type"]), to_id=r["to_id"]))
+        merged: defaultdict[str, list[MergedSource]] = defaultdict(list)
+        for r in self._conn.execute(
+            "SELECT * FROM merged_sources WHERE target_id = ANY(%s::text[]) "
+            "ORDER BY target_id, seq",
+            (ids,),
+        ):
+            merged[r["target_id"]].append(self._merged_source(r))
+        corroborations: defaultdict[str, list[Corroboration]] = defaultdict(list)
+        for r in self._conn.execute(
+            "SELECT * FROM corroborations WHERE target_id = ANY(%s::text[]) "
+            "ORDER BY target_id, seq",
+            (ids,),
+        ):
+            corroborations[r["target_id"]].append(self._corroboration(r))
+        return [
+            row_to_item(row, links[row["id"]], merged[row["id"]], corroborations[row["id"]])
+            for row in rows
+        ]
 
     def _vectors(self, texts: Sequence[str]) -> list[Vector]:
         if not texts:
@@ -748,7 +784,7 @@ class PgStore(ActingFor):
             rows = self._conn.execute(
                 f"SELECT * FROM items WHERE {where} ORDER BY id", params
             ).fetchall()
-            return [self._load(r, reader) for r in rows]
+            return self._load_many(rows, reader)
 
     def _filtered(self, query: SearchQuery, reader: Reader) -> list[_Row]:
         """Every row the query's filters and the reader's scopes allow, in browse order."""
@@ -1208,7 +1244,7 @@ class PgStore(ActingFor):
 
     def _snapshot_items(self) -> list[Item]:
         rows = self._conn.execute("SELECT * FROM items ORDER BY id").fetchall()
-        return [self._load(r, None) for r in rows]
+        return self._load_many(rows, None)
 
     def _entry_order(self, table: str) -> list[str]:
         """The table's entry ids by seq: the order merge appended them across every target,
