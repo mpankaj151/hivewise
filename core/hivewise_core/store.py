@@ -138,6 +138,28 @@ class Capabilities(BaseModel):
     history_rewrite: bool
 
 
+class StoreSnapshot(BaseModel):
+    """Everything a store holds but its KB secret and its derived indexes."""
+
+    items: list[Item]  # every row, any status, with every link, by id
+    # every merged-source entry id, in the order merge appended them across every target
+    merged_order: list[str]
+    corroboration_order: list[str]  # every corroboration entry id, in that order
+    votes: list[Vote]  # by item id, then principal id
+    audit: list[AuditEvent]  # in the order written
+    tombstones: list[Tombstone]  # by time, then keyed_hash
+    cursors: list[ConnectorState]  # by connector, then scope
+    persons: list[Person]  # by person_id
+    keys: list[KeyRecord]  # by key_id
+    tokens: list[TokenRecord]  # by token_id
+    disputes: list[Dispute]  # by opened_at, then id; closed ones too
+    notices: list[Notice]  # by created_at, then id; dismissed ones too
+    source_states: list[SourceState]  # by name
+    messages: list[OutboxMessage]  # by created_at, then id
+    needs_review: list[NeedsReviewChunk]  # by created_at, then id
+    erased: list[str]  # sorted
+
+
 class Store(Protocol):
     """The spec's store interface as far as M3b needs it.
 
@@ -245,6 +267,15 @@ class Store(Protocol):
         ...
 
     def history(self, item_id: str, reader: Reader) -> list[HistoryEntry]: ...
+    def list_items(
+        self, reader: Reader, *, statuses: Collection[Status], scopes: Collection[str] | None = None
+    ) -> list[Item]:
+        """Every item with one of `statuses` in a scope `reader` reads, and in `scopes` when
+        given, by id, with no cap; each as `get` gives it to that reader. The scope filter
+        runs in the query. An empty `scopes` or `statuses` lists none. StoreError when a
+        restricted reader asks for CANDIDATE or EXPIRED: those are private review queues."""
+        ...
+
     def find_by_content_hash(self, content_hash: str, scope: str) -> list[Item]:
         """Live items in `scope` whose content_hash matches, ascending id."""
         ...
@@ -364,6 +395,13 @@ class Store(Protocol):
     def has_tombstone(self, keyed_hash: str) -> Tombstone | None: ...
     def tombstones_since(self, since: datetime) -> list[Tombstone]: ...
     def get_meta(self) -> KBMeta: ...
+    def snapshot(self) -> StoreSnapshot:
+        """Everything the store holds, read in one transaction under the store's own
+        authority, which no write commits inside (BEGIN IMMEDIATE on SQLite, the writer lock
+        on Postgres). It takes no reader: only an operator export calls it, and core checks
+        that runner."""
+        ...
+
     def counts_by_status(self, reader: Reader | None = None) -> dict[str, int]:
         """How many items, candidates included, have each status, keyed by its value, sorted.
 
@@ -656,6 +694,13 @@ def refuse_managed_collections(item: Item, operation: str) -> None:
             f"{operation} refuses {item.core.id}: it carries {', '.join(carried)}, "
             "which only link() and merge() may write"
         )
+
+
+def refuse_review_queue(reader: Reader, statuses: Collection[Status]) -> None:
+    """Raise StoreError when a restricted reader asks list_items for a candidate or expired
+    status: those are someone's private review queue. The check every adapter runs first."""
+    if reader.scopes is not None and not {Status.CANDIDATE, Status.EXPIRED}.isdisjoint(statuses):
+        raise StoreError("list_items serves no review queue")
 
 
 def normalised_names(names: Iterable[str]) -> frozenset[str]:

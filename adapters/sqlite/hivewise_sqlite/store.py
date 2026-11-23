@@ -104,6 +104,7 @@ from hivewise_core.store import (
     SearchHit,
     SearchQuery,
     Store,
+    StoreSnapshot,
     authored_by,
     closed_dispute,
     erasable_ids,
@@ -114,6 +115,7 @@ from hivewise_core.store import (
     persons_named,
     refuse_erased,
     refuse_managed_collections,
+    refuse_review_queue,
     revoked_key,
     revoked_token,
     still_superseded,
@@ -641,6 +643,26 @@ class SqliteStore(ActingFor):
             return None
         return self._load(row, reader)
 
+    def list_items(
+        self, reader: Reader, *, statuses: Collection[Status], scopes: Collection[str] | None = None
+    ) -> list[Item]:
+        refuse_review_queue(reader, statuses)
+        wanted = sorted({Status(s).value for s in statuses})
+        allowed: set[str] | None = None if reader.scopes is None else set(reader.scopes)
+        if scopes is not None:
+            allowed = set(scopes) if allowed is None else allowed & set(scopes)
+        if not wanted or allowed == set():
+            return []
+        where = f"status IN ({_marks(len(wanted))})"
+        params: list[Any] = list(wanted)
+        if allowed is not None:
+            where += f" AND scope IN ({_marks(len(allowed))})"
+            params.extend(sorted(allowed))
+        rows = self._conn.execute(
+            f"SELECT * FROM items WHERE {where} ORDER BY id", params
+        ).fetchall()
+        return [self._load(r, reader) for r in rows]
+
     def _filtered(self, query: SearchQuery, reader: Reader) -> list[sqlite3.Row]:
         """Every row the query's filters and the reader's scopes allow, in browse order."""
         statuses = query.statuses
@@ -1048,6 +1070,89 @@ class SqliteStore(ActingFor):
 
     def get_meta(self) -> KBMeta:
         return self._meta
+
+    def _entry_order(self, table: str) -> list[str]:
+        """The table's entry ids by rowid: the order merge appended them across every target,
+        as merged_entries_by_key reads it."""
+        rows = self._conn.execute(f"SELECT entry_id FROM {table} ORDER BY rowid")
+        return [str(r["entry_id"]) for r in rows]
+
+    def snapshot(self) -> StoreSnapshot:
+        # One BEGIN IMMEDIATE transaction: it holds the write lock, so no write commits between
+        # its reads, and it writes nothing.
+        with self._tx():
+            items = [
+                self._load(r, None)
+                for r in self._conn.execute("SELECT * FROM items ORDER BY id").fetchall()
+            ]
+            merged_order = self._entry_order("merged_sources")
+            corroboration_order = self._entry_order("corroborations")
+            votes = sorted(
+                (
+                    Vote.model_validate_json(r["record_json"])
+                    for r in self._conn.execute("SELECT record_json FROM votes")
+                ),
+                key=lambda v: (v.item_id, v.principal.id),
+            )
+            audit = self.query_audit()
+            tombstones = sorted(
+                (self._tombstone(r) for r in self._conn.execute("SELECT * FROM tombstones")),
+                key=lambda t: (t.time, t.keyed_hash),
+            )
+            cursors = sorted(
+                (
+                    ConnectorState(
+                        connector=r["connector"],
+                        scope=r["scope"],
+                        cursor=r["cursor"],
+                        updated_at=datetime.fromisoformat(r["updated_at"]),
+                    )
+                    for r in self._conn.execute("SELECT * FROM cursors")
+                ),
+                key=lambda c: (c.connector, c.scope),
+            )
+            persons = self.list_persons()
+            keys = sorted(
+                (
+                    KeyRecord.model_validate_json(r["record_json"])
+                    for r in self._conn.execute("SELECT record_json FROM keys")
+                ),
+                key=lambda k: k.key_id,
+            )
+            tokens = sorted(
+                (
+                    TokenRecord.model_validate_json(r["record_json"])
+                    for r in self._conn.execute("SELECT record_json FROM tokens")
+                ),
+                key=lambda t: t.token_id,
+            )
+            disputes = self.list_disputes(open_only=False)
+            notices = _in_notice_order(self._conn.execute("SELECT record_json FROM notices"))
+            source_states = self.list_source_states()
+            messages = self.list_messages()
+            needs_review = in_chunk_order(
+                NeedsReviewChunk.model_validate_json(r["record_json"])
+                for r in self._conn.execute("SELECT record_json FROM needs_review")
+            )
+            erased = self.erased_person_ids()
+        return StoreSnapshot(
+            items=items,
+            merged_order=merged_order,
+            corroboration_order=corroboration_order,
+            votes=votes,
+            audit=audit,
+            tombstones=tombstones,
+            cursors=cursors,
+            persons=persons,
+            keys=keys,
+            tokens=tokens,
+            disputes=disputes,
+            notices=notices,
+            source_states=source_states,
+            messages=messages,
+            needs_review=needs_review,
+            erased=erased,
+        )
 
     @property
     def capabilities(self) -> Capabilities:

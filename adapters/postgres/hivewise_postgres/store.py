@@ -19,15 +19,16 @@ The writer lock: the outermost `_tx(write=True)`, every mutator's and `batch()`'
 rollback. Writers on different connections serialise as SQLite's BEGIN IMMEDIATE makes them,
 so a read-then-write rule (merge's already-merged check, close_dispute's closed check,
 revoke_key, put_key, put_token, insert's deciding pass) never races. A wait is left to
-Postgres's own lock semantics. Reads take no lock. Mutators never run inside a read's
-transaction, so the outermost transaction of a write is always a write.
+Postgres's own lock semantics. Reads take no lock, but for `snapshot`, which runs under
+`_tx(write=True)` and writes nothing, so no write commits between its reads. Mutators never
+run inside a read's transaction, so the outermost transaction of a write is always a write.
 
 The scope setting: `_scoped(reader)` sets `hivewise.scopes` for the transaction, to '*' for no
 reader or an unrestricted one and to the reader's scopes joined by chr(31) otherwise, and
 restores the previous value afterwards. `_tx()` enters `_scoped(None)` first, so every
-mutator, and every read but the seven below, runs as the store's own authority, after
+mutator, and every read but the eight below, runs as the store's own authority, after
 core's checks, and passes the `_write` policies. `get`, `search`, `history`,
-`counts_by_status`, `list_expired` and `list_needs_review` given a reader, and
+`counts_by_status`, `list_items`, `list_expired` and `list_needs_review` given a reader, and
 `list_candidates`' harvester_ids branch, run their queries inside `_scoped(reader)` and
 keep the same scope filters in Python and in SQL that
 the SQLite adapter runs: row-level security enforces the reader's scopes a second time,
@@ -121,6 +122,7 @@ from hivewise_core.store import (
     SearchHit,
     SearchQuery,
     Store,
+    StoreSnapshot,
     authored_by,
     closed_dispute,
     erasable_ids,
@@ -131,6 +133,7 @@ from hivewise_core.store import (
     persons_named,
     refuse_erased,
     refuse_managed_collections,
+    refuse_review_queue,
     revoked_key,
     revoked_token,
     still_superseded,
@@ -525,8 +528,8 @@ class PgStore(ActingFor):
         return [listed[item_id] for item_id in sorted(listed)]
 
     def _candidate_scopes(self, reader: Reader | None) -> list[str] | None:
-        """The scopes list_candidates' harvester_ids branch, list_expired and
-        list_needs_review keep, in SQL: the restricted reader's, sorted, or None for no clause
+        """The scopes list_candidates' harvester_ids branch, list_expired, list_needs_review
+        and list_items keep, in SQL: the restricted reader's, sorted, or None for no clause
         (no reader, or an unrestricted one)."""
         return None if reader is None or reader.scopes is None else sorted(reader.scopes)
 
@@ -722,6 +725,30 @@ class PgStore(ActingFor):
             if row is None or not reader.can_read(str(row["scope"])):
                 return None
             return self._load(row, reader)
+
+    def list_items(
+        self, reader: Reader, *, statuses: Collection[Status], scopes: Collection[str] | None = None
+    ) -> list[Item]:
+        refuse_review_queue(reader, statuses)
+        wanted = sorted({Status(s).value for s in statuses})
+        if not wanted or (scopes is not None and not scopes):
+            return []
+        where = "status = ANY(%s::text[])"
+        params: list[Any] = [wanted]
+        reader_scopes = self._candidate_scopes(reader)
+        if reader_scopes is not None:
+            where += " AND scope = ANY(%s::text[])"
+            params.append(reader_scopes)
+        if scopes is not None:
+            where += " AND scope = ANY(%s::text[])"
+            params.append(sorted(set(scopes)))
+        # Under the reader's scope setting, so row-level security keeps its scopes a second
+        # time; the clauses above are the first.
+        with self._tx(write=False), self._scoped(reader):
+            rows = self._conn.execute(
+                f"SELECT * FROM items WHERE {where} ORDER BY id", params
+            ).fetchall()
+            return [self._load(r, reader) for r in rows]
 
     def _filtered(self, query: SearchQuery, reader: Reader) -> list[_Row]:
         """Every row the query's filters and the reader's scopes allow, in browse order."""
@@ -1146,6 +1173,129 @@ class PgStore(ActingFor):
 
     def get_meta(self) -> KBMeta:
         return self._meta
+
+    def snapshot(self) -> StoreSnapshot:
+        # A write transaction that writes nothing: its outermost one takes the writer lock,
+        # which every writer takes, so no write commits between its reads, where READ
+        # COMMITTED alone would give each SELECT its own view. It reads as the store's own
+        # authority, one field at a time, in StoreSnapshot's field order.
+        with self._tx(write=True):
+            return StoreSnapshot(
+                items=self._snapshot_items(),
+                merged_order=self._snapshot_merged_order(),
+                corroboration_order=self._snapshot_corroboration_order(),
+                votes=self._snapshot_votes(),
+                audit=self._snapshot_audit(),
+                tombstones=self._snapshot_tombstones(),
+                cursors=self._snapshot_cursors(),
+                persons=self._snapshot_persons(),
+                keys=self._snapshot_keys(),
+                tokens=self._snapshot_tokens(),
+                disputes=self._snapshot_disputes(),
+                notices=self._snapshot_notices(),
+                source_states=self._snapshot_source_states(),
+                messages=self._snapshot_messages(),
+                needs_review=self._snapshot_needs_review(),
+                erased=self._snapshot_erased(),
+            )
+
+    # Each _snapshot_ reader runs in snapshot's transaction, under the store's own authority.
+
+    def _records(self, table: str) -> list[Any]:
+        """Every row's record_json of a team-record table, parsed by the driver."""
+        rows = self._conn.execute(f"SELECT record_json FROM {table}").fetchall()
+        return [r["record_json"] for r in rows]
+
+    def _snapshot_items(self) -> list[Item]:
+        rows = self._conn.execute("SELECT * FROM items ORDER BY id").fetchall()
+        return [self._load(r, None) for r in rows]
+
+    def _entry_order(self, table: str) -> list[str]:
+        """The table's entry ids by seq: the order merge appended them across every target,
+        as merged_entries_by_key reads it."""
+        rows = self._conn.execute(f"SELECT entry_id FROM {table} ORDER BY seq").fetchall()
+        return [str(r["entry_id"]) for r in rows]
+
+    def _snapshot_merged_order(self) -> list[str]:
+        return self._entry_order("merged_sources")
+
+    def _snapshot_corroboration_order(self) -> list[str]:
+        return self._entry_order("corroborations")
+
+    def _snapshot_votes(self) -> list[Vote]:
+        return sorted(
+            (Vote.model_validate(r) for r in self._records("votes")),
+            key=lambda v: (v.item_id, v.principal.id),
+        )
+
+    def _snapshot_audit(self) -> list[AuditEvent]:
+        return self._query_audit()
+
+    def _snapshot_tombstones(self) -> list[Tombstone]:
+        rows = self._conn.execute("SELECT * FROM tombstones").fetchall()
+        return sorted((self._tombstone(r) for r in rows), key=lambda t: (t.time, t.keyed_hash))
+
+    def _snapshot_cursors(self) -> list[ConnectorState]:
+        rows = self._conn.execute("SELECT * FROM cursors").fetchall()
+        return sorted(
+            (
+                ConnectorState(
+                    connector=r["connector"],
+                    scope=r["scope"],
+                    cursor=r["cursor"],
+                    updated_at=r["updated_at"],
+                )
+                for r in rows
+            ),
+            key=lambda c: (c.connector, c.scope),
+        )
+
+    def _snapshot_persons(self) -> list[Person]:
+        return sorted(
+            (Person.model_validate(r) for r in self._records("persons")),
+            key=lambda p: p.person_id,
+        )
+
+    def _snapshot_keys(self) -> list[KeyRecord]:
+        return sorted(
+            (KeyRecord.model_validate(r) for r in self._records("keys")), key=lambda k: k.key_id
+        )
+
+    def _snapshot_tokens(self) -> list[TokenRecord]:
+        return sorted(
+            (TokenRecord.model_validate(r) for r in self._records("tokens")),
+            key=lambda t: t.token_id,
+        )
+
+    def _snapshot_disputes(self) -> list[Dispute]:
+        return sorted(
+            (Dispute.model_validate(r) for r in self._records("disputes")),
+            key=lambda d: (d.opened_at, d.id),
+        )
+
+    def _snapshot_notices(self) -> list[Notice]:
+        return sorted(
+            (Notice.model_validate(r) for r in self._records("notices")),
+            key=lambda n: (n.created_at, n.id),
+        )
+
+    def _snapshot_source_states(self) -> list[SourceState]:
+        return sorted(
+            (SourceState.model_validate(r) for r in self._records("source_states")),
+            key=lambda s: s.name,
+        )
+
+    def _snapshot_messages(self) -> list[OutboxMessage]:
+        return in_message_order(OutboxMessage.model_validate(r) for r in self._records("outbox"))
+
+    def _snapshot_needs_review(self) -> list[NeedsReviewChunk]:
+        return in_chunk_order(
+            NeedsReviewChunk.model_validate(r) for r in self._records("needs_review")
+        )
+
+    def _snapshot_erased(self) -> list[str]:
+        rows = self._conn.execute("SELECT person_id FROM erased_persons").fetchall()
+        return sorted(str(r["person_id"]) for r in rows)
 
     @property
     def capabilities(self) -> Capabilities:

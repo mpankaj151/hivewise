@@ -69,6 +69,7 @@ from hivewise_core.store import (
     SearchHit,
     SearchQuery,
     Store,
+    StoreSnapshot,
     authored_by,
     closed_dispute,
     erasable_ids,
@@ -80,6 +81,7 @@ from hivewise_core.store import (
     persons_named,
     refuse_erased,
     refuse_managed_collections,
+    refuse_review_queue,
     revoked_key,
     revoked_token,
     still_superseded,
@@ -502,6 +504,20 @@ class MemoryStore(ActingFor):
             if keep(r.item)
         ]
 
+    def list_items(
+        self, reader: Reader, *, statuses: Collection[Status], scopes: Collection[str] | None = None
+    ) -> list[Item]:
+        refuse_review_queue(reader, statuses)
+        wanted_statuses = set(statuses)
+        wanted = None if scopes is None else set(scopes)
+        return [
+            self._visible(r.item, reader)
+            for r in sorted(self._rows.values(), key=lambda r: r.item.core.id)
+            if r.item.status in wanted_statuses
+            and reader.can_read(r.item.core.scope)
+            and (wanted is None or str(r.item.core.scope) in wanted)
+        ]
+
     def find_by_content_hash(self, content_hash: str, scope: str) -> list[Item]:
         return self._ingest_view(
             lambda item: (
@@ -649,6 +665,32 @@ class MemoryStore(ActingFor):
 
     def get_meta(self) -> KBMeta:
         return self._meta
+
+    def snapshot(self) -> StoreSnapshot:
+        rows = self._rows.values()
+        merged = {m.entry_id for r in rows for m in r.item.merged_sources}
+        corroborations = {c.entry_id for r in rows for c in r.item.corroborated_by}
+        return StoreSnapshot(
+            items=self._ingest_view(lambda item: True),
+            merged_order=[e for e in self._merge_order if e in merged],
+            corroboration_order=[e for e in self._merge_order if e in corroborations],
+            votes=sorted(
+                (vote for by_principal in self._votes.values() for vote in by_principal.values()),
+                key=lambda v: (v.item_id, v.principal.id),
+            ),
+            audit=list(self._audit),
+            tombstones=sorted(self._tombstones.values(), key=lambda t: (t.time, t.keyed_hash)),
+            cursors=[self._cursors[key] for key in sorted(self._cursors)],
+            persons=self.list_persons(),
+            keys=[self._keys[key_id] for key_id in sorted(self._keys)],
+            tokens=[self._tokens[token_id] for token_id in sorted(self._tokens)],
+            disputes=sorted(self._disputes.values(), key=lambda d: (d.opened_at, d.id)),
+            notices=_in_notice_order(self._notices.values()),
+            source_states=self.list_source_states(),
+            messages=in_message_order(self._outbox.values()),
+            needs_review=in_chunk_order(self._needs_review.values()),
+            erased=self.erased_person_ids(),
+        )
 
     def counts_by_status(self, reader: Reader | None = None) -> dict[str, int]:
         items = [row.item for row in self._rows.values()]

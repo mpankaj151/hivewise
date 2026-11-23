@@ -21,6 +21,7 @@ from hivewise_core.models import FakeEmbedder
 from hivewise_core.questions import questions_for, questions_without_expert
 from hivewise_core.records import NeedsReviewChunk
 from hivewise_core.schema import (
+    LIVE_STATUSES,
     Author,
     Item,
     Kind,
@@ -317,6 +318,8 @@ def test_the_sql_scope_filter_holds_with_row_security_seeing_everything(
     chunk = _platform_chunk(store)
     assert [x.id for x in store.list_needs_review("standup", reader=SOLO)] == [chunk.id]
     assert store.list_needs_review("standup", reader=FINANCE) == []
+    listed = store.list_items(FINANCE, statuses=LIVE_STATUSES)
+    assert {i.core.id for i in listed} == {ids["team:finance"], ids["org:acme"]}
 
 
 def _platform_chunk(store: PgStore) -> NeedsReviewChunk:
@@ -391,6 +394,22 @@ def test_a_needs_review_list_holds_only_what_row_security_lets_the_reader_read(
     assert [x.id for x in store.list_needs_review("standup", reader=SOLO)] == [chunk.id]
     assert [x.id for x in store.list_needs_review("standup", reader=PLATFORM)] == [chunk.id]
     assert store.list_needs_review("standup", reader=finance) == []
+
+
+def test_list_items_holds_only_what_row_security_lets_the_reader_read(
+    store: PgStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = _seed(store)
+    # No SQL scope clause stands, only the setting _scoped(reader) puts in place.
+    monkeypatch.setattr(store, "_candidate_scopes", lambda reader: None)
+    assert FINANCE.scopes is not None
+    finance = _SeesAll(person_id=FINANCE.person_id, scopes=FINANCE.scopes)
+
+    # The positive control first.
+    solo = store.list_items(SOLO, statuses=LIVE_STATUSES)
+    assert ids["team:platform"] in [i.core.id for i in solo]
+    listed = store.list_items(finance, statuses=LIVE_STATUSES)
+    assert {i.core.id for i in listed} == {ids["team:finance"], ids["org:acme"]}
 
 
 def test_served_question_lists_hold_only_what_row_security_lets_the_reader_read(

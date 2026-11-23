@@ -29,6 +29,7 @@ from hivewise_core.records import (
     keyed_hash,
 )
 from hivewise_core.schema import (
+    LIVE_STATUSES,
     Approval,
     Author,
     Corroboration,
@@ -45,10 +46,12 @@ from hivewise_core.schema import (
     new_item_id,
 )
 from hivewise_core.store import (
+    SEARCH_MAX,
     InsertOutcome,
     Reader,
     SearchQuery,
     Store,
+    StoreSnapshot,
     superseded_predecessors,
 )
 from hivewise_core.testing.factories import (
@@ -69,6 +72,7 @@ from hivewise_core.testing.factories import (
     make_key,
     make_token,
 )
+from hivewise_core.testing.portability import seed_everything
 
 
 def _notice(recipient: str, kind: NoticeKind, item_id: str | None, **overrides: Any) -> Notice:
@@ -2920,3 +2924,134 @@ class StoreContract:
             "active": 2,
             "held": 1,
         }
+
+    # --- portability ---------------------------------------------------------------------------
+
+    def test_snapshot_holds_every_record_in_its_order(self, store: Store, clock: FakeClock) -> None:
+        ids = seed_everything(store, clock)
+        snap = store.snapshot()
+
+        # Every field but the audit log lists the ids the seed wrote, in the seed's order.
+        assert set(ids) == set(StoreSnapshot.model_fields) - {"audit"}
+        assert all(ids.values())
+        listed = {
+            "items": [item.core.id for item in snap.items],
+            "merged_order": snap.merged_order,
+            "corroboration_order": snap.corroboration_order,
+            "votes": [f"{vote.item_id}/{vote.principal.id}" for vote in snap.votes],
+            "tombstones": [stone.keyed_hash for stone in snap.tombstones],
+            "cursors": [f"{cursor.connector}/{cursor.scope}" for cursor in snap.cursors],
+            "persons": [person.person_id for person in snap.persons],
+            "keys": [key.key_id for key in snap.keys],
+            "tokens": [token.token_id for token in snap.tokens],
+            "disputes": [dispute.id for dispute in snap.disputes],
+            "notices": [notice.id for notice in snap.notices],
+            "source_states": [state.name for state in snap.source_states],
+            "messages": [message.id for message in snap.messages],
+            "needs_review": [chunk.id for chunk in snap.needs_review],
+            "erased": snap.erased,
+        }
+        assert listed == ids
+        assert snap.erased == ["p9"]
+
+        # The merge order is the order of the three merge calls, B's, A's and B's, which no
+        # order of the targets' ids and their own lists gives.
+        by_claim = {item.core.claim: item.core.id for item in snap.items}
+        a, b = by_claim["Deploys are tagged on Monday."], by_claim["Rollbacks need a ticket."]
+        target_of = {
+            entry.entry_id: (item.core.id, n)
+            for item in snap.items
+            for n, entry in enumerate(item.merged_sources)
+        }
+        assert [target_of[entry][0] for entry in snap.merged_order] == [b, a, b]
+        assert snap.merged_order != sorted(snap.merged_order, key=lambda e: target_of[e])
+        corroborations = {c.entry_id for item in snap.items for c in item.corroborated_by}
+        assert len(snap.corroboration_order) == 2
+        assert set(snap.corroboration_order) == corroborations
+
+        assert snap.audit == store.query_audit()
+
+        # Every item as an unrestricted get gives it: links, merged entries, corroborations
+        # and question state included, each held by some item.
+        unrestricted = Reader(person_id="store", scopes=None)
+        for item in snap.items:
+            assert item == store.get(item.core.id, unrestricted)
+        assert any(item.links for item in snap.items)
+        assert any(item.merged_sources for item in snap.items)
+        assert any(item.corroborated_by for item in snap.items)
+        assert any(item.question_state is not None for item in snap.items)
+
+        # The KB secret is not in it; a keyed hash under it is, the probe's positive control.
+        dump = snap.model_dump_json()
+        found = snap.tombstones[0].keyed_hash in dump
+        assert found
+        leaked = store.get_meta().secret in dump
+        assert not leaked
+
+    def test_snapshot_writes_nothing(self, store: Store, clock: FakeClock) -> None:
+        seed_everything(store, clock)
+        before = len(store.query_audit())
+        clock.tick(minutes=1)
+        first = store.snapshot()
+        assert len(store.query_audit()) == before
+        assert store.snapshot() == first
+
+    def test_list_items_is_reader_filtered_and_uncapped(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        finance = Scope(kind="team", id="finance")
+        many = [make_item(claim=f"Platform fact number {n}.") for n in range(1005)]
+        store.insert(many, actor="ingest")
+        ledger = make_item(claim="The ledger closes monthly.", scope=finance, author=BOB)
+        budget = make_item(claim="Budgets are set yearly.", scope=finance, author=BOB)
+        held = make_item(Status.HELD, claim="Held platform claim.")
+        linker = make_item(claim="Platform deploys follow the ledger.")
+        store.insert([ledger, budget, held, linker], actor="ingest")
+        store.link(linker.core.id, LinkType.RELATED, ledger.core.id, actor="ingest")
+
+        live = store.list_items(PLATFORM, statuses=LIVE_STATUSES)
+        listed = [item.core.id for item in live]
+        # The positive control: more than one search's ceiling, so no cap applies.
+        assert len(live) > SEARCH_MAX
+        assert listed == sorted(item.core.id for item in [*many, linker])
+        assert {str(item.core.scope) for item in live} == {"team:platform"}
+        assert held.core.id not in listed
+
+        # Each item as get gives it to the reader: the platform reader does not read the
+        # finance end of the link, and an unrestricted reader does.
+        [seen] = [item for item in live if item.core.id == linker.core.id]
+        assert seen.links == []
+        everyone = Reader(person_id="x", scopes=None)
+        [whole] = [
+            item
+            for item in store.list_items(everyone, statuses=LIVE_STATUSES)
+            if item.core.id == linker.core.id
+        ]
+        assert whole.links == [Link(type=LinkType.RELATED, to_id=ledger.core.id)]
+
+        assert store.list_items(PLATFORM, statuses=LIVE_STATUSES, scopes=["team:finance"]) == []
+        assert store.list_items(PLATFORM, statuses=LIVE_STATUSES, scopes=[]) == []
+        assert store.list_items(PLATFORM, statuses=[]) == []
+        # The held one is platform's.
+        assert store.list_items(FINANCE, statuses={Status.HELD}) == []
+        # The positive control of those: finance lists its own, and platform its held one.
+        own = store.list_items(FINANCE, statuses=LIVE_STATUSES, scopes=["team:finance"])
+        assert [item.core.id for item in own] == sorted([ledger.core.id, budget.core.id])
+        held_listed = store.list_items(PLATFORM, statuses={Status.HELD})
+        assert [item.core.id for item in held_listed] == [held.core.id]
+
+    def test_list_items_serves_no_review_queue_to_a_restricted_reader(self, store: Store) -> None:
+        # Two candidates first, so the unrestricted listing below has something to list.
+        first = make_item(Status.CANDIDATE, claim="On-call rotates weekly.")
+        second = make_item(
+            Status.CANDIDATE, claim="The ledger closes monthly.", scope=Scope.parse("team:finance")
+        )
+        store.put_candidate(first)
+        store.put_candidate(second)
+
+        refused = r"^list_items serves no review queue$"
+        for statuses in ({Status.CANDIDATE}, {Status.EXPIRED}, {Status.ACTIVE, Status.CANDIDATE}):
+            with pytest.raises(StoreError, match=refused):
+                store.list_items(PLATFORM, statuses=statuses)
+        listed = store.list_items(SOLO, statuses={Status.CANDIDATE})
+        assert [item.core.id for item in listed] == sorted([first.core.id, second.core.id])
