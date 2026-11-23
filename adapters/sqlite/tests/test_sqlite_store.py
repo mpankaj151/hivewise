@@ -220,43 +220,45 @@ def test_a_forget_on_another_connection_never_lands_inside_a_snapshot(
     path = tmp_path / "kb.sqlite"
     a = SqliteStore(path, FakeEmbedder(16), clock=clock)
     b = SqliteStore(path, FakeEmbedder(16), clock=clock)
-    b._conn.execute("PRAGMA busy_timeout = 100")
-    seed_everything(a, clock)
-    [a_id] = [
-        item.core.id
-        for item in a.list_items(SOLO, statuses=LIVE_STATUSES)
-        if item.core.claim == "Deploys are tagged on Monday."
-    ]
-    raised: list[StoreError] = []
-    original = a.query_audit
+    try:
+        b._conn.execute("PRAGMA busy_timeout = 100")
+        seed_everything(a, clock)
+        [a_id] = [
+            item.core.id
+            for item in a.list_items(SOLO, statuses=LIVE_STATUSES)
+            if item.core.claim == "Deploys are tagged on Monday."
+        ]
+        raised: list[StoreError] = []
+        original = a.query_audit
 
-    def hooked(**filters: Any) -> list[AuditEvent]:
-        # Between the snapshot's item read and its tombstone read, B forgets A. The snapshot
-        # holds the write lock, so B fails busy; were none held, B would commit here.
-        try:
-            b.forget(a_id, actor="p1")
-        except StoreError as exc:
-            raised.append(exc)
-        return original(**filters)
+        def hooked(**filters: Any) -> list[AuditEvent]:
+            # Between the snapshot's item read and its tombstone read, B forgets A. The snapshot
+            # holds the write lock, so B fails busy; were none held, B would commit here.
+            try:
+                b.forget(a_id, actor="p1")
+            except StoreError as exc:
+                raised.append(exc)
+            return original(**filters)
 
-    # snapshot reads the audit log after the items and before the tombstones.
-    monkeypatch.setattr(a, "query_audit", hooked)
-    snap = a.snapshot()
-    monkeypatch.undo()
+        # snapshot reads the audit log after the items and before the tombstones.
+        monkeypatch.setattr(a, "query_audit", hooked)
+        snap = a.snapshot()
+        monkeypatch.undo()
 
-    # The snapshot holds A, and none of the stones a forget of A writes, because B failed busy.
-    assert a_id in {item.core.id for item in snap.items}
-    assert [s for s in snap.tombstones if s.item_id == a_id] == []
-    assert [str(exc) for exc in raised] == ["knowledge base is busy: OperationalError"]
+        # The snapshot holds A, and none of the stones a forget of A writes, because B failed busy.
+        assert a_id in {item.core.id for item in snap.items}
+        assert [s for s in snap.tombstones if s.item_id == a_id] == []
+        assert [str(exc) for exc in raised] == ["knowledge base is busy: OperationalError"]
 
-    # Once the snapshot is done, the forget lands whole.
-    b.forget(a_id, actor="p1")
-    after = a.snapshot()
-    assert a_id not in {item.core.id for item in after.items}
-    stones = {s.kind for s in after.tombstones if s.item_id == a_id}
-    assert stones == {TombstoneKind.FORGET}
-    a.close()
-    b.close()
+        # Once the snapshot is done, the forget lands whole.
+        b.forget(a_id, actor="p1")
+        after = a.snapshot()
+        assert a_id not in {item.core.id for item in after.items}
+        stones = {s.kind for s in after.tombstones if s.item_id == a_id}
+        assert stones == {TombstoneKind.FORGET}
+    finally:
+        a.close()
+        b.close()
 
 
 def test_a_message_the_query_filters_out_is_never_parsed() -> None:

@@ -25,6 +25,7 @@ from hivewise_core.schema import (
     Author,
     Item,
     Kind,
+    Link,
     LinkType,
     QuestionCore,
     QuestionState,
@@ -320,6 +321,35 @@ def test_the_sql_scope_filter_holds_with_row_security_seeing_everything(
     assert store.list_needs_review("standup", reader=FINANCE) == []
     listed = store.list_items(FINANCE, statuses=LIVE_STATUSES)
     assert {i.core.id for i in listed} == {ids["team:finance"], ids["org:acme"]}
+
+
+def test_the_python_link_filter_holds_with_row_security_seeing_everything(
+    store: PgStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = _seed(store)
+    original = store._set_scopes
+    # Every scope setting becomes '*', so the policies pass every link end and only the
+    # Python filter of _load and _load_many stands.
+    monkeypatch.setattr(store, "_set_scopes", lambda value: original("*"))
+    platform, org = ids["team:platform"], ids["org:acme"]
+    # Reads the platform item, which holds the link, but not the org item it points at.
+    platform_only = Reader(person_id="x", scopes=frozenset({"team:platform"}))
+
+    def listed(reader: Reader) -> Item:
+        [item] = [
+            i for i in store.list_items(reader, statuses=LIVE_STATUSES) if i.core.id == platform
+        ]
+        return item
+
+    # The positive control first: a reader of both ends sees the link, through both loads.
+    link = Link(type=LinkType.REFINED_BY, to_id=org)
+    whole = store.get(platform, SOLO)
+    assert whole is not None and whole.links == [link]
+    assert listed(SOLO).links == [link]
+
+    seen = store.get(platform, platform_only)
+    assert seen is not None and seen.links == []
+    assert listed(platform_only).links == []
 
 
 def _platform_chunk(store: PgStore) -> NeedsReviewChunk:
