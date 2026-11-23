@@ -1,4 +1,4 @@
-"""Display cleaning for model- or source-written item text."""
+"""Display cleaning for model- or source-written item text, and storable text."""
 
 from __future__ import annotations
 
@@ -19,3 +19,33 @@ def one_line_safe(text: str, *, limit: int | None = None) -> str:
     # Splitting on the space and dropping empty parts collapses each run and strips the ends.
     line = " ".join(part for part in spaced.split(" ") if part)
     return line if limit is None else line[:limit]
+
+
+# Storable text (rulings R8-1 and RF2-1): U+0000 removed and every lone surrogate replaced by
+# U+FFFD, so a value always encodes as strict UTF-8. Postgres refuses U+0000 in `text` and
+# `jsonb`, and neither pydantic's JSON nor psycopg encodes a lone surrogate, which `json.loads`
+# makes of a `"\ud83d"` escape. A table for `str.translate`: linear, and no pattern (R7-1).
+STORABLE: dict[int, str | None] = {0: None, **dict.fromkeys(range(0xD800, 0xE000), "\ufffd")}
+
+
+def storable(value: str) -> str:
+    """``value`` as storable text: U+0000 removed, each lone surrogate made U+FFFD."""
+    return value.translate(STORABLE)
+
+
+def holds_unstorable(value: object) -> bool:
+    """Whether any string anywhere in a JSON-like value (dicts, lists, strings and scalars),
+    a dict's keys included, differs from its `storable` form. Walked without recursion, so a
+    deep value cannot exhaust the stack."""
+    pending: list[object] = [value]
+    while pending:
+        each = pending.pop()
+        if isinstance(each, str):
+            if storable(each) != each:
+                return True
+        elif isinstance(each, dict):
+            pending.extend(each.keys())
+            pending.extend(each.values())
+        elif isinstance(each, list | tuple):
+            pending.extend(each)
+    return False

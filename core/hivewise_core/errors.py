@@ -79,6 +79,11 @@ class CompletionInvalid(HivewiseError):
         self.usage = usage
 
 
+class PortableError(HivewiseError):
+    """An export or import could not be completed. Its message is a fixed phrase, never file
+    text."""
+
+
 class RedactionError(HivewiseError):
     """Deterministic redaction failed; the chunk is dropped and never reaches a model."""
 
