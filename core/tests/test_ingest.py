@@ -4,7 +4,7 @@ exact-duplicate merge, classify and act per pair, and write of approved items.""
 import dataclasses
 import functools
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -25,6 +25,7 @@ from hivewise_core.ingest import (
 )
 from hivewise_core.ingest_context import (
     DISAGREEMENT,
+    INGEST_READER,
     KB_ASK_HARVESTER_ID,
     IngestContext,
     is_kb_ask,
@@ -804,6 +805,66 @@ def test_a_resent_id_with_different_signed_fields_is_an_id_conflict(
     [r] = ingest(store, [unsigned], actor="t", context=_context(store, clock))
     assert r == WriteResult(id=cand.core.id, outcome=WriteOutcome.NOOP)
     assert _actions(store, cand.core.id) == [*before, "reject_id_conflict"]
+
+
+_OTHER_SHAPES: dict[str, Callable[[], str]] = {
+    "lower": lambda: new_item_id().lower(),
+    "not_crockford": lambda: "U" + new_item_id()[1:],
+    "ansi": lambda: "\x1b[2J\x1b[31mFAKE" + "A" * 13,
+}
+
+
+def _assert_rejected_for_its_shape(
+    store: Store, bad: str, result: WriteResult, *, before: int, role: ClassifyRole
+) -> None:
+    """The id_shape result, the candidate row discarded, one reject audit naming no item, and
+    no classify call."""
+    assert result == WriteResult(id=bad, outcome=WriteOutcome.REJECTED, reason="id_shape")
+    assert store.get(bad, INGEST_READER) is None
+    rejects = [
+        (event.action, event.item_id, event.actor)
+        for event in store.query_audit()[before:]
+        if event.action.startswith("reject_")
+    ]
+    assert rejects == [("reject_id_shape", None, "p1")]
+    assert role.budget.spent == 0
+
+
+@pytest.mark.parametrize("shape", sorted(_OTHER_SHAPES))
+def test_an_id_of_another_shape_is_rejected_before_any_step(
+    store: Store, clock: FakeClock, shape: str
+) -> None:
+    # The push route refuses such an id as `id_shape`; ingest refuses it too, for an item that
+    # reaches it another way. A server-side approval would otherwise be written.
+    bad = _OTHER_SHAPES[shape]()
+    item = approved(store, id=bad, claim="Deploys happen on Tuesday.")
+    role = _scripted("unrelated")
+    before = len(store.query_audit())
+
+    [result] = ingest(
+        store, [item], actor="p1", context=_context(store, clock, classifier=role, server_side=True)
+    )
+
+    _assert_rejected_for_its_shape(store, bad, result, before=before, role=role)
+
+
+def test_a_question_with_an_id_of_another_shape_is_rejected_too(
+    store: Store, clock: FakeClock
+) -> None:
+    bad = new_item_id().lower()
+    question = make_question(item_id=bad, approved=False)
+    assert is_kb_ask(question) and question.core.question is not None
+    assert question.core.question.asked_by == "p1"
+    store.put_candidate(question)
+    item = store.approve(bad, "p1")
+    role = _scripted("unrelated")
+    before = len(store.query_audit())
+
+    [result] = ingest(
+        store, [item], actor="p1", context=_context(store, clock, classifier=role, server_side=True)
+    )
+
+    _assert_rejected_for_its_shape(store, bad, result, before=before, role=role)
 
 
 def test_an_approver_who_cannot_read_the_scope_now_is_rejected_whatever_approved_at_says(

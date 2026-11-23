@@ -74,6 +74,31 @@ def test_scope_round_trips_through_string() -> None:
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        "team:platform\n",
+        "team: platform",
+        "team:platform ",
+        "team:pla\x00t",
+        "team:pla\u202et",
+        "team:\u2028x",
+        "team:\tx",
+        "team:",
+    ],
+)
+def test_scope_parse_refuses_what_is_not_one_line(text: str) -> None:
+    with pytest.raises(ValueError):
+        Scope.parse(text)
+
+
+def test_scope_parse_keeps_an_inner_space_and_case() -> None:
+    assert Scope.parse("team:my team") == Scope(kind="team", id="my team")
+    assert Scope.parse("org:Acme-1") == Scope(kind="org", id="Acme-1")
+    # the model itself still loads what a store already holds
+    assert Scope(kind="team", id="platform\n").id == "platform\n"
+
+
+@pytest.mark.parametrize(
     "variant",
     [
         "deploys happen on tuesday",

@@ -115,6 +115,12 @@ class Scope(_Model):
         kind, sep, ident = text.partition(":")
         if not sep or kind not in ("person", "team", "org"):
             raise ValueError(f"not a scope: {text!r}")
+        # An id is one line: no outer whitespace, and no control, format or line-separator
+        # character. The rule lives here, not on the model, so a row a store holds still loads.
+        if ident != ident.strip() or any(
+            unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp") for char in ident
+        ):
+            raise ValueError(f"not a scope: {text!r}")
         return cls(kind=kind, id=ident)  # type: ignore[arg-type]
 
 
