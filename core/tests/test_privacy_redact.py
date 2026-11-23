@@ -1,5 +1,6 @@
 """Deterministic redaction. Every value in this file is synthetic."""
 
+import random
 import time
 
 import pytest
@@ -8,6 +9,7 @@ from hivewise_core.errors import RedactionError
 from hivewise_core.privacy import redact
 from hivewise_core.privacy.redact import (
     RULES,
+    _email_matches,
     iban_ok,
     luhn_ok,
     mask,
@@ -337,7 +339,7 @@ def test_rule_failure_raises_redaction_error_without_the_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class Exploding:
-        def sub(self, *args: object, **kwargs: object) -> str:
+        def finditer(self, *args: object, **kwargs: object) -> str:
             raise RuntimeError("boom <secret>")
 
     monkeypatch.setattr(redact, "RULES", (RULES[0]._replace(pattern=Exploding()), *RULES[1:]))
@@ -460,13 +462,60 @@ def test_a_named_digest_is_still_readable() -> None:
 
 
 def test_sealed_mac_is_linear_on_hostile_input() -> None:
-    # The rule's own pattern alone, never redact_text: the email rule is quadratic on this
-    # input (carried to M5b).
+    # The rule's own pattern alone, never redact_text.
     rule = next(r for r in RULES if r.label == "sealed-mac")
     text = ("." + "a" * 63) * 1600  # ~100k characters, no match
     started = time.monotonic()
     assert rule.pattern.search(text) is None
     assert time.monotonic() - started < 1.0
+
+
+EMAIL_CASES = [
+    "mail alice.smith@example.com",  # the module's own first case
+    '{"password": "correct-horse-battery", "email": "priya@example.org"}\n',
+    "curl -u bob@example.com:hunter2 https://acme.example.com/rest/api/3/myself",
+    "| Platform | priya.fake@example.org |\n| Data | n.okafor@example.net |",  # planted.jsonl
+    "Send the invoice to j.doe+billing@example.net before Friday.",  # planted.jsonl
+    "a@b.com-x@y.com",  # glued: both are matched
+    "a@b.co@c.de",  # the second @ has no local part left
+    "aa@bb.cc@dd.ee.ff@gg.hh",
+    "x@y",
+    "@@a.bc",
+    "a@@b.cd",
+    "a@b.c",
+    "a@b..com",
+    "a@-b.com.",
+    "a@b.cd.ef-gh.ij",
+    "é@b.com x@é.com",
+]
+
+
+def test_email_matches_are_the_patterns_own() -> None:
+    rule = next(r for r in RULES if r.label == "email")
+    rng = random.Random(7)
+    alphabet = "ab.@-_%+1 Z\né"
+    drawn = ["".join(rng.choice(alphabet) for _ in range(rng.randint(0, 24))) for _ in range(2000)]
+    for text in [*EMAIL_CASES, *drawn]:
+        found = [m.span() for m in _email_matches(text)]
+        assert found == [m.span() for m in rule.pattern.finditer(text)], text
+
+
+def test_glued_addresses_are_both_masked() -> None:
+    out = redact_text("a@b.com-x@y.com")
+    assert out.text == "[REDACTED:email][REDACTED:email]"
+    assert out.counts == {"email": 2}
+
+
+def test_redact_text_is_linear_on_a_run_with_no_at() -> None:
+    # 7.5 s before the email rule walked the @s, 0.05 s after (measured 2026-11-22).
+    text = ("." + "a" * 63) * 1600  # ~100k characters, no match
+    started = time.monotonic()
+    assert redact_text(text).text == text
+    assert time.monotonic() - started < 1.0
+    longer = text * 4  # four times the length stays under 2.0 s
+    started = time.monotonic()
+    assert redact_text(longer).text == longer
+    assert time.monotonic() - started < 2.0
 
 
 def test_redact_line_is_the_one_reason_rule() -> None:
