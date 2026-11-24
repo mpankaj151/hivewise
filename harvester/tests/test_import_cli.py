@@ -19,10 +19,17 @@ from typer.testing import CliRunner
 from hivewise_core.config import CONFIG_FILENAME, build_embedder, default_config_toml, load_config
 from hivewise_core.ingest_context import INGEST_READER, tombstoned
 from hivewise_core.portable import claims
+from hivewise_core.records import Person
 from hivewise_core.schema import LIVE_STATUSES, Item
-from hivewise_core.store import Reader
+from hivewise_core.store import Reader, StoreSnapshot
+from hivewise_core.testing.portability import assert_restored
 from hivewise_harvester.cli import app
-from hivewise_harvester.solo import open_solo, rewrite_solo_identity, set_team_server_url
+from hivewise_harvester.solo import (
+    open_solo,
+    open_store,
+    rewrite_solo_identity,
+    set_team_server_url,
+)
 from hivewise_postgres.store import PgStore
 from hivewise_postgres.testing import fresh_schema, require_dsn
 
@@ -121,6 +128,88 @@ def test_restore_into_a_fresh_install_is_lossless(
     # The restored tombstone still blocks: the target's secret is the source's.
     code, out = run("add", FORGOTTEN, "--dir", t)
     assert code == 2, out
+
+
+def _snapshot(directory: Path) -> StoreSnapshot:
+    """The snapshot of the store `directory`'s kb.toml names, opened without a Solo, so the
+    read writes nothing."""
+    store = open_store(load_config(directory), directory)
+    try:
+        return store.snapshot()
+    finally:
+        store.close()
+
+
+def _populate(d: str) -> tuple[Path, Path]:
+    """Add the kept claims and one forgotten to the install at `d`, then `kb export` it;
+    the archive and its secret file, beside the install."""
+    for claim in KEPT:
+        _added(claim, d)
+    code, out = run("forget", _added(FORGOTTEN, d), "--dir", d)
+    assert code == 0, out
+    archive, secret = Path(f"{d}.archive"), Path(f"{d}.secret")
+    code, out = run("export", "--out", str(archive), "--secret-out", str(secret), "--dir", d)
+    assert code == 0, out
+    return archive, secret
+
+
+def _assert_cli_round_trip(
+    source: Path, archive: Path, secret: Path, target: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`kb import --restore` of `source`'s archive into the fresh install `target` restores
+    `source`'s store field by field, as it stood when `kb export` snapshotted it."""
+    exported = _snapshot(source)
+    # `kb export` writes its `export` row after the archive, so the archive never holds it.
+    assert exported.audit[-1].action == "export"
+    exported = exported.model_copy(update={"audit": exported.audit[:-1]})
+    # The forgotten claim is gone, and its tombstones travel.
+    assert len(exported.items) == len(KEPT) and exported.tombstones != []
+    fresh = _snapshot(target)  # what kb init wrote: audit rows and the device key
+    _set_secret(monkeypatch, secret.read_text().strip())
+    code, out = run("import", str(archive), "--restore", "--dir", str(target))
+    leaked = _leaks(out, secret)
+    assert not leaked
+    assert code == 0, out
+    store = open_store(load_config(target), target)
+    try:
+        assert_restored(exported, store, before=len(fresh.audit), extra_keys=fresh.keys)
+    finally:
+        store.close()
+
+
+def test_the_cli_round_trip_restores_every_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive, secret = _populate(_init(tmp_path / "source"))
+    target = tmp_path / "target"
+    _init(target)
+    _assert_cli_round_trip(tmp_path / "source", archive, secret, target, monkeypatch)
+
+
+def test_the_cli_round_trip_from_postgres_restores_every_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with fresh_schema(require_dsn()) as dsn:
+        monkeypatch.setenv("HIVEWISE_PG_DSN", dsn)
+        source = tmp_path / "source"
+        _init(source)
+        path = source / CONFIG_FILENAME
+        text = path.read_text()
+        assert 'adapter = "sqlite"' in text
+        path.write_text(text.replace('adapter = "sqlite"', 'adapter = "postgres"'))
+        # The [solo] person's sign-in, as the adapter_dir fixture stands in for it, through
+        # the embedder kb.toml builds, which the schema's first open fixes.
+        store = PgStore(dsn, build_embedder(load_config(source).models.embed))
+        try:
+            store.put_person(
+                Person.build(person_id="solo", display_name="Me", admin=True), actor="solo"
+            )
+        finally:
+            store.close()
+        archive, secret = _populate(str(source))
+        target = tmp_path / "target"
+        _init(target)
+        _assert_cli_round_trip(source, archive, secret, target, monkeypatch)
 
 
 def test_restore_into_an_empty_postgres_schema(

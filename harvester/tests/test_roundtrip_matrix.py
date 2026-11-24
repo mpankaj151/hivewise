@@ -75,10 +75,11 @@ _CONTROL_HASH = "c4" * 32
 # A reader of every scope, who is no person of the seed.
 _EVERY_SCOPE = Reader(person_id="x", scopes=None)
 
-# Claims seed_everything writes: A, B, D, and R, which it retracts.
+# Claims seed_everything writes: A, B, D, E, and R, which it retracts.
 _A = "Deploys are tagged on Monday."
 _B = "Rollbacks need a ticket."
 _D = "Every org service uses one SSO provider."
+_E = "Staging is rebuilt nightly."
 _R = "The old VPN is still in use."
 
 
@@ -363,8 +364,14 @@ def test_an_archive_taken_before_an_erasure_brings_nothing_back(
         claims = _claims(store)
         if erasure == "forget":
             holds_a = _A in claims
-            assert report.blocked >= 1
             assert not holds_a
+            # Exactly A is blocked: B and E, live in team:platform, are present, and D, live
+            # in org:acme, is queued, so a block of the unrelated claims would fail here.
+            assert (report.blocked, report.present, report.refused) == (1, 2, 0)
+            assert [_by_claim(store, claim).status for claim in (_B, _E)] == [Status.ACTIVE] * 2
+            queued_claims = [item.core.claim for item in store.list_candidates("p1")]
+            assert [claim for claim in queued_claims if claim in (_B, _D, _E)] == [_D]
+            assert len(report.queued) == 1
         elif erasure == "forget_merged":
             assert store.merged_entry(m1.item_id) is None
             queued_b = [
@@ -409,6 +416,8 @@ def test_an_archive_taken_before_an_erasure_brings_nothing_back(
 # Aware times that pass validation, yet overflow Python's range on conversion to UTC: SQLite
 # cannot store them and Postgres stores a value it cannot read back.
 _OVERFLOWING = ("0001-01-01T00:00:00+14:00", "9999-12-31T23:00:00-14:00")
+# A UTC time that converts, but leaves a reader west of UTC no headroom: refused too.
+_YEAR_ONE = "0001-12-31T00:00:00Z"
 
 
 def _front(text: str, edit: Callable[[dict[str, Any]], None]) -> str:
@@ -432,10 +441,11 @@ def _dated(value: str) -> Callable[[dict[str, Any]], None]:
 def test_an_import_refuses_a_time_that_overflows_utc(store_name: str, tmp_path: Path) -> None:
     clock = FakeClock()
     good = make_item(claim="Releases ship weekly.")
-    bad = [make_item(claim=f"Overflowing claim number {n}.") for n in range(len(_OVERFLOWING))]
+    dated = (*_OVERFLOWING, _YEAR_ONE)
+    bad = [make_item(claim=f"Overflowing claim number {n}.") for n in range(len(dated))]
     base = f"scopes/{scope_dir('team:platform')}/items"
     files = {f"{base}/{good.core.id}.md": item_markdown(good)}
-    for item, value in zip(bad, _OVERFLOWING, strict=True):
+    for item, value in zip(bad, dated, strict=True):
         files[f"{base}/{item.core.id}.md"] = _front(item_markdown(item), _dated(value))
     manifest = Manifest(
         format="hivewise-export",
@@ -459,7 +469,7 @@ def test_an_import_refuses_a_time_that_overflows_utc(store_name: str, tmp_path: 
             blocklist=[],
             now=clock.now,
         )
-        assert (len(report.queued), report.refused) == (1, len(_OVERFLOWING))
+        assert (len(report.queued), report.refused) == (1, len(dated))
         # The queue still reads on every adapter, and holds the good claim alone.
         assert [item.core.claim for item in store.list_candidates("p1")] == [good.core.claim]
 

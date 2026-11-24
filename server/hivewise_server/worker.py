@@ -391,8 +391,10 @@ def _fallback(
     17, ruling M5b-R4-1b).
 
     It writes no store row, and `write_fallback` writes no file when nothing changed.
-    Regenerations of the directory are serialised by the worker lock: one worker runs per
-    store, and it runs one stage at a time. A regeneration interrupted mid-swap (SIGTERM)
+    Regenerations by workers are serialised by the worker lock: one worker runs per store,
+    and it runs one stage at a time. A hand-run `kb export --plain` into the same directory is
+    not, and may remove a worker's partial tree mid-build (README). A regeneration interrupted
+    mid-swap (SIGTERM)
     leaves a tree beside the export, which the next tick's `write_fallback` removes."""
     now = ctx.clock()
     schedule.due = now + timedelta(minutes=fallback.every_minutes)
