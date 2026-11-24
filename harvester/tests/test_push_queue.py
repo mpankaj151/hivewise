@@ -29,12 +29,16 @@ from hivewise_core.records import KeyRecord
 from hivewise_core.schema import ITEM_ID_PATTERN, Approval, Author, Item, Source, Status
 from hivewise_core.testing.factories import T0, make_item, make_key
 from hivewise_core.testing.questions import make_question
+from hivewise_core.wire import ErasureReportView
 from hivewise_harvester import push as push_module
 from hivewise_harvester import team
+from hivewise_harvester.cli import _erase_this_machine
 from hivewise_harvester.harvest import load_status, save_status
 from hivewise_harvester.keys import ensure_device_key
 from hivewise_harvester.push import (
+    Dropped,
     PushBatch,
+    drop_copies,
     drop_tombstoned,
     enqueue,
     push_all,
@@ -703,3 +707,46 @@ def test_drop_tombstoned_counts_each_local_copy_once(solo: Solo) -> None:
     assert drop_tombstoned(solo, {x.core.id, z.core.id}) == 0
     assert drop_tombstoned(solo, set()) == 0
     assert queued(solo) == [left]
+
+
+def test_drop_copies_counts_an_unreadable_file_even_with_no_ids(solo: Solo) -> None:  # M5a M-4
+    folder = solo.directory / PUSH_QUEUE_DIR
+    batch = enqueue(solo, [_approved(solo, "Builds run nightly.")], key_id="0" * 16)
+    good = folder / f"{batch.id}.json"
+    rejected = _batch_file(folder / push_module.REJECTED_DIR, [_approved(solo, "Rollbacks.")])
+    rejected.write_bytes(rejected.read_bytes()[:40])  # truncated
+    before = {path: path.read_bytes() for path in (good, rejected)}
+
+    assert drop_copies(solo, []) == Dropped(removed=0, unreadable=1)
+    assert {path: path.read_bytes() for path in (good, rejected)} == before
+    assert drop_tombstoned(solo, []) == 0
+
+
+def test_a_self_erasure_with_no_local_copy_names_an_unreadable_batch_file(  # M5a M-4
+    solo: Solo, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rejected = _batch_file(
+        solo.directory / PUSH_QUEUE_DIR / push_module.REJECTED_DIR,
+        [_approved(solo, "Rollbacks need a ticket.")],
+    )
+    rejected.write_bytes(rejected.read_bytes()[:40])  # truncated: no id of it can be read
+    nothing = ErasureReportView(
+        command="forget_person",
+        subject=solo.person_id,
+        summary=None,
+        person=None,
+        items=[],
+        messages=[],
+        not_owned=[],
+        not_owned_hidden=0,
+        surfaces={},
+    )
+
+    assert _erase_this_machine(solo, lambda opened: nothing) == 0
+
+    assert capsys.readouterr().err.splitlines() == [
+        "this machine: 0 local copies removed and signed out, and 1 batch files could not be "
+        "read; kb.toml, the device key, the needs-review records and the harvest cursors "
+        "remain; delete this directory to remove them"
+    ]
+    assert rejected.exists()

@@ -284,11 +284,13 @@ def drop_copies(solo: Solo, item_ids: Collection[str]) -> Dropped:
 
     The ids are also pruned from harvest-status.json's returned-for-review list, which only
     names a returned candidate row, so they are not counted. A batch file that cannot be read
-    is left as it is, logged by its error type, and counted in `unreadable`.
+    is left as it is, logged by its error type, and counted in `unreadable`. With no ids it
+    discards and deletes no row and rewrites no file, but still reads every batch file and
+    counts the ones it cannot read, so a lone unreadable file is never missed. It still loads
+    harvest-status.json then, so a status file that cannot be read fails closed: it raises
+    as `load_status` does, and nothing is written.
     """
     wanted = set(item_ids)
-    if not wanted:
-        return Dropped(removed=0, unreadable=0)
     removed = unreadable = 0
     for item_id in sorted(wanted):
         row = solo.store.get(item_id, INGEST_READER)

@@ -25,8 +25,9 @@ Outside a batch `_tx()` blocks do not nest, and a write outside one would leave 
 transaction open, so the next `_tx()`'s BEGIN fails (sqlite3's "cannot start a transaction
 within a transaction", chained under the StoreError) rather than let the write go unnoticed.
 
-The embedder never runs while the write lock is held on the common path. `put_candidate` and
-`edit_candidate` embed before `_tx()`, since the vector depends only on the arguments.
+The embedder never runs while the write lock is held on the common path. `put_candidate`,
+`edit_candidate` and `restore` embed before `_tx()`, since the vector depends only on the
+arguments.
 `insert` plans its batch once outside `_tx()` to embed the claims it would create, then
 plans again inside to decide; only an item created by the second pass and not the first
 (another writer removed its row in between) is embedded under the lock. A promoted row is
@@ -92,6 +93,7 @@ from hivewise_core.schema import (
     normalise_claim,
 )
 from hivewise_core.store import (
+    RESTORE_NEEDS_AN_EMPTY_STORE,
     SUPERSEDE_CHAIN,
     ActingFor,
     Capabilities,
@@ -104,16 +106,20 @@ from hivewise_core.store import (
     SearchHit,
     SearchQuery,
     Store,
+    StoreSnapshot,
     authored_by,
     closed_dispute,
     erasable_ids,
     in_chunk_order,
     in_message_order,
     insert_outcome,
+    merged_in_order,
     normalised_names,
     persons_named,
     refuse_erased,
     refuse_managed_collections,
+    refuse_review_queue,
+    restore_checks,
     revoked_key,
     revoked_token,
     still_superseded,
@@ -151,6 +157,30 @@ ON CONFLICT(id) DO UPDATE SET
 # The notices naming one item, for notices_for and delete_notices_for alike. item_id is not a
 # column; a co-contributor notice's is JSON null and never matches.
 _NOTICE_NAMES_ITEM = "json_extract(record_json, '$.item_id') = ?"
+
+# Every table restore needs empty: all but meta, keys and audit (what `kb init` leaves), and
+# the derived indexes, which follow items.
+_RESTORE_EMPTY = (
+    "items",
+    "links",
+    "merged_sources",
+    "corroborations",
+    "persons",
+    "tokens",
+    "disputes",
+    "dispute_items",
+    "votes",
+    "notices",
+    "source_states",
+    "outbox",
+    "needs_review",
+    "tombstones",
+    "cursors",
+    "erased_persons",
+)
+_HOLDS_RECORDS = (
+    "SELECT " + " OR ".join(f"EXISTS (SELECT 1 FROM {t})" for t in _RESTORE_EMPTY) + " AS held"
+)
 
 
 def _marks(count: int) -> str:
@@ -641,6 +671,26 @@ class SqliteStore(ActingFor):
             return None
         return self._load(row, reader)
 
+    def list_items(
+        self, reader: Reader, *, statuses: Collection[Status], scopes: Collection[str] | None = None
+    ) -> list[Item]:
+        refuse_review_queue(reader, statuses)
+        wanted = sorted({Status(s).value for s in statuses})
+        allowed: set[str] | None = None if reader.scopes is None else set(reader.scopes)
+        if scopes is not None:
+            allowed = set(scopes) if allowed is None else allowed & set(scopes)
+        if not wanted or allowed == set():
+            return []
+        where = f"status IN ({_marks(len(wanted))})"
+        params: list[Any] = list(wanted)
+        if allowed is not None:
+            where += f" AND scope IN ({_marks(len(allowed))})"
+            params.extend(sorted(allowed))
+        rows = self._conn.execute(
+            f"SELECT * FROM items WHERE {where} ORDER BY id", params
+        ).fetchall()
+        return [self._load(r, reader) for r in rows]
+
     def _filtered(self, query: SearchQuery, reader: Reader) -> list[sqlite3.Row]:
         """Every row the query's filters and the reader's scopes allow, in browse order."""
         statuses = query.statuses
@@ -927,11 +977,10 @@ class SqliteStore(ActingFor):
                     predecessor = self._load(row, None).replace(status=Status.ACTIVE, valid_to=None)
                     self._write(predecessor)
                     restored.append(predecessor_id)
+            secret = self._secret()
             for key in keys:
                 self._put_tombstone_row(
-                    item_id,
-                    keyed_hash(self._meta.secret, item.content_hash, key),
-                    TombstoneKind.FORGET,
+                    item_id, keyed_hash(secret, item.content_hash, key), TombstoneKind.FORGET
                 )
             self._audit_write(actor, "forget", item_id)
         return ErasureReport(
@@ -1046,8 +1095,230 @@ class SqliteStore(ActingFor):
         )
         return [self._tombstone(r) for r in rows]
 
+    def _secret(self) -> str:
+        """The KB secret, read from the file each time it is used, so a store opened before a
+        restore keys every tombstone under the restored secret."""
+        row = self._conn.execute("SELECT value FROM meta WHERE key = 'secret'").fetchone()
+        if row is None:
+            raise StoreError("the knowledge base holds no secret")
+        return str(row["value"])
+
     def get_meta(self) -> KBMeta:
-        return self._meta
+        return self._meta.replace(secret=self._secret())
+
+    def _holds_records(self) -> bool:
+        """Whether the file holds anything but key records and audit rows."""
+        row = self._conn.execute(_HOLDS_RECORDS).fetchone()
+        return bool(row["held"])
+
+    def restore(self, snapshot: StoreSnapshot, *, actor: str, secret: str | None = None) -> None:
+        # A fail-fast check before the embedding; the one that counts is the first statement
+        # of the write transaction.
+        if self._in_batch or self._holds_records():
+            raise StoreError(RESTORE_NEEDS_AN_EMPTY_STORE)
+        restore_checks(snapshot, secret)
+        vectors = self._vectors([item.core.claim for item in snapshot.items])
+        merged, corroborations = merged_in_order(snapshot)
+        with self._tx():
+            # After BEGIN IMMEDIATE, so no write another connection commits slips past it.
+            if self._holds_records():
+                raise StoreError(RESTORE_NEEDS_AN_EMPTY_STORE)
+            # Tombstones before any item, each with its exported time, not
+            # _put_tombstone_row's clock.
+            self._conn.executemany(
+                "INSERT INTO tombstones(keyed_hash, item_id, kind, time) VALUES (?, ?, ?, ?)",
+                [
+                    (t.keyed_hash, t.item_id, t.kind.value, dt_to_s(t.time))
+                    for t in snapshot.tombstones
+                ],
+            )
+            # The item writer writes each row's FTS and vector entries too.
+            for item, vector in zip(snapshot.items, vectors, strict=True):
+                self._write(item, vector)
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO links(from_id, type, to_id) VALUES (?, ?, ?)",
+                [
+                    (item.core.id, link.type.value, link.to_id)
+                    for item in snapshot.items
+                    for link in item.links
+                ],
+            )
+            # In merged_in_order, so each table's rowids follow it.
+            self._conn.executemany(
+                "INSERT INTO merged_sources(entry_id, target_id, item_id, author_json, "
+                "content_hash, signer_key_id, ingested_at, source_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        entry.entry_id,
+                        target_id,
+                        entry.item_id,
+                        entry.author.model_dump_json(),
+                        entry.content_hash,
+                        entry.signer_key_id,
+                        dt_to_s(entry.ingested_at),
+                        entry.source.model_dump_json(),
+                    )
+                    for target_id, entry in merged
+                ],
+            )
+            self._conn.executemany(
+                "INSERT INTO corroborations(entry_id, target_id, person_id, signer_key_id, "
+                "ingested_at) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        entry.entry_id,
+                        target_id,
+                        entry.person_id,
+                        entry.signer_key_id,
+                        dt_to_s(entry.ingested_at),
+                    )
+                    for target_id, entry in corroborations
+                ],
+            )
+            self._conn.executemany(
+                "INSERT INTO votes(item_id, principal_id, record_json) VALUES (?, ?, ?)",
+                [(v.item_id, v.principal.id, v.model_dump_json()) for v in snapshot.votes],
+            )
+            self._conn.executemany(
+                "INSERT INTO cursors(connector, scope, cursor, updated_at) VALUES (?, ?, ?, ?)",
+                [(c.connector, c.scope, c.cursor, dt_to_s(c.updated_at)) for c in snapshot.cursors],
+            )
+            self._conn.executemany(
+                "INSERT INTO persons(person_id, record_json) VALUES (?, ?)",
+                [(p.person_id, p.model_dump_json()) for p in snapshot.persons],
+            )
+            # An upsert: a key the store holds under one of these ids is replaced.
+            for key in snapshot.keys:
+                self._write_key(key)
+            for token in snapshot.tokens:
+                self._write_token(token)
+            for dispute in snapshot.disputes:
+                self._write_dispute(dispute)
+            for notice in snapshot.notices:
+                self._write_notice(notice)
+            self._conn.executemany(
+                "INSERT INTO source_states(name, record_json) VALUES (?, ?)",
+                [(s.name, s.model_dump_json()) for s in snapshot.source_states],
+            )
+            self._conn.executemany(
+                "INSERT INTO outbox(id, state, created_at, sent_at, record_json) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        m.id,
+                        m.state.value,
+                        dt_to_s(m.created_at),
+                        dt_to_s(m.sent_at),
+                        m.model_dump_json(),
+                    )
+                    for m in snapshot.messages
+                ],
+            )
+            self._conn.executemany(
+                "INSERT INTO needs_review(id, source, scope, created_at, record_json) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [
+                    (c.id, c.source, c.scope, dt_to_s(c.created_at), c.model_dump_json())
+                    for c in snapshot.needs_review
+                ],
+            )
+            # As given, after the rows the store holds: not through _stamped.
+            for event in snapshot.audit:
+                self._audit_row(event)
+            # Last, so no erased-person guard runs on the records the erasure kept.
+            self._conn.executemany(
+                "INSERT INTO erased_persons(person_id) VALUES (?)",
+                [(person_id,) for person_id in snapshot.erased],
+            )
+            # No attribute holds the secret, so a rollback leaves the old one.
+            if secret is not None:
+                self._conn.execute("UPDATE meta SET value = ? WHERE key = 'secret'", (secret,))
+            # The clock is read once, here, after every other record is written.
+            self._audit_write(actor, "restore", None)
+
+    def _entry_order(self, table: str) -> list[str]:
+        """The table's entry ids by rowid: the order merge appended them across every target,
+        as merged_entries_by_key reads it."""
+        rows = self._conn.execute(f"SELECT entry_id FROM {table} ORDER BY rowid")
+        return [str(r["entry_id"]) for r in rows]
+
+    def snapshot(self) -> StoreSnapshot:
+        # One BEGIN IMMEDIATE transaction: it holds the write lock, so no write commits between
+        # its reads, and it writes nothing.
+        with self._tx():
+            items = [
+                self._load(r, None)
+                for r in self._conn.execute("SELECT * FROM items ORDER BY id").fetchall()
+            ]
+            merged_order = self._entry_order("merged_sources")
+            corroboration_order = self._entry_order("corroborations")
+            votes = sorted(
+                (
+                    Vote.model_validate_json(r["record_json"])
+                    for r in self._conn.execute("SELECT record_json FROM votes")
+                ),
+                key=lambda v: (v.item_id, v.principal.id),
+            )
+            audit = self.query_audit()
+            tombstones = sorted(
+                (self._tombstone(r) for r in self._conn.execute("SELECT * FROM tombstones")),
+                key=lambda t: (t.time, t.keyed_hash),
+            )
+            cursors = sorted(
+                (
+                    ConnectorState(
+                        connector=r["connector"],
+                        scope=r["scope"],
+                        cursor=r["cursor"],
+                        updated_at=datetime.fromisoformat(r["updated_at"]),
+                    )
+                    for r in self._conn.execute("SELECT * FROM cursors")
+                ),
+                key=lambda c: (c.connector, c.scope),
+            )
+            persons = self.list_persons()
+            keys = sorted(
+                (
+                    KeyRecord.model_validate_json(r["record_json"])
+                    for r in self._conn.execute("SELECT record_json FROM keys")
+                ),
+                key=lambda k: k.key_id,
+            )
+            tokens = sorted(
+                (
+                    TokenRecord.model_validate_json(r["record_json"])
+                    for r in self._conn.execute("SELECT record_json FROM tokens")
+                ),
+                key=lambda t: t.token_id,
+            )
+            disputes = self.list_disputes(open_only=False)
+            notices = _in_notice_order(self._conn.execute("SELECT record_json FROM notices"))
+            source_states = self.list_source_states()
+            messages = self.list_messages()
+            needs_review = in_chunk_order(
+                NeedsReviewChunk.model_validate_json(r["record_json"])
+                for r in self._conn.execute("SELECT record_json FROM needs_review")
+            )
+            erased = self.erased_person_ids()
+        return StoreSnapshot(
+            items=items,
+            merged_order=merged_order,
+            corroboration_order=corroboration_order,
+            votes=votes,
+            audit=audit,
+            tombstones=tombstones,
+            cursors=cursors,
+            persons=persons,
+            keys=keys,
+            tokens=tokens,
+            disputes=disputes,
+            notices=notices,
+            source_states=source_states,
+            messages=messages,
+            needs_review=needs_review,
+            erased=erased,
+        )
 
     @property
     def capabilities(self) -> Capabilities:

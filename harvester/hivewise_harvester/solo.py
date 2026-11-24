@@ -76,9 +76,12 @@ class Solo:
         return self.config.store.adapter == "postgres"
 
 
-def _open_store(config: Config, directory: Path) -> Store:
+def open_store(config: Config, directory: Path) -> Store:
     """The store `[store]` names: the SQLite file at `path` in `directory`, or the Postgres
-    store on the DSN in the variable `dsn_env` names (hivewise_postgres.open_pg_store)."""
+    store on the DSN in the variable `dsn_env` names (hivewise_postgres.open_pg_store).
+
+    It reads no `[solo]` and needs no person on the store: `open_solo` calls it, and so does
+    `kb import --restore`, whose target holds no person yet."""
     if config.store.adapter == "sqlite":
         return SqliteStore(directory / config.store.path, build_embedder(config.models.embed))
     try:
@@ -132,7 +135,7 @@ def open_solo(directory: Path) -> Solo:
     reserved = author.harvester_id in _RESERVED_HARVESTER_IDS
     if reserved or author.harvester_id.startswith(SOURCE_PREFIX):
         raise ConfigError(f"{path}: [solo].harvester_id is reserved")
-    store = _open_store(config, directory)
+    store = open_store(config, directory)
     from hivewise_harvester import team  # team imports this module
 
     try:

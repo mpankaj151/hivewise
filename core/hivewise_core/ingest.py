@@ -5,7 +5,9 @@
 
 - The id pre-step. An id a non-candidate row already holds is a no-op when the signed fields
   match, else an `id_conflict` rejection; an id already recorded in an item's merged sources
-  is a no-op naming that item, and its candidate row is discarded. No step below runs.
+  is a no-op naming that item, and its candidate row is discarded. No step below runs. Before
+  either, an id not of `ITEM_ID_PATTERN`'s shape is an `id_shape` rejection, a question's too,
+  audited naming no item.
 - Step 1, verify and authorise. A member push (not `server_side`, and not a `kb_add`
   candidate) must be signed by an enrolled, unrevoked key whose person is the approver, and
   the signature must hold over the core. The approver must read the item's scope now, in the
@@ -98,6 +100,7 @@ question state and assigned to its expert, never its asker.
 from __future__ import annotations
 
 import dataclasses
+import re
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 
@@ -134,6 +137,7 @@ from hivewise_core.matching import (
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.records import NoticeKind
 from hivewise_core.schema import (
+    ITEM_ID_PATTERN,
     LIVE_STATUSES,
     Item,
     Kind,
@@ -569,6 +573,13 @@ def _ingest_question(
 
 
 def _ingest_one(store: Store, item: Item, *, actor: str, context: IngestContext) -> WriteResult:
+    if re.fullmatch(ITEM_ID_PATTERN, item.core.id) is None:
+        # Before the open_question dispatch, so a question is checked too. The audit row names
+        # no item, as the push route's does.
+        with store.batch():
+            audit(store, action="reject_id_shape", item_id=None, actor=actor, now=context.now())
+            _discard_if_candidate(store, item.core.id, actor=actor)
+        return WriteResult(id=item.core.id, outcome=WriteOutcome.REJECTED, reason="id_shape")
     if item.core.kind is Kind.OPEN_QUESTION:
         return _ingest_question(store, item, actor=actor, context=context)
     # Each write group is one batch. The shortlist and classify calls run between them, outside

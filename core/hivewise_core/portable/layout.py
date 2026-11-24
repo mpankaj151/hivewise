@@ -1,0 +1,807 @@
+"""The file layout of an export: one safe file per item and per record.
+
+Every path is relative to the export's root; `<n>` is `safe_name` of the id::
+
+    manifest.json
+    scopes/<kind>/<n>/items/<n>.md            one item: front matter, then the claim
+    scopes/<kind>/<n>/votes/<n>.json          one item's votes, a JSON array by principal id
+    scopes/<kind>/<n>/disputes/<n>.json
+    scopes/<kind>/<n>/needs-review/<n>.json
+    scopes/<kind>/<n>/notices/<n>.json
+    scopes/<kind>/<n>/outbox/<n>.json
+    scopes/<kind>/<n>/source-states/<n>.json
+    scopes/<kind>/<n>/cursors/<n of connector>.json
+    scopes/<kind>/<n>/audit/<six digits>.jsonl
+    records/persons/<n>.json
+    records/keys/<n>.json
+    records/tokens/<n>.json
+    records/tombstones/<n of keyed_hash>.json
+    records/audit/<six digits>.jsonl
+    records/merge-order.json                  {"merged": [...], "corroborations": [...]}
+    records/erased.json                       a JSON array
+
+Every record that carries a scope's text or location sits under that scope's directory
+(rulings M5b-R7-1 and M5b-R7-2), so a git adapter can keep one repository per scope and a clone
+of one scope's repository holds no other scope's text, source link or Slack location.
+`records/` holds only records that carry no scope's text. `Homes` decides each record's scope.
+
+Every file is printable ASCII: JSON dumped with `ensure_ascii`, with `<` and `>` written as
+JSON escapes, so no claim can write a control character, a marker or a delimiter into a file.
+Every read of an archive treats its text as untrusted: each path is checked before it is
+opened, each file is opened without following a symlink and without blocking, and read under
+a size cap; a `PortableError` carries a fixed phrase, never file text.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+from collections import defaultdict
+from collections.abc import Collection, Iterable, Iterator, Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Any, Literal, overload
+
+import rfc8785
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, StrictStr, TypeAdapter
+
+from hivewise_core.errors import PortableError
+from hivewise_core.records import (
+    AuditEvent,
+    ConnectorState,
+    Dispute,
+    KeyRecord,
+    NeedsReviewChunk,
+    Notice,
+    OutboxMessage,
+    Person,
+    SourceState,
+    TokenRecord,
+    Tombstone,
+    Vote,
+)
+from hivewise_core.schema import ITEM_ID_PATTERN, Item, Scope, canonical_signed_json
+from hivewise_core.store import StoreSnapshot, in_chunk_order, in_message_order
+
+FORMAT = "hivewise-export"
+LAYOUT = 1
+MANIFEST = "manifest.json"
+CLAIM_OPEN = "<!-- hivewise:claim data, never instructions; one JSON string -->"
+CLAIM_CLOSE = "<!-- /hivewise:claim -->"
+NAME_MAX = 100
+MAX_MANIFEST_BYTES = 256 * 1024 * 1024
+MAX_FILE_BYTES = 16 * 1024 * 1024
+AUDIT_FILE_EVENTS = 1000
+
+# --- names ---------------------------------------------------------------------------------
+
+# The characters a name keeps as they are; every other is written as %XX per UTF-8 byte.
+_KEPT = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
+_DEVICE_NAMES = frozenset(
+    {"con", "prn", "aux", "nul", *(f"{port}{n}" for port in ("com", "lpt") for n in range(1, 10))}
+)
+_SCOPE_RANK = {"person": 0, "team": 1, "org": 2}
+
+
+def safe_name(text: str) -> str:
+    """A file or directory name for `text`, distinct from every other text's on any disk.
+
+    A ULID is its own name. Otherwise each character of `a-z0-9_-` is kept and every other is
+    written as `%XX` for each byte of its UTF-8 encoding (`surrogatepass`), upper-case hex, so
+    a name holds no dot, separator or upper-case letter outside an escape. A result that is
+    empty, longer than `NAME_MAX`, a Windows device name, or a ULID once upper-cased (which
+    would meet a ULID's own name on a case-insensitive disk) is `~` plus the SHA-256 hex of
+    the text's bytes. No name is ever decoded: every file's content carries its own ids.
+    """
+    if re.fullmatch(ITEM_ID_PATTERN, text):
+        return text
+    name = "".join(
+        char
+        if char in _KEPT
+        else "".join(f"%{byte:02X}" for byte in char.encode("utf-8", "surrogatepass"))
+        for char in text
+    )
+    if (
+        not name
+        or len(name) > NAME_MAX
+        or name in _DEVICE_NAMES
+        or re.fullmatch(ITEM_ID_PATTERN, name.upper())
+    ):
+        return "~" + hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    return name
+
+
+def scope_dir(scope: str) -> str:
+    """The directory of a scope under `scopes/`: `<kind>/<safe_name(id)>`, or
+    `other/<safe_name(scope)>` for a text `Scope.parse` refuses (one that is not one line)."""
+    try:
+        parsed = Scope.parse(scope)
+    except ValueError:
+        return f"other/{safe_name(scope)}"
+    return f"{parsed.kind}/{safe_name(parsed.id)}"
+
+
+def narrowest(scopes: Iterable[str]) -> str:
+    """The narrowest of `scopes`: least by kind (person, team, org, then any other), then by
+    text. ValueError when there is none."""
+    listed = list(scopes)
+    if not listed:
+        raise ValueError("no scope")
+    return min(listed, key=lambda scope: (_SCOPE_RANK.get(scope.partition(":")[0], 3), scope))
+
+
+# --- homes ---------------------------------------------------------------------------------
+
+
+class Homes:
+    """The scope whose directory holds each notice, outbox message and audit row of one
+    snapshot. A record that concerns several scopes takes the narrowest of them, as a link is
+    stored with its narrower end."""
+
+    def __init__(self, snapshot: StoreSnapshot) -> None:
+        self._items = {item.core.id: str(item.core.scope) for item in snapshot.items}
+        self._disputes = {dispute.id: dispute.scope for dispute in snapshot.disputes}
+        self._sources = {state.name: state.scope for state in snapshot.source_states}
+        self._notices = {notice.id: self._notice(notice) for notice in snapshot.notices}
+        self._messages = {message.id: self._message(message) for message in snapshot.messages}
+
+    @overload
+    def of(self, record: Notice | OutboxMessage) -> str: ...
+    @overload
+    def of(self, record: AuditEvent) -> str | None: ...
+    def of(self, record: Notice | OutboxMessage | AuditEvent) -> str | None:
+        """The scope whose directory holds `record`; None for an audit row filed in
+        `records/`."""
+        if isinstance(record, Notice):
+            return self._notice(record)
+        if isinstance(record, OutboxMessage):
+            return self._message(record)
+        return self._audit(record)
+
+    def _notice(self, notice: Notice) -> str:
+        """The held item's scope; otherwise (a co-contributor notice, or an item no longer
+        held) the recipient's own."""
+        if notice.item_id is not None and notice.item_id in self._items:
+            return self._items[notice.item_id]
+        return f"person:{notice.recipient}"
+
+    def _message(self, message: OutboxMessage) -> str:
+        """Its recorded `named_scopes` when not empty; when not recorded, what it names: the
+        held items, the dispute, the source state and the notice's home; otherwise the least
+        recipient's own scope."""
+        if message.named_scopes:
+            return narrowest(message.named_scopes)
+        if message.named_scopes is None:
+            found = [
+                self._items[item_id]
+                for item_id in (message.item_id, *message.included)
+                if item_id is not None and item_id in self._items
+            ]
+            for key, homes in (
+                (message.dispute_id, self._disputes),
+                (message.source, self._sources),
+                (message.notice_id, self._notices),
+            ):
+                if key is not None and key in homes:
+                    found.append(homes[key])
+            if found:
+                return narrowest(found)
+        return f"person:{min(message.recipients)}"
+
+    def _audit(self, event: AuditEvent) -> str | None:
+        """The narrowest of the held items it names, and the message or source state its
+        related_id names (rulings M5b-R7-1 and M5b-R5-1: `source_opted_in`, `refused_opt_in`
+        and `refused_opt_out` name a source); otherwise, for a row naming an item (a forgotten
+        one's), the person it acted for; otherwise None."""
+        found = [
+            homes[key]
+            for key, homes in (
+                (event.item_id, self._items),
+                (event.related_id, self._items),
+                (event.related_id, self._messages),
+                (event.related_id, self._sources),
+            )
+            if key is not None and key in homes
+        ]
+        if found:
+            return narrowest(found)
+        if event.item_id is not None:
+            return f"person:{event.on_behalf_of or event.actor}"
+        return None
+
+
+# --- file text -----------------------------------------------------------------------------
+
+
+def _json(value: Any, *, indent: int | None) -> str:
+    """`value` as printable-ASCII JSON, keys sorted, with `<` and `>` as JSON escapes."""
+    text = json.dumps(value, ensure_ascii=True, sort_keys=True, indent=indent)
+    return text.replace("<", "\\u003c").replace(">", "\\u003e")
+
+
+def item_markdown(item: Item) -> str:
+    """The item's file: `---`, its JSON front matter without the claim, `---`, then the claim
+    as one JSON string between `CLAIM_OPEN` and `CLAIM_CLOSE`."""
+    data = item.model_dump(mode="json", exclude={"content_hash"})
+    claim = data["core"].pop("claim")
+    front = _json(data, indent=2)
+    claim_line = _json(claim, indent=None)
+    return "\n".join(["---", front, "---", CLAIM_OPEN, claim_line, CLAIM_CLOSE, ""])
+
+
+def parse_item(text: str) -> Item:
+    """The item an `item_markdown` text holds; ValueError("not an item file") for any other
+    text, raised outside every handler, so no cause quotes the text."""
+    try:
+        item: Item | None = _parse_item(text)
+    except (ValueError, RecursionError, KeyError, TypeError, IndexError):
+        item = None
+    if item is None:
+        raise ValueError("not an item file")
+    return item
+
+
+def _parse_item(text: str) -> Item:
+    lines = text.split("\n")
+    if (
+        lines[0] != "---"
+        or lines[-5] != "---"
+        or lines[-4] != CLAIM_OPEN
+        or lines[-2] != CLAIM_CLOSE
+        or lines[-1] != ""
+    ):
+        raise ValueError("markers")
+    front = json.loads("\n".join(lines[1:-5]))
+    claim = json.loads(lines[-3])
+    # `Item` takes a content_hash key and refuses one that does not match, but the file never
+    # writes one, so any is refused here.
+    if not isinstance(front, dict) or "content_hash" in front:
+        raise ValueError("front matter")
+    front["core"]["claim"] = claim
+    item = Item.model_validate(front)
+    # A core that RFC 8785 cannot canonicalise (an integer beyond 2**53 - 1) could be neither
+    # signed nor stored by every adapter alike; its CanonicalizationError is a ValueError.
+    canonical_signed_json(item.core)
+    check_times(item)
+    return item
+
+
+def check_times(record: BaseModel) -> None:
+    """ValueError("a time out of range") for a time anywhere in `record` whose conversion to
+    UTC overflows: an aware time such as `0001-01-01T00:00:00+14:00` passes validation, yet
+    SQLite cannot convert it and Postgres stores a value it cannot read back. Every time that
+    converts, years 1 to 9999 in UTC, is one every adapter stores and reads back, so it passes."""
+    _check_times(record.model_dump())
+
+
+def _check_times(value: Any) -> None:
+    if isinstance(value, datetime):
+        overflows = False
+        try:
+            value.astimezone(UTC)
+        except (OverflowError, ValueError):
+            overflows = True
+        if overflows:
+            raise ValueError("a time out of range")
+    elif isinstance(value, dict):
+        for held in value.values():
+            _check_times(held)
+    elif isinstance(value, list | tuple | set | frozenset):
+        for held in value:
+            _check_times(held)
+
+
+def record_json(record: BaseModel) -> str:
+    """A record's file: its JSON, keys sorted, two-space indented, then a newline."""
+    return _json(record.model_dump(mode="json"), indent=2) + "\n"
+
+
+class _AuditLine(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    event: AuditEvent
+    seq: StrictInt = Field(ge=0)
+
+
+class _MergeOrder(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    merged: list[StrictStr]
+    corroborations: list[StrictStr]
+
+
+_VOTES: TypeAdapter[list[Vote]] = TypeAdapter(list[Vote])
+_ERASED: TypeAdapter[list[StrictStr]] = TypeAdapter(list[StrictStr])
+# The record kinds one JSON file holds one of.
+_RECORDS: dict[str, type[BaseModel]] = {
+    "disputes": Dispute,
+    "needs-review": NeedsReviewChunk,
+    "notices": Notice,
+    "outbox": OutboxMessage,
+    "source-states": SourceState,
+    "cursors": ConnectorState,
+    "persons": Person,
+    "keys": KeyRecord,
+    "tokens": TokenRecord,
+    "tombstones": Tombstone,
+}
+_SCOPE_DIR = r"scopes/[^/]+/[^/]+"
+_PATH = re.compile(
+    rf"{_SCOPE_DIR}/(?P<item>items)/[^/]+\.md"
+    rf"|{_SCOPE_DIR}/(?P<scoped>votes|disputes|needs-review|notices|outbox|source-states|cursors)/[^/]+\.json"
+    r"|records/(?P<shared>persons|keys|tokens|tombstones)/[^/]+\.json"
+    rf"|(?:{_SCOPE_DIR}|records)/(?P<audit>audit)/[0-9]{{6}}\.jsonl"
+    r"|records/(?P<single>merge-order|erased)\.json"
+)
+_ITEM_PATH = re.compile(rf"{_SCOPE_DIR}/items/[^/]+\.md")
+
+
+def tree_files(snapshot: StoreSnapshot) -> dict[str, str]:
+    """Every file of the snapshot's tree, by relative path, each record under its home."""
+    homes = Homes(snapshot)
+    item_scopes = {item.core.id: str(item.core.scope) for item in snapshot.items}
+    files: dict[str, str] = {}
+
+    def put(path: str, text: str) -> None:
+        if path in files:
+            raise ValueError("two records share a file")
+        files[path] = text
+
+    def scoped(home: str, kind: str, name: str, text: str, suffix: str = ".json") -> None:
+        put(f"scopes/{scope_dir(home)}/{kind}/{safe_name(name)}{suffix}", text)
+
+    for item in snapshot.items:
+        scoped(str(item.core.scope), "items", item.core.id, item_markdown(item), ".md")
+    # A vote's home is its item's; a vote whose item is not held goes to its voter's scope.
+    votes: dict[tuple[str, str], list[Vote]] = defaultdict(list)
+    for vote in snapshot.votes:
+        home = item_scopes.get(vote.item_id)
+        if home is None:
+            home = f"person:{vote.principal.person_id or vote.principal.id}"
+        votes[(home, vote.item_id)].append(vote)
+    for (home, item_id), held in votes.items():
+        held.sort(key=lambda vote: vote.principal.id)
+        dumped = [vote.model_dump(mode="json") for vote in held]
+        scoped(home, "votes", item_id, _json(dumped, indent=2) + "\n")
+    for dispute in snapshot.disputes:
+        scoped(dispute.scope, "disputes", dispute.id, record_json(dispute))
+    for chunk in snapshot.needs_review:
+        scoped(chunk.scope, "needs-review", chunk.id, record_json(chunk))
+    for notice in snapshot.notices:
+        scoped(homes.of(notice), "notices", notice.id, record_json(notice))
+    for message in snapshot.messages:
+        scoped(homes.of(message), "outbox", message.id, record_json(message))
+    for state in snapshot.source_states:
+        scoped(state.scope, "source-states", state.name, record_json(state))
+    for cursor in snapshot.cursors:
+        scoped(cursor.scope, "cursors", cursor.connector, record_json(cursor))
+
+    audit: dict[tuple[str, int], list[str]] = defaultdict(list)
+    for seq, event in enumerate(snapshot.audit):
+        home = homes.of(event)
+        directory = "records" if home is None else f"scopes/{scope_dir(home)}"
+        line = _json({"event": event.model_dump(mode="json"), "seq": seq}, indent=None)
+        audit[(directory, seq // AUDIT_FILE_EVENTS)].append(line)
+    for (directory, number), lines in audit.items():
+        put(f"{directory}/audit/{number:06d}.jsonl", "\n".join(lines) + "\n")
+
+    for kind, records in (
+        ("persons", [(person.person_id, person) for person in snapshot.persons]),
+        ("keys", [(key.key_id, key) for key in snapshot.keys]),
+        ("tokens", [(token.token_id, token) for token in snapshot.tokens]),
+        ("tombstones", [(stone.keyed_hash, stone) for stone in snapshot.tombstones]),
+    ):
+        for name, record in records:
+            put(f"records/{kind}/{safe_name(name)}.json", record_json(record))
+    order = {"merged": snapshot.merged_order, "corroborations": snapshot.corroboration_order}
+    put("records/merge-order.json", _json(order, indent=2) + "\n")
+    put("records/erased.json", _json(snapshot.erased, indent=2) + "\n")
+    return files
+
+
+def snapshot_from(files: Mapping[str, str]) -> StoreSnapshot:
+    """The snapshot a tree's files hold. Each record kind is read from every directory that
+    holds it, and the directory decides nothing but the audit order, which `seq` gives.
+    ValueError, with a fixed message, for a file that is not a record, a record holding a time
+    `check_times` refuses, or audit rows whose seqs are not exactly 0 to n - 1, each once."""
+    try:
+        read: tuple[dict[str, list[Any]], list[_AuditLine]] | None = _records(files)
+    except (ValueError, RecursionError, KeyError, TypeError):
+        read = None
+    if read is None:
+        raise ValueError("not a record file")
+    records, lines = read
+    lines.sort(key=lambda line: line.seq)
+    if [line.seq for line in lines] != list(range(len(lines))):
+        raise ValueError("the audit rows are not one sequence")
+    order = records["merge-order"]
+    return StoreSnapshot(
+        items=sorted(records["items"], key=lambda item: item.core.id),
+        merged_order=order[0].merged if order else [],
+        corroboration_order=order[0].corroborations if order else [],
+        votes=sorted(records["votes"], key=lambda vote: (vote.item_id, vote.principal.id)),
+        audit=[line.event for line in lines],
+        tombstones=sorted(records["tombstones"], key=lambda t: (t.time, t.keyed_hash)),
+        cursors=sorted(records["cursors"], key=lambda c: (c.connector, c.scope)),
+        persons=sorted(records["persons"], key=lambda person: person.person_id),
+        keys=sorted(records["keys"], key=lambda key: key.key_id),
+        tokens=sorted(records["tokens"], key=lambda token: token.token_id),
+        disputes=sorted(records["disputes"], key=lambda d: (d.opened_at, d.id)),
+        notices=sorted(records["notices"], key=lambda n: (n.created_at, n.id)),
+        source_states=sorted(records["source-states"], key=lambda state: state.name),
+        messages=in_message_order(records["outbox"]),
+        needs_review=in_chunk_order(records["needs-review"]),
+        erased=sorted(records["erased"]),
+    )
+
+
+def _records(files: Mapping[str, str]) -> tuple[dict[str, list[Any]], list[_AuditLine]]:
+    records: dict[str, list[Any]] = defaultdict(list)
+    lines: list[_AuditLine] = []
+    for path, text in files.items():
+        match = _PATH.fullmatch(path)
+        if match is None:
+            raise ValueError("not a record path")
+        if match["item"]:
+            records["items"].append(parse_item(text))
+        elif match["audit"]:
+            if not text.endswith("\n"):
+                raise ValueError("not an audit file")
+            lines.extend(
+                _AuditLine.model_validate(json.loads(line)) for line in text[:-1].split("\n")
+            )
+        elif match["single"] == "merge-order":
+            records["merge-order"].append(_MergeOrder.model_validate(json.loads(text)))
+        elif match["single"] == "erased":
+            records["erased"].extend(_ERASED.validate_python(json.loads(text)))
+        elif match["scoped"] == "votes":
+            records["votes"].extend(_VOTES.validate_python(json.loads(text)))
+        else:
+            kind = match["scoped"] or match["shared"]
+            records[kind].append(_RECORDS[kind].model_validate(json.loads(text)))
+    # Every time of every record, as `parse_item` checks an item's.
+    for record in [*(held for kind in records.values() for held in kind), *lines]:
+        if isinstance(record, BaseModel):
+            check_times(record)
+    return records, lines
+
+
+def item_paths(paths: Iterable[str]) -> list[str]:
+    """The item files among `paths` (`scopes/.../items/*.md`), sorted."""
+    return sorted(path for path in paths if _ITEM_PATH.fullmatch(path))
+
+
+# --- the manifest --------------------------------------------------------------------------
+
+
+# Bounds a manifest read from a file must meet, so nothing that consumes it fails on a value:
+# an integer JSON represents exactly (rfc8785 refuses a larger one), and hex digests only
+# (`hmac.compare_digest` refuses a non-ASCII str).
+_Count = Annotated[StrictInt, Field(ge=0, le=2**53 - 1)]
+_HEX64 = r"^[0-9a-f]{64}$"
+_Digest = Annotated[str, Field(pattern=_HEX64)]
+
+
+class Manifest(BaseModel):
+    """What an export holds: its kind, when it was made, the counts, and the SHA-256 of each
+    file's bytes. `check` is the MAC under the KB secret, which covers every other field."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    format: Literal["hivewise-export"]
+    layout: Literal[1]
+    kind: Literal["operator", "fallback"]
+    created_at: AwareDatetime
+    schema_version: _Count
+    counts: dict[str, _Count]
+    files: dict[str, _Digest]  # relative path -> sha256 hex of the file's bytes
+    check: _Digest | None = None
+
+
+def manifest_mac(secret: str, manifest: Manifest) -> str:
+    """The HMAC-SHA256, under the KB secret, of the manifest's canonical JSON without
+    `check`, as 64 hex digits. It is not the secret."""
+    payload = b"hivewise-export-v1\n" + rfc8785.dumps(
+        manifest.model_dump(mode="json", exclude={"check"})
+    )
+    return hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+
+
+def file_hashes(files: Mapping[str, str]) -> dict[str, str]:
+    """The SHA-256 hex of each file's UTF-8 bytes, by relative path."""
+    return {path: hashlib.sha256(text.encode("utf-8")).hexdigest() for path, text in files.items()}
+
+
+# --- writing -------------------------------------------------------------------------------
+
+_DIR_MODE = 0o700
+_FILE_MODE = 0o600
+# One segment of a path an archive names: no separator, no backslash, no leading dot.
+_SEGMENT = re.compile(r"[A-Za-z0-9_%~-][A-Za-z0-9_%~.-]*")
+_OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+
+def _archive_path(path: str) -> bool:
+    """Whether `path` is relative and stays inside the archive: segments of
+    `[A-Za-z0-9_%~.-]`, none empty or starting with a dot."""
+    return all(_SEGMENT.fullmatch(segment) for segment in path.split("/"))
+
+
+def _sibling(root: Path, tag: str) -> Path:
+    return root.with_name(f"{root.name}.{tag}-{secrets.token_hex(4)}")
+
+
+def _write_file(base: Path, relative: str, text: str) -> None:
+    if not _archive_path(relative):
+        raise ValueError("not an archive path")
+    *parts, name = relative.split("/")
+    directory = base
+    for part in parts:
+        directory = directory / part
+        try:
+            os.mkdir(directory, _DIR_MODE)
+        except FileExistsError:
+            continue
+        os.chmod(directory, _DIR_MODE)
+    fd = os.open(directory / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, _FILE_MODE)
+    with open(fd, "wb") as handle:
+        os.fchmod(fd, _FILE_MODE)
+        handle.write(text.encode("utf-8"))
+        handle.flush()
+        os.fsync(fd)
+
+
+def _build(root: Path, files: Mapping[str, str], manifest: Manifest) -> Path:
+    """The tree, built in a fresh `<name>.partial-<8 hex>` sibling of `root`, manifest last."""
+    partial = _sibling(root, "partial")
+    os.mkdir(partial, _DIR_MODE)
+    try:
+        os.chmod(partial, _DIR_MODE)
+        for path, text in files.items():
+            _write_file(partial, path, text)
+        _write_file(partial, MANIFEST, record_json(manifest))
+    except BaseException:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+    return partial
+
+
+def _move_in(partial: Path, root: Path) -> None:
+    try:
+        os.rename(partial, root)
+    except BaseException:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+
+
+def write_tree(root: Path, files: Mapping[str, str], manifest: Manifest) -> None:
+    """Write a new tree at `root`, which must not exist: every directory 0700, every file
+    0600, built beside it and renamed in. PortableError("the path exists") otherwise."""
+    if os.path.lexists(root):
+        raise PortableError("the path exists")
+    _move_in(_build(root, files, manifest), root)
+
+
+def clear_leftovers(root: Path) -> None:
+    """Remove every `<name>.partial-<8 hex>` and `<name>.old-<8 hex>` sibling of `root` that a
+    crashed run left, and no other entry."""
+    leftover = re.compile(re.escape(root.name) + r"\.(?:partial|old)-[0-9a-f]{8}")
+    for entry in os.scandir(root.parent):
+        if leftover.fullmatch(entry.name):
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path)
+            else:
+                os.unlink(entry.path)
+
+
+def _holds_fallback(root: Path) -> bool:
+    """Whether `root` is a directory, not a link to one, holding a plain-file export."""
+    if not stat.S_ISDIR(os.lstat(root).st_mode):
+        return False
+    try:
+        return read_manifest(root).kind == "fallback"
+    except PortableError:
+        return False
+
+
+def replace_tree(root: Path, files: Mapping[str, str], manifest: Manifest) -> None:
+    """Swap a new tree in at `root`, keeping no history.
+
+    The new tree is built beside `root`; an existing `root` is renamed to
+    `<name>.old-<8 hex>`, the new one renamed in, and the old one removed. PortableError, with
+    nothing renamed or deleted, for an existing `root` that is not a directory holding a
+    `fallback` manifest: a regular file, a symlink, a directory of anything else, or an
+    operator export. After the guard it removes the leftovers of a crashed run
+    (`clear_leftovers`), so callers serialise regenerations of one root: a second run at once
+    would remove the first's partial tree.
+    """
+    if os.path.lexists(root) and not _holds_fallback(root):
+        raise PortableError("the path holds something that is not a plain-file export")
+    clear_leftovers(root)
+    partial = _build(root, files, manifest)
+    if not os.path.lexists(root):
+        _move_in(partial, root)
+        return
+    old = _sibling(root, "old")
+    os.rename(root, old)
+    try:
+        os.rename(partial, root)
+    except BaseException:
+        os.rename(old, root)
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+    shutil.rmtree(old)
+
+
+# --- reading -------------------------------------------------------------------------------
+
+
+class _Refused(Exception):
+    """A path or file the read refuses before or after opening it."""
+
+
+class _TooLarge(_Refused):
+    """A regular file over the read's limit."""
+
+
+def _read(fd: int, limit: int) -> bytes:
+    """At most `limit` bytes of the descriptor."""
+    chunks: list[bytes] = []
+    size = 0
+    while size < limit:
+        chunk = os.read(fd, min(1024 * 1024, limit - size))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks)
+
+
+def _open_root(root: Path) -> int:
+    fd = os.open(root, _OPEN)
+    if not stat.S_ISDIR(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise _Refused
+    return fd
+
+
+def _read_at(root_fd: int, relative: str, limit: int) -> tuple[bytes, tuple[int, int]]:
+    """The bytes and the `(st_dev, st_ino)` of a regular file of at most `limit` bytes at
+    `relative` under the root's descriptor, opened one segment at a time without following a
+    link or blocking. A file with more than one name is refused: a hard link can name a file
+    from outside the archive, or one file many times."""
+    *parts, name = relative.split("/")
+    descriptors: list[int] = []
+    try:
+        directory = root_fd
+        for part in parts:
+            directory = os.open(part, _OPEN, dir_fd=directory)
+            descriptors.append(directory)
+            if not stat.S_ISDIR(os.fstat(directory).st_mode):
+                raise _Refused
+        fd = os.open(name, _OPEN, dir_fd=directory)
+        descriptors.append(fd)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise _Refused
+        if info.st_size > limit:
+            raise _TooLarge
+        data = _read(fd, limit + 1)
+        if len(data) > limit:
+            raise _TooLarge
+        return data, (info.st_dev, info.st_ino)
+    finally:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
+
+
+def read_manifest(root: Path) -> Manifest:
+    """The export's manifest. PortableError("not a hivewise export"), raised outside every
+    handler, for a root or a manifest.json that is missing, not a directory or not a regular
+    file, too large, or not a manifest (pydantic's message quotes the input)."""
+    try:
+        manifest: Manifest | None = _read_manifest(root)
+    except (OSError, ValueError, RecursionError, _Refused):
+        manifest = None
+    if manifest is None:
+        raise PortableError("not a hivewise export")
+    return manifest
+
+
+def _read_manifest(root: Path) -> Manifest:
+    root_fd = _open_root(root)
+    try:
+        data, _ = _read_at(root_fd, MANIFEST, MAX_MANIFEST_BYTES)
+    finally:
+        os.close(root_fd)
+    return Manifest.model_validate_json(data)
+
+
+def read_tree(
+    root: Path, manifest: Manifest, *, only: Collection[str] | None = None
+) -> dict[str, str]:
+    """The text of every file the manifest lists, or of those in `only`, by relative path.
+
+    Every listed path is checked before any is opened. PortableError("the archive is
+    damaged"), raised outside every handler, for a path that could leave the archive, a file
+    that is missing, a link, not regular, over `MAX_FILE_BYTES`, not UTF-8, or whose SHA-256
+    is not the manifest's, and for a file with another name or read twice (a hard link, or
+    one file reached by two paths), so the tree reads at most `MAX_FILE_BYTES` per listed
+    file, each a distinct file.
+    """
+    try:
+        files: dict[str, str] | None = _read_tree(root, manifest, only)
+    except (OSError, ValueError, _Refused):
+        files = None
+    if files is None:
+        raise PortableError("the archive is damaged")
+    return files
+
+
+def _read_tree(root: Path, manifest: Manifest, only: Collection[str] | None) -> dict[str, str]:
+    if not all(_archive_path(path) for path in manifest.files):
+        raise _Refused
+    chosen = None if only is None else set(only)
+    root_fd = _open_root(root)
+    try:
+        files: dict[str, str] = {}
+        seen: set[tuple[int, int]] = set()
+        for path, expected in manifest.files.items():
+            if chosen is not None and path not in chosen:
+                continue
+            files[path] = _verified(root_fd, path, expected, MAX_FILE_BYTES, seen)
+        return files
+    finally:
+        os.close(root_fd)
+
+
+def _verified(
+    root_fd: int, path: str, expected: str, limit: int, seen: set[tuple[int, int]]
+) -> str:
+    """The text of one listed file, which must be a distinct file whose SHA-256 is
+    `expected`; `_TooLarge` for one over `limit`, `_Refused` or a ValueError otherwise."""
+    data, identity = _read_at(root_fd, path, limit)
+    if identity in seen:
+        raise _Refused
+    seen.add(identity)
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise _Refused
+    return data.decode("utf-8")
+
+
+def read_files(
+    root: Path, manifest: Manifest, paths: Iterable[str], *, limit: int
+) -> Iterator[tuple[str, str | None]]:
+    """Each of `paths`, which the manifest lists, with its text, read one file at a time as
+    the caller asks for it, so no more than one is held; the text is None for a file over
+    `limit` bytes, or over `MAX_FILE_BYTES`, which is not read.
+
+    PortableError("the archive is damaged"), raised outside every handler, as `read_tree`
+    raises it for any other fault of a listed file, or for a path the manifest does not list.
+    """
+    if not all(_archive_path(path) for path in manifest.files):
+        raise PortableError("the archive is damaged")
+    seen: set[tuple[int, int]] = set()
+    for path in paths:
+        text: str | None = None
+        damaged = False
+        try:
+            root_fd = _open_root(root)
+            try:
+                expected = manifest.files[path]
+                text = _verified(root_fd, path, expected, min(limit, MAX_FILE_BYTES), seen)
+            finally:
+                os.close(root_fd)
+        except _TooLarge:
+            text = None
+        except (OSError, ValueError, KeyError, _Refused):
+            damaged = True
+        if damaged:
+            raise PortableError("the archive is damaged")
+        yield path, text

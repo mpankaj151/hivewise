@@ -33,7 +33,7 @@ import math
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import NamedTuple
 
 from pydantic import BaseModel, ConfigDict
@@ -188,6 +188,7 @@ RULES: tuple[Rule, ...] = (
     Rule("card", _CARD_CANDIDATE, False),
     Rule("high-entropy", re.compile(rf"(?<![{_TOKEN}])[{_TOKEN}]{{20,}}"), False),
 )
+_EMAIL = next(rule for rule in RULES if rule.label == "email")
 
 # Identifiers that look random but are not secrets: ULID, UUID, commit SHA, sha256 digest.
 _NOT_SECRET = re.compile(
@@ -430,6 +431,32 @@ def _name_rule(names: tuple[str, ...]) -> Rule | None:
     return Rule("name", re.compile(rf"(?<!\w)(?:{alternation})(?!\w)", re.IGNORECASE), False)
 
 
+_EMAIL_LOCAL = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%+-")
+
+
+def _email_matches(text: str) -> Iterator[re.Match[str]]:
+    """The matches `_EMAIL.pattern.finditer(text)` gives, in linear time.
+
+    The pattern alone restarts at every character of a run with no `@`, which is quadratic.
+    Every address holds exactly one `@`, so walk the `@`s instead: each can end one local
+    part, which starts at the run of local-part characters before it and never before the
+    end of the last match. A match starting later in that run would have the same tail, so
+    anchoring at the run's start gives the leftmost match, as `finditer` does."""
+    pattern = _EMAIL.pattern
+    floor = 0
+    at = text.find("@")
+    while at != -1:
+        start = at
+        while start > floor and text[start - 1] in _EMAIL_LOCAL:
+            start -= 1
+        if start < at:
+            match = pattern.match(text, start)
+            if match is not None:
+                yield match
+                floor = match.end()
+        at = text.find("@", max(at + 1, floor))
+
+
 def _apply(rule: Rule, text: str, counts: dict[str, int]) -> str:
     masks = [m.span() for m in MASK_PATTERN.finditer(text)]
     group = 2 if rule.keep_prefix else 0
@@ -458,7 +485,13 @@ def _apply(rule: Rule, text: str, counts: dict[str, int]) -> str:
         hits += len(spans)
         return "".join(pieces)
 
-    out = rule.pattern.sub(replace, text)
+    matches = _email_matches(text) if rule is _EMAIL else rule.pattern.finditer(text)
+    pieces, cursor = [], 0
+    for match in matches:
+        pieces += [text[cursor : match.start()], replace(match)]
+        cursor = match.end()
+    pieces.append(text[cursor:])
+    out = "".join(pieces)
     if hits:
         counts[rule.label] = counts.get(rule.label, 0) + hits
     return out

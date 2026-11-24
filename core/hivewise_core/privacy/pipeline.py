@@ -65,7 +65,7 @@ from hivewise_core.privacy.speakers import (
     segment_chunks,
 )
 from hivewise_core.records import Person
-from hivewise_core.sanitize import one_line_safe
+from hivewise_core.sanitize import one_line_safe, storable
 from hivewise_core.schema import Author, Item, Scope, SignedCore, Source, Status, new_item_id
 
 INJECTION_SUSPECT = "injection_suspect"
@@ -90,11 +90,6 @@ TEAM_SOURCE_TYPES = frozenset({MEETING_SOURCE, SLACK_SOURCE})
 KEY_COMPROMISED = "key_compromised"
 
 _ROLES = frozenset({"extract", "redact", "screen"})
-# Storable text (rulings R8-1 and RF2-1): U+0000 removed and every lone surrogate replaced by
-# U+FFFD, so a value always encodes as strict UTF-8. Postgres refuses U+0000 in `text` and
-# `jsonb`, and neither pydantic's JSON nor psycopg encodes a lone surrogate, which `json.loads`
-# makes of a `"\ud83d"` escape. A table for `str.translate`: linear, and no pattern (R7-1).
-_STORABLE: dict[int, str | None] = {0: None, **dict.fromkeys(range(0xD800, 0xE000), "\ufffd")}
 # The roles whose spent budget stops a run, in the order a chunk meets them. A spent
 # redact budget only leaves candidates unverified.
 _STOPPING_ROLES = ("screen", "extract")
@@ -211,10 +206,6 @@ def build_candidate(
     return Item(core=core, status=Status.CANDIDATE, flags=sorted(set(flags)))
 
 
-def _storable(value: str) -> str:
-    return value.translate(_STORABLE)
-
-
 def _storable_document(doc: Document) -> Document:
     """`doc` with every segment's text and speaker, and every other string that is stored or
     reaches a prompt (its connector, link, project, scope hint, every metadata key and value,
@@ -223,8 +214,8 @@ def _storable_document(doc: Document) -> Document:
     segments = [
         segment.model_copy(
             update={
-                "text": _storable(segment.text),
-                "speaker": None if segment.speaker is None else _storable(segment.speaker),
+                "text": storable(segment.text),
+                "speaker": None if segment.speaker is None else storable(segment.speaker),
             }
         )
         for segment in doc.segments
@@ -232,12 +223,12 @@ def _storable_document(doc: Document) -> Document:
     return doc.model_copy(
         update={
             "segments": segments,
-            "connector": _storable(doc.connector),
-            "link": _storable(doc.link),
-            "project": None if doc.project is None else _storable(doc.project),
-            "scope_hint": None if doc.scope_hint is None else _storable(doc.scope_hint),
-            "metadata": {_storable(k): _storable(v) for k, v in doc.metadata.items()},
-            "participants": [_storable(name) for name in doc.participants],
+            "connector": storable(doc.connector),
+            "link": storable(doc.link),
+            "project": None if doc.project is None else storable(doc.project),
+            "scope_hint": None if doc.scope_hint is None else storable(doc.scope_hint),
+            "metadata": {storable(k): storable(v) for k, v in doc.metadata.items()},
+            "participants": [storable(name) for name in doc.participants],
         }
     )
 
@@ -498,7 +489,7 @@ def run_team_document(
             *labelled.speakers.values(),
             *doc.participants,
             *(
-                _storable(term)
+                storable(term)
                 for person in persons
                 for term in (person.display_name, *person.identities.speaker_names)
             ),

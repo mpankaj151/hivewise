@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
 
 from hivewise_core.errors import CandidateError, ErasedPerson, NotFound, StoreError
-from hivewise_core.ingest_context import audit
+from hivewise_core.ingest_context import audit, tombstoned
+from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.records import (
     AuditEvent,
@@ -29,6 +30,7 @@ from hivewise_core.records import (
     keyed_hash,
 )
 from hivewise_core.schema import (
+    LIVE_STATUSES,
     Approval,
     Author,
     Corroboration,
@@ -45,10 +47,12 @@ from hivewise_core.schema import (
     new_item_id,
 )
 from hivewise_core.store import (
+    SEARCH_MAX,
     InsertOutcome,
     Reader,
     SearchQuery,
     Store,
+    StoreSnapshot,
     superseded_predecessors,
 )
 from hivewise_core.testing.factories import (
@@ -68,6 +72,14 @@ from hivewise_core.testing.factories import (
     make_item,
     make_key,
     make_token,
+)
+from hivewise_core.testing.portability import (
+    SYNTHETIC_SECRET,
+    assert_restored,
+    forgotten_claim,
+    restore_under_secret_of,
+    same_secret,
+    seed_everything,
 )
 
 
@@ -313,6 +325,69 @@ ERASED_WRITES = [
     "put_message",
     "put_source_state",
 ]
+
+
+def _seeded_source(embedder: FakeEmbedder, clock: FakeClock) -> tuple[MemoryStore, StoreSnapshot]:
+    """A memory store seed_everything filled, and its snapshot: the source of every restore
+    test, so each adapter is also restored from another adapter's snapshot."""
+    source = MemoryStore(embedder, clock=clock)
+    seed_everything(source, clock)
+    return source, source.snapshot()
+
+
+def _restore_with_secret(store: Store, snap: StoreSnapshot, secret: str) -> None:
+    """Restore the snapshot into the store, setting its KB secret."""
+    __tracebackhide__ = True
+    store.restore(snap, actor="op", secret=secret)
+
+
+def _secret_probe(store: Store) -> str:
+    """An HMAC under the store's KB secret, never the secret: two stores, or one store at two
+    moments, give equal probes exactly when the secret is the same."""
+    __tracebackhide__ = True
+    return keyed_hash(store.get_meta().secret, "probe", None)
+
+
+def _by_claim(snap: StoreSnapshot, claim: str) -> Item:
+    [item] = [item for item in snap.items if item.core.claim == claim]
+    return item
+
+
+# One write per record kind a store can hold alone, each of which makes a restore refuse it.
+# A vote, a link or a merged entry cannot be held without its item, which refuses already.
+_HOLD_ONE: dict[str, Callable[[Store], object]] = {
+    "person": lambda store: store.put_person(ALICE_PERSON, actor="x"),
+    "item": lambda store: store.insert([make_item()], actor="x"),
+    "token": lambda store: store.put_token(make_token(), actor="x"),
+    "dispute": lambda store: store.open_dispute(make_dispute(), actor="x"),
+    "notice": lambda store: store.put_notice(
+        _notice("p1", NoticeKind.CO_CONTRIBUTOR, None), actor="x"
+    ),
+    "source state": lambda store: store.put_source_state(
+        SourceState.build(name="standup", scope="team:platform", owner="p1", digest="d" * 64),
+        actor="x",
+    ),
+    "message": lambda store: store.put_message(
+        _three_messages(new_item_id(), new_item_id(), new_item_id(), new_item_id())[0],
+        actor="x",
+    ),
+    "needs-review chunk": lambda store: store.put_needs_review(
+        NeedsReviewChunk.build(
+            id=new_item_id(),
+            source="standup",
+            scope="team:platform",
+            link="meeting://standup/1",
+            chunk_index=0,
+            text='{"speaker": "S1", "text": "Rollbacks need two approvals."}',
+            error="ValidationError",
+            created_at=T0,
+        ),
+        actor="x",
+    ),
+    "tombstone": lambda store: store.put_tombstone(new_item_id(), "f" * 64, TombstoneKind.FORGET),
+    "cursor": lambda store: store.set_cursor("sessions", "person:p1", "c1"),
+    "erased id": lambda store: store.mark_erased(["p7"], actor="x"),
+}
 
 
 class StoreContract:
@@ -2920,3 +2995,432 @@ class StoreContract:
             "active": 2,
             "held": 1,
         }
+
+    # --- portability ---------------------------------------------------------------------------
+
+    def test_snapshot_holds_every_record_in_its_order(self, store: Store, clock: FakeClock) -> None:
+        ids = seed_everything(store, clock)
+        snap = store.snapshot()
+
+        # Every field but the audit log lists the ids the seed wrote, in the seed's order.
+        assert set(ids) == set(StoreSnapshot.model_fields) - {"audit"}
+        assert all(ids.values())
+        listed = {
+            "items": [item.core.id for item in snap.items],
+            "merged_order": snap.merged_order,
+            "corroboration_order": snap.corroboration_order,
+            "votes": [f"{vote.item_id}/{vote.principal.id}" for vote in snap.votes],
+            "tombstones": [stone.keyed_hash for stone in snap.tombstones],
+            "cursors": [f"{cursor.connector}/{cursor.scope}" for cursor in snap.cursors],
+            "persons": [person.person_id for person in snap.persons],
+            "keys": [key.key_id for key in snap.keys],
+            "tokens": [token.token_id for token in snap.tokens],
+            "disputes": [dispute.id for dispute in snap.disputes],
+            "notices": [notice.id for notice in snap.notices],
+            "source_states": [state.name for state in snap.source_states],
+            "messages": [message.id for message in snap.messages],
+            "needs_review": [chunk.id for chunk in snap.needs_review],
+            "erased": snap.erased,
+        }
+        assert listed == ids
+        assert snap.erased == ["p9"]
+
+        # The merge order is the order of the three merge calls, B's, A's and B's, which no
+        # order of the targets' ids and their own lists gives.
+        by_claim = {item.core.claim: item.core.id for item in snap.items}
+        a, b = by_claim["Deploys are tagged on Monday."], by_claim["Rollbacks need a ticket."]
+        target_of = {
+            entry.entry_id: (item.core.id, n)
+            for item in snap.items
+            for n, entry in enumerate(item.merged_sources)
+        }
+        assert [target_of[entry][0] for entry in snap.merged_order] == [b, a, b]
+        assert snap.merged_order != sorted(snap.merged_order, key=lambda e: target_of[e])
+        corroborations = {c.entry_id for item in snap.items for c in item.corroborated_by}
+        assert len(snap.corroboration_order) == 2
+        assert set(snap.corroboration_order) == corroborations
+
+        assert snap.audit == store.query_audit()
+
+        # Every other record as the store's public readers give it, field for field.
+        assert snap.persons == store.list_persons()
+        assert snap.keys == [store.get_key(key.key_id) for key in snap.keys]
+        assert snap.keys == sorted(
+            (key for person_id in ("p1", "p2") for key in store.list_keys(person_id)),
+            key=lambda k: k.key_id,
+        )
+        assert snap.tokens == [store.get_token(token.token_id) for token in snap.tokens]
+        assert snap.disputes == store.list_disputes(open_only=False)
+        recipients = sorted({notice.recipient for notice in snap.notices})
+        assert snap.notices == sorted(
+            (
+                notice
+                for recipient in recipients
+                for notice in store.list_notices(recipient, include_dismissed=True)
+            ),
+            key=lambda n: (n.created_at, n.id),
+        )
+        assert snap.source_states == store.list_source_states()
+        assert snap.messages == store.list_messages()
+        assert snap.needs_review == store.list_needs_review("standup")
+        assert snap.cursors == [store.get_cursor(c.connector, c.scope) for c in snap.cursors]
+        assert snap.tombstones == sorted(
+            store.tombstones_since(T0), key=lambda t: (t.time, t.keyed_hash)
+        )
+        assert snap.tombstones == [store.has_tombstone(t.keyed_hash) for t in snap.tombstones]
+        assert snap.votes == sorted(
+            (vote for item in snap.items for vote in store.list_votes(item.core.id)),
+            key=lambda v: (v.item_id, v.principal.id),
+        )
+        assert snap.erased == store.erased_person_ids()
+
+        # Every item as an unrestricted get gives it: links, merged entries, corroborations
+        # and question state included, each held by some item.
+        unrestricted = Reader(person_id="store", scopes=None)
+        for item in snap.items:
+            assert item == store.get(item.core.id, unrestricted)
+        assert any(item.links for item in snap.items)
+        assert any(item.merged_sources for item in snap.items)
+        assert any(item.corroborated_by for item in snap.items)
+        assert any(item.question_state is not None for item in snap.items)
+
+        # The KB secret is not in it; a keyed hash under it is, the probe's positive control.
+        dump = snap.model_dump_json()
+        found = snap.tombstones[0].keyed_hash in dump
+        assert found
+        leaked = store.get_meta().secret in dump
+        assert not leaked
+
+    def test_snapshot_writes_nothing(self, store: Store, clock: FakeClock) -> None:
+        seed_everything(store, clock)
+        before = len(store.query_audit())
+        clock.tick(minutes=1)
+        first = store.snapshot()
+        assert len(store.query_audit()) == before
+        assert store.snapshot() == first
+
+    def test_list_items_is_reader_filtered_and_uncapped(
+        self, store: Store, clock: FakeClock
+    ) -> None:
+        finance = Scope(kind="team", id="finance")
+        many = [make_item(claim=f"Platform fact number {n}.") for n in range(1005)]
+        store.insert(many, actor="ingest")
+        ledger = make_item(claim="The ledger closes monthly.", scope=finance, author=BOB)
+        budget = make_item(claim="Budgets are set yearly.", scope=finance, author=BOB)
+        held = make_item(Status.HELD, claim="Held platform claim.")
+        linker = make_item(claim="Platform deploys follow the ledger.")
+        store.insert([ledger, budget, held, linker], actor="ingest")
+        store.link(linker.core.id, LinkType.RELATED, ledger.core.id, actor="ingest")
+
+        live = store.list_items(PLATFORM, statuses=LIVE_STATUSES)
+        listed = [item.core.id for item in live]
+        # The positive control: more than one search's ceiling, so no cap applies.
+        assert len(live) > SEARCH_MAX
+        assert listed == sorted(item.core.id for item in [*many, linker])
+        assert {str(item.core.scope) for item in live} == {"team:platform"}
+        assert held.core.id not in listed
+
+        # Each item as get gives it to the reader: the platform reader does not read the
+        # finance end of the link, and an unrestricted reader does.
+        [seen] = [item for item in live if item.core.id == linker.core.id]
+        assert seen.links == []
+        everyone = Reader(person_id="x", scopes=None)
+        [whole] = [
+            item
+            for item in store.list_items(everyone, statuses=LIVE_STATUSES)
+            if item.core.id == linker.core.id
+        ]
+        assert whole.links == [Link(type=LinkType.RELATED, to_id=ledger.core.id)]
+
+        assert store.list_items(PLATFORM, statuses=LIVE_STATUSES, scopes=["team:finance"]) == []
+        assert store.list_items(PLATFORM, statuses=LIVE_STATUSES, scopes=[]) == []
+        assert store.list_items(PLATFORM, statuses=[]) == []
+        # The held one is platform's.
+        assert store.list_items(FINANCE, statuses={Status.HELD}) == []
+        # The positive control of those: finance lists its own, and platform its held one.
+        own = store.list_items(FINANCE, statuses=LIVE_STATUSES, scopes=["team:finance"])
+        assert [item.core.id for item in own] == sorted([ledger.core.id, budget.core.id])
+        held_listed = store.list_items(PLATFORM, statuses={Status.HELD})
+        assert [item.core.id for item in held_listed] == [held.core.id]
+
+    def test_list_items_serves_no_review_queue_to_a_restricted_reader(self, store: Store) -> None:
+        # Two candidates first, so the unrestricted listing below has something to list.
+        first = make_item(Status.CANDIDATE, claim="On-call rotates weekly.")
+        second = make_item(
+            Status.CANDIDATE, claim="The ledger closes monthly.", scope=Scope.parse("team:finance")
+        )
+        store.put_candidate(first)
+        store.put_candidate(second)
+
+        refused = r"^list_items serves no review queue$"
+        for statuses in ({Status.CANDIDATE}, {Status.EXPIRED}, {Status.ACTIVE, Status.CANDIDATE}):
+            with pytest.raises(StoreError, match=refused):
+                store.list_items(PLATFORM, statuses=statuses)
+        listed = store.list_items(SOLO, statuses={Status.CANDIDATE})
+        assert [item.core.id for item in listed] == sorted([first.core.id, second.core.id])
+
+    # Each restore test's source is a MemoryStore(embedder, clock=clock) that seed_everything
+    # filled, so every adapter is also restored from another adapter's snapshot.
+
+    def test_restore_writes_every_record_as_given(
+        self, store: Store, embedder: FakeEmbedder, clock: FakeClock
+    ) -> None:
+        source, snap = _seeded_source(embedder, clock)
+        seeded_until = clock.now
+        probe = _secret_probe(store)
+        clock.tick(days=30)
+        store.restore(snap, actor="op")
+        assert_restored(snap, store)
+        [row] = store.query_audit()[-1:]
+        assert (row.actor, row.on_behalf_of, row.item_id, row.time) == ("op", None, None, clock.now)
+
+        # The managed collections arrived (M1's carry): B's two merged sources and its one
+        # corroboration, and its links, exactly as the snapshot holds them.
+        unrestricted = Reader(person_id="x", scopes=None)
+        a = _by_claim(snap, "Deploys are tagged on Monday.")
+        b = _by_claim(snap, "Rollbacks need a ticket.")
+        restored_b = store.get(b.core.id, unrestricted)
+        assert restored_b is not None
+        assert (len(restored_b.merged_sources), len(restored_b.corroborated_by)) == (2, 1)
+        assert restored_b.links == [Link(type=LinkType.RELATED, to_id=a.core.id)]
+        assert restored_b == b
+
+        # Nothing was re-stamped: every ingested_at and every tombstone time is the seed's,
+        # before the tick.
+        restored = store.snapshot()
+        stamped = [item.ingested_at for item in restored.items if item.ingested_at is not None]
+        assert stamped and all(time <= seeded_until for time in stamped)
+        assert restored.tombstones
+        assert all(stone.time <= seeded_until for stone in restored.tombstones)
+
+        # The merge order arrived: the key's entries list as they do in the source.
+        [alice_key] = [key for key in snap.keys if key.person_id == "p1"]
+        entries = store.merged_entries_by_key(alice_key.key_id)
+        assert entries and entries == source.merged_entries_by_key(alice_key.key_id)
+
+        # The indexes were built.
+        hits = store.search(SearchQuery(text=a.core.claim), unrestricted)
+        assert hits and hits[0].item.core.id == a.core.id
+
+        # The erased set arrived, and the guard holds for it.
+        assert store.is_erased("p9")
+        with pytest.raises(ErasedPerson):
+            store.put_key(make_key("p9", public_key="Q" * 43), actor="x")
+        # The records the erasure kept arrived: E still names p9 as its approver.
+        e = store.get(_by_claim(snap, "Staging is rebuilt nightly.").core.id, unrestricted)
+        assert e is not None and e.core.approval is not None
+        assert e.core.approval.approver == "p9"
+
+        # No secret was given, so the store keeps its own.
+        kept = _secret_probe(store) == probe
+        assert kept
+
+    def test_restore_takes_the_kb_secret(
+        self, store: Store, embedder: FakeEmbedder, clock: FakeClock
+    ) -> None:
+        source, snap = _seeded_source(embedder, clock)
+        restore_under_secret_of(store, snap, source)
+        blocked = tombstoned(store, forgotten_claim())
+        assert blocked
+        same = same_secret(store, source)
+        assert same
+        # The control, so the probe is not vacuous: the same snapshot restored with no
+        # secret holds stones that block nothing.
+        control = MemoryStore(embedder, clock=clock)
+        control.restore(snap, actor="op")
+        assert not tombstoned(control, forgotten_claim())
+
+    def test_restore_keeps_what_kb_init_leaves(
+        self, store: Store, embedder: FakeEmbedder, clock: FakeClock
+    ) -> None:
+        _, snap = _seeded_source(embedder, clock)
+        # Both keys are put before the one restore, each writing one audit row.
+        own = make_key("solo", public_key="I" * 43)
+        store.put_key(own, actor="solo")
+        [seeded] = [key for key in snap.keys if key.person_id == "p1"]
+        clash = seeded.model_copy(update={"device_label": "another device"})
+        store.put_key(clash, actor="solo")
+        held = store.query_audit()
+        assert [(e.action, e.related_id) for e in held] == [
+            ("put_key", own.key_id),
+            ("put_key", clash.key_id),
+        ]
+        store.restore(snap, actor="op")
+        assert_restored(snap, store, before=2, extra_keys=[own])
+        # The rows the store held come first, and the key under the clashing id is the
+        # snapshot's.
+        assert store.query_audit()[:2] == held
+        assert store.get_key(seeded.key_id) == seeded != clash
+
+    @pytest.mark.parametrize("kind", sorted(_HOLD_ONE))
+    def test_restore_refuses_a_store_that_holds_a_record(
+        self, store: Store, embedder: FakeEmbedder, clock: FakeClock, kind: str
+    ) -> None:
+        _, snap = _seeded_source(embedder, clock)
+        empty = store.snapshot()
+        _HOLD_ONE[kind](store)
+        before = store.snapshot()
+        # The positive control: the one write made the store hold something beyond what
+        # `kb init` leaves (key records and audit rows).
+        assert before.model_copy(update={"audit": empty.audit, "keys": empty.keys}) != empty
+        with pytest.raises(StoreError, match=r"^restore takes a store that holds nothing yet$"):
+            store.restore(snap, actor="op")
+        assert store.snapshot() == before
+
+    def test_restore_refuses_a_second_restore(
+        self, store: Store, embedder: FakeEmbedder, clock: FakeClock
+    ) -> None:  # Review Focus 2
+        _, snap = _seeded_source(embedder, clock)
+        store.restore(snap, actor="op")
+        after = store.snapshot()
+        with pytest.raises(StoreError, match=r"^restore takes a store that holds nothing yet$"):
+            store.restore(snap, actor="op")
+        assert store.snapshot() == after
+
+    def test_restore_is_refused_inside_a_batch(
+        self, store: Store, embedder: FakeEmbedder, clock: FakeClock
+    ) -> None:
+        _, snap = _seeded_source(embedder, clock)
+        empty = store.snapshot()
+        refused = r"^restore takes a store that holds nothing yet$"
+        with pytest.raises(StoreError, match=refused), store.batch():
+            store.restore(snap, actor="op")
+        assert store.snapshot() == empty
+
+    def test_restore_refuses_a_write_that_lands_while_it_embeds(
+        self,
+        store: Store,
+        embedder: FakeEmbedder,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _, snap = _seeded_source(embedder, clock)
+        empty = store.snapshot()
+        real = embedder.embed
+        landed: list[bool] = []
+
+        def embed(texts: Sequence[str]) -> list[list[float]]:
+            # Another writer's put lands while the restore embeds, before its transaction.
+            if not landed:
+                landed.append(True)
+                store.put_person(ALICE_PERSON, actor="x")
+            return real(texts)
+
+        monkeypatch.setattr(embedder, "embed", embed)
+        with pytest.raises(StoreError, match=r"^restore takes a store that holds nothing yet$"):
+            store.restore(snap, actor="op")
+        assert landed
+        after = store.snapshot()
+        assert [(e.actor, e.action) for e in after.audit] == [("x", "put_person")]
+        assert after == empty.model_copy(update={"persons": [ALICE_PERSON], "audit": after.audit})
+
+    def test_restore_is_all_or_nothing(
+        self,
+        store: Store,
+        embedder: FakeEmbedder,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _, snap = _seeded_source(embedder, clock)
+        empty = store.snapshot()
+        probe = _secret_probe(store)
+        first, last = snap.items[0], snap.items[-1]
+        twin = last.model_copy(update={"core": last.core.model_copy(update={"id": first.core.id})})
+        stray = snap.votes[0].model_copy(update={"item_id": new_item_id()})
+        # Each refused by restore_checks, before any write.
+        refused = [
+            (
+                snap.model_copy(update={"items": [*snap.items, twin]}),
+                r"^restore refuses two records under one id$",
+            ),
+            (
+                snap.model_copy(update={"votes": [*snap.votes, stray]}),
+                r"^restore refuses a vote for an item it does not hold$",
+            ),
+            (
+                snap.model_copy(update={"erased": [*snap.erased, "ingest"]}),
+                r"^mark_erased refuses a reserved id$",
+            ),
+            (
+                snap.model_copy(update={"erased": [*snap.erased, "x" * 300]}),
+                r"^mark_erased refuses an id that is not one line$",
+            ),
+        ]
+        for bad, message in refused:
+            with pytest.raises(StoreError, match=message):
+                store.restore(bad, actor="op")
+            assert store.snapshot() == empty
+
+        # A secret of 63 hex digits is refused naming no value.
+        short = SYNTHETIC_SECRET[:63]
+        with pytest.raises(StoreError) as caught:
+            _restore_with_secret(store, snap, short)
+        text = str(caught.value)
+        leaked = short in text
+        assert not leaked
+        assert text == "restore refuses a KB secret that is not 64 hex digits"
+        # So is a valid one with a trailing newline.
+        with pytest.raises(StoreError, match=r"^restore refuses a KB secret"):
+            store.restore(snap, actor="op", secret=SYNTHETIC_SECRET + "\n")
+        assert store.snapshot() == empty
+
+        # A failure inside the write phase, after records were written: the clock is read
+        # last, for the restore row.
+        def broken(self: FakeClock) -> datetime:
+            raise RuntimeError("the clock failed")
+
+        monkeypatch.setattr(FakeClock, "__call__", broken)
+        with pytest.raises(RuntimeError, match=r"^the clock failed$"):
+            _restore_with_secret(store, snap, SYNTHETIC_SECRET)
+        monkeypatch.undo()
+        assert store.snapshot() == empty
+        kept = _secret_probe(store) == probe
+        assert kept
+
+    def test_restore_refuses_two_records_under_one_key(
+        self, store: Store, embedder: FakeEmbedder, clock: FakeClock
+    ) -> None:
+        _, snap = _seeded_source(embedder, clock)
+        empty = store.snapshot()
+        b = _by_claim(snap, "Rollbacks need a ticket.")
+        merged, corroboration = b.merged_sources[0], b.corroborated_by[0]
+
+        def with_b(**update: object) -> StoreSnapshot:
+            # The snapshot with B's entries replaced.
+            twin = b.model_copy(update=update)
+            items = [twin if item.core.id == b.core.id else item for item in snap.items]
+            return snap.model_copy(update={"items": items})
+
+        # Each a key a store keeps one record under; restore_checks refuses each alike on
+        # every adapter, before any write, rather than keep one or fail on a constraint.
+        doubled = {
+            "vote": snap.model_copy(update={"votes": [*snap.votes, snap.votes[0]]}),
+            "tombstone": snap.model_copy(
+                update={"tombstones": [*snap.tombstones, snap.tombstones[0]]}
+            ),
+            "cursor": snap.model_copy(update={"cursors": [*snap.cursors, snap.cursors[0]]}),
+            "source state": snap.model_copy(
+                update={"source_states": [*snap.source_states, snap.source_states[0]]}
+            ),
+            "merged entry": with_b(merged_sources=[*b.merged_sources, merged]),
+            "entry of both kinds": with_b(
+                corroborated_by=[
+                    corroboration.model_copy(update={"entry_id": merged.entry_id}),
+                    *b.corroborated_by[1:],
+                ]
+            ),
+            "erased id": snap.model_copy(update={"erased": [*snap.erased, *snap.erased]}),
+        }
+        for kind, bad in doubled.items():
+            with pytest.raises(StoreError, match=r"^restore refuses two records under one id$"):
+                store.restore(bad, actor="op")
+            assert store.snapshot() == empty, kind
+        # The control: the snapshot itself restores.
+        store.restore(snap, actor="op")
+        assert_restored(snap, store)
+
+    def test_mark_erased_refuses_a_reserved_id(self, store: Store) -> None:
+        for person_ids in (["ingest"], ["p9", "server"]):
+            with pytest.raises(StoreError, match=r"^mark_erased refuses a reserved id$"):
+                store.mark_erased(person_ids, actor="t")
+        assert store.erased_person_ids() == []

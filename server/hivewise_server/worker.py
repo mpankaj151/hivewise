@@ -6,7 +6,10 @@ notifier's messages (spec Architecture: "`kb server` runs ingest, the team-sourc
 harvester, auth, notifier, and serving"; Data flows: "Team-source harvest. On the server
 schedule"). Recalls also run while only `[slack]` is configured, through
 `build_recall_transport`, so a kept Slack reply of a withdrawn item is deleted with the
-notifier on email or off.
+notifier on email or off. Last, with `[fallback]` set, it regenerates the plain-file export
+every `[fallback] every_minutes` (spec D10). Every scope `[fallback] scopes` lists lands in
+that one tree, so every agent able to read the export reads all of them, and the list holds
+only scopes every such agent may read (decision 17, ruling M5b-R4-1b).
 
 It cannot share the server's event loop: the store is used from one thread and stamps
 `acting_for` store-wide, and a harvest's model calls take seconds. Every write it makes is a
@@ -41,6 +44,8 @@ import os
 import signal
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import FrameType
 from typing import Protocol
@@ -53,6 +58,7 @@ from hivewise_connectors.team import TEAM_CONNECTORS
 from hivewise_core import sources as core_sources
 from hivewise_core.config import (
     EmailConfig,
+    FallbackConfig,
     SlackConfig,
     SourceConfig,
     build_roles,
@@ -71,6 +77,7 @@ from hivewise_core.notifier import (
     enqueue_review_queues,
     recall_due,
 )
+from hivewise_core.portable.fallback import write_fallback
 from hivewise_core.privacy.pipeline import PipelineConfig
 from hivewise_core.slack import SlackClient, open_slack
 from hivewise_core.sources import (
@@ -80,6 +87,7 @@ from hivewise_core.sources import (
     pause_source,
     stop_unready,
 )
+from hivewise_core.store import Reader
 from hivewise_postgres import open_worker_lock
 from hivewise_server.context import ServerContext
 from hivewise_server.transports.chain import ChainTransport
@@ -98,14 +106,24 @@ UNKNOWN_CONNECTOR = "config:unknown_connector"
 
 class TickReport(BaseModel):
     """What one tick did: each source run, the messages created, the messages settled by a
-    recall, the delivery run (None with no transport) and each failed stage or source, as
+    recall, the delivery run (None with no transport), the items the plain-file export holds
+    (None when the stage did not run or failed) and each failed stage or source, as
     `<stage>:<exception type name>`."""
 
     harvested: list[SourceRun] = []
     enqueued: int = 0
     recalled: int = 0
     delivered: DeliveryReport | None = None
+    fallback_items: int | None = None  # None when the stage did not run
     errors: list[str] = []
+
+
+@dataclass
+class FallbackSchedule:
+    """When the `fallback` stage is next due: None is due now. `run_loop` keeps one for
+    every tick of its run."""
+
+    due: datetime | None = None
 
 
 def build_connectors(
@@ -360,6 +378,34 @@ def _notify(
     )
 
 
+def _fallback(
+    ctx: ServerContext, report: TickReport, fallback: FallbackConfig, schedule: FallbackSchedule
+) -> None:
+    """Regenerate the plain-file export at `[fallback] dir` (relative to the server's
+    directory unless absolute) for `[fallback] scopes`, under a reader of those scopes alone,
+    and count the items it holds. The next run is due `every_minutes` after this one, also
+    when it fails, so a failing export is tried once per interval.
+
+    Every scope `[fallback] scopes` lists lands in one tree, so every agent able to read the
+    export reads all of them: the list holds only scopes every such agent may read (decision
+    17, ruling M5b-R4-1b).
+
+    It writes no store row, and `write_fallback` writes no file when nothing changed.
+    Regenerations by workers are serialised by the worker lock: one worker runs per store,
+    and it runs one stage at a time. A hand-run `kb export --plain` into the same directory is
+    not, and may remove a worker's partial tree mid-build (README). A regeneration interrupted
+    mid-swap (SIGTERM)
+    leaves a tree beside the export, which the next tick's `write_fallback` removes."""
+    now = ctx.clock()
+    schedule.due = now + timedelta(minutes=fallback.every_minutes)
+    out = Path(fallback.dir)
+    if not out.is_absolute():
+        out = ctx.directory / out
+    reader = Reader(person_id="fallback", scopes=frozenset(fallback.scopes))
+    written = write_fallback(ctx.store, out, reader=reader, scopes=fallback.scopes, now=now)
+    report.fallback_items = sum(written.scopes.values())
+
+
 def tick(
     ctx: ServerContext,
     *,
@@ -368,15 +414,17 @@ def tick(
     log: Callable[[str], None] = logger.info,
     unbuilt: Mapping[str, str] | None = None,
     recall: Transport | None = None,
+    fallback: FallbackSchedule | None = None,
 ) -> TickReport:
     """One pass of the schedule: the sweeps, the harvest, then, only with a transport, the
-    notifier, which recalls through `recall` when given, else through `transport`. Each
-    stage runs in its own `try`; an exception is added to `errors` by its type and logged
-    once, and the next stage runs. It never raises. With no transport nothing is enqueued,
-    so no backlog builds while the notifier is off, but a `recall` (`build_recall_transport`)
-    still runs `recall_due` alone, as the `recall` stage. Nothing is enqueued or delivered
-    through `recall`. `log` takes the harvest's INFO lines; `unbuilt` is
-    `build_connectors`' `failures`."""
+    notifier, which recalls through `recall` when given, else through `transport`, and
+    last the plain-file export (`_fallback`), only with `[fallback]` set and a `fallback`
+    schedule that is due. Each stage runs in its own `try`; an exception is added to
+    `errors` by its type and logged once, and the next stage runs. It never raises. With no
+    transport nothing is enqueued, so no backlog builds while the notifier is off, but a
+    `recall` (`build_recall_transport`) still runs `recall_due` alone, as the `recall`
+    stage. Nothing is enqueued or delivered through `recall`. `log` takes the harvest's INFO
+    lines; `unbuilt` is `build_connectors`' `failures`."""
     report = TickReport()
     try:
         _sweeps(ctx)
@@ -396,6 +444,13 @@ def tick(
             report.recalled = len(recall_due(ctx.store, recall, now=ctx.clock(), actor=ACTOR))
         except Exception as exc:
             _failed(report, "recall", exc)
+    settings = ctx.config.fallback
+    if settings is not None and fallback is not None:
+        try:
+            if fallback.due is None or fallback.due <= ctx.clock():
+                _fallback(ctx, report, settings, fallback)
+        except Exception as exc:
+            _failed(report, "fallback", exc)
     return report
 
 
@@ -420,7 +475,7 @@ def run_loop(
 ) -> None:
     """Tick, then sleep `[worker] tick_seconds`, until `once` or a KeyboardInterrupt (which
     SIGTERM raises under `run`). `ConfigError` unless `[worker] enabled`. Each tick gets
-    `recall`, the recall transport.
+    `recall`, the recall transport, and the one `FallbackSchedule` this run keeps.
 
     With a `lock`, it is taken first (`ConfigError` when another worker holds it) and
     released however the loop ends. Each tick first checks that it is still held, taking it
@@ -428,6 +483,7 @@ def run_loop(
     """
     if not ctx.config.worker.enabled:
         raise ConfigError(NOT_ENABLED)
+    schedule = FallbackSchedule()
     try:
         if lock is not None and not lock.acquire():
             raise ConfigError(LOCK_HELD)
@@ -439,6 +495,7 @@ def run_loop(
                     transport=transport,
                     unbuilt=unbuilt,
                     recall=recall,
+                    fallback=schedule,
                 )
             else:
                 logger.warning("worker lock not held: tick skipped")

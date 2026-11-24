@@ -20,6 +20,7 @@ import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -61,6 +62,8 @@ from hivewise_core.notifier import (
     enqueue_notices,
 )
 from hivewise_core.owners import OwnersEntry, OwnersFile
+from hivewise_core.portable.fallback import write_fallback
+from hivewise_core.portable.layout import parse_item, safe_name
 from hivewise_core.privacy.pipeline import PipelineConfig
 from hivewise_core.questions import (
     AskResult,
@@ -1680,3 +1683,61 @@ class ScopeLeakContract:
                     context=context,
                     actor="p2",
                 )
+
+    # --- the plain-file export -------------------------------------------------------------
+
+    def test_a_scope_export_holds_no_other_scopes_text(
+        self, store: Store, seeded: Seeded, clock: FakeClock, tmp_path: Path
+    ) -> None:
+        linker, daves = seeded.members["platform"]
+        org, finance = seeded.items["org:acme"], seeded.items["team:finance"]
+        store.link(linker.core.id, LinkType.SUPERSEDED_BY, org.core.id, actor="test")
+        store.link(linker.core.id, LinkType.RELATED, daves.core.id, actor="test")
+        # An active platform question whose proposals hold the org item and dave's member,
+        # as matching proposes a wider scope's answer.
+        question = make_question("When is the platform freeze?", status=Status.ACTIVE)
+        store.insert([question], actor="seed")
+        proposals = QuestionState(proposed_answers=[org.core.id, daves.core.id])
+        store.update_question(question.core.id, proposals, actor="test")
+        out = tmp_path / "out"
+        reader = team_graph().reader("p1")
+        write_fallback(store, out, reader=reader, scopes=None, now=clock.now)
+
+        def under(directory: Path) -> bytes:
+            return b"".join(
+                path.read_bytes() for path in sorted(directory.rglob("*")) if path.is_file()
+            )
+
+        def parsed(item: Item) -> Item:
+            name = f"{safe_name(item.core.id)}.md"
+            return parse_item((out / "scopes/team/platform/items" / name).read_text())
+
+        platform = under(out / "scopes/team/platform")
+        # Positive control: the probe reads the platform files, which hold its claim. Every
+        # leak probe is a boolean, computed before any equality over the files.
+        shown = linker.core.claim.encode() in platform
+        assert shown
+        probes = [org.core.id, org.core.claim, "Finance", finance.core.id, "release branch"]
+        # Each probe is text the fixture holds: the org item and p1's person item are in
+        # this export's other directories, and "Finance" is the finance claim's.
+        everywhere = under(out)
+        held_elsewhere = [org.core.id, org.core.claim, "release branch"]
+        elsewhere = all(text.encode() in everywhere for text in held_elsewhere)
+        assert elsewhere and "Finance" in finance.core.claim
+        leaked = any(text.encode() in platform for text in probes)
+        assert not leaked
+        acme = under(out / "scopes/org/acme")
+        platform_ids = [linker.core.id, daves.core.id, question.core.id]
+        acme_probes = [*platform_ids, "Tuesday", "Thursday"]
+        # Positive controls: the org claim is in the acme files, and every acme probe is in
+        # the platform files.
+        shown_in_acme = org.core.claim.encode() in acme
+        in_platform = all(text.encode() in platform for text in acme_probes)
+        assert shown_in_acme and in_platform
+        leaked_into_acme = any(text.encode() in acme for text in acme_probes)
+        assert not leaked_into_acme
+        # The same-scope link and proposal are kept; the cross-scope ones are cut.
+        assert parsed(linker).links == [Link(type=LinkType.RELATED, to_id=daves.core.id)]
+        state = parsed(question).question_state
+        assert state is not None
+        assert state.proposed_answers == [daves.core.id]

@@ -92,6 +92,8 @@ ERASURE_SURFACES: dict[str, str] = {
     "needs_review_and_cursors": "not_searched",
     "model_providers": "out_of_reach",
     "copies_taken_elsewhere": "out_of_reach",
+    # The plain-file export: the next regeneration swaps in a tree without the erased item.
+    "derived_exports": "regenerated_on_next_export",
 }
 
 

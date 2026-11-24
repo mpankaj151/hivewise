@@ -57,6 +57,7 @@ from hivewise_core.schema import (
     search_tokens,
 )
 from hivewise_core.store import (
+    RESTORE_NEEDS_AN_EMPTY_STORE,
     SUPERSEDE_CHAIN,
     ActingFor,
     Capabilities,
@@ -69,17 +70,21 @@ from hivewise_core.store import (
     SearchHit,
     SearchQuery,
     Store,
+    StoreSnapshot,
     authored_by,
     closed_dispute,
     erasable_ids,
     in_chunk_order,
     in_message_order,
     insert_outcome,
+    merged_in_order,
     message_matches,
     normalised_names,
     persons_named,
     refuse_erased,
     refuse_managed_collections,
+    refuse_review_queue,
+    restore_checks,
     revoked_key,
     revoked_token,
     still_superseded,
@@ -502,6 +507,20 @@ class MemoryStore(ActingFor):
             if keep(r.item)
         ]
 
+    def list_items(
+        self, reader: Reader, *, statuses: Collection[Status], scopes: Collection[str] | None = None
+    ) -> list[Item]:
+        refuse_review_queue(reader, statuses)
+        wanted_statuses = set(statuses)
+        wanted = None if scopes is None else set(scopes)
+        return [
+            self._visible(r.item, reader)
+            for r in sorted(self._rows.values(), key=lambda r: r.item.core.id)
+            if r.item.status in wanted_statuses
+            and reader.can_read(r.item.core.scope)
+            and (wanted is None or str(r.item.core.scope) in wanted)
+        ]
+
     def find_by_content_hash(self, content_hash: str, scope: str) -> list[Item]:
         return self._ingest_view(
             lambda item: (
@@ -649,6 +668,108 @@ class MemoryStore(ActingFor):
 
     def get_meta(self) -> KBMeta:
         return self._meta
+
+    def snapshot(self) -> StoreSnapshot:
+        rows = self._rows.values()
+        merged = {m.entry_id for r in rows for m in r.item.merged_sources}
+        corroborations = {c.entry_id for r in rows for c in r.item.corroborated_by}
+        return StoreSnapshot(
+            items=self._ingest_view(lambda item: True),
+            merged_order=[e for e in self._merge_order if e in merged],
+            corroboration_order=[e for e in self._merge_order if e in corroborations],
+            votes=sorted(
+                (vote for by_principal in self._votes.values() for vote in by_principal.values()),
+                key=lambda v: (v.item_id, v.principal.id),
+            ),
+            audit=list(self._audit),
+            tombstones=sorted(self._tombstones.values(), key=lambda t: (t.time, t.keyed_hash)),
+            cursors=[self._cursors[key] for key in sorted(self._cursors)],
+            persons=self.list_persons(),
+            keys=[self._keys[key_id] for key_id in sorted(self._keys)],
+            tokens=[self._tokens[token_id] for token_id in sorted(self._tokens)],
+            disputes=sorted(self._disputes.values(), key=lambda d: (d.opened_at, d.id)),
+            notices=_in_notice_order(self._notices.values()),
+            source_states=self.list_source_states(),
+            messages=in_message_order(self._outbox.values()),
+            needs_review=in_chunk_order(self._needs_review.values()),
+            erased=self.erased_person_ids(),
+        )
+
+    def _holds_records(self) -> bool:
+        """Whether the store holds anything but key records and audit rows."""
+        return any(
+            (
+                self._rows,
+                self._persons,
+                self._tokens,
+                self._disputes,
+                any(self._votes.values()),
+                self._notices,
+                self._source_states,
+                self._outbox,
+                self._needs_review,
+                self._tombstones,
+                self._cursors,
+                self._erased,
+            )
+        )
+
+    def restore(self, snapshot: StoreSnapshot, *, actor: str, secret: str | None = None) -> None:
+        # The new state is built in local variables and assigned at once, after the emptiness
+        # check runs again; a failure before then leaves every attribute, _meta included, alone.
+        if self._in_batch or self._holds_records():
+            raise StoreError(RESTORE_NEEDS_AN_EMPTY_STORE)
+        restore_checks(snapshot, secret)
+        claims = [item.core.claim for item in snapshot.items]
+        vectors = self._embedder.embed(claims) if claims else []
+        merged, corroborations = merged_in_order(snapshot)
+        merged_of: dict[str, list[MergedSource]] = {}
+        for target_id, merged_source in merged:
+            merged_of.setdefault(target_id, []).append(merged_source)
+        corroborations_of: dict[str, list[Corroboration]] = {}
+        for target_id, corroboration in corroborations:
+            corroborations_of.setdefault(target_id, []).append(corroboration)
+        rows = {
+            item.core.id: _Row(
+                item=item.model_copy(
+                    update={
+                        "merged_sources": merged_of.get(item.core.id, []),
+                        "corroborated_by": corroborations_of.get(item.core.id, []),
+                    }
+                ),
+                vector=vector,
+            )
+            for item, vector in zip(snapshot.items, vectors, strict=True)
+        }
+        votes: dict[str, dict[str, Vote]] = {}
+        for vote in snapshot.votes:
+            votes.setdefault(vote.item_id, {})[vote.principal.id] = vote
+        keys = {**self._keys, **{key.key_id: key for key in snapshot.keys}}
+        merge_order = [entry.entry_id for _, entry in merged] + [
+            entry.entry_id for _, entry in corroborations
+        ]
+        audit = [*self._audit, *snapshot.audit]
+        if self._holds_records():
+            raise StoreError(RESTORE_NEEDS_AN_EMPTY_STORE)
+        # The clock is read once, for the restore row, after every other record is built.
+        audit.append(self._audit_event(actor, "restore", None))
+        meta = self._meta if secret is None else self._meta.replace(secret=secret)
+        self._rows = rows
+        self._merge_order = merge_order
+        self._votes = votes
+        self._tombstones = {stone.keyed_hash: stone for stone in snapshot.tombstones}
+        self._cursors = {(c.connector, c.scope): c for c in snapshot.cursors}
+        self._persons = {person.person_id: person for person in snapshot.persons}
+        self._keys = keys
+        self._tokens = {token.token_id: token for token in snapshot.tokens}
+        self._disputes = {dispute.id: dispute for dispute in snapshot.disputes}
+        self._notices = {notice.id: notice for notice in snapshot.notices}
+        self._source_states = {state.name: state for state in snapshot.source_states}
+        self._outbox = {message.id: message for message in snapshot.messages}
+        self._needs_review = {chunk.id: chunk for chunk in snapshot.needs_review}
+        self._erased = set(snapshot.erased)
+        self._audit = audit
+        self._meta = meta
 
     def counts_by_status(self, reader: Reader | None = None) -> dict[str, int]:
         items = [row.item for row in self._rows.values()]

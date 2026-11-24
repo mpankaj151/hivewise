@@ -1,6 +1,6 @@
 """The kb command line: init, add, search, status, forget, erasure, brief, serve, server,
 worker, enrol, push, harvest, review, hook, key, disputes, rule, feedback, confirm, retract,
-ask and questions."""
+ask, questions, export and import."""
 
 from __future__ import annotations
 
@@ -92,6 +92,8 @@ from hivewise_harvester.cli._common import (
     _with_solo,
     _withdrawal_classifier,
 )
+from hivewise_harvester.cli.export_cmd import export_command
+from hivewise_harvester.cli.import_cmd import import_command
 from hivewise_harvester.cli.questions_cmd import kb_ask_command, questions_app
 from hivewise_harvester.cli.review_cmd import _expire, review_app, write_line
 from hivewise_harvester.cli.team_cmd import (
@@ -166,6 +168,8 @@ app.command(name="confirm")(kb_confirm)
 app.command(name="retract")(kb_retract)
 app.command(name="ask")(kb_ask_command)
 app.add_typer(questions_app, name="questions")
+app.command(name="export")(export_command)
+app.command(name="import")(import_command)
 hook_app = typer.Typer(help="Hooks an agent harness runs.", no_args_is_help=True)
 app.add_typer(hook_app, name="hook")
 
@@ -1143,7 +1147,9 @@ def worker_command(
     once: Annotated[bool, typer.Option("--once", help="Run one tick, then stop")] = False,
 ) -> None:
     """Run the team server's schedule beside kb server: the review queue's expiry, the open
-    questions' sweep, the team-source harvest and the notifier. Needs [worker] enabled."""
+    questions' sweep, the team-source harvest, the notifier and the plain-file export. Needs
+    \\[worker] enabled."""
+    # The backslash keeps Rich from reading `[worker]` as markup and dropping it from --help.
     if importlib.util.find_spec("hivewise_server") is None:
         typer.echo(_NO_WORKER_EXTRA, err=True)
         raise typer.Exit(1)

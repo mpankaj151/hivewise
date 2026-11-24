@@ -1,7 +1,7 @@
 import unicodedata
 from pathlib import Path
 
-from hivewise_core.sanitize import one_line_safe
+from hivewise_core.sanitize import holds_unstorable, one_line_safe, storable
 
 REPO = Path(__file__).resolve().parents[2]
 PACKAGES = ("core", "adapters", "connectors", "harvester", "evals")
@@ -36,3 +36,9 @@ def test_one_line_safe_drops_format_characters() -> None:
     assert one_line_safe("a\u202eb\u200bc") == "abc"
     assert one_line_safe("\ufeffsoft\u00adhy\u200dphen\u200c") == "softhyphen"
     assert one_line_safe("a\nb\tc\x07d  e") == "a b c d e"
+
+
+def test_storable_drops_nul_and_replaces_lone_surrogates() -> None:
+    assert storable("a\x00b\ud83dc") == "ab\ufffdc"
+    assert holds_unstorable({"k\x00": ["fine"]}) and holds_unstorable(["a", {"b": "\udc00"}])
+    assert not holds_unstorable({"a": ["b", 1, None, {"c": "\u00e9"}]})
