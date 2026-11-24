@@ -1,6 +1,7 @@
 """The round-trip matrix: an operator export of every adapter restored into every adapter,
 lossless (spec Milestones > M5: "export then import is lossless between every pair of
-adapters"), and no archive of any adapter holds the KB secret.
+adapters"), no archive of any adapter holds the KB secret, and an archive taken before an
+erasure brings nothing of the erased back, by restore or by import.
 
 The source is seeded with one of every record (`seed_everything`) and with the erasures M5's
 plan requires the matrix to hold (`seed_erasures`). The target is compared with the source's
@@ -17,14 +18,24 @@ from pathlib import Path
 
 import pytest
 
-from hivewise_core.errors import ErasedPerson
+from hivewise_core.erasure import forget_person
+from hivewise_core.errors import ErasedPerson, StoreError
 from hivewise_core.ingest_context import INGEST_READER, tombstoned
 from hivewise_core.memory_store import MemoryStore
-from hivewise_core.models import Embedder, FakeEmbedder
+from hivewise_core.models import Embedder, FakeEmbedder, OfflineCompleter, TokenBudget
 from hivewise_core.portable.archive import export_store, restore_store
-from hivewise_core.schema import Item, Kind, Status
+from hivewise_core.portable.claims import import_claims
+from hivewise_core.records import Notice, NoticeKind, Principal
+from hivewise_core.schema import Item, Kind, Scope, Status, new_item_id
 from hivewise_core.store import Reader, SearchQuery, Store
-from hivewise_core.testing.factories import FakeClock, make_item, make_key, make_token
+from hivewise_core.testing.erasure import context
+from hivewise_core.testing.factories import (
+    ALICE,
+    FakeClock,
+    make_item,
+    make_key,
+    make_token,
+)
 from hivewise_core.testing.portability import (
     ErasedSeed,
     assert_restored,
@@ -33,6 +44,7 @@ from hivewise_core.testing.portability import (
     seed_everything,
 )
 from hivewise_core.testing.sources import graph_of
+from hivewise_core.withdrawal import forget_item
 from hivewise_postgres.store import PgStore
 from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_sqlite.store import SqliteStore
@@ -46,7 +58,10 @@ _CONTROL_HASH = "c4" * 32
 # A reader of every scope, who is no person of the seed.
 _EVERY_SCOPE = Reader(person_id="x", scopes=None)
 
-# The claim of R, which seed_everything retracts.
+# Claims seed_everything writes: A, B, D, and R, which it retracts.
+_A = "Deploys are tagged on Monday."
+_B = "Rollbacks need a ticket."
+_D = "Every org service uses one SSO provider."
 _R = "The old VPN is still in use."
 
 
@@ -225,3 +240,148 @@ def test_an_archive_holds_no_secret_of_any_adapter(source_name: str, tmp_path: P
     found = _CONTROL_HASH.encode() in stored
     assert found
     assert leaks == [False] * 10
+
+
+def _claims(store: Store) -> list[str]:
+    """The claim of every row the store holds, items and candidates, of any status."""
+    return [item.core.claim for item in store.snapshot().items]
+
+
+def _by_claim(store: Store, claim: str) -> Item:
+    [item] = [item for item in store.snapshot().items if item.core.claim == claim]
+    return item
+
+
+def _with_carols_records(store: Store, clock: FakeClock) -> None:
+    """Add a key, a vote and a notice of Carol's (p3) to a store seed_everything seeded, so
+    an erasure of her has every kind of record to remove (controller ruling PF-5)."""
+    a = _by_claim(store, _A)
+    store.put_key(make_key("p3", public_key="g" * 43), actor="seed")
+    store.record_vote(
+        a.core.id, Principal(id="p3", person_id="p3", kind="human"), "helpful", actor="p3"
+    )
+    store.put_notice(
+        Notice.build(
+            id=new_item_id(),
+            recipient="p3",
+            kind=NoticeKind.CONTESTED,
+            item_id=a.core.id,
+            source_link="notice://carol",
+            excerpt="notice excerpt carol",
+            captured_at=clock.now,
+            created_at=clock.now,
+        ),
+        actor="ingest",
+    )
+    clock.tick(minutes=1)
+
+
+@pytest.mark.parametrize("source_name", ADAPTERS)
+@pytest.mark.parametrize("target_name", ADAPTERS)
+@pytest.mark.parametrize("erasure", ["forget", "forget_merged", "forget_person"])
+def test_an_archive_taken_before_an_erasure_brings_nothing_back(
+    source_name: str, target_name: str, erasure: str, tmp_path: Path
+) -> None:
+    clock = FakeClock()
+    before = tmp_path / "before"
+    with (
+        _opened(source_name, tmp_path, FakeEmbedder(64), clock) as source,
+        _opened(target_name, tmp_path, FakeEmbedder(64), clock) as store,
+    ):
+        seed_everything(source, clock)
+        _with_carols_records(source, clock)
+        _export(source, before, clock)
+        restore_store(store, before, secret=_secret(source), actor="op")
+
+        # Positive control: the restored store holds Carol's records, so the probes of their
+        # absence after her erasure can fail.
+        assert store.list_keys("p3") != []
+        assert store.votes_of([], person_id="p3") != []
+        assert store.list_notices("p3", include_dismissed=True) != []
+        assert store.merged_sources_of_person("p3") != []
+        assert store.corroborations_of_person("p3") != []
+        assert store.list_candidates("p3") != []
+
+        # The erasure, on the restored store, through core.
+        a, b = _by_claim(store, _A), _by_claim(store, _B)
+        [(_, m1)] = [
+            (target, entry)
+            for target, entry in store.merged_sources_of_person("p2")
+            if target == b.core.id
+        ]
+        ctx = context(store, clock)
+        if erasure == "forget":
+            forget_item(store, a.core.id, person_id="p1", everyone=False, context=ctx, actor="p1")
+        elif erasure == "forget_merged":
+            forget_item(store, m1.item_id, person_id="p2", everyone=False, context=ctx, actor="p2")
+        else:
+            forget_person(store, "p3", runner="p0", context=ctx, actor="p0")
+        clock.tick(minutes=1)
+
+        # Positive control: the archive holds what the erasure removed.
+        stored = b"".join(path.read_bytes() for path in before.rglob("*") if path.is_file())
+        needle = {"forget": _A, "forget_merged": m1.source.link, "forget_person": _D}[erasure]
+        archived = needle.encode() in stored
+        assert archived
+
+        # (1) A restore refuses the store, which holds something, and writes nothing.
+        unchanged = store.snapshot()
+        with pytest.raises(StoreError):
+            restore_store(store, before, secret=_secret(source), actor="op")
+        assert store.snapshot() == unchanged
+
+        # (2) An import reads the archive's live claims and queues none of the erased.
+        scope = Scope.parse("person:p1" if erasure == "forget_merged" else "team:platform")
+        report = import_claims(
+            store,
+            before,
+            scope=scope,
+            author=ALICE,
+            reader=graph_of(store).reader("p1"),
+            screen_completer=OfflineCompleter(),
+            screen_budget=TokenBudget("screen", None),
+            blocklist=[],
+            now=clock.now,
+        )
+        claims = _claims(store)
+        if erasure == "forget":
+            holds_a = _A in claims
+            assert report.blocked >= 1
+            assert not holds_a
+        elif erasure == "forget_merged":
+            assert store.merged_entry(m1.item_id) is None
+            queued_b = [
+                item
+                for item in store.list_candidates("p1")
+                if item.core.id in report.queued and item.core.claim == _B
+            ]
+            assert [len(item.core.sources) for item in queued_b] == [1]
+            assert queued_b[0].core.sources[0].link == b.core.sources[0].link
+            holds_m1_link = any(
+                source.link == m1.source.link
+                for item in store.snapshot().items
+                if item.status is Status.CANDIDATE
+                for source in item.core.sources
+            )
+            assert not holds_m1_link
+        else:
+            holds_d = _D in claims
+            assert report.blocked >= 1
+            assert not holds_d
+            assert store.merged_sources_of_person("p3") == []
+            assert store.corroborations_of_person("p3") == []
+            assert store.get_person("p3") is None
+            assert store.list_keys("p3") == []
+            assert store.votes_of([], person_id="p3") == []
+            assert store.list_notices("p3", include_dismissed=True) == []
+            assert store.list_candidates("p3") == []
+
+        # Every candidate the import queued is an unapproved candidate of the importer. Under
+        # "forget_person" none is: A, B and E are live in team:platform and D is blocked.
+        assert (report.queued == []) is (erasure == "forget_person")
+        for item_id in report.queued:
+            queued = store.get(item_id, INGEST_READER)
+            assert queued is not None
+            assert queued.status is Status.CANDIDATE
+            assert queued.core.approval is None
+            assert queued.core.author.person_id == "p1"
