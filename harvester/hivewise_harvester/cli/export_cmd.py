@@ -9,6 +9,7 @@ safe line: never a claim, a name, a source link or the secret.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from datetime import UTC, datetime
@@ -45,9 +46,22 @@ def _no_parent(path: Path) -> bool:
     return not path.absolute().parent.is_dir()
 
 
-def _write_secret(path: Path, secret: str) -> None:
-    """The secret and a newline, into a new file only its owner reads (0600, O_EXCL)."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+def _reserve(path: Path) -> int:
+    """A new, empty file at `path` only its owner reads (0600, O_EXCL), opened to write."""
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+
+
+def _discard(fd: int | None, path: Path) -> None:
+    """Close (when `fd` is given) and remove the file `_reserve` created, best-effort."""
+    if fd is not None:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+
+
+def _write_secret(fd: int, secret: str) -> None:
+    """The secret and a newline, into the reserved file; `fd` is closed."""
     with os.fdopen(fd, "w", encoding="ascii") as handle:
         handle.write(secret + "\n")
 
@@ -79,28 +93,52 @@ def export_command(
 
     def body(solo: Solo) -> int:
         graph = team.graph_for(solo)
+        # The secret file is reserved before the archive is written, so a --secret-out that
+        # cannot be created leaves no archive behind, and a failed export leaves no file.
+        fd: int | None = None
+        if secret_out is not None:
+            try:
+                fd = _reserve(secret_out)
+            except OSError as exc:
+                typer.echo(
+                    f"kb export: the KB secret file was not created ({type(exc).__name__}); "
+                    "nothing was written",
+                    err=True,
+                )
+                return 1
         try:
             report = export_store(
                 solo.store, out, runner=solo.person_id, graph=graph, now=datetime.now(UTC)
             )
-        except OSError as exc:  # the directory went, or cannot be written
-            typer.echo(f"kb export: the archive was not written ({type(exc).__name__})", err=True)
-            return 1
+        except BaseException as exc:
+            if fd is not None and secret_out is not None:
+                _discard(fd, secret_out)
+            if isinstance(exc, OSError):  # the directory went, or cannot be written
+                typer.echo(
+                    f"kb export: the archive was not written ({type(exc).__name__})", err=True
+                )
+                return 1
+            raise
+        if fd is not None and secret_out is not None:
+            try:
+                _write_secret(fd, solo.store.get_meta().secret)
+            except OSError as exc:
+                _discard(None, secret_out)
+                typer.echo(
+                    f"kb export: the KB secret was not written ({type(exc).__name__}); "
+                    f"delete the archive at {one_line_safe(report.path)}",
+                    err=True,
+                )
+                return 1
         _report(report, as_json=as_json)
         typer.echo(_SENSITIVE, err=True)
-        if secret_out is None:
-            return 0
-        try:
-            _write_secret(secret_out, solo.store.get_meta().secret)
-        except OSError as exc:
-            typer.echo(f"kb export: the KB secret was not written ({type(exc).__name__})", err=True)
-            return 1
-        typer.echo(
-            f"the KB secret is in {one_line_safe(str(secret_out))}, readable by you alone: "
-            f"give it to the target as {one_line_safe(solo.config.store.secret_env)}, "
-            "then delete it",
-            err=True,
-        )
+        if secret_out is not None:
+            typer.echo(
+                f"the KB secret is in {one_line_safe(str(secret_out))}, readable by you alone: "
+                f"give it to the target as {one_line_safe(solo.config.store.secret_env)}, "
+                "then delete it",
+                err=True,
+            )
         return 0
 
     _with_solo(directory, body)

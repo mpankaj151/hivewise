@@ -72,9 +72,17 @@ def _exported(tmp_path: Path) -> tuple[Path, Path]:
     return archive, secret
 
 
-def _set_secret(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+def _set_secret(
+    monkeypatch: pytest.MonkeyPatch, value: str, name: str = "HIVEWISE_KB_SECRET"
+) -> None:
     __tracebackhide__ = True
-    monkeypatch.setenv("HIVEWISE_KB_SECRET", value)
+    monkeypatch.setenv(name, value)
+
+
+def _leaks(out: str, secret_file: Path) -> bool:
+    """Whether `out` holds the secret the file holds; no caller's local holds the secret."""
+    __tracebackhide__ = True
+    return secret_file.read_text().strip() in out
 
 
 def _item_count(directory: Path) -> int:
@@ -92,6 +100,8 @@ def test_restore_into_a_fresh_install_is_lossless(
     t = _init(tmp_path / "target")
     _set_secret(monkeypatch, secret.read_text().strip())
     code, out = run("import", str(archive), "--restore", "--dir", t)
+    leaked = _leaks(out, secret)
+    assert not leaked
     assert code == 0, out
     assert out.splitlines()[0].startswith("restored 2 items and ")
     assert "unset HIVEWISE_KB_SECRET and delete the secret file" in out.splitlines()
@@ -116,6 +126,8 @@ def test_restore_into_an_empty_postgres_schema(
         (d / CONFIG_FILENAME).write_text(text.replace('adapter = "sqlite"', 'adapter = "postgres"'))
         _set_secret(monkeypatch, secret.read_text().strip())
         code, out = run("import", str(archive), "--restore", "--dir", str(d))
+        leaked = _leaks(out, secret)
+        assert not leaked
         assert code == 0, out
         assert out.splitlines()[0].startswith("restored 2 items and ")
         store = PgStore(dsn, build_embedder(load_config(d).models.embed))
@@ -150,6 +162,8 @@ def test_a_secret_with_a_trailing_newline_is_taken(
     t = _init(tmp_path / "target")
     _set_secret(monkeypatch, secret.read_text())  # the newline kept
     code, out = run("import", str(archive), "--restore", "--dir", t)
+    leaked = _leaks(out, secret)
+    assert not leaked
     assert code == 0, out
 
 
@@ -158,11 +172,39 @@ def test_a_second_restore_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyP
     t = _init(tmp_path / "target")
     _set_secret(monkeypatch, secret.read_text().strip())
     code, out = run("import", str(archive), "--restore", "--dir", t)
+    leaked = _leaks(out, secret)
+    assert not leaked
     assert code == 0, out
     before = _item_count(tmp_path / "target")
     code, out = run("import", str(archive), "--restore", "--dir", t)
+    leaked = _leaks(out, secret)
+    assert not leaked
     assert (code, len(out.splitlines())) == (1, 1), out
     assert _item_count(tmp_path / "target") == before == 2
+
+
+def test_restore_reads_the_variable_the_store_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive, secret = _exported(tmp_path)
+    t = _init(tmp_path / "target")
+    path = tmp_path / "target" / CONFIG_FILENAME
+    text = path.read_text()
+    assert 'secret_env = "HIVEWISE_KB_SECRET"' in text
+    path.write_text(
+        text.replace('secret_env = "HIVEWISE_KB_SECRET"', 'secret_env = "TEAM_KB_SECRET"')
+    )
+    monkeypatch.delenv("TEAM_KB_SECRET", raising=False)
+    _set_secret(monkeypatch, secret.read_text().strip())
+    code, out = run("import", str(archive), "--restore", "--dir", t)
+    assert (code, out) == (1, "TEAM_KB_SECRET is not set\n")
+    monkeypatch.delenv("HIVEWISE_KB_SECRET")
+    _set_secret(monkeypatch, secret.read_text().strip(), "TEAM_KB_SECRET")
+    code, out = run("import", str(archive), "--restore", "--dir", t)
+    leaked = _leaks(out, secret)
+    assert not leaked
+    assert code == 0, out
+    assert "unset TEAM_KB_SECRET and delete the secret file" in out.splitlines()
 
 
 def test_import_without_restore_says_so(tmp_path: Path) -> None:

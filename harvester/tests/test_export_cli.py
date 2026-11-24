@@ -11,6 +11,7 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from hivewise_harvester.cli import app
+from hivewise_harvester.solo import open_solo
 
 runner = CliRunner()
 
@@ -77,6 +78,57 @@ def test_export_refuses_a_secret_file_inside_the_archive_or_one_that_exists(
     code, out = run("export", "--out", str(archive), "--secret-out", str(existing), "--dir", d)
     assert (code, len(out.splitlines())) == (2, 1), out
     assert existing.read_text() == "kept\n"
+    assert not archive.exists()
+    # A dangling symlink exists too: neither it nor where it points is touched.
+    link, pointed = tmp_path / "link", tmp_path / "pointed"
+    link.symlink_to(pointed)
+    code, out = run("export", "--out", str(archive), "--secret-out", str(link), "--dir", d)
+    assert (code, len(out.splitlines())) == (2, 1), out
+    assert (link.is_symlink(), link.readlink(), pointed.exists()) == (True, pointed, False)
+    assert not archive.exists()
+    code, out = run(
+        "export", "--out", str(archive), "--secret-out", str(tmp_path / "gone" / "s"), "--dir", d
+    )
+    assert (code, out) == (2, "--secret-out's parent directory does not exist\n")
+    assert not archive.exists()
+
+
+def _set_admin(directory: Path, *, admin: bool) -> None:
+    solo = open_solo(directory)
+    try:
+        person = solo.store.get_person(solo.person_id)
+        assert person is not None
+        solo.store.put_person(person.replace(admin=admin), actor="t")
+    finally:
+        solo.store.close()
+
+
+def test_a_secret_file_that_cannot_be_created_leaves_no_archive(tmp_path: Path) -> None:
+    d = _init(tmp_path / "kb")
+    _added("Deploys happen on Tuesday.", d)
+    archive, locked = tmp_path / "a", tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o500)
+    try:
+        code, out = run(
+            "export", "--out", str(archive), "--secret-out", str(locked / "s"), "--dir", d
+        )
+        assert not (locked / "s").exists()
+    finally:
+        locked.chmod(0o700)
+    assert code == 1, out
+    assert "exported" not in out
+    assert not archive.exists()
+
+
+def test_a_refused_export_leaves_no_secret_file(tmp_path: Path) -> None:
+    d = _init(tmp_path / "kb")
+    _added("Deploys happen on Tuesday.", d)
+    _set_admin(tmp_path / "kb", admin=False)
+    archive, secret_out = tmp_path / "a", tmp_path / "s"
+    code, out = run("export", "--out", str(archive), "--secret-out", str(secret_out), "--dir", d)
+    assert (code, out) == (1, "not allowed: only an admin exports a whole store\n")
+    assert not secret_out.exists()
     assert not archive.exists()
 
 
