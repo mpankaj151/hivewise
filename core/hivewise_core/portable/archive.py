@@ -105,7 +105,7 @@ def export_store(
     )
 
 
-def _one_line(scope: str) -> bool:
+def _parses_unchanged(scope: str) -> bool:
     """Whether `scope` survives `Scope.parse` unchanged."""
     try:
         return str(Scope.parse(scope)) == scope
@@ -160,7 +160,7 @@ def restore_store(store: Store, source: Path, *, secret: str, actor: str) -> Res
     snapshot = _read_snapshot(source, manifest)
     if holds_unstorable(snapshot.model_dump(mode="json")):
         raise PortableError("the archive holds text that cannot be stored")
-    if not all(_one_line(scope) for scope in _scopes(snapshot)):
+    if not all(_parses_unchanged(scope) for scope in _scopes(snapshot)):
         raise PortableError("the archive holds a scope that is not a scope")
     store.restore(snapshot, actor=actor, secret=secret)
     counts = _counts(snapshot)

@@ -222,6 +222,7 @@ def test_export_then_restore_is_lossless(
     report = restore_store(target, out, secret=_secret(source), actor="op")
 
     assert_restored(snap, target)
+    assert target.query_audit()[-1].actor == "op"
     assert report.items == len(snap.items)
     assert report.counts == exported.counts
     assert report.records == exported.records
@@ -288,6 +289,9 @@ def test_restore_refuses_a_damaged_or_unsafe_archive(
     def topic_with_a_nul(front: dict[str, Any]) -> None:
         front["core"]["topics"].append("deploys\u0000")
 
+    def schema_version_beyond_json(front: dict[str, Any]) -> None:
+        front["core"]["schema_version"] = 2**60
+
     def person_holding_a_list(root: Path) -> None:
         person = next(path for path in read_manifest(root).files if "/persons/" in path)
         (root / person).write_text("[]")
@@ -313,6 +317,12 @@ def test_restore_refuses_a_damaged_or_unsafe_archive(
             "the archive holds text that cannot be stored",
         ),
         ("person", person_holding_a_list, {}, "the archive is damaged"),
+        (
+            "core",
+            lambda root: _edit_item(root, _A, schema_version_beyond_json),
+            {},
+            "the archive is damaged",
+        ),
     ]
     for name, damage, changes, phrase in cases:
         root = _copy(out, tmp_path, name)

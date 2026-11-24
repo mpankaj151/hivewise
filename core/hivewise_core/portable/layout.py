@@ -65,7 +65,7 @@ from hivewise_core.records import (
     Tombstone,
     Vote,
 )
-from hivewise_core.schema import ITEM_ID_PATTERN, Item, Scope
+from hivewise_core.schema import ITEM_ID_PATTERN, Item, Scope, canonical_signed_json
 from hivewise_core.store import StoreSnapshot, in_chunk_order, in_message_order
 
 FORMAT = "hivewise-export"
@@ -263,7 +263,11 @@ def _parse_item(text: str) -> Item:
     if not isinstance(front, dict) or "content_hash" in front:
         raise ValueError("front matter")
     front["core"]["claim"] = claim
-    return Item.model_validate(front)
+    item = Item.model_validate(front)
+    # A core that RFC 8785 cannot canonicalise (an integer beyond 2**53 - 1) could be neither
+    # signed nor stored by every adapter alike; its CanonicalizationError is a ValueError.
+    canonical_signed_json(item.core)
+    return item
 
 
 def record_json(record: BaseModel) -> str:

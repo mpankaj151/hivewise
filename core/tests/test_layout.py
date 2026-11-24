@@ -216,6 +216,9 @@ def _damaged_texts() -> list[str]:
 
     other_hash = make_item(claim="Rollbacks need a ticket.").content_hash
     hashed = json.loads(front) | {"content_hash": other_hash}
+    # A core RFC 8785 cannot canonicalise: an integer JSON does not represent exactly.
+    uncanonical = json.loads(front)
+    uncanonical["core"]["schema_version"] = 2**60
     other_comment = "<!-- " + MARKER + "x" * (len(CLAIM_OPEN) - 9 - len(MARKER)) + " -->"
     assert len(other_comment) == len(CLAIM_OPEN)
     return [
@@ -230,6 +233,7 @@ def _damaged_texts() -> list[str]:
         ),
         with_front(json.dumps(hashed, ensure_ascii=True, sort_keys=True, indent=2)),
         "\n".join([*lines[:-4], other_comment, *lines[-3:]]),
+        with_front(json.dumps(uncanonical, ensure_ascii=True, sort_keys=True, indent=2)),
     ]
 
 
