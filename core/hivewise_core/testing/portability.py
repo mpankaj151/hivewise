@@ -1,13 +1,17 @@
-"""Shared helpers of the portability tests: a store seeded with one of every record, and the
-synthetic KB secret."""
+"""Shared helpers of the portability tests: a store seeded with one of every record, the
+erasures the round-trip matrix must hold, and the synthetic KB secret."""
 
 from __future__ import annotations
 
 import hmac
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import timedelta
 
-from hivewise_core.ingest_context import audit
+from hivewise_core.erasure import forget_person
+from hivewise_core.ingest import WriteOutcome, ingest
+from hivewise_core.ingest_context import INGEST_READER, IngestContext, audit
+from hivewise_core.matching import close_question
 from hivewise_core.records import (
     AuditEvent,
     KeyRecord,
@@ -24,6 +28,7 @@ from hivewise_core.records import (
     forget_keys,
     keyed_hash,
 )
+from hivewise_core.review import accept
 from hivewise_core.schema import (
     Approval,
     Author,
@@ -38,6 +43,7 @@ from hivewise_core.schema import (
     new_item_id,
 )
 from hivewise_core.store import Store, StoreSnapshot
+from hivewise_core.testing.erasure import context
 from hivewise_core.testing.factories import (
     ALICE,
     ALICE_HUMAN,
@@ -51,13 +57,20 @@ from hivewise_core.testing.factories import (
     make_key,
     make_token,
 )
+from hivewise_core.testing.questions import make_question
 from hivewise_core.testing.scope_leaks import CAROL
+from hivewise_core.withdrawal import forget_item, retract
 
 # The KB secret every portability test uses: synthetic, 64 hex digits.
 SYNTHETIC_SECRET = "ab" * 32
 
 # A sixth person, in team:platform and org:acme as Carol is. The seed erases them last.
 PAT = Person(person_id="p9", display_name="Pat", teams=["platform"], org="acme")
+
+# The persons seed_erasures erases, in team:platform and org:acme as Carol is
+# (`ScopeGraph.from_persons` refuses a team in two orgs): Erin stays erased, Finn is re-created.
+ERIN = Person(person_id="p5", display_name="Erin", teams=["platform"], org="acme")
+FINN = Person(person_id="p6", display_name="Finn", teams=["platform"], org="acme")
 
 _PLATFORM = Scope.parse("team:platform")
 _FINANCE = Scope.parse("team:finance")
@@ -388,6 +401,159 @@ def seed_everything(store: Store, clock: FakeClock) -> dict[str, list[str]]:
         "needs_review": [chunk.id for chunk in chunks],
         "erased": ["p9"],
     }
+
+
+@dataclass(frozen=True)
+class ErasedSeed:
+    """What seed_erasures wrote, for the matrix's probes.
+
+    `erased` is Erin's id and `recreated` Finn's; `kept_ids` the items Erin's erasure kept
+    that still name her (the item she approved, the question she confirmed an answer to);
+    `merged_id` the candidate ingest merged into a live item; `returned_id` the candidate put
+    back for review under its own id; `forgotten` an Item with each forgotten claim, scope
+    and author, for `tombstoned`."""
+
+    erased: str
+    recreated: str
+    kept_ids: list[str]
+    merged_id: str
+    returned_id: str
+    forgotten: list[Item]
+
+
+def _ingested(store: Store, item: Item, approver: str, ctx: IngestContext) -> Item:
+    """Queue `item` as a candidate, approve it as `approver` and write it through `ingest`;
+    the item as stored. AssertionError when ingest does not write it."""
+    store.put_candidate(item)
+    approved = store.approve(item.core.id, approver)
+    [result] = ingest(store, [approved], actor="ingest", context=ctx)
+    assert result.outcome is WriteOutcome.WRITTEN, result
+    stored = store.get(item.core.id, INGEST_READER)
+    assert stored is not None
+    return stored
+
+
+def _accepted_as_merge(store: Store, item: Item, ctx: IngestContext) -> None:
+    """Queue `item`, Carol's exact duplicate of a live item, and accept it from her own queue
+    through `review.accept`, which merges it into that item. AssertionError otherwise."""
+    store.put_candidate(item)
+    report = accept(
+        store,
+        [item.core.id],
+        reviewer="p3",
+        approver="p3",
+        actor="p3",
+        include_flagged=False,
+        context=ctx,
+    )
+    [result] = report.written
+    assert result.outcome is WriteOutcome.MERGED, result
+
+
+def seed_erasures(store: Store, clock: FakeClock) -> ErasedSeed:
+    """Write, through core's own functions, after seed_everything, the erasures M5's plan
+    requires the round-trip matrix to hold, ticking the clock one minute between groups.
+
+    - Erin (p5) approves Alice's live item K, confirms an answer to Alice's question QE
+      (`answered_by` p5), owns a dispute since closed, is the delegate of the source
+      `retro`, holds a person token and owns a bot token; then `forget_person` erases her.
+      K, QE, the dispute and the source state still name p5; her tokens are revoked.
+    - Carol's exact duplicate of K is accepted and merged into K (`merged_id`); another of
+      B is merged into B and then forgotten by its own id.
+    - A candidate is approved, discarded as a push sink discards it, and put back for review
+      under its own id (`returned_id`).
+    - X is forgotten with `--everyone` and Y retracted.
+    - Finn (p6) enrols a key, is erased, then re-created with a later key, so the store holds
+      p6 in `persons` and not in `erased`.
+    """
+    for person in (ERIN, FINN):
+        store.put_person(person, actor="seed")
+    clock.tick(minutes=1)
+
+    # Erin's records: an approval of Alice's item, an answer she confirmed, a dispute she
+    # owned, a source she is the delegate of, and her two tokens.
+    ctx = context(store, clock)
+    k = _ingested(
+        store,
+        make_item(Status.CANDIDATE, claim="The release train leaves on Thursday."),
+        "p5",
+        ctx,
+    )
+    question = make_question("Who runs the release train?", status=Status.ACTIVE)
+    store.insert([question], actor="ingest")
+    with store.batch():
+        close_question(store, question, k, confirmer="p5", context=ctx, actor="p5")
+    clock.tick(minutes=1)
+    dispute = make_dispute([k.core.id, new_item_id()], owner="p5", opened_at=clock.now)
+    store.open_dispute(dispute, actor="p5")
+    store.close_dispute(dispute.id, closed_at=clock.now, ruling_id=None, actor="p5")
+    store.put_source_state(
+        SourceState.build(
+            name="retro",
+            scope="team:platform",
+            owner="p1",
+            delegate="p5",
+            digest="e" * 64,
+            opted_in_at=clock.now,
+        ),
+        actor="p1",
+    )
+    store.put_token(make_token("person", "p5", secret_hash="2" * 64), actor="seed")
+    store.put_token(make_token("bot", None, owner="p5", secret_hash="3" * 64), actor="seed")
+    clock.tick(minutes=1)
+
+    # Merges through ingest: Carol's duplicates of K (kept) and of B (forgotten below).
+    merged = make_item(Status.CANDIDATE, claim=k.core.claim, author=CAROL)
+    _accepted_as_merge(store, merged, ctx)
+    forgotten_merge = make_item(Status.CANDIDATE, claim="Rollbacks need a ticket.", author=CAROL)
+    _accepted_as_merge(store, forgotten_merge, ctx)
+    clock.tick(minutes=1)
+
+    # A candidate approved, discarded as a push sink discards it, and returned for review.
+    returned = make_item(Status.CANDIDATE, claim="Canary deploys run for an hour.")
+    store.put_candidate(returned)
+    store.approve(returned.core.id, "p1")
+    store.discard_candidate(returned.core.id, actor="p1")
+    store.put_candidate(returned)
+    clock.tick(minutes=1)
+
+    # Withdrawals: X forgotten for everyone, Y retracted, the merged id forgotten on its own.
+    x = _ingested(
+        store, make_item(Status.CANDIDATE, claim="The build cache lives in S3."), "p1", ctx
+    )
+    y = _ingested(store, make_item(Status.CANDIDATE, claim="Hotfixes skip the freeze."), "p1", ctx)
+    forget_item(store, x.core.id, person_id="p0", everyone=True, context=ctx, actor="p0")
+    retract(store, y.core.id, person_id="p1", context=ctx, actor="p1")
+    forget_item(
+        store, forgotten_merge.core.id, person_id="p3", everyone=False, context=ctx, actor="p3"
+    )
+    clock.tick(minutes=1)
+
+    # Erin and Finn erased; Finn re-created with a later key.
+    store.put_key(make_key("p6", public_key="Y" * 43), actor="seed")
+    for person_id in ("p5", "p6"):
+        forget_person(store, person_id, runner="p0", context=context(store, clock), actor="p0")
+        clock.tick(minutes=1)
+    store.put_person(FINN, actor="p0", recreate=True)
+    store.put_key(make_key("p6", public_key="Q" * 43, enrolled_at=clock.now), actor="p0")
+    clock.tick(minutes=1)
+
+    return ErasedSeed(
+        erased="p5",
+        recreated="p6",
+        kept_ids=sorted([k.core.id, question.core.id]),
+        merged_id=merged.core.id,
+        returned_id=returned.core.id,
+        forgotten=[
+            make_item(claim=x.core.claim, scope=x.core.scope, author=x.core.author),
+            make_item(claim=y.core.claim, scope=y.core.scope, author=y.core.author),
+            make_item(
+                claim=forgotten_merge.core.claim,
+                scope=forgotten_merge.core.scope,
+                author=CAROL,
+            ),
+        ],
+    )
 
 
 def restore_under_secret_of(target: Store, snapshot: StoreSnapshot, source: Store) -> None:
