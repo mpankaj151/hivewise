@@ -272,26 +272,22 @@ def _parse_item(text: str) -> Item:
     return item
 
 
-# The UTC years a time read from a file may fall in. Every adapter stores a time in UTC, and a
-# reader may convert it on to any offset, so each end keeps a year of headroom.
-_YEARS = range(2, 9999)
-
-
 def check_times(record: BaseModel) -> None:
     """ValueError("a time out of range") for a time anywhere in `record` whose conversion to
-    UTC overflows, or whose UTC year is outside 2 to 9998: an aware time such as
-    `0001-01-01T00:00:00+14:00` passes validation, yet SQLite cannot convert it and Postgres
-    stores a value it cannot read back."""
+    UTC overflows: an aware time such as `0001-01-01T00:00:00+14:00` passes validation, yet
+    SQLite cannot convert it and Postgres stores a value it cannot read back. Every time that
+    converts, years 1 to 9999 in UTC, is one every adapter stores and reads back, so it passes."""
     _check_times(record.model_dump())
 
 
 def _check_times(value: Any) -> None:
     if isinstance(value, datetime):
+        overflows = False
         try:
-            year = value.astimezone(UTC).year
-        except OverflowError:
-            year = 0
-        if year not in _YEARS:
+            value.astimezone(UTC)
+        except (OverflowError, ValueError):
+            overflows = True
+        if overflows:
             raise ValueError("a time out of range")
     elif isinstance(value, dict):
         for held in value.values():

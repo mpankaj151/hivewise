@@ -18,6 +18,7 @@ import shutil
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -43,11 +44,20 @@ from hivewise_core.portable.layout import (
     write_tree,
 )
 from hivewise_core.records import Notice, NoticeKind, Principal
-from hivewise_core.schema import SCHEMA_VERSION, Item, Kind, Scope, Status, new_item_id
+from hivewise_core.schema import (
+    SCHEMA_VERSION,
+    Item,
+    Kind,
+    Scope,
+    Source,
+    Status,
+    new_item_id,
+)
 from hivewise_core.store import Reader, SearchQuery, Store
 from hivewise_core.testing.erasure import context
 from hivewise_core.testing.factories import (
     ALICE,
+    TEAM_PERSONS,
     FakeClock,
     make_item,
     make_key,
@@ -416,8 +426,9 @@ def test_an_archive_taken_before_an_erasure_brings_nothing_back(
 # Aware times that pass validation, yet overflow Python's range on conversion to UTC: SQLite
 # cannot store them and Postgres stores a value it cannot read back.
 _OVERFLOWING = ("0001-01-01T00:00:00+14:00", "9999-12-31T23:00:00-14:00")
-# A UTC time that converts, but leaves a reader west of UTC no headroom: refused too.
-_YEAR_ONE = "0001-12-31T00:00:00Z"
+# The first and last UTC times Python holds: every adapter stores and reads them back, and an
+# extracted valid_from or an epoch-ms source time may be either, so both pass.
+_EDGES = ("0001-01-01T00:00:00Z", "9999-12-31T00:00:00Z")
 
 
 def _front(text: str, edit: Callable[[dict[str, Any]], None]) -> str:
@@ -441,11 +452,11 @@ def _dated(value: str) -> Callable[[dict[str, Any]], None]:
 def test_an_import_refuses_a_time_that_overflows_utc(store_name: str, tmp_path: Path) -> None:
     clock = FakeClock()
     good = make_item(claim="Releases ship weekly.")
-    dated = (*_OVERFLOWING, _YEAR_ONE)
-    bad = [make_item(claim=f"Overflowing claim number {n}.") for n in range(len(dated))]
+    bad = [make_item(claim=f"Overflowing claim number {n}.") for n in range(len(_OVERFLOWING))]
+    edges = [make_item(claim=f"Edge claim number {n}.") for n in range(len(_EDGES))]
     base = f"scopes/{scope_dir('team:platform')}/items"
     files = {f"{base}/{good.core.id}.md": item_markdown(good)}
-    for item, value in zip(bad, dated, strict=True):
+    for item, value in [*zip(bad, _OVERFLOWING, strict=True), *zip(edges, _EDGES, strict=True)]:
         files[f"{base}/{item.core.id}.md"] = _front(item_markdown(item), _dated(value))
     manifest = Manifest(
         format="hivewise-export",
@@ -469,9 +480,41 @@ def test_an_import_refuses_a_time_that_overflows_utc(store_name: str, tmp_path: 
             blocklist=[],
             now=clock.now,
         )
-        assert (len(report.queued), report.refused) == (1, len(dated))
-        # The queue still reads on every adapter, and holds the good claim alone.
-        assert [item.core.claim for item in store.list_candidates("p1")] == [good.core.claim]
+        assert (len(report.queued), report.refused) == (1 + len(_EDGES), len(_OVERFLOWING))
+        # The queue still reads on every adapter, and holds the good and the edge claims, an
+        # edge one keeping its year-1 source time (valid_from 9999 is clamped to now).
+        queued = {item.core.claim: item.core for item in store.list_candidates("p1")}
+        assert set(queued) == {good.core.claim, *(item.core.claim for item in edges)}
+        first = queued[edges[0].core.claim].sources[0].captured_at
+        assert first.astimezone(UTC).year == 1
+
+
+@pytest.mark.parametrize("source_name", ADAPTERS)
+@pytest.mark.parametrize("target_name", ADAPTERS)
+def test_the_edge_utc_times_round_trip_losslessly(
+    source_name: str, target_name: str, tmp_path: Path
+) -> None:
+    clock = FakeClock()
+    with (
+        _opened(source_name, tmp_path, FakeEmbedder(64), clock) as source,
+        _opened(target_name, tmp_path, FakeEmbedder(64), clock) as target,
+    ):
+        for person in TEAM_PERSONS:  # p0, the admin who exports
+            source.put_person(person, actor="seed")
+        for n, text in enumerate(_EDGES):
+            moment = datetime.fromisoformat(text)
+            item = make_item(
+                Status.CANDIDATE,
+                claim=f"Edge claim number {n}.",
+                valid_from=moment,
+                sources=[Source(type="session", link="s://e", excerpt="e", captured_at=moment)],
+            )
+            source.put_candidate(item)
+        snap = source.snapshot()
+        assert sorted(item.core.valid_from.year for item in snap.items) == [1, 9999]
+        _export(source, tmp_path / "a", clock)
+        restore_store(target, tmp_path / "a", secret=_secret(source), actor="op")
+        assert_restored(snap, target)
 
 
 def _resealed(root: Path, secret: str) -> None:
