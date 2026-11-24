@@ -771,7 +771,45 @@ def kb_brief(
     )
 
 
-def _holding(store: Store, content_hash: str, *, scope: Scope, author: Author) -> str | None:
+def manual_candidate(
+    *,
+    claim: str,
+    kind: Kind,
+    link: str,
+    captured_at: datetime,
+    scope: Scope,
+    author: Author,
+    valid_from: datetime,
+    valid_from_explicit: bool,
+    extraction_confidence: float,
+    topics: Sequence[str] = (),
+    project: str | None = None,
+) -> Item:
+    """An unapproved candidate under a fresh id whose one source is a `manual` source at
+    `link`, its excerpt the claim's first `EXCERPT_MAX` characters: the candidate `kb_add`
+    and `kb import` (`portable.claims.import_claims`) queue. Every text is given as it is to
+    be stored, already redacted and cleaned; nothing here approves, signs or sets a managed
+    field."""
+    source = Source(
+        type=MANUAL_SOURCE, link=link, excerpt=claim[:EXCERPT_MAX], captured_at=captured_at
+    )
+    core = SignedCore(
+        id=new_item_id(),
+        kind=kind,
+        claim=claim,
+        topics=list(topics),
+        project=project,
+        scope=scope,
+        author=author,
+        valid_from=valid_from,
+        valid_from_explicit=valid_from_explicit,
+        sources=[source],
+        extraction_confidence=extraction_confidence,
+    )
+    return Item(core=core, status=Status.CANDIDATE)
+
+
+def holding(store: Store, content_hash: str, *, scope: Scope, author: Author) -> str | None:
     """The id of the live knowledge item in `scope`, or else of the candidate in `author`'s
     queue, whose content hash is `content_hash`; None when there is neither.
 
@@ -843,21 +881,19 @@ def kb_add(
         if project is None
         else one_line_safe(redact_text(normalise_project(project), blocklist=blocklist).text)
     )
-    source = Source(type=MANUAL_SOURCE, link=link, excerpt=redacted[:EXCERPT_MAX], captured_at=now)
-    core = SignedCore(
-        id=new_item_id(),
-        kind=kind,
+    item = manual_candidate(
         claim=redacted,
+        kind=kind,
+        link=link,
+        captured_at=now,
         project=about or None,
         scope=scope,
         author=author.model_copy(update={"harvester_id": KB_ADD_HARVESTER_ID}),
         valid_from=now,
         valid_from_explicit=False,
-        sources=[source],
         extraction_confidence=1.0,
     )
-    item = Item(core=core, status=Status.CANDIDATE)
-    existing = _holding(store, item.content_hash, scope=scope, author=author)
+    existing = holding(store, item.content_hash, scope=scope, author=author)
     if existing is not None:
         return AddResult(id=existing, outcome="present", flagged=False)
     if tombstoned(store, item):
@@ -873,4 +909,4 @@ def kb_add(
         store.put_candidate(
             item.model_copy(update={"flags": [INJECTION_SUSPECT] if flagged else []})
         )
-    return AddResult(id=core.id, outcome="queued", flagged=flagged)
+    return AddResult(id=item.core.id, outcome="queued", flagged=flagged)

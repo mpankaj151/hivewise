@@ -1,9 +1,13 @@
 """`kb import PATH --restore` (user decisions U-1 and U-2): an operator archive restored, as
 exported, into a store that holds nothing yet, under the KB secret the variable `[store]
-secret_env` names; it opens no Solo, so an empty team schema takes it too."""
+secret_env` names; it opens no Solo, so an empty team schema takes it too.
+
+`kb import PATH` without `--restore`: any archive's live claims queued for the importer's
+review, printing counts only, never a claim."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -11,6 +15,7 @@ from typer.testing import CliRunner
 
 from hivewise_core.config import CONFIG_FILENAME, build_embedder, default_config_toml, load_config
 from hivewise_core.ingest_context import INGEST_READER, tombstoned
+from hivewise_core.portable import claims
 from hivewise_core.schema import LIVE_STATUSES, Item
 from hivewise_core.store import Reader
 from hivewise_harvester.cli import app
@@ -207,9 +212,85 @@ def test_restore_reads_the_variable_the_store_names(
     assert "unset TEAM_KB_SECRET and delete the secret file" in out.splitlines()
 
 
-def test_import_without_restore_says_so(tmp_path: Path) -> None:
+def _queue(directory: Path) -> list[Item]:
+    solo = open_solo(directory)
+    try:
+        return solo.store.list_candidates(solo.person_id)
+    finally:
+        solo.store.close()
+
+
+def test_import_queues_claims_for_review_and_prints_no_claim(tmp_path: Path) -> None:
+    claim = "Zebulon rollbacks need a ticket."
+    source = _init(tmp_path / "source")
+    _added(claim, source)
+    archive = tmp_path / "archive"
+    code, out = run("export", "--out", str(archive), "--dir", source)
+    assert code == 0, out
+    t = _init(tmp_path / "target")
+
+    code, out = run("import", "--scope", "team:platform\n", str(archive), "--dir", t)
+    assert (code, out) == (2, "--scope is not a scope\n")
+    assert _queue(tmp_path / "target") == []
+
+    code, out = run("import", str(archive), "--dir", t)
+    leaked = "Zebulon" in out
+    assert not leaked
+    assert code == 0, out
+    assert out.splitlines() == [
+        "queued 1 for review (0 flagged); 0 already present, 0 blocked, "
+        "0 not importable, 0 refused",
+        "run kb review",
+    ]
+    [candidate] = _queue(tmp_path / "target")
+    code, shown = run("review", "show", candidate.core.id, "--dir", t)
+    assert code == 0 and claim in shown, shown  # the positive control
+    code, found = run("search", "Zebulon", "--dir", t)
+    assert (code, found) == (0, "no results\n")
+    code, accepted = run("review", "accept", candidate.core.id, "--dir", t)
+    assert code == 0, accepted
+    code, found = run("search", "Zebulon", "--dir", t)
+    assert code == 0 and claim in found, found
+
+    code, out = run("import", str(archive), "--json", "--dir", t)
+    leaked = "Zebulon" in out
+    assert not leaked
+    assert code == 0, out
+    assert json.loads(out) == {
+        "queued": [],
+        "flagged": 0,
+        "present": 1,
+        "blocked": 0,
+        "skipped": 0,
+        "refused": 0,
+        "stopped": None,
+    }
+
+
+def test_import_says_when_it_stopped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = _init(tmp_path / "source")
+    for claim in KEPT:
+        _added(claim, source)
+    archive = tmp_path / "archive"
+    code, out = run("export", "--out", str(archive), "--dir", source)
+    assert code == 0, out
+    t = _init(tmp_path / "target")
+    monkeypatch.setattr(claims, "MAX_IMPORT_ITEMS", 1)
+    code, out = run("import", str(archive), "--dir", t)
+    assert code == 0, out
+    assert out.splitlines() == [
+        "queued 1 for review (0 flagged); 0 already present, 0 blocked, "
+        "0 not importable, 0 refused",
+        "stopped: limit; run kb import again",
+        "run kb review",
+    ]
+
+
+def test_import_refuses_what_is_not_an_archive(tmp_path: Path) -> None:
     t = _init(tmp_path / "target")
     code, out = run("import", str(tmp_path / "archive"), "--dir", t)
-    assert (code, out) == (2, "kb import needs --restore\n")
+    assert (code, out) == (1, "not a hivewise export\n")
+    code, out = run("import", "--dir", t)
+    assert (code, out) == (2, "kb import takes a path\n")
     code, out = run("import", "--restore", "--dir", t)
     assert (code, out) == (2, "kb import --restore takes a path\n")

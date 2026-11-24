@@ -1,26 +1,33 @@
-"""`kb import PATH --restore`: an operator archive restored into the local store, which holds
-nothing yet (user decisions U-1 and U-2).
+"""`kb import`: an archive's live claims queued for your review, or, with `--restore`, an
+operator archive restored into the local store, which holds nothing yet (user decisions U-1
+and U-2).
 
-The KB secret comes only from the variable `[store] secret_env` names, never an argument or a
-file the command opens, and is never printed. The restore opens no Solo: on an empty team
-store `open_solo` needs a person the store does not hold yet. Only counts are printed.
+`kb import PATH` reads any archive as untrusted text (`portable.claims.import_claims`): its live
+knowledge claims become your unapproved, redacted and screened candidates in `--scope` or
+`[solo] scope`, for `kb review`. For `--restore` the KB secret comes only from the variable
+`[store] secret_env` names, never an argument or a file the command opens, and is never
+printed; the restore opens no Solo, since on an empty team store `open_solo` needs a person
+the store does not hold yet. Only counts are printed, never a claim.
 """
 
 from __future__ import annotations
 
 import json
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, NoReturn
 
 import typer
 
-from hivewise_core.config import load_config
+from hivewise_core.config import build_roles, load_config
 from hivewise_core.errors import HivewiseError
 from hivewise_core.portable.archive import RestoreReport, restore_store
+from hivewise_core.portable.claims import ClaimImport, import_claims
 from hivewise_core.sanitize import one_line_safe
-from hivewise_harvester.cli._common import DirOption, JsonOption
-from hivewise_harvester.solo import open_store
+from hivewise_core.schema import Scope
+from hivewise_harvester.cli._common import DirOption, JsonOption, _with_solo
+from hivewise_harvester.solo import Solo, open_store
 
 _RESTARTS = "you may start kb server, kb worker and kb serve on this store again"
 
@@ -45,17 +52,75 @@ def import_command(
             "--restore", help="Restore an operator archive into this store, which holds nothing"
         ),
     ] = False,
+    scope: Annotated[
+        str | None,
+        typer.Option(
+            "--scope",
+            help="The scope to queue the claims in, one you read; kb.toml's solo scope by default",
+            show_default=False,
+        ),
+    ] = None,
     as_json: JsonOption = False,
     directory: DirOption = Path("."),
 ) -> None:
-    """Restore the operator archive at PATH into this install's store, as exported, under
-    the KB secret in the variable kb.toml's store secret_env names (HIVEWISE_KB_SECRET by
-    default).
+    """Queue the live claims of the archive at PATH, which anyone's kb export may have
+    written, for your review (kb review): each becomes your unapproved candidate in --scope,
+    redacted and screened, with nothing else of the archive kept. A claim forgotten here, or
+    already held, is not queued.
 
-    Stop every kb server, kb worker and kb serve on the target before kb import --restore.
-    The target must hold nothing yet: a fresh kb init, or an empty team schema."""
-    if not restore:
-        _usage("kb import needs --restore")
+    With --restore, restore the operator archive at PATH into this install's store, as
+    exported, under the KB secret in the variable kb.toml's store secret_env names
+    (HIVEWISE_KB_SECRET by default). Stop every kb server, kb worker and kb serve on the
+    target first. The target must hold nothing yet: a fresh kb init, or an empty team schema."""
+    if restore:
+        _restore(path, as_json=as_json, directory=directory)
+        return
+    if path is None:
+        _usage("kb import takes a path")
+    target: Scope | None = None
+    if scope is not None:
+        try:
+            target = Scope.parse(scope)
+        except ValueError:
+            _usage("--scope is not a scope")
+    archive = path
+
+    def body(solo: Solo) -> int:
+        roles = build_roles(solo.config)
+        report = import_claims(
+            solo.store,
+            archive,
+            scope=target or solo.scope,
+            author=solo.author,
+            reader=solo.reader,
+            screen_completer=roles.screen,
+            screen_budget=roles.budgets["screen"],
+            blocklist=solo.config.privacy.blocklist,
+            now=datetime.now(UTC),
+        )
+        _claims_report(report, as_json=as_json)
+        return 0
+
+    _with_solo(directory, body)
+
+
+def _claims_report(report: ClaimImport, *, as_json: bool) -> None:
+    """Counts and ids only: no claim, name or link of the archive."""
+    if as_json:
+        typer.echo(json.dumps(report.model_dump(mode="json")))
+        return
+    typer.echo(
+        f"queued {len(report.queued)} for review ({report.flagged} flagged); "
+        f"{report.present} already present, {report.blocked} blocked, "
+        f"{report.skipped} not importable, {report.refused} refused"
+    )
+    if report.stopped is not None:
+        typer.echo(f"stopped: {report.stopped}; run kb import again")
+    if report.queued:
+        typer.echo("run kb review")
+
+
+def _restore(path: Path | None, *, as_json: bool, directory: Path) -> None:
     if path is None:
         _usage("kb import --restore takes a path")
     try:
