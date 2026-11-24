@@ -1,0 +1,112 @@
+"""`kb export` (user decision U-1): an operator archive of the whole local store, and, with
+--secret-out, the KB secret alone in a separate owner-only file; neither printed."""
+
+from __future__ import annotations
+
+import json
+import re
+import stat
+from pathlib import Path
+
+from typer.testing import CliRunner
+
+from hivewise_harvester.cli import app
+
+runner = CliRunner()
+
+
+def run(*args: str) -> tuple[int, str]:
+    result = runner.invoke(app, list(args))
+    return result.exit_code, result.output
+
+
+def _init(directory: Path) -> str:
+    code, out = run("init", "--dir", str(directory))
+    assert code == 0, out
+    return str(directory)
+
+
+def _added(claim: str, d: str) -> str:
+    code, out = run("add", claim, "--dir", d)
+    assert code == 0 and out.startswith("added "), out
+    return out.split()[1]
+
+
+def _secret_file(path: Path) -> str:
+    """The secret file's text, once it is shown to be one secret and a newline."""
+    __tracebackhide__ = True
+    text = path.read_text()
+    shaped = re.fullmatch(r"[0-9a-f]{64}\n", text) is not None
+    assert shaped
+    return text
+
+
+def _tree_bytes(root: Path) -> bytes:
+    return b"".join(path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file())
+
+
+def test_export_writes_an_archive_and_the_secret_apart(tmp_path: Path) -> None:
+    d = _init(tmp_path / "kb")
+    _added("Deploys happen on Tuesday.", d)
+    archive, secret_out = tmp_path / "a", tmp_path / "s"
+    code, out = run("export", "--out", str(archive), "--secret-out", str(secret_out), "--dir", d)
+    assert code == 0, out
+    assert out.splitlines()[0].startswith("exported 1 items and ")
+    assert stat.S_IMODE(secret_out.stat().st_mode) == 0o600
+    secret = _secret_file(secret_out).strip()
+    leaked = secret in out
+    assert not leaked
+    held = _tree_bytes(archive)
+    leaked_in_archive = secret.encode() in held
+    assert not leaked_in_archive
+    # Positive control: the probe reads the archive's files, which hold the claim.
+    assert json.dumps("Deploys happen on Tuesday.").encode() in held
+
+
+def test_export_refuses_a_secret_file_inside_the_archive_or_one_that_exists(
+    tmp_path: Path,
+) -> None:
+    d = _init(tmp_path / "kb")
+    _added("Deploys happen on Tuesday.", d)
+    archive = tmp_path / "a"
+    code, out = run("export", "--out", str(archive), "--secret-out", str(archive / "s"), "--dir", d)
+    assert (code, len(out.splitlines())) == (2, 1), out
+    assert not archive.exists()
+    existing = tmp_path / "s"
+    existing.write_text("kept\n")
+    code, out = run("export", "--out", str(archive), "--secret-out", str(existing), "--dir", d)
+    assert (code, len(out.splitlines())) == (2, 1), out
+    assert existing.read_text() == "kept\n"
+    assert not archive.exists()
+
+
+def test_export_prints_no_claim(tmp_path: Path) -> None:
+    d = _init(tmp_path / "kb")
+    _added("Zebulon deploys on Tuesday.", d)
+    # Positive control: the claim is in the store, and kb search prints it.
+    code, out = run("search", "Zebulon", "--dir", d)
+    assert code == 0 and "Zebulon" in out, out
+    outputs = []
+    for name, extra in (("a", ()), ("b", ("--json",))):
+        code, out = run(
+            "export",
+            "--out",
+            str(tmp_path / name),
+            "--secret-out",
+            str(tmp_path / f"{name}.secret"),
+            *extra,
+            "--dir",
+            d,
+        )
+        assert code == 0, out
+        outputs.append(out)
+    leaked = any("Zebulon" in out for out in outputs)
+    assert not leaked
+    report = json.loads(outputs[1].splitlines()[0])
+    assert (report["items"], report["path"]) == (1, str(tmp_path / "b"))
+
+
+def test_export_into_a_missing_directory_says_so(tmp_path: Path) -> None:
+    d = _init(tmp_path / "kb")
+    code, out = run("export", "--out", str(tmp_path / "missing" / "a"), "--dir", d)
+    assert (code, out) == (2, "--out's parent directory does not exist\n")

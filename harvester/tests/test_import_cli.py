@@ -1,0 +1,173 @@
+"""`kb import PATH --restore` (user decisions U-1 and U-2): an operator archive restored, as
+exported, into a store that holds nothing yet, under the KB secret the variable `[store]
+secret_env` names; it opens no Solo, so an empty team schema takes it too."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from hivewise_core.config import CONFIG_FILENAME, build_embedder, default_config_toml, load_config
+from hivewise_core.ingest_context import INGEST_READER, tombstoned
+from hivewise_core.schema import LIVE_STATUSES, Item
+from hivewise_core.store import Reader
+from hivewise_harvester.cli import app
+from hivewise_harvester.solo import open_solo
+from hivewise_postgres.store import PgStore
+from hivewise_postgres.testing import fresh_schema, require_dsn
+
+runner = CliRunner()
+
+KEPT = ("Deploys happen on Tuesday.", "The release train leaves on Thursday.")
+FORGOTTEN = "The staging database is rebuilt every Friday."
+
+
+def run(*args: str) -> tuple[int, str]:
+    result = runner.invoke(app, list(args))
+    return result.exit_code, result.output
+
+
+def _init(directory: Path) -> str:
+    code, out = run("init", "--dir", str(directory))
+    assert code == 0, out
+    return str(directory)
+
+
+def _added(claim: str, d: str) -> str:
+    code, out = run("add", claim, "--dir", d)
+    assert code == 0 and out.startswith("added "), out
+    return out.split()[1]
+
+
+def _held(directory: Path, item_id: str) -> Item:
+    solo = open_solo(directory)
+    try:
+        item = solo.store.get(item_id, INGEST_READER)
+    finally:
+        solo.store.close()
+    assert item is not None
+    return item
+
+
+def _exported_with(tmp_path: Path) -> tuple[Path, Path, Item]:
+    """An archive of a kb holding two added claims and one forgotten, its secret file, and
+    the forgotten item as it was stored."""
+    d = _init(tmp_path / "source")
+    for claim in KEPT:
+        _added(claim, d)
+    forgotten_id = _added(FORGOTTEN, d)
+    forgotten = _held(tmp_path / "source", forgotten_id)
+    code, out = run("forget", forgotten_id, "--dir", d)
+    assert code == 0, out
+    archive, secret = tmp_path / "archive", tmp_path / "secret"
+    code, out = run("export", "--out", str(archive), "--secret-out", str(secret), "--dir", d)
+    assert code == 0, out
+    return archive, secret, forgotten
+
+
+def _exported(tmp_path: Path) -> tuple[Path, Path]:
+    archive, secret, _ = _exported_with(tmp_path)
+    return archive, secret
+
+
+def _set_secret(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    __tracebackhide__ = True
+    monkeypatch.setenv("HIVEWISE_KB_SECRET", value)
+
+
+def _item_count(directory: Path) -> int:
+    solo = open_solo(directory)
+    try:
+        return len(solo.store.list_items(INGEST_READER, statuses=LIVE_STATUSES))
+    finally:
+        solo.store.close()
+
+
+def test_restore_into_a_fresh_install_is_lossless(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive, secret = _exported(tmp_path)
+    t = _init(tmp_path / "target")
+    _set_secret(monkeypatch, secret.read_text().strip())
+    code, out = run("import", str(archive), "--restore", "--dir", t)
+    assert code == 0, out
+    assert out.splitlines()[0].startswith("restored 2 items and ")
+    assert "unset HIVEWISE_KB_SECRET and delete the secret file" in out.splitlines()
+    for claim in KEPT:
+        code, out = run("search", claim, "--dir", t)
+        assert code == 0 and claim in out, out
+    # The restored tombstone still blocks: the target's secret is the source's.
+    code, out = run("add", FORGOTTEN, "--dir", t)
+    assert code == 2, out
+
+
+def test_restore_into_an_empty_postgres_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive, secret, forgotten = _exported_with(tmp_path)
+    with fresh_schema(require_dsn()) as dsn:
+        monkeypatch.setenv("HIVEWISE_PG_DSN", dsn)
+        d = tmp_path / "team"
+        d.mkdir()
+        text = default_config_toml()
+        assert 'adapter = "sqlite"' in text
+        (d / CONFIG_FILENAME).write_text(text.replace('adapter = "sqlite"', 'adapter = "postgres"'))
+        _set_secret(monkeypatch, secret.read_text().strip())
+        code, out = run("import", str(archive), "--restore", "--dir", str(d))
+        assert code == 0, out
+        assert out.splitlines()[0].startswith("restored 2 items and ")
+        store = PgStore(dsn, build_embedder(load_config(d).models.embed))
+        try:
+            items = store.list_items(Reader(person_id="x", scopes=None), statuses=LIVE_STATUSES)
+            assert sorted(item.core.claim for item in items) == sorted(KEPT)
+            assert tombstoned(store, forgotten)
+        finally:
+            store.close()
+
+
+def test_restore_needs_the_secret_variable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    archive, _ = _exported(tmp_path)
+    t = _init(tmp_path / "target")
+    monkeypatch.delenv("HIVEWISE_KB_SECRET", raising=False)
+    code, out = run("import", str(archive), "--restore", "--dir", t)
+    assert (code, out) == (1, "HIVEWISE_KB_SECRET is not set\n")
+    wrong = "cd" * 32
+    _set_secret(monkeypatch, wrong)
+    code, out = run("import", str(archive), "--restore", "--dir", t)
+    leaked = wrong in out
+    assert not leaked
+    assert (code, out) == (1, "the archive does not verify under this KB secret\n")
+    code, out = run("search", KEPT[0], "--dir", t)
+    assert (code, out) == (0, "no results\n")
+
+
+def test_a_secret_with_a_trailing_newline_is_taken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive, secret = _exported(tmp_path)
+    t = _init(tmp_path / "target")
+    _set_secret(monkeypatch, secret.read_text())  # the newline kept
+    code, out = run("import", str(archive), "--restore", "--dir", t)
+    assert code == 0, out
+
+
+def test_a_second_restore_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    archive, secret = _exported(tmp_path)
+    t = _init(tmp_path / "target")
+    _set_secret(monkeypatch, secret.read_text().strip())
+    code, out = run("import", str(archive), "--restore", "--dir", t)
+    assert code == 0, out
+    before = _item_count(tmp_path / "target")
+    code, out = run("import", str(archive), "--restore", "--dir", t)
+    assert (code, len(out.splitlines())) == (1, 1), out
+    assert _item_count(tmp_path / "target") == before == 2
+
+
+def test_import_without_restore_says_so(tmp_path: Path) -> None:
+    t = _init(tmp_path / "target")
+    code, out = run("import", str(tmp_path / "archive"), "--dir", t)
+    assert (code, out) == (2, "kb import needs --restore\n")
+    code, out = run("import", "--restore", "--dir", t)
+    assert (code, out) == (2, "kb import --restore takes a path\n")

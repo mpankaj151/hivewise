@@ -497,6 +497,15 @@ def test_store_app_role_defaults_and_refuses_unsafe_names(tmp_path: Path) -> Non
         assert not bad or bad not in message, bad
 
 
+def test_the_store_names_its_secret_variable(tmp_path: Path) -> None:
+    # kb import --restore reads the KB secret only from the variable [store] secret_env names.
+    assert Config().store.secret_env == "HIVEWISE_KB_SECRET"
+    (tmp_path / CONFIG_FILENAME).write_text(default_config_toml())
+    assert load_config(tmp_path).store.secret_env == "HIVEWISE_KB_SECRET"
+    (tmp_path / CONFIG_FILENAME).write_text('[store]\nsecret_env = "TEAM_KB_SECRET"\n')
+    assert load_config(tmp_path).store.secret_env == "TEAM_KB_SECRET"
+
+
 def test_questions_settings_default_and_validate(tmp_path: Path) -> None:
     (tmp_path / CONFIG_FILENAME).write_text(default_config_toml())
     cfg = load_config(tmp_path)

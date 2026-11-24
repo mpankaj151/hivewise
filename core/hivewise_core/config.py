@@ -54,6 +54,8 @@ class StoreConfig(_Section):
     path: str = "kb.sqlite"
     dsn_env: str = "HIVEWISE_PG_DSN"
     app_role: str = Field(default="hivewise_app", pattern=r"^[a-z_][a-z0-9_]{0,62}$")
+    # The variable `kb import --restore` reads the KB secret from (user decision U-1).
+    secret_env: str = "HIVEWISE_KB_SECRET"
 
     @field_validator("app_role")
     @classmethod
@@ -479,6 +481,8 @@ def default_config_toml() -> str:
         'adapter = "postgres"\n'
         'app_role = "hivewise_app"  # one role per deployment when several share a Postgres '
         "cluster\n"
+        'secret_env = "HIVEWISE_KB_SECRET"  # variable kb import --restore reads the KB secret '
+        "from\n"
         "\n"
         "[models.embed]\n"
         '# "fake" is offline and deterministic. "openai" works with any OpenAI-compatible\n'
