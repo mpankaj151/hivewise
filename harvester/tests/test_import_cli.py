@@ -3,7 +3,10 @@ exported, into a store that holds nothing yet, under the KB secret the variable 
 secret_env` names; it opens no Solo, so an empty team schema takes it too.
 
 `kb import PATH` without `--restore`: any archive's live claims queued for the importer's
-review, printing counts only, never a claim."""
+review, printing counts only, never a claim.
+
+`kb import --pre-team`: a member's pre-team local items requeued for review, to be pushed
+signed; `--restore`, `--scope` and `--pre-team` do not combine."""
 
 from __future__ import annotations
 
@@ -19,11 +22,13 @@ from hivewise_core.portable import claims
 from hivewise_core.schema import LIVE_STATUSES, Item
 from hivewise_core.store import Reader
 from hivewise_harvester.cli import app
-from hivewise_harvester.solo import open_solo
+from hivewise_harvester.solo import open_solo, rewrite_solo_identity, set_team_server_url
 from hivewise_postgres.store import PgStore
 from hivewise_postgres.testing import fresh_schema, require_dsn
 
 runner = CliRunner()
+
+PERSON = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 
 KEPT = ("Deploys happen on Tuesday.", "The release train leaves on Thursday.")
 FORGOTTEN = "The staging database is rebuilt every Friday."
@@ -291,6 +296,56 @@ def test_import_refuses_what_is_not_an_archive(tmp_path: Path) -> None:
     code, out = run("import", str(tmp_path / "archive"), "--dir", t)
     assert (code, out) == (1, "not a hivewise export\n")
     code, out = run("import", "--dir", t)
-    assert (code, out) == (2, "kb import takes a path\n")
+    assert (code, out) == (2, "kb import takes a path, or --pre-team\n")
     code, out = run("import", "--restore", "--dir", t)
     assert (code, out) == (2, "kb import --restore takes a path\n")
+
+
+def test_import_pre_team_requeues_and_says_what_stays(tmp_path: Path) -> None:
+    d = _init(tmp_path)
+    ids = sorted(_added(claim, d) for claim in KEPT)
+    code, out = run("import", "--pre-team", "--dir", d)
+    assert (code, out) == (1, "kb import --pre-team needs [team] server_url and a local store\n")
+    set_team_server_url(tmp_path, "http://kb.test")
+    rewrite_solo_identity(tmp_path, PERSON, "Alice")
+
+    code, out = run("import", "--pre-team", str(tmp_path / "archive"), "--dir", d)
+    assert (code, out) == (2, "kb import --pre-team takes no path\n")
+    code, out = run("import", "--dir", d)
+    assert (code, out) == (2, "kb import takes a path, or --pre-team\n")
+    assert _queue(tmp_path) == []
+
+    code, out = run("import", "--pre-team", "--dir", d)
+    leaked = any(claim in out for claim in KEPT)
+    assert not leaked
+    assert (code, out.splitlines()) == (
+        0,
+        ["requeued 2 local items for review; 0 stay on this machine", "run kb review"],
+    )
+    assert sorted(item.core.id for item in _queue(tmp_path)) == ids
+    for item_id in ids:
+        code, shown = run("review", "show", item_id, "--dir", d)
+        assert code == 0 and any(claim in shown for claim in KEPT), shown  # the positive control
+
+    code, out = run("import", "--pre-team", "--json", "--dir", d)
+    assert (code, json.loads(out)) == (0, {"requeued": [], "kept": 0})
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ("--restore", "--scope", "team:platform"),
+        ("--restore", "--pre-team"),
+        ("--pre-team", "--scope", "team:platform"),
+        ("--restore", "--pre-team", "--scope", "team:platform"),
+    ],
+)
+def test_restore_scope_and_pre_team_do_not_combine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: tuple[str, ...]
+) -> None:
+    d = _init(tmp_path / "target")
+    archive, _ = _exported(tmp_path)
+    monkeypatch.delenv("HIVEWISE_KB_SECRET", raising=False)  # nothing is read before the check
+    code, out = run("import", *flags, str(archive), "--dir", d)
+    assert (code, out) == (2, "kb import: --restore, --scope and --pre-team do not combine\n")
+    assert _queue(tmp_path / "target") == [] and _item_count(tmp_path / "target") == 0

@@ -2,6 +2,10 @@
 operator archive restored into the local store, which holds nothing yet (user decisions U-1
 and U-2).
 
+`kb import --pre-team` takes no path: a member's pre-team local items go back to their review
+queue, to be approved, signed and pushed (`preteam.requeue_pre_team`). `--restore`, `--scope`
+and `--pre-team` do not combine.
+
 `kb import PATH` reads any archive as untrusted text (`portable.claims.import_claims`): its live
 knowledge claims become your unapproved, redacted and screened candidates in `--scope` or
 `[solo] scope`, for `kb review`. For `--restore` the KB secret comes only from the variable
@@ -27,9 +31,11 @@ from hivewise_core.portable.claims import ClaimImport, import_claims
 from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Scope
 from hivewise_harvester.cli._common import DirOption, JsonOption, _with_solo
+from hivewise_harvester.preteam import PreTeam, requeue_pre_team
 from hivewise_harvester.solo import Solo, open_store
 
 _RESTARTS = "you may start kb server, kb worker and kb serve on this store again"
+_DO_NOT_COMBINE = "kb import: --restore, --scope and --pre-team do not combine"
 
 
 def _usage(message: str) -> NoReturn:
@@ -60,6 +66,13 @@ def import_command(
             show_default=False,
         ),
     ] = None,
+    pre_team: Annotated[
+        bool,
+        typer.Option(
+            "--pre-team",
+            help="Put your pre-team local items back into review, to be signed and pushed",
+        ),
+    ] = False,
     as_json: JsonOption = False,
     directory: DirOption = Path("."),
 ) -> None:
@@ -71,12 +84,24 @@ def import_command(
     With --restore, restore the operator archive at PATH into this install's store, as
     exported, under the KB secret in the variable kb.toml's store secret_env names
     (HIVEWISE_KB_SECRET by default). Stop every kb server, kb worker and kb serve on the
-    target first. The target must hold nothing yet: a fresh kb init, or an empty team schema."""
+    target first. The target must hold nothing yet: a fresh kb init, or an empty team schema.
+
+    With --pre-team and no PATH, in team mode on this install's own store, put each live
+    item you wrote before joining the team back into your review queue, under your [solo]
+    person and unapproved, so your approval signs it and kb push carries it. Rulings and
+    items of other source types stay on this machine."""
+    if sum((restore, scope is not None, pre_team)) > 1:
+        _usage(_DO_NOT_COMBINE)
+    if pre_team:
+        if path is not None:
+            _usage("kb import --pre-team takes no path")
+        _pre_team(as_json=as_json, directory=directory)
+        return
     if restore:
         _restore(path, as_json=as_json, directory=directory)
         return
     if path is None:
-        _usage("kb import takes a path")
+        _usage("kb import takes a path, or --pre-team")
     target: Scope | None = None
     if scope is not None:
         try:
@@ -102,6 +127,27 @@ def import_command(
         return 0
 
     _with_solo(directory, body)
+
+
+def _pre_team(*, as_json: bool, directory: Path) -> None:
+    def body(solo: Solo) -> int:
+        _pre_team_report(requeue_pre_team(solo), as_json=as_json)
+        return 0
+
+    _with_solo(directory, body)
+
+
+def _pre_team_report(report: PreTeam, *, as_json: bool) -> None:
+    """Counts and ids only: no claim."""
+    if as_json:
+        typer.echo(json.dumps(report.model_dump(mode="json")))
+        return
+    typer.echo(
+        f"requeued {len(report.requeued)} local items for review; "
+        f"{report.kept} stay on this machine"
+    )
+    if report.requeued:
+        typer.echo("run kb review")
 
 
 def _claims_report(report: ClaimImport, *, as_json: bool) -> None:

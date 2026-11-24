@@ -34,7 +34,9 @@ from hivewise_harvester import team
 from hivewise_harvester.harvest import load_status, save_status
 from hivewise_harvester.keys import ensure_device_key
 from hivewise_harvester.push import (
+    Dropped,
     PushBatch,
+    drop_copies,
     drop_tombstoned,
     enqueue,
     push_all,
@@ -703,3 +705,16 @@ def test_drop_tombstoned_counts_each_local_copy_once(solo: Solo) -> None:
     assert drop_tombstoned(solo, {x.core.id, z.core.id}) == 0
     assert drop_tombstoned(solo, set()) == 0
     assert queued(solo) == [left]
+
+
+def test_drop_copies_counts_an_unreadable_file_even_with_no_ids(solo: Solo) -> None:  # M5a M-4
+    folder = solo.directory / PUSH_QUEUE_DIR
+    batch = enqueue(solo, [_approved(solo, "Builds run nightly.")], key_id="0" * 16)
+    good = folder / f"{batch.id}.json"
+    rejected = _batch_file(folder / push_module.REJECTED_DIR, [_approved(solo, "Rollbacks.")])
+    rejected.write_bytes(rejected.read_bytes()[:40])  # truncated
+    before = {path: path.read_bytes() for path in (good, rejected)}
+
+    assert drop_copies(solo, []) == Dropped(removed=0, unreadable=1)
+    assert {path: path.read_bytes() for path in (good, rejected)} == before
+    assert drop_tombstoned(solo, []) == 0
