@@ -293,6 +293,30 @@ class WorkerConfig(_Section):
     batch_documents: int = Field(default=5, ge=1, le=50)
 
 
+class FallbackConfig(_Section):
+    """`[fallback]`: where `kb worker` writes the plain-file export, for which scopes, how often.
+
+    `dir` is relative to the server's directory unless absolute. Every scope `scopes` lists
+    lands in one tree, which agents read in place as the OS user that owns it, so every agent
+    able to read the export reads all of them: list only scopes every such agent may read
+    (decision 17, ruling M5b-R4-1b). Each entry is one team or org scope `Scope.parse`
+    accepts, so the export is only ever asked for canonical scope strings. A regeneration
+    interrupted mid-swap (SIGTERM) leaves a tree beside the export, which the next
+    regeneration removes."""
+
+    dir: str = Field(min_length=1)
+    scopes: list[str] = Field(min_length=1)  # each a team or an org scope
+    every_minutes: int = Field(default=60, ge=1)
+
+    @field_validator("scopes")
+    @classmethod
+    def _team_or_org_scopes(cls, value: list[str]) -> list[str]:
+        """Each entry one team or org scope. The message names no value."""
+        if not all(_a_team_or_org(scope) for scope in value):
+            raise ValueError("[fallback] scopes names something that is not a team or org scope")
+        return value
+
+
 # The hosts a plain SMTP channel may reach: this machine only.
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
@@ -441,6 +465,7 @@ class Config(_Section):
     worker: WorkerConfig = Field(default_factory=WorkerConfig)
     notifier: NotifierConfig = Field(default_factory=NotifierConfig)
     slack: SlackConfig | None = None
+    fallback: FallbackConfig | None = None
 
     @model_validator(mode="after")
     def _source_names_unique(self) -> Config:

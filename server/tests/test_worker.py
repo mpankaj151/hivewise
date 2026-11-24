@@ -1,6 +1,7 @@
 """`kb worker`: the server's schedule in a second process. Each tick runs the sweeps, harvests
-each due team source and, with a transport, enqueues, recalls and delivers messages; one
-failing source or stage stops nothing. On both stores.
+each due team source, with a transport enqueues, recalls and delivers messages, and, when
+due, regenerates the plain-file export; one failing source or stage stops nothing. On both
+stores.
 
 A candidate ages by the time in its ULID id, which the harvest mints from the wall clock, so
 this module's `clock` starts at the wall clock's now (`wall_clock`). Every person, transcript
@@ -10,6 +11,7 @@ and message here is synthetic; no connector, model API or transport is called.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import signal
 from collections.abc import Callable
@@ -19,15 +21,17 @@ from typing import Any
 import httpx
 import pytest
 from starlette.testclient import TestClient
+from typer.testing import CliRunner
 
 from hivewise_connectors.meetings import MeetingsConnector
 from hivewise_connectors.slack_channel import SlackChannelConnector
 from hivewise_core import sources
-from hivewise_core.config import EmailConfig, SlackConfig, SourceConfig
+from hivewise_core.config import EmailConfig, FallbackConfig, SlackConfig, SourceConfig
 from hivewise_core.connectors import Connector
 from hivewise_core.errors import ConfigError, ConnectorError, RecipientUnreachable, TransportError
 from hivewise_core.ingest_context import source_harvester_id
 from hivewise_core.notifier import Rendered, enqueue_review_queues
+from hivewise_core.portable.layout import MANIFEST
 from hivewise_core.records import MessageKind, MessageState, OutboxMessage, SourceState
 from hivewise_core.schema import new_item_id
 from hivewise_core.slack import MAX_WAITS, SlackClient
@@ -45,6 +49,7 @@ from hivewise_core.testing.sources import (
     team_roles,
 )
 from hivewise_core.testing.transport import FakeTransport
+from hivewise_harvester.cli import app as cli_app
 from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_postgres.worker_lock import WorkerLock
 from hivewise_server import worker
@@ -61,6 +66,7 @@ from hivewise_server.transports.chain import ChainTransport
 from hivewise_server.transports.email import EmailTransport
 from hivewise_server.transports.slack import SlackTransport
 from hivewise_server.worker import (
+    FallbackSchedule,
     UnconfiguredSlack,
     build_recall_transport,
     build_transport,
@@ -1298,3 +1304,124 @@ def test_run_builds_the_recall_transport_and_closes_its_client(
     [built] = recall.transports
     assert isinstance(built, SlackTransport)
     assert len(made) == 1 and made[0].is_closed
+
+
+def _with_fallback(ctx: ServerContext, tmp_path: Path, scopes: list[str] | None = None) -> Path:
+    """`[fallback]` set to write `plain`, relative to the server's directory (which is
+    `tmp_path / "server"`), for `scopes` (platform alone by default); the directory it
+    resolves to."""
+    ctx.config.fallback = FallbackConfig(dir="plain", scopes=scopes or ["team:platform"])
+    assert ctx.directory == tmp_path / "server"
+    return tmp_path / "server" / "plain"
+
+
+def _bytes(root: Path) -> bytes:
+    """Every file under `root`, joined."""
+    return b"".join(path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file())
+
+
+def test_a_tick_writes_the_plain_file_export_when_due(
+    ctx: ServerContext, clock: FakeClock, seeded: Seeded, tmp_path: Path
+) -> None:
+    out = _with_fallback(ctx, tmp_path)
+    schedule = FallbackSchedule()
+    rows = len(ctx.store.query_audit())
+
+    report = tick(ctx, connectors={}, transport=None, fallback=schedule)
+
+    assert report.errors == []
+    held = _bytes(out)
+    found = seeded.items["team:platform"].core.claim.encode() in held
+    assert found
+    others = [seeded.items[scope].core.claim for scope in ("team:finance", "org:acme")]
+    others += [item.core.claim for item in seeded.members["finance"]]
+    leaked = any(claim.encode() in held for claim in others)
+    assert not leaked
+    assert report.fallback_items == 2
+    stamp = (out / MANIFEST).stat().st_mtime_ns
+
+    # Not due yet: the stage does not run.
+    assert tick(ctx, connectors={}, transport=None, fallback=schedule).fallback_items is None
+
+    clock.tick(minutes=61)
+    again = tick(ctx, connectors={}, transport=None, fallback=schedule)
+    assert again.errors == []
+    assert again.fallback_items == 2
+    assert (out / MANIFEST).stat().st_mtime_ns == stamp
+    assert len(ctx.store.query_audit()) == rows
+
+
+def test_a_tick_without_the_section_or_the_schedule_writes_nothing(
+    ctx: ServerContext, clock: FakeClock, seeded: Seeded, tmp_path: Path
+) -> None:
+    assert ctx.config.fallback is None
+    report = tick(ctx, connectors={}, transport=None, fallback=FallbackSchedule())
+    assert (report.errors, report.fallback_items) == ([], None)
+
+    out = _with_fallback(ctx, tmp_path)
+    report = tick(ctx, connectors={}, transport=None, fallback=None)
+    assert (report.errors, report.fallback_items) == ([], None)
+    assert not os.path.lexists(out)
+    assert sorted(entry.name for entry in ctx.directory.iterdir()) == ["kb.toml"]
+
+
+def test_a_failing_export_stops_no_stage_and_waits_its_interval(
+    ctx: ServerContext,
+    clock: FakeClock,
+    seeded: Seeded,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    taken = tmp_path / "taken"
+    taken.write_text("not an export\n")
+    ctx.config.fallback = FallbackConfig(dir=str(taken), scopes=["team:platform"])
+    swept: list[str] = []
+    monkeypatch.setattr(ctx, "sweep_questions", lambda: swept.append("swept"))
+    schedule = FallbackSchedule()
+
+    with caplog.at_level(logging.WARNING, logger="hivewise_server.worker"):
+        report = tick(ctx, connectors={}, transport=None, fallback=schedule)
+
+    assert report.errors == ["fallback:PortableError"]
+    assert report.fallback_items is None
+    assert swept == ["swept"]
+    assert taken.read_text() == "not an export\n"
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings == ["worker stage failed: fallback:PortableError"]
+
+    # Not retried within its interval, and the other stages still run.
+    again = tick(ctx, connectors={}, transport=None, fallback=schedule)
+    assert (again.errors, again.fallback_items) == ([], None)
+    assert swept == ["swept", "swept"]
+
+    clock.tick(minutes=61)
+    later = tick(ctx, connectors={}, transport=None, fallback=schedule)
+    assert later.errors == ["fallback:PortableError"]
+    assert swept == ["swept", "swept", "swept"]
+
+
+def test_run_loop_passes_one_schedule_to_every_tick(
+    ctx: ServerContext, clock: FakeClock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx.config.worker.enabled = True
+    _with_fallback(ctx, tmp_path)
+    handed: list[object] = []
+    monkeypatch.setattr(worker, "tick", lambda ctx, **kw: handed.append(kw["fallback"]))
+
+    def sleep(seconds: float) -> None:
+        if len(handed) == 2:
+            raise KeyboardInterrupt
+
+    run_loop(ctx, connectors={}, transport=None, sleep=sleep)
+
+    first, second = handed
+    assert isinstance(first, FallbackSchedule)
+    assert second is first
+
+
+def test_kb_worker_help_names_the_worker_section() -> None:
+    # Rich reads an unescaped `[worker]` as markup and drops it from the help.
+    result = CliRunner().invoke(cli_app, ["worker", "--help"], env={"COLUMNS": "200"})
+    assert result.exit_code == 0
+    assert "Needs [worker] enabled." in " ".join(result.output.split())

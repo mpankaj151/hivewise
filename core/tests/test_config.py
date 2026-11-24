@@ -10,6 +10,7 @@ from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import (
     CONFIG_FILENAME,
     Config,
+    FallbackConfig,
     HarvestConfig,
     IngestSettings,
     PrivacyConfig,
@@ -861,3 +862,37 @@ def test_transports_need_their_sections(tmp_path: Path) -> None:
     message = refused('[slack]\n[notifier]\ntransports = ["slack", "slack"]\n')
     assert message.startswith(": notifier.transports: ") and "a transport is named twice" in message
     assert refused('[notifier]\ntransports = ["sms"]\n').startswith(": notifier.transports.0: ")
+
+
+def test_the_fallback_section_names_team_and_org_scopes_only(tmp_path: Path) -> None:
+    def loaded(toml: str) -> Config:
+        (tmp_path / CONFIG_FILENAME).write_text(toml)
+        return load_config(tmp_path)
+
+    def refused(toml: str) -> str:
+        with pytest.raises(ConfigError) as info:
+            loaded(toml)
+        return str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+
+    assert Config().fallback is None
+    assert loaded("").fallback is None
+    toml = '[fallback]\ndir = "plain"\nscopes = ["team:platform", "org:acme"]\n'
+    fallback = loaded(toml).fallback
+    assert fallback == FallbackConfig(dir="plain", scopes=["team:platform", "org:acme"])
+    assert fallback is not None and fallback.every_minutes == 60
+
+    assert refused('[fallback]\ndir = "plain"\nscopes = []\n').startswith(": fallback.scopes: ")
+    # A person scope, a scope with a trailing newline or a zero-width space, and no scope at
+    # all are refused with one fixed message that quotes none of them.
+    for scope in ("person:p1", "team:platform\\n", "team:platform\\u200b", "platform"):
+        message = refused(f'[fallback]\ndir = "plain"\nscopes = ["org:acme", "{scope}"]\n')
+        told = any(word in message for word in ("p1", "platform"))
+        assert not told
+        assert message == (
+            ": fallback.scopes: Value error, "
+            "[fallback] scopes names something that is not a team or org scope"
+        )
+    message = refused('[fallback]\ndir = "plain"\nscopes = ["org:acme"]\nevery_minutes = 0\n')
+    assert message.startswith(": fallback.every_minutes: ")
+    assert refused('[fallback]\ndir = ""\nscopes = ["org:acme"]\n').startswith(": fallback.dir: ")
+    assert refused('[fallback]\ndir = "plain"\n').startswith(": fallback.scopes: ")

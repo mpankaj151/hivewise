@@ -1147,7 +1147,9 @@ def worker_command(
     once: Annotated[bool, typer.Option("--once", help="Run one tick, then stop")] = False,
 ) -> None:
     """Run the team server's schedule beside kb server: the review queue's expiry, the open
-    questions' sweep, the team-source harvest and the notifier. Needs [worker] enabled."""
+    questions' sweep, the team-source harvest, the notifier and the plain-file export. Needs
+    \\[worker] enabled."""
+    # The backslash keeps Rich from reading `[worker]` as markup and dropping it from --help.
     if importlib.util.find_spec("hivewise_server") is None:
         typer.echo(_NO_WORKER_EXTRA, err=True)
         raise typer.Exit(1)
