@@ -9,6 +9,7 @@ snapshot field by field, and then by behaviour: both answer the same reads alike
 
 from __future__ import annotations
 
+import base64
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -21,12 +22,13 @@ from hivewise_core.ingest_context import INGEST_READER, tombstoned
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Embedder, FakeEmbedder
 from hivewise_core.portable.archive import export_store, restore_store
-from hivewise_core.schema import Status
+from hivewise_core.schema import Item, Kind, Status
 from hivewise_core.store import Reader, SearchQuery, Store
-from hivewise_core.testing.factories import FakeClock, make_key, make_token
+from hivewise_core.testing.factories import FakeClock, make_item, make_key, make_token
 from hivewise_core.testing.portability import (
     ErasedSeed,
     assert_restored,
+    forgotten_claim,
     seed_erasures,
     seed_everything,
 )
@@ -40,6 +42,12 @@ ADAPTERS = ("memory", "sqlite", "postgres")
 
 # A token secret hash no other record holds, for the leak test's positive control.
 _CONTROL_HASH = "c4" * 32
+
+# A reader of every scope, who is no person of the seed.
+_EVERY_SCOPE = Reader(person_id="x", scopes=None)
+
+# The claim of R, which seed_everything retracts.
+_R = "The old VPN is still in use."
 
 
 @contextmanager
@@ -84,11 +92,37 @@ def _export(store: Store, out: Path, clock: FakeClock) -> None:
     export_store(store, out, runner="p0", graph=graph_of(store), now=clock.now)
 
 
-def _behaviour(store: Store, seed: ErasedSeed) -> object:
-    """What the store answers to the reads the matrix compares across a restore."""
+def _stoned(seed: ErasedSeed) -> list[Item]:
+    """An item with each claim, scope and author a tombstone of the seed blocks: F, which
+    seed_everything forgets, R, which it retracts, and each of seed_erasures' forgotten."""
+    return [forgotten_claim(), make_item(claim=_R), *seed.forgotten]
+
+
+def _servable(store: Store) -> list[Item]:
+    """Every item search serves, by id: `make_item` gives every item the topic `deploys`."""
+    hits = store.search(SearchQuery(text="deploys", k=50), _EVERY_SCOPE)
+    return sorted((hit.item for hit in hits), key=lambda item: item.core.id)
+
+
+def _nearest(store: Store, items: list[Item]) -> list[str | None]:
+    """For each item, the id of the hit a vector-only search by the item's own claim ranks
+    first by vector (not `hits[0]`, which trust may reorder); None when no hit has a vector
+    rank of 1. It reads the vectors the store holds, which a restore embeds afresh."""
+    embedder = FakeEmbedder(64)
+    nearest: list[str | None] = []
+    for item in items:
+        vector = embedder.embed([item.core.claim])[0]
+        hits = store.search(SearchQuery(vector=vector, k=50), _EVERY_SCOPE)
+        nearest.append(next((hit.item.core.id for hit in hits if hit.vector_rank == 1), None))
+    return nearest
+
+
+def _behaviour(store: Store, seed: ErasedSeed, servable: list[Item]) -> object:
+    """What the store answers to the reads the matrix compares across a restore; `servable`
+    are the source's servable items, whose nearest vector hits are compared."""
     p1_key = make_key("p1").key_id
     returned = store.get(seed.returned_id, INGEST_READER)
-    hits = store.search(SearchQuery(text="deploys", k=50), Reader(person_id="x", scopes=None))
+    hits = store.search(SearchQuery(text="deploys", k=50), _EVERY_SCOPE)
     return (
         store.erased_person_ids(),
         store.list_tokens(seed.erased),
@@ -98,11 +132,29 @@ def _behaviour(store: Store, seed: ErasedSeed) -> object:
         store.merged_entries_by_key(p1_key),
         store.list_questions(scopes=None, statuses=set(Status)),
         {hit.item.core.id for hit in hits},
-        [tombstoned(store, item) for item in seed.forgotten],
+        [tombstoned(store, item) for item in _stoned(seed)],
         store.is_erased(seed.recreated),
         store.get_person(seed.recreated),
         store.list_keys(seed.recreated),
+        _nearest(store, servable),
     )
+
+
+def _leaks(secret: str, stored: bytes, names: str) -> list[bool]:
+    """Whether the archive's bytes, then its relative file names, hold the KB secret in any
+    form: as stored (lowercase hex), uppercase hex, raw bytes, base64 and base64url (each
+    unpadded, so a padded copy is found too). Each is a bare boolean."""
+    __tracebackhide__ = True
+    raw = bytes.fromhex(secret)
+    forms = [
+        secret.encode(),
+        secret.upper().encode(),
+        raw,
+        base64.b64encode(raw).rstrip(b"="),
+        base64.urlsafe_b64encode(raw).rstrip(b"="),
+    ]
+    named = names.encode()
+    return [form in stored for form in forms] + [form in named for form in forms]
 
 
 @pytest.mark.parametrize("source_name", ADAPTERS)
@@ -119,21 +171,35 @@ def test_export_then_import_is_lossless(source_name: str, target_name: str, tmp_
         restore_store(target, tmp_path / "a", secret=_secret(source), actor="op")
 
         assert_restored(snap, target)
-        assert _behaviour(target, seed) == _behaviour(source, seed)
+        servable = _servable(source)
+        assert _behaviour(target, seed, servable) == _behaviour(source, seed, servable)
         # The probes find what the seed wrote, so the comparison above is not of empty reads.
         assert target.erased_person_ids() == sorted(["p9", seed.erased])
         assert [token.revoked_at is not None for token in target.list_tokens(seed.erased)] == [
             True,
             True,
         ]
-        assert None not in [target.get(item_id, INGEST_READER) for item_id in seed.kept_ids]
+        kept = {
+            item.core.kind: item
+            for item in (target.get(item_id, INGEST_READER) for item_id in seed.kept_ids)
+            if item is not None
+        }
+        # The records Erin's erasure kept still name her: K's approval, QE's answer, the
+        # dispute she owned and the source she is the delegate of.
+        k, qe = kept[Kind.FACT], kept[Kind.OPEN_QUESTION]
+        assert k.core.approval is not None and k.core.approval.approver == seed.erased
+        assert qe.question_state is not None and qe.question_state.answered_by == seed.erased
+        assert seed.erased in [dispute.owner for dispute in target.snapshot().disputes]
+        retro = target.get_source_state("retro")
+        assert retro is not None and retro.delegate == seed.erased
         assert target.merged_entry(seed.merged_id) is not None
         assert target.merged_entries_by_key(make_key("p1").key_id) != []
-        reader = Reader(person_id="x", scopes=None)
-        assert target.search(SearchQuery(text="deploys", k=50), reader) != []
+        assert servable != []
+        # Each servable item is its own nearest vector hit, so the vector probe can fail.
+        assert _nearest(target, servable) == [item.core.id for item in servable]
         returned = target.get(seed.returned_id, INGEST_READER)
         assert returned is not None and returned.status is Status.CANDIDATE
-        assert all(tombstoned(target, item) for item in seed.forgotten)
+        assert all(tombstoned(target, item) for item in _stoned(seed))
         assert not target.is_erased(seed.recreated)
         assert target.get_person(seed.recreated) is not None
         assert [key.public_key for key in target.list_keys(seed.recreated)] == ["Q" * 43]
@@ -151,10 +217,11 @@ def test_an_archive_holds_no_secret_of_any_adapter(source_name: str, tmp_path: P
         _seeded(source, clock)
         source.put_token(make_token(secret_hash=_CONTROL_HASH), actor="seed")
         _export(source, tmp_path / "a", clock)
-        stored = b"".join(
-            path.read_bytes() for path in sorted((tmp_path / "a").rglob("*")) if path.is_file()
-        )
-        leaked = _secret(source).encode() in stored
+        root = tmp_path / "a"
+        paths = sorted(root.rglob("*"))
+        stored = b"".join(path.read_bytes() for path in paths if path.is_file())
+        names = "\n".join(str(path.relative_to(root)) for path in paths)
+        leaks = _leaks(_secret(source), stored, names)
     found = _CONTROL_HASH.encode() in stored
     assert found
-    assert not leaked
+    assert leaks == [False] * 10
