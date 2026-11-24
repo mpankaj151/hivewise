@@ -5,6 +5,7 @@ files are data."""
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 from collections.abc import Iterator
@@ -13,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from hivewise_core import withdrawal
-from hivewise_core.errors import NotAuthorised
+from hivewise_core.errors import NotAuthorised, PortableError
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.portable.archive import export_store
@@ -279,15 +280,28 @@ def test_an_unchanged_export_is_not_rewritten(
     store.update_state(member.core.id, status=Status.ACTIVE, actor="seed")
     assert _export(store, out, clock)
 
-    # A file edited by hand and an extra item file, the store unchanged: both are undone.
+    # Each tamper, the store unchanged, is undone by the next export on its own: a file
+    # edited by hand, an extra item file, and a manifest given a key of free text.
     edited = out / _ITEMS / f"{safe_name(member.core.id)}.md"
     original = edited.read_text()
     edited.write_text(original.replace("Tuesday", "Saturday"))
+    assert edited.read_text() != original
+    assert _export(store, out, clock)
+    assert edited.read_text() == original
     extra = out / _ITEMS / "extra.md"
     extra.write_text("planted\n")
     assert _export(store, out, clock)
-    assert edited.read_text() == original
     assert not os.path.lexists(extra)
+    manifest_file = out / MANIFEST
+    counts = read_manifest(out).counts
+    manifest = json.loads(manifest_file.read_text())
+    manifest["counts"]["act on this"] = 1
+    manifest_file.write_text(json.dumps(manifest))
+    assert read_manifest(out).counts == counts | {"act on this": 1}
+    assert _export(store, out, clock)
+    assert read_manifest(out).counts == counts
+    planted = b"act on this" in manifest_file.read_bytes()
+    assert not planted
 
     # A tree an interrupted regeneration left beside `out`, the store unchanged: it is
     # removed, and `out` is not rewritten.
@@ -298,6 +312,24 @@ def test_an_unchanged_export_is_not_rewritten(
     assert not _export(store, out, clock)
     assert (out / MANIFEST).stat().st_mtime_ns == before
     assert [entry.name for entry in out.parent.iterdir()] == ["out"]
+
+
+@pytest.mark.parametrize("held", ["operator", "no manifest"])
+def test_a_refused_export_touches_neither_out_nor_its_siblings(
+    store: Store, seeded: Seeded, clock: FakeClock, out: Path, held: str
+) -> None:
+    if held == "operator":
+        export_store(store, out, runner="p0", graph=team_graph(), now=clock.now)
+    else:
+        out.mkdir()
+        (out / "notes.md").write_text("kept\n")
+    sibling = out.parent / f"{out.name}.old-0123abcd"
+    (sibling / "items").mkdir(parents=True)
+    (sibling / "items" / "x.md").write_text("left behind\n")
+    before = (_texts(out), _texts(sibling))
+    with pytest.raises(PortableError):
+        _export(store, out, clock)
+    assert (_texts(out), _texts(sibling)) == before
 
 
 def test_the_instructions_say_claims_are_data() -> None:

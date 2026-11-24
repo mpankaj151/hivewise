@@ -20,6 +20,7 @@ writes nothing.
 from __future__ import annotations
 
 import os
+import stat
 from collections import defaultdict
 from collections.abc import Collection
 from datetime import datetime
@@ -36,6 +37,7 @@ from hivewise_core.portable.layout import (
     item_markdown,
     read_manifest,
     read_tree,
+    record_json,
     replace_tree,
     safe_name,
     scope_dir,
@@ -170,25 +172,63 @@ def _holds_exactly(out: Path, stored: Manifest) -> bool:
         return False
 
 
+def _manifest(created_at: datetime, hashes: dict[str, str], items: int) -> Manifest:
+    """The manifest of a plain-file export of these files, made at `created_at`."""
+    return Manifest(
+        format="hivewise-export",
+        layout=1,
+        kind="fallback",
+        created_at=created_at,
+        schema_version=SCHEMA_VERSION,
+        counts={"items": items},
+        files=hashes,
+    )
+
+
+def _manifest_is(out: Path, text: str) -> bool:
+    """Whether `out`'s manifest file is a regular file holding exactly `text`, read without
+    following a link and no further than one byte past it."""
+    expected = text.encode("utf-8")
+    try:
+        fd = os.open(out / MANIFEST, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        held = b""
+        while len(held) <= len(expected):
+            chunk = os.read(fd, len(expected) + 1 - len(held))
+            if not chunk:
+                break
+            held += chunk
+        return held == expected
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def write_fallback(
     store: Store, out: Path, *, reader: Reader, scopes: Collection[str] | None, now: datetime
 ) -> FallbackReport:
     """Write the plain-file export `reader` reads (`fallback_files`) at `out`.
 
-    The files are built first, so a refusal writes nothing; then the leftovers of an
-    interrupted regeneration beside `out` are removed, whatever follows. When `out` already
-    holds a `fallback` manifest listing exactly the new files' hashes, every listed file reads
-    back as listed and no other file but the manifest is there, nothing is written and
-    `changed` is False. Otherwise `replace_tree` swaps a fresh tree in (PortableError, with
-    nothing touched, for an `out` that holds anything but a plain-file export). Callers
-    serialise regenerations of one `out`.
+    The files are built first, so a refusal writes nothing. When `out` already holds this
+    very export (its manifest file is exactly the manifest these files would get, with its
+    own `created_at`; every listed file reads back as listed; and no other file but the
+    manifest is there), nothing is written, the leftovers of an interrupted regeneration
+    beside `out` are removed, and `changed` is False. Otherwise `replace_tree` swaps a fresh
+    tree in, clearing those leftovers after its guard; for an `out` that holds anything but
+    a plain-file export it raises PortableError with nothing renamed or deleted, `out`'s
+    siblings included. Callers serialise regenerations of one `out`.
 
     Every agent able to read `out` reads every scope it holds (ruling M5b-R4-1b), so `scopes`
     must name only scopes every such agent may read.
     """
     files, counts = fallback_files(store, reader=reader, scopes=scopes)
-    clear_leftovers(out)
     hashes = file_hashes(files)
+    items = sum(counts.values())
     try:
         stored: Manifest | None = read_manifest(out)
     except PortableError:
@@ -196,18 +236,10 @@ def write_fallback(
     if (
         stored is not None
         and stored.kind == "fallback"
-        and stored.files == hashes
+        and _manifest_is(out, record_json(_manifest(stored.created_at, hashes, items)))
         and _holds_exactly(out, stored)
     ):
+        clear_leftovers(out)
         return FallbackReport(scopes=counts, changed=False)
-    manifest = Manifest(
-        format="hivewise-export",
-        layout=1,
-        kind="fallback",
-        created_at=now,
-        schema_version=SCHEMA_VERSION,
-        counts={"items": sum(counts.values())},
-        files=hashes,
-    )
-    replace_tree(out, files, manifest)
+    replace_tree(out, files, _manifest(now, hashes, items))
     return FallbackReport(scopes=counts, changed=True)
