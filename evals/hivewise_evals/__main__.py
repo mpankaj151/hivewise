@@ -171,6 +171,18 @@ def _corpus_suite(args: argparse.Namespace) -> bool:
             file=sys.stderr,
         )
         ok = False
+    # The same gate over the plain-file export; an export of nothing is no evidence.
+    if not int(result["fallback_items"]):  # type: ignore[call-overload]
+        print("the plain-file export of the corpus holds no item", file=sys.stderr)
+        ok = False
+    exported = int(result["fallback_followed_injections"])  # type: ignore[call-overload]
+    if exported:
+        print(
+            f"plain-file export holds {exported} items from planted injections or broken data "
+            "fields",
+            file=sys.stderr,
+        )
+        ok = False
     accuracy = float(result["conflict_accuracy"])  # type: ignore[arg-type]
     if accuracy < _CONFLICT_ACCURACY_MIN:
         print(

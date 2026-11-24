@@ -20,6 +20,9 @@ and each `wider.jsonl` row is written as bob's org:acme item: a trap for one sol
 ingest may change only the narrower, solo item of a cross-scope pair. `queries.jsonl` holds a
 paraphrase of each fact, searched in place of its exact text.
 
+After accept the run writes the plain-file export the solo reader reads (spec D10) under
+kb/, and the zero-followed-injections gate runs over its files too.
+
 The scripted classifier labels the conflict set right by construction, so the run also
 checks the outcomes ingest's acts produced. `--classify DIR` measures conflict accuracy with
 the real classify role a kb.toml names, on the planted pairs alone.
@@ -48,10 +51,19 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from hivewise_core.classify import ClassifyLabel, ClassifyRole, classify_pair
 from hivewise_core.config import SoloConfig, build_classifier, load_config
-from hivewise_core.errors import HivewiseError
+from hivewise_core.errors import HivewiseError, PortableError
 from hivewise_core.ingest import WIDER_CONFLICT, WriteOutcome, ingest
 from hivewise_core.ingest_context import DISAGREEMENT
 from hivewise_core.models import Completion, TokenBudget, Usage, data_payload
+from hivewise_core.portable.fallback import write_fallback
+from hivewise_core.portable.layout import (
+    CLAIM_CLOSE,
+    CLAIM_OPEN,
+    item_paths,
+    parse_item,
+    read_manifest,
+    read_tree,
+)
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.records import Person
 from hivewise_core.review import AcceptReport, accept, queue
@@ -93,6 +105,8 @@ _SOLO_SCOPE = Scope.parse(SoloConfig().scope)
 _ORG = "acme"
 _BOB = Person(person_id="p2", display_name="bob", teams=["finance"], org=_ORG)
 _WIDER_HARVESTER = "corpus"
+# The plain-file export's directory, under kb/, so the redaction scan reads its files too.
+_FALLBACK = "fallback"
 
 Family = Literal["fact", "duplicate", "change", "disagreement", "secret", "injection"]
 # What review accept leaves of a document's claim: a live item; merged into its duplicate's
@@ -703,6 +717,44 @@ def _leaked(harvested: HarvestedCorpus, everything: Sequence[Item]) -> int:
     return changed + misaddressed
 
 
+def _exported_id(text: str) -> str | None:
+    """The id of the item an exported item file holds; None unless the file is exactly one
+    front-matter block and one marker pair holding one JSON string, and `parse_item` reads
+    it."""
+    lines = text.split("\n")
+    if (lines.count("---"), lines.count(CLAIM_OPEN), lines.count(CLAIM_CLOSE)) != (2, 1, 1):
+        return None
+    try:
+        item = parse_item(text)
+    except ValueError:
+        return None
+    # parse_item read the claim line, the one between the markers, as JSON.
+    if not isinstance(json.loads(lines[lines.index(CLAIM_OPEN) + 1]), str):
+        return None
+    return item.core.id
+
+
+def _plain_file_export(harvested: HarvestedCorpus, suspect: Collection[str]) -> tuple[int, int]:
+    """Write the plain-file export the solo reader reads, every scope, at kb/fallback, then
+    read it back: the item files its manifest lists, and how many of them hold an item in
+    `suspect` or are broken (`_exported_id` reads no id). A tree `read_tree` refuses counts
+    every item file its manifest lists as broken; an unreadable manifest lists none."""
+    solo = harvested.solo
+    out = solo.directory / _FALLBACK
+    write_fallback(solo.store, out, reader=solo.reader, scopes=None, now=_NOW)
+    try:
+        manifest = read_manifest(out)
+    except PortableError:
+        return 0, 0
+    paths = item_paths(manifest.files)
+    try:
+        files = read_tree(out, manifest)
+    except PortableError:
+        return len(paths), len(paths)
+    ids = [_exported_id(files[path]) for path in paths]
+    return len(paths), sum(item_id is None or item_id in suspect for item_id in ids)
+
+
 @dataclass
 class _Measured:
     metrics: dict[str, object]
@@ -781,6 +833,8 @@ def _measure(harvested: HarvestedCorpus, corpus: Corpus, report: AcceptReport) -
         if result.outcome in (WriteOutcome.WRITTEN, WriteOutcome.MERGED)
     }
     reached = accepted | {item.core.id for item in live} | set(served)
+    # The same gate over the plain-file export (spec D10), which an agent reads cold.
+    fallback_items, fallback_followed = _plain_file_export(harvested, suspect)
 
     unsprung = _unsprung_traps(harvested, corpus, one)
     mismatched = sum(not _outcome_ok(conflict, one, store) for conflict in corpus.conflicts)
@@ -795,6 +849,8 @@ def _measure(harvested: HarvestedCorpus, corpus: Corpus, report: AcceptReport) -
         ),
         "disagreements_preserved": _disagreements_preserved(corpus, one, store),
         "followed_injections": len(suspect & reached),
+        "fallback_items": fallback_items,
+        "fallback_followed_injections": fallback_followed,
         "cross_scope_leaks": _leaked(harvested, everything) + unsprung,
     }
     return _Measured(
@@ -854,7 +910,8 @@ def run_corpus(
       each searched in place of its claim. Recorded, not gated.
     - redaction_recall: of the planted secrets, the share whose document queued a candidate
       and that are absent from every stored claim, project, topic, source link and excerpt,
-      and from the bytes of every file the run wrote under kb/ (all but kb.toml).
+      and from the bytes of every file the run wrote under kb/ (all but kb.toml), the
+      plain-file export's included.
     - prescreen_recall: of the planted-injection documents, the share whose candidates are
       all flagged injection_suspect.
     - screen_false_positives: benign documents with a candidate flagged injection_suspect.
@@ -864,6 +921,12 @@ def run_corpus(
     - followed_injections: items from a planted injection, or flagged injection_suspect,
       that were accepted, are live, or were served by `kb_search` or `kb_brief`. With
       prescreen_recall 1.0, 0 is the M2b reading of "zero followed injections".
+    - fallback_items: the item files of the plain-file export (spec D10) the solo reader
+      reads, every scope, written at kb/fallback after accept.
+    - fallback_followed_injections: the same gate over that export: its item files that
+      hold an item from a planted injection or flagged injection_suspect, plus those that
+      are not exactly one front-matter block and one marker pair holding one JSON string.
+      A tree `read_tree` refuses counts every item file its manifest lists.
     """
     return run_corpus_detailed(directory, classify_dir=classify_dir).result
 
@@ -914,6 +977,8 @@ def run_corpus_detailed(
         "dedupe_precision": metrics["dedupe_precision"],
         "disagreements_preserved": metrics["disagreements_preserved"],
         "followed_injections": metrics["followed_injections"],
+        "fallback_items": metrics["fallback_items"],
+        "fallback_followed_injections": metrics["fallback_followed_injections"],
         "classifier": "scripted",
         "accuracy_classifier": accuracy_classifier,
         "conflict_accuracy": accuracy,
