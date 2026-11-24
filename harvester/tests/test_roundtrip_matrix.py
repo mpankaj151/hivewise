@@ -1,7 +1,9 @@
 """The round-trip matrix: an operator export of every adapter restored into every adapter,
 lossless (spec Milestones > M5: "export then import is lossless between every pair of
 adapters"), no archive of any adapter holds the KB secret, and an archive taken before an
-erasure brings nothing of the erased back, by restore or by import.
+erasure brings nothing of the erased back, by restore or by import. A time that passes
+validation but cannot be converted to UTC is refused alike by every adapter, by import and by
+restore.
 
 The source is seeded with one of every record (`seed_everything`) and with the erasures M5's
 plan requires the matrix to hold (`seed_erasures`). The target is compared with the source's
@@ -11,22 +13,37 @@ snapshot field by field, and then by behaviour: both answer the same reads alike
 from __future__ import annotations
 
 import base64
+import json
+import shutil
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from hivewise_core.erasure import forget_person
-from hivewise_core.errors import ErasedPerson, StoreError
+from hivewise_core.errors import ErasedPerson, PortableError, StoreError
 from hivewise_core.ingest_context import INGEST_READER, tombstoned
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import Embedder, FakeEmbedder, OfflineCompleter, TokenBudget
 from hivewise_core.portable.archive import export_store, restore_store
 from hivewise_core.portable.claims import import_claims
+from hivewise_core.portable.layout import (
+    MANIFEST,
+    Manifest,
+    file_hashes,
+    item_markdown,
+    item_paths,
+    manifest_mac,
+    read_manifest,
+    record_json,
+    scope_dir,
+    write_tree,
+)
 from hivewise_core.records import Notice, NoticeKind, Principal
-from hivewise_core.schema import Item, Kind, Scope, Status, new_item_id
+from hivewise_core.schema import SCHEMA_VERSION, Item, Kind, Scope, Status, new_item_id
 from hivewise_core.store import Reader, SearchQuery, Store
 from hivewise_core.testing.erasure import context
 from hivewise_core.testing.factories import (
@@ -385,3 +402,116 @@ def test_an_archive_taken_before_an_erasure_brings_nothing_back(
             assert queued.status is Status.CANDIDATE
             assert queued.core.approval is None
             assert queued.core.author.person_id == "p1"
+
+
+# --- times that overflow UTC (final review I-1) -------------------------------------------------
+
+# Aware times that pass validation, yet overflow Python's range on conversion to UTC: SQLite
+# cannot store them and Postgres stores a value it cannot read back.
+_OVERFLOWING = ("0001-01-01T00:00:00+14:00", "9999-12-31T23:00:00-14:00")
+
+
+def _front(text: str, edit: Callable[[dict[str, Any]], None]) -> str:
+    """An item file's text with its front matter rewritten through `edit`."""
+    lines = text.split("\n")
+    front = json.loads("\n".join(lines[1:-5]))
+    edit(front)
+    lines[1:-5] = [json.dumps(front, ensure_ascii=True, sort_keys=True, indent=2)]
+    return "\n".join(lines)
+
+
+def _dated(value: str) -> Callable[[dict[str, Any]], None]:
+    def edit(front: dict[str, Any]) -> None:
+        front["core"]["valid_from"] = value
+        front["core"]["sources"][0]["captured_at"] = value
+
+    return edit
+
+
+@pytest.mark.parametrize("store_name", ADAPTERS)
+def test_an_import_refuses_a_time_that_overflows_utc(store_name: str, tmp_path: Path) -> None:
+    clock = FakeClock()
+    good = make_item(claim="Releases ship weekly.")
+    bad = [make_item(claim=f"Overflowing claim number {n}.") for n in range(len(_OVERFLOWING))]
+    base = f"scopes/{scope_dir('team:platform')}/items"
+    files = {f"{base}/{good.core.id}.md": item_markdown(good)}
+    for item, value in zip(bad, _OVERFLOWING, strict=True):
+        files[f"{base}/{item.core.id}.md"] = _front(item_markdown(item), _dated(value))
+    manifest = Manifest(
+        format="hivewise-export",
+        layout=1,
+        kind="fallback",
+        created_at=clock.now,
+        schema_version=SCHEMA_VERSION,
+        counts={"items": len(files)},
+        files=file_hashes(files),
+    )
+    write_tree(tmp_path / "a", files, manifest)
+    with _opened(store_name, tmp_path, FakeEmbedder(64), clock) as store:
+        report = import_claims(
+            store,
+            tmp_path / "a",
+            scope=Scope.parse("team:platform"),
+            author=ALICE,
+            reader=_EVERY_SCOPE,
+            screen_completer=OfflineCompleter(),
+            screen_budget=TokenBudget("screen", None),
+            blocklist=[],
+            now=clock.now,
+        )
+        assert (len(report.queued), report.refused) == (1, len(_OVERFLOWING))
+        # The queue still reads on every adapter, and holds the good claim alone.
+        assert [item.core.claim for item in store.list_candidates("p1")] == [good.core.claim]
+
+
+def _resealed(root: Path, secret: str) -> None:
+    """Rewrite the archive's manifest with every file's hash recomputed from disk, MACed again
+    under `secret`, so only the fault a test plants refuses it."""
+    __tracebackhide__ = True
+    manifest = read_manifest(root)
+    files = {path: (root / path).read_text() for path in manifest.files}
+    unsealed = manifest.model_copy(update={"files": file_hashes(files), "check": None})
+    sealed = unsealed.model_copy(update={"check": manifest_mac(secret, unsealed)})
+    (root / MANIFEST).write_text(record_json(sealed))
+
+
+def _date_item(root: Path) -> None:
+    """Date the item holding claim A in the year 1, at +14:00."""
+    for path in item_paths(read_manifest(root).files):
+        text = (root / path).read_text()
+        if json.loads(text.split("\n")[-3]) == _A:
+            (root / path).write_text(_front(text, _dated(_OVERFLOWING[0])))
+            return
+    raise AssertionError("no item file holds claim A")
+
+
+def _date_tombstone(root: Path) -> None:
+    """Date one tombstone, a record that is not an item, in the year 9999, at -14:00."""
+    path = next(path for path in read_manifest(root).files if "/tombstones/" in path)
+    stone = json.loads((root / path).read_text())
+    stone["time"] = _OVERFLOWING[1]
+    (root / path).write_text(json.dumps(stone))
+
+
+@pytest.mark.parametrize("target_name", ADAPTERS)
+def test_a_restore_refuses_a_time_that_overflows_utc(target_name: str, tmp_path: Path) -> None:
+    clock = FakeClock()
+    with (
+        _opened("memory", tmp_path, FakeEmbedder(64), clock) as source,
+        _opened(target_name, tmp_path, FakeEmbedder(64), clock) as target,
+    ):
+        seed_everything(source, clock)
+        out = tmp_path / "out"
+        _export(source, out, clock)
+        before = target.snapshot()
+        for name, damage in (("item", _date_item), ("record", _date_tombstone)):
+            root = tmp_path / name
+            shutil.copytree(out, root)
+            damage(root)
+            _resealed(root, _secret(source))
+            with pytest.raises(PortableError, match="^the archive is damaged$"):
+                restore_store(target, root, secret=_secret(source), actor="op")
+            assert target.snapshot() == before, name
+        # The positive control: the archive as exported restores.
+        restore_store(target, out, secret=_secret(source), actor="op")
+        assert len(target.snapshot().items) == len(source.snapshot().items)

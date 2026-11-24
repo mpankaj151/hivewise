@@ -22,7 +22,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from hivewise_core.errors import ErasedPerson, NotAuthorised, RedactionError
+from hivewise_core.errors import ErasedPerson, NotAuthorised, PortableError, RedactionError
 from hivewise_core.ingest import check_person_input
 from hivewise_core.ingest_context import (
     erased_person,
@@ -32,7 +32,7 @@ from hivewise_core.ingest_context import (
     tombstoned,
 )
 from hivewise_core.models import Completer, TokenBudget
-from hivewise_core.portable.layout import item_paths, parse_item, read_manifest, read_tree
+from hivewise_core.portable.layout import item_paths, parse_item, read_files, read_manifest
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
 from hivewise_core.privacy.redact import redact_text
 from hivewise_core.privacy.screen import screen_chunk
@@ -45,6 +45,10 @@ from hivewise_core.serving import manual_candidate
 from hivewise_core.store import Reader, Store
 
 MAX_IMPORT_ITEMS = 10_000
+# The item files one archive may list, and the bytes one may hold: a file over the cap, which a
+# capped claim never approaches, is not read and counts as refused.
+MAX_IMPORT_FILES = 10 * MAX_IMPORT_ITEMS
+MAX_IMPORT_FILE_BYTES = 1024 * 1024
 MAX_IMPORT_CLAIM_CHARS = 4000
 MAX_IMPORT_TOPIC_CHARS = 100  # one exported topic; their number is capped at questions.TOPICS_MAX
 MAX_IMPORT_LINK_CHARS = 2000  # the exported project, and the first source's link (WHERE_MAX)
@@ -61,7 +65,7 @@ class ClaimImport(BaseModel):
     present: int = 0  # a live item or a queued candidate already holds the claim
     blocked: int = 0  # a tombstone blocks it, as exported (raw or redacted) or as rewritten
     skipped: int = 0  # not a live knowledge item
-    refused: int = 0  # unreadable, unstorable, unredactable, empty, or the store refused it
+    refused: int = 0  # too large, unreadable, unstorable, unredactable, empty, or store-refused
     stopped: str | None = None  # "budget:screen" or "limit"
 
 
@@ -125,8 +129,11 @@ def _rewritten(
         project=project or None,
         scope=scope,
         author=author,
-        valid_from=core.valid_from,
-        valid_from_explicit=core.valid_from_explicit,
+        # Never later than now, as `kb_add` dates a claim: a future date would supersede a live
+        # decision once approved, and an explicit later date leads a dispute, so a clamped one
+        # is not explicit.
+        valid_from=min(now, core.valid_from),
+        valid_from_explicit=core.valid_from_explicit and core.valid_from <= now,
         extraction_confidence=core.extraction_confidence,
     )
 
@@ -206,12 +213,15 @@ def import_claims(
 
     NotAuthorised("the importer cannot read that scope") unless `reader` reads `scope`, before
     anything is read. PortableError("not a hivewise export") for a manifest that does not read
-    (its kind and its `check` are ignored), and PortableError("the archive is damaged") for item
-    files that do not verify. Each item file is then taken in path order, and each lands in one
-    count: `refused` (unreadable, unstorable, over a cap, unredactable, empty, or an erased
-    importer), `skipped` (not live, or an open question), `blocked` (a tombstone blocks it as
-    exported, as exported but redacted, or as rewritten), `present` (a live item in `scope`, or
-    a candidate in `author`'s queue, holds the claim) or `queued`. Only a queued candidate
+    (its kind and its `check` are ignored), PortableError("the archive is too large to import")
+    for one listing more than `MAX_IMPORT_FILES` item files, and PortableError("the archive is
+    damaged") for item files that do not verify, before anything is queued. Each item file is
+    then read, one at a time, in path order, and each lands in one count: `refused` (over
+    `MAX_IMPORT_FILE_BYTES`, unreadable, holding a time out of range, unstorable, over a cap,
+    unredactable, empty, or an erased importer), `skipped` (not live, or an open question),
+    `blocked` (a tombstone blocks it as exported, as exported but redacted, or as rewritten),
+    `present` (a live item in `scope`, or a candidate in `author`'s queue, holds the claim) or
+    `queued`. Only a queued candidate
     counts toward `MAX_IMPORT_ITEMS`: the file that would be queued past it stops the run with
     `stopped = "limit"`, so a rerun passes what this run queued and goes on. Once
     `screen_budget` is spent the run stops with `stopped = "budget:screen"` and makes no further
@@ -220,11 +230,17 @@ def import_claims(
     if not reader.can_read(scope):
         raise NotAuthorised("the importer cannot read that scope")
     manifest = read_manifest(source)
-    files = read_tree(source, manifest, only=item_paths(manifest.files))
+    paths = item_paths(manifest.files)
+    if len(paths) > MAX_IMPORT_FILES:
+        raise PortableError("the archive is too large to import")
+    # Every file is verified before anything is queued, then read again one at a time, so a
+    # damaged archive queues nothing and no more than one file is held.
+    for _ in read_files(source, manifest, paths, limit=MAX_IMPORT_FILE_BYTES):
+        pass
     report = ClaimImport()
     held = _Queue(store, scope=scope, author=author)
-    for path in sorted(files):
-        exported = _exported(files[path])
+    for _, text in read_files(source, manifest, paths, limit=MAX_IMPORT_FILE_BYTES):
+        exported = None if text is None else _exported(text)
         if exported is None:
             report.refused += 1
             continue

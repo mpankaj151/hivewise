@@ -43,7 +43,8 @@ import secrets
 import shutil
 import stat
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, overload
 
@@ -267,7 +268,37 @@ def _parse_item(text: str) -> Item:
     # A core that RFC 8785 cannot canonicalise (an integer beyond 2**53 - 1) could be neither
     # signed nor stored by every adapter alike; its CanonicalizationError is a ValueError.
     canonical_signed_json(item.core)
+    check_times(item)
     return item
+
+
+# The UTC years a time read from a file may fall in. Every adapter stores a time in UTC, and a
+# reader may convert it on to any offset, so each end keeps a year of headroom.
+_YEARS = range(2, 9999)
+
+
+def check_times(record: BaseModel) -> None:
+    """ValueError("a time out of range") for a time anywhere in `record` whose conversion to
+    UTC overflows, or whose UTC year is outside 2 to 9998: an aware time such as
+    `0001-01-01T00:00:00+14:00` passes validation, yet SQLite cannot convert it and Postgres
+    stores a value it cannot read back."""
+    _check_times(record.model_dump())
+
+
+def _check_times(value: Any) -> None:
+    if isinstance(value, datetime):
+        try:
+            year = value.astimezone(UTC).year
+        except OverflowError:
+            year = 0
+        if year not in _YEARS:
+            raise ValueError("a time out of range")
+    elif isinstance(value, dict):
+        for held in value.values():
+            _check_times(held)
+    elif isinstance(value, list | tuple | set | frozenset):
+        for held in value:
+            _check_times(held)
 
 
 def record_json(record: BaseModel) -> str:
@@ -381,8 +412,8 @@ def tree_files(snapshot: StoreSnapshot) -> dict[str, str]:
 def snapshot_from(files: Mapping[str, str]) -> StoreSnapshot:
     """The snapshot a tree's files hold. Each record kind is read from every directory that
     holds it, and the directory decides nothing but the audit order, which `seq` gives.
-    ValueError, with a fixed message, for a file that is not a record, or audit rows whose
-    seqs are not exactly 0 to n - 1, each once."""
+    ValueError, with a fixed message, for a file that is not a record, a record holding a time
+    `check_times` refuses, or audit rows whose seqs are not exactly 0 to n - 1, each once."""
     try:
         read: tuple[dict[str, list[Any]], list[_AuditLine]] | None = _records(files)
     except (ValueError, RecursionError, KeyError, TypeError):
@@ -438,6 +469,10 @@ def _records(files: Mapping[str, str]) -> tuple[dict[str, list[Any]], list[_Audi
         else:
             kind = match["scoped"] or match["shared"]
             records[kind].append(_RECORDS[kind].model_validate(json.loads(text)))
+    # Every time of every record, as `parse_item` checks an item's.
+    for record in [*(held for kind in records.values() for held in kind), *lines]:
+        if isinstance(record, BaseModel):
+            check_times(record)
     return records, lines
 
 
@@ -615,6 +650,10 @@ class _Refused(Exception):
     """A path or file the read refuses before or after opening it."""
 
 
+class _TooLarge(_Refused):
+    """A regular file over the read's limit."""
+
+
 def _read(fd: int, limit: int) -> bytes:
     """At most `limit` bytes of the descriptor."""
     chunks: list[bytes] = []
@@ -653,13 +692,13 @@ def _read_at(root_fd: int, relative: str, limit: int) -> tuple[bytes, tuple[int,
         fd = os.open(name, _OPEN, dir_fd=directory)
         descriptors.append(fd)
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise _Refused
-        if info.st_nlink != 1:
-            raise _Refused
+        if info.st_size > limit:
+            raise _TooLarge
         data = _read(fd, limit + 1)
         if len(data) > limit:
-            raise _Refused
+            raise _TooLarge
         return data, (info.st_dev, info.st_ino)
     finally:
         for descriptor in reversed(descriptors):
@@ -720,13 +759,53 @@ def _read_tree(root: Path, manifest: Manifest, only: Collection[str] | None) -> 
         for path, expected in manifest.files.items():
             if chosen is not None and path not in chosen:
                 continue
-            data, identity = _read_at(root_fd, path, MAX_FILE_BYTES)
-            if identity in seen:
-                raise _Refused
-            seen.add(identity)
-            if hashlib.sha256(data).hexdigest() != expected:
-                raise _Refused
-            files[path] = data.decode("utf-8")
+            files[path] = _verified(root_fd, path, expected, MAX_FILE_BYTES, seen)
         return files
     finally:
         os.close(root_fd)
+
+
+def _verified(
+    root_fd: int, path: str, expected: str, limit: int, seen: set[tuple[int, int]]
+) -> str:
+    """The text of one listed file, which must be a distinct file whose SHA-256 is
+    `expected`; `_TooLarge` for one over `limit`, `_Refused` or a ValueError otherwise."""
+    data, identity = _read_at(root_fd, path, limit)
+    if identity in seen:
+        raise _Refused
+    seen.add(identity)
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise _Refused
+    return data.decode("utf-8")
+
+
+def read_files(
+    root: Path, manifest: Manifest, paths: Iterable[str], *, limit: int
+) -> Iterator[tuple[str, str | None]]:
+    """Each of `paths`, which the manifest lists, with its text, read one file at a time as
+    the caller asks for it, so no more than one is held; the text is None for a file over
+    `limit` bytes, or over `MAX_FILE_BYTES`, which is not read.
+
+    PortableError("the archive is damaged"), raised outside every handler, as `read_tree`
+    raises it for any other fault of a listed file, or for a path the manifest does not list.
+    """
+    if not all(_archive_path(path) for path in manifest.files):
+        raise PortableError("the archive is damaged")
+    seen: set[tuple[int, int]] = set()
+    for path in paths:
+        text: str | None = None
+        damaged = False
+        try:
+            root_fd = _open_root(root)
+            try:
+                expected = manifest.files[path]
+                text = _verified(root_fd, path, expected, min(limit, MAX_FILE_BYTES), seen)
+            finally:
+                os.close(root_fd)
+        except _TooLarge:
+            text = None
+        except (OSError, ValueError, KeyError, _Refused):
+            damaged = True
+        if damaged:
+            raise PortableError("the archive is damaged")
+        yield path, text

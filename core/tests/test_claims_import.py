@@ -247,6 +247,31 @@ def test_a_live_claim_becomes_an_unapproved_candidate_of_the_importer(
     assert [item.core.id for item in store.snapshot().items] == [queued_id]
 
 
+def test_a_future_valid_from_is_clamped_to_now(
+    store: Store, tmp_path: Path, clock: FakeClock
+) -> None:
+    # A file dating a claim in the future would, once approved, supersede a live decision and
+    # lead a dispute; the import dates it no later than now, as kb_add does, and not explicitly.
+    future = make_item(
+        kind=Kind.DECISION,
+        claim="The ledger moves to Postgres.",
+        valid_from=clock.now + timedelta(days=365),
+        valid_from_explicit=True,
+    )
+    past = make_item(
+        kind=Kind.DECISION,
+        claim="The cache moves to Redis.",
+        valid_from=clock.now - timedelta(days=1),
+        valid_from_explicit=True,
+    )
+    report = _import(store, _archive(tmp_path / "a", [future, past]), clock)
+    assert len(report.queued) == 2
+    by_claim = {c.core.claim: c.core for c in _queued(store)}
+    clamped, kept = by_claim[future.core.claim], by_claim[past.core.claim]
+    assert (clamped.valid_from, clamped.valid_from_explicit) == (clock.now, False)
+    assert (kept.valid_from, kept.valid_from_explicit) == (past.core.valid_from, True)
+
+
 def test_only_live_knowledge_is_taken(store: Store, tmp_path: Path, clock: FakeClock) -> None:
     items = [
         make_item(status, claim=f"Claim number {n} holds.")
@@ -527,23 +552,18 @@ def test_a_tree_level_fault_damages_the_whole_archive(
     store: Store, tmp_path: Path, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     good = _good()
+    # The planted file sorts after the good one, so a run that read and queued before it
+    # verified every file would queue the good one.
     name = f"scopes/{scope_dir(str(TEAM))}/items/{MARKER.lower()}.md"
-    oversized = item_markdown(make_item(claim=f"{MARKER} {'x' * 2000}")).encode()
-    limit = len(item_markdown(good).encode())
-    assert len(oversized) > limit
+    assert _path(good) < name
     cases: dict[str, dict[str, Any]] = {
         "not-utf8": {"raw": {name: b"\xff\xfe " + MARKER.encode()}},
-        "oversized": {"raw": {name: oversized}},
         "missing": {"missing": [name]},
     }
     for label, planted in cases.items():
         archive = _archive(tmp_path / label, [good], **planted)
-        with monkeypatch.context() as patched:
-            if label == "oversized":
-                # Only the planted file is over the limit: the good one is exactly at it.
-                patched.setattr(layout, "MAX_FILE_BYTES", limit)
-            with pytest.raises(PortableError) as caught:
-                _import(store, archive, clock)
+        with pytest.raises(PortableError) as caught:
+            _import(store, archive, clock)
         quoted = MARKER in str(caught.value) or MARKER.lower() in str(caught.value)
         assert not quoted
         assert str(caught.value) == "the archive is damaged"
@@ -551,6 +571,43 @@ def test_a_tree_level_fault_damages_the_whole_archive(
     # The positive control: the good item alone imports.
     report = _import(store, _archive(tmp_path / "good", [good]), clock)
     assert len(report.queued) == 1
+
+
+def test_an_item_file_over_the_cap_is_refused_and_the_rest_imported(
+    store: Store, tmp_path: Path, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    good = _good()
+    name = f"scopes/{scope_dir(str(TEAM))}/items/{MARKER.lower()}.md"
+    oversized = item_markdown(make_item(claim=f"{MARKER} {'x' * 2000}")).encode()
+    limit = len(item_markdown(good).encode())
+    assert len(oversized) > limit
+    # Only the planted file is over the cap: the good one is exactly at it. Both the import's
+    # own cap and the layout's are honoured.
+    for cap in ("import", "layout"):
+        with monkeypatch.context() as patched:
+            if cap == "import":
+                patched.setattr(claims, "MAX_IMPORT_FILE_BYTES", limit)
+            else:
+                patched.setattr(layout, "MAX_FILE_BYTES", limit)
+            archive = _archive(tmp_path / cap, [good], raw={name: oversized})
+            report = _import(store, archive, clock)
+        quoted = MARKER in report.model_dump_json()
+        assert not quoted
+        assert (report.refused, report.present) == (1, int(cap == "layout"))
+        assert [c.core.claim for c in _queued(store)] == [GOOD]
+
+
+def test_an_archive_listing_too_many_item_files_is_refused(
+    store: Store, tmp_path: Path, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(claims, "MAX_IMPORT_FILES", 2)
+    items = [make_item(claim=f"Claim number {n} holds.") for n in range(3)]
+    with pytest.raises(PortableError, match="^the archive is too large to import$"):
+        _import(store, _archive(tmp_path / "a", items), clock)
+    assert _queued(store) == []
+    # The positive control: as many files as the cap import.
+    report = _import(store, _archive(tmp_path / "b", items[:2]), clock)
+    assert len(report.queued) == 2
 
 
 def _valid(**core: Any) -> bytes:
