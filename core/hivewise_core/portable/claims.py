@@ -1,15 +1,16 @@
 """`kb import`: the live claims of a file someone else exported, queued for the importer's review
 (user decision U-2).
 
-Imported text is untrusted. Only the item files are read, and of those only live knowledge
-items are taken. Each is checked against the target's tombstones twice, as exported (its
-exported claim, scope and author) and as rewritten, and queued as an unapproved candidate of
-the importer, under a fresh id in the scope the importer names, with the importer's `manual`
-source, deterministically redacted, injection-screened and capped, as `kb_add` builds one
-(`serving.manual_candidate`). The import writes no person, key, token, vote, notice, dispute,
-tombstone, link, merged entry or trust, and ignores every signature in the file: the only
-signature that counts is the one the importer's device key makes when a person approves the
-candidate. Its report holds counts and ids only, never file text.
+Imported text is untrusted. Only the item files are read, and of those only live knowledge items
+are taken. Each is checked against the target's tombstones as exported (its exported claim,
+scope and author), as exported but with its claim redacted (a claim the target stored redacted,
+then forgot), and as rewritten, before the screen call and again in the batch that writes it. It
+is queued as an unapproved candidate of the importer, under a fresh id in the scope the importer
+names, with the importer's `manual` source, deterministically redacted, injection-screened and
+capped, as `kb_add` builds one (`serving.manual_candidate`). The import writes no person, key,
+token, vote, notice, dispute, tombstone, link, merged entry or trust, and ignores every
+signature in the file: the only signature that counts is the one the importer's device key makes
+when a person approves the candidate. Its report holds counts and ids only, never file text.
 """
 
 from __future__ import annotations
@@ -23,7 +24,13 @@ from pydantic import BaseModel
 
 from hivewise_core.errors import ErasedPerson, NotAuthorised, RedactionError
 from hivewise_core.ingest import check_person_input
-from hivewise_core.ingest_context import erased_person, tombstoned
+from hivewise_core.ingest_context import (
+    erased_person,
+    is_kb_ask,
+    is_team_source,
+    knowledge_holders,
+    tombstoned,
+)
 from hivewise_core.models import Completer, TokenBudget
 from hivewise_core.portable.layout import item_paths, parse_item, read_manifest, read_tree
 from hivewise_core.privacy.pipeline import INJECTION_SUSPECT
@@ -34,7 +41,7 @@ from hivewise_core.questions import TOPICS_MAX
 from hivewise_core.review import clean_topics
 from hivewise_core.sanitize import holds_unstorable, one_line_safe
 from hivewise_core.schema import KNOWLEDGE_KINDS, LIVE_STATUSES, Author, Item, Scope
-from hivewise_core.serving import holding, manual_candidate
+from hivewise_core.serving import manual_candidate
 from hivewise_core.store import Reader, Store
 
 MAX_IMPORT_ITEMS = 10_000
@@ -52,7 +59,7 @@ class ClaimImport(BaseModel):
     queued: list[str] = []  # the new candidates' ids
     flagged: int = 0  # of those, flagged injection_suspect
     present: int = 0  # a live item or a queued candidate already holds the claim
-    blocked: int = 0  # a tombstone blocks it, as exported or as rewritten
+    blocked: int = 0  # a tombstone blocks it, as exported (raw or redacted) or as rewritten
     skipped: int = 0  # not a live knowledge item
     refused: int = 0  # unreadable, unstorable, unredactable, empty, or the store refused it
     stopped: str | None = None  # "budget:screen" or "limit"
@@ -132,12 +139,47 @@ def _screened_text(candidate: Item) -> str:
     return "\n".join([core.claim, *core.topics, *project, core.sources[0].link])
 
 
-def _put(store: Store, candidate: Item, *, author: Author) -> _Outcome:
-    """Queue the candidate in one batch, after checking again for a tombstone or an erased
-    importer, either of which may land during the screen call."""
+def _forms(exported: Item, candidate: Item) -> list[Item]:
+    """The forms a tombstone may name the claim in: as exported; its redacted claim under the
+    exported author and scope (a target that stored the claim redacted, then forgot it); and
+    as rewritten, the importer's candidate."""
+    redacted = exported.core.model_copy(update={"claim": candidate.core.claim})
+    return [exported, exported.model_copy(update={"core": redacted}), candidate]
+
+
+def _blocked(store: Store, forms: Sequence[Item]) -> bool:
+    return any(tombstoned(store, form) for form in forms)
+
+
+class _Queue:
+    """The content hashes that already hold a claim for this run: those of the candidates in the
+    author's queue, read once (as kb_add's `serving._holding` reads them: no kb_ask question and
+    no team-source candidate), plus each this run queues; a live item in `scope` is looked up
+    per claim (`knowledge_holders`)."""
+
+    def __init__(self, store: Store, *, scope: Scope, author: Author) -> None:
+        self._store = store
+        self._scope = str(scope)
+        queued = [] if author.person_id is None else store.list_candidates(author.person_id)
+        self._hashes = {
+            c.content_hash for c in queued if not is_kb_ask(c) and not is_team_source(c)
+        }
+
+    def holds(self, content_hash: str) -> bool:
+        return content_hash in self._hashes or bool(
+            knowledge_holders(self._store, content_hash, self._scope)
+        )
+
+    def add(self, content_hash: str) -> None:
+        self._hashes.add(content_hash)
+
+
+def _put(store: Store, candidate: Item, *, forms: Sequence[Item], author: Author) -> _Outcome:
+    """Queue the candidate in one batch, after checking every form again for a tombstone, and
+    the importer for an erasure, either of which may land during the screen call."""
     try:
         with store.batch():
-            if tombstoned(store, candidate):
+            if _blocked(store, forms):
                 return "blocked"
             if erased_person(store, author.person_id):
                 return "refused"
@@ -163,23 +205,24 @@ def import_claims(
     candidates in `scope`; see the module docstring.
 
     NotAuthorised("the importer cannot read that scope") unless `reader` reads `scope`, before
-    anything is read. PortableError("not a hivewise export") for a manifest that does not
-    read (its kind and its `check` are ignored), and PortableError("the archive is damaged")
-    for item files that do not verify. Each item file is then taken in path order, and each
-    lands in one count: `refused` (unreadable, unstorable, over a cap, unredactable, empty, or
-    an erased importer), `skipped` (not live, or an open question), `blocked` (a tombstone
-    blocks it as exported or as rewritten), `present` (a live item in `scope`, or a candidate
-    in `author`'s queue, holds the claim) or `queued`. Only a queued candidate counts toward
-    `MAX_IMPORT_ITEMS`: the file that would be queued past it stops the run with `stopped =
-    "limit"`, so a rerun passes what this run queued and goes on. Once `screen_budget` is
-    spent the run stops with `stopped = "budget:screen"` and makes no further screen call; a
-    screen outage propagates, so nothing unscreened is queued.
+    anything is read. PortableError("not a hivewise export") for a manifest that does not read
+    (its kind and its `check` are ignored), and PortableError("the archive is damaged") for item
+    files that do not verify. Each item file is then taken in path order, and each lands in one
+    count: `refused` (unreadable, unstorable, over a cap, unredactable, empty, or an erased
+    importer), `skipped` (not live, or an open question), `blocked` (a tombstone blocks it as
+    exported, as exported but redacted, or as rewritten), `present` (a live item in `scope`, or
+    a candidate in `author`'s queue, holds the claim) or `queued`. Only a queued candidate
+    counts toward `MAX_IMPORT_ITEMS`: the file that would be queued past it stops the run with
+    `stopped = "limit"`, so a rerun passes what this run queued and goes on. Once
+    `screen_budget` is spent the run stops with `stopped = "budget:screen"` and makes no further
+    screen call; a screen outage propagates, so nothing unscreened is queued.
     """
     if not reader.can_read(scope):
         raise NotAuthorised("the importer cannot read that scope")
     manifest = read_manifest(source)
     files = read_tree(source, manifest, only=item_paths(manifest.files))
     report = ClaimImport()
+    held = _Queue(store, scope=scope, author=author)
     for path in sorted(files):
         exported = _exported(files[path])
         if exported is None:
@@ -195,10 +238,11 @@ def import_claims(
         if candidate is None:
             report.refused += 1
             continue
-        if holding(store, candidate.content_hash, scope=scope, author=author) is not None:
+        if held.holds(candidate.content_hash):
             report.present += 1
             continue
-        if tombstoned(store, candidate):
+        forms = _forms(exported, candidate)
+        if _blocked(store, forms):
             report.blocked += 1
             continue
         if len(report.queued) >= MAX_IMPORT_ITEMS:
@@ -213,8 +257,9 @@ def import_claims(
         flagged = candidate.model_copy(
             update={"flags": [INJECTION_SUSPECT] if verdict.flagged else []}
         )
-        outcome = _put(store, flagged, author=author)
+        outcome = _put(store, flagged, forms=forms, author=author)
         if outcome == "queued":
+            held.add(candidate.content_hash)
             report.queued.append(candidate.core.id)
             report.flagged += int(verdict.flagged)
         elif outcome == "blocked":

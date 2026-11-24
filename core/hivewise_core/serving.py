@@ -809,7 +809,7 @@ def manual_candidate(
     return Item(core=core, status=Status.CANDIDATE)
 
 
-def holding(store: Store, content_hash: str, *, scope: Scope, author: Author) -> str | None:
+def _holding(store: Store, content_hash: str, *, scope: Scope, author: Author) -> str | None:
     """The id of the live knowledge item in `scope`, or else of the candidate in `author`'s
     queue, whose content hash is `content_hash`; None when there is neither.
 
@@ -893,7 +893,7 @@ def kb_add(
         valid_from_explicit=False,
         extraction_confidence=1.0,
     )
-    existing = holding(store, item.content_hash, scope=scope, author=author)
+    existing = _holding(store, item.content_hash, scope=scope, author=author)
     if existing is not None:
         return AddResult(id=existing, outcome="present", flagged=False)
     if tombstoned(store, item):
