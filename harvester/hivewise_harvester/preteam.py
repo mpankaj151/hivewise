@@ -7,23 +7,36 @@ authored by the `[solo]` person now, and its local row is deleted without a tomb
 member's approval then signs it with the device key, `queue_sink` queues it and `kb push`
 carries it, as with any candidate of theirs.
 
-A ruling, a `kb_add` candidate's item, a team source's item, an item with a source type no
-member push may carry, and an item a local tombstone blocks, as stored or as rewritten, stay
-on this machine as they are.
+Only the member's own items move (ruling M5b-R10-1): those whose author's person id is the
+`[solo]` person's pre-team id, the `person_id` `kb init` writes, or their id now. A store an
+operator restored here may hold other people's items, and they are never re-authored as the
+member's. A ruling, a `kb_add` candidate's item, a team source's item, an item with a source
+type no member push may carry, another person's item, and an item a local tombstone blocks,
+as stored or as rewritten, stay on this machine as they are.
+
+A requeued item leaves every open dispute it is in, as a superseded or withdrawn item does
+(`disputes.leave_open_disputes`, which may return the other member to active), and every
+notice naming it is deleted, as a withdrawal deletes them; neither makes a model call.
 """
 
 from __future__ import annotations
 
 from pydantic import BaseModel
 
+from hivewise_core.config import SoloConfig, build_classifier
+from hivewise_core.disputes import leave_open_disputes
 from hivewise_core.errors import ConfigError
 from hivewise_core.ingest_context import is_kb_add, is_kb_rule, is_team_source, tombstoned
 from hivewise_core.privacy.pipeline import MEMBER_SOURCE_TYPES, PIPELINE_FLAGS
 from hivewise_core.schema import KNOWLEDGE_KINDS, LIVE_STATUSES, Item, Scope, Status
+from hivewise_harvester import team
 from hivewise_harvester.push import team_mode
 from hivewise_harvester.solo import Solo
 
 NEEDS_TEAM = "kb import --pre-team needs [team] server_url and a local store"
+# The `[solo]` person id `kb init` writes: the author of the items a solo install wrote,
+# before `rewrite_solo_identity` made `[solo]` the person a team server minted.
+PRE_TEAM_PERSON_ID: str = SoloConfig.model_fields["person_id"].default
 
 
 class PreTeam(BaseModel):
@@ -43,10 +56,16 @@ def requeue_pre_team(solo: Solo) -> PreTeam:
     push route refuses an item whose managed fields are not. The item's links, merged
     entries and votes go with its row.
 
+    Before its row is deleted, a requeued item leaves its open disputes and the notices
+    naming it are deleted, all in the same batch.
+
     ConfigError unless the install is in team mode on its own local store.
     """
     if not team_mode(solo) or solo.on_team_store:
         raise ConfigError(NEEDS_TEAM)
+    # Leaving a dispute classifies nothing, so the context has no spend to keep. Built before
+    # the batch: graph_for writes the [solo] person.
+    context = team.ingest_context(solo, build_classifier(solo.config))
     requeued: list[str] = []
     kept = 0
     with solo.store.batch():
@@ -57,6 +76,8 @@ def requeue_pre_team(solo: Solo) -> PreTeam:
             if _stays(solo, item, candidate):
                 kept += 1
                 continue
+            leave_open_disputes(solo.store, item.core.id, context=context, actor=solo.person_id)
+            solo.store.delete_notices_for(item.core.id, actor=solo.person_id)
             solo.store.delete_item(item.core.id, actor=solo.person_id)
             solo.store.put_candidate(candidate)
             requeued.append(item.core.id)
@@ -78,4 +99,6 @@ def _stays(solo: Solo, item: Item, candidate: Item) -> bool:
         return True
     if any(source.type not in MEMBER_SOURCE_TYPES for source in item.core.sources):
         return True
+    if item.core.author.person_id not in (PRE_TEAM_PERSON_ID, solo.person_id):
+        return True  # another person's (ruling M5b-R10-1)
     return tombstoned(solo.store, item) or tombstoned(solo.store, candidate)

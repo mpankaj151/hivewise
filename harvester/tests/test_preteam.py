@@ -14,11 +14,17 @@ from typer.testing import CliRunner
 
 from hivewise_core import review
 from hivewise_core.config import build_classifier
+from hivewise_core.disputes import open_or_join
 from hivewise_core.errors import ConfigError
 from hivewise_core.ingest import WriteOutcome, WriteResult
-from hivewise_core.ingest_context import INGEST_READER, KB_RULE_HARVESTER_ID
+from hivewise_core.ingest_context import (
+    INGEST_READER,
+    KB_ADD_HARVESTER_ID,
+    KB_RULE_HARVESTER_ID,
+    source_harvester_id,
+)
 from hivewise_core.keys import verify_core
-from hivewise_core.records import TombstoneKind, keyed_hash
+from hivewise_core.records import Notice, NoticeKind, TombstoneKind, keyed_hash
 from hivewise_core.schema import (
     LIVE_STATUSES,
     Approval,
@@ -31,7 +37,7 @@ from hivewise_core.schema import (
     content_hash,
     new_item_id,
 )
-from hivewise_core.testing.factories import T0, make_item
+from hivewise_core.testing.factories import BOB, T0, make_item
 from hivewise_core.testing.questions import make_question
 from hivewise_harvester import team
 from hivewise_harvester.cli import app
@@ -128,9 +134,13 @@ def test_local_live_items_go_back_to_review_under_the_members_name(
     listed = solo.store.list_candidates(solo.reader.person_id)
     assert sorted(item.core.id for item in listed) == sorted(added)
     assert solo.store.tombstones_since(datetime(1970, 1, 1, tzinfo=UTC)) == []
+    # Per item: its notices deleted (none here), its row deleted, its candidate put; and
+    # graph_for's first write of the [solo] person now.
     written = _audits(solo) - audits
+    actions = ("delete_notices_for", "delete_item", "put_candidate")
     assert written == Counter(
-        {(action, item_id): 1 for item_id in added for action in ("delete_item", "put_candidate")}
+        {(action, item_id): 1 for item_id in added for action in actions}
+        | {("put_person", None): 1}
     )
 
 
@@ -170,6 +180,66 @@ def test_rulings_and_foreign_source_types_stay(solo: Solo, added: list[str]) -> 
     assert sorted(report.requeued) == sorted(added) and report.kept == 2
     for item_id, item in held.items():
         assert _stored(solo, item_id) == item
+
+
+def test_kb_add_team_source_and_other_peoples_items_stay(solo: Solo, added: list[str]) -> None:
+    scope = Scope.parse("person:solo")
+    platform = Scope.parse("team:platform")
+    kb_add = _local(
+        scope,
+        "Rollbacks need a ticket.",
+        source="manual",
+        author=Author(person_id="solo", display_name="Me", harvester_id=KB_ADD_HARVESTER_ID),
+    )
+    from_source = _local(
+        scope,
+        "The cache TTL is 60 seconds.",
+        author=Author(person_id="solo", display_name="Me", harvester_id=source_harvester_id("n")),
+    )
+    bobs = _local(platform, "Builds run nightly.", author=BOB)  # ruling M5b-R10-1
+    others = [kb_add, from_source, bobs]
+    solo.store.insert(others, actor="solo")
+    held = {item.core.id: _stored(solo, item.core.id) for item in others}
+
+    report = requeue_pre_team(solo)
+
+    assert sorted(report.requeued) == sorted(added) and report.kept == 3
+    for item_id, item in held.items():
+        assert _stored(solo, item_id) == item
+
+
+def test_a_requeued_item_leaves_its_dispute_and_its_notices_go(
+    solo: Solo, added: list[str]
+) -> None:
+    scope = Scope.parse("person:solo")
+    a = _stored(solo, added[0])
+    b = _local(scope, "Deploys happen on Wednesday.", source="meeting")  # it stays
+    solo.store.insert([b], actor="solo")
+    context = team.ingest_context(solo, build_classifier(solo.config))
+    with solo.store.batch():
+        dispute = open_or_join(solo.store, a, b, context=context, actor="solo")
+    notice = Notice(
+        id=new_item_id(),
+        recipient=solo.person_id,
+        kind=NoticeKind.CONTESTED,
+        item_id=a.core.id,
+        source_link=None,
+        captured_at=None,
+        created_at=T0,
+    )
+    solo.store.put_notice(notice, actor="solo")
+    assert {_stored(solo, i).status for i in (a.core.id, b.core.id)} == {Status.DISPUTED}
+
+    report = requeue_pre_team(solo)
+
+    assert a.core.id in report.requeued and report.kept == 1
+    closed = solo.store.get_dispute(dispute.id)
+    assert closed is not None and closed.closed_at is not None
+    assert closed.item_ids == [b.core.id]
+    assert solo.store.list_disputes(item_id=a.core.id, open_only=True) == []
+    assert _stored(solo, b.core.id).status is Status.ACTIVE  # no votes: back to active
+    assert solo.store.get_notice(notice.id) is None
+    assert _stored(solo, a.core.id).status is Status.CANDIDATE
 
 
 def test_a_claim_a_local_tombstone_blocks_stays(solo: Solo, added: list[str]) -> None:
