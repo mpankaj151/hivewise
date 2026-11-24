@@ -1,10 +1,15 @@
-"""`kb export`: the operator archive of the whole local store (user decision U-1).
+"""`kb export`: the operator archive of the whole local store (user decision U-1), or, with
+`--plain`, the plain-file export of what the `[solo]` person reads (spec D10).
 
 The archive holds every scope's text and every person's record, MACed under the KB secret,
 never the secret itself. With `--secret-out` the secret alone goes to a separate file only
 its owner reads, created new, for the operator to hand to the target's `kb import --restore`
 as the variable `[store] secret_env` names. Only counts and paths are printed, each path one
 safe line: never a claim, a name, a source link or the secret.
+
+The plain-file export holds servable items only, under `solo.reader`, regenerated in place.
+Every agent able to read it reads every scope it holds (ruling M5b-R4-1b), so `--scope` must
+name only scopes every such agent may read.
 """
 
 from __future__ import annotations
@@ -19,7 +24,9 @@ from typing import Annotated, NoReturn
 import typer
 
 from hivewise_core.portable.archive import ExportReport, export_store
+from hivewise_core.portable.fallback import FallbackReport, write_fallback
 from hivewise_core.sanitize import one_line_safe
+from hivewise_core.schema import Scope
 from hivewise_harvester import team
 from hivewise_harvester.cli._common import DirOption, JsonOption, _with_solo
 from hivewise_harvester.solo import Solo
@@ -29,6 +36,11 @@ _SENSITIVE = (
 )
 _SECRET_EXISTS = "--secret-out exists; kb export never overwrites a file"
 _SECRET_INSIDE = "--secret-out lies inside --out; the KB secret never enters the archive"
+_PLAIN_SECRET = "--plain writes no KB secret; leave out --secret-out"
+_PLAIN_READERS = (
+    "every agent that can read this export reads every scope it holds: "
+    "export only scopes every such agent may read"
+)
 
 
 def _usage(message: str) -> NoReturn:
@@ -67,7 +79,27 @@ def _write_secret(fd: int, secret: str) -> None:
 
 
 def export_command(
-    out: Annotated[Path, typer.Option("--out", help="The new directory to write the archive to")],
+    out: Annotated[
+        Path,
+        typer.Option(
+            "--out",
+            help="The new directory to write the archive to; with --plain, the export's directory",
+        ),
+    ],
+    plain: Annotated[
+        bool,
+        typer.Option(
+            "--plain",
+            help="Write the plain-file export of what you read, for agents without the server",
+        ),
+    ] = False,
+    scope: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--scope",
+            help="With --plain, a scope to export (repeatable); every scope you read by default",
+        ),
+    ] = None,
     secret_out: Annotated[
         Path | None,
         typer.Option(
@@ -80,9 +112,23 @@ def export_command(
 ) -> None:
     """Write the whole local store to a new operator archive at --out, for kb import
     --restore. Only an admin exports. The archive holds every scope's text, never the KB
-    secret: --secret-out writes that alone, to a separate file the target needs."""
+    secret: --secret-out writes that alone, to a separate file the target needs.
+
+    With --plain, write the plain-file export instead: the servable items you read, in the
+    scopes --scope names (every scope you read by default), one file each, for agents that
+    cannot call the server. Running it again replaces the export, or leaves it as it is when
+    nothing changed. Every agent able to read it reads every scope it holds, so export only
+    scopes every such agent may read."""
     if _no_parent(out):
         _usage("--out's parent directory does not exist")
+    if plain:
+        if secret_out is not None:
+            _usage(_PLAIN_SECRET)
+        scopes = None if scope is None else [_scope(text) for text in scope]
+        _export_plain(out, scopes, as_json=as_json, directory=directory)
+        return
+    if scope is not None:
+        _usage("--scope needs --plain")
     if secret_out is not None:
         if os.path.lexists(secret_out):
             _usage(_SECRET_EXISTS)
@@ -142,6 +188,45 @@ def export_command(
         return 0
 
     _with_solo(directory, body)
+
+
+def _scope(text: str) -> str:
+    """`text` as a scope, or a usage error naming no input."""
+    try:
+        return str(Scope.parse(text))
+    except ValueError:
+        _usage("--scope is not a scope")
+
+
+def _export_plain(out: Path, scopes: list[str] | None, *, as_json: bool, directory: Path) -> None:
+    """The plain-file export of what the `[solo]` person reads, at `out`."""
+
+    def body(solo: Solo) -> int:
+        try:
+            report = write_fallback(
+                solo.store, out, reader=solo.reader, scopes=scopes, now=datetime.now(UTC)
+            )
+        except OSError as exc:  # the directory went, or cannot be written
+            typer.echo(f"kb export: the export was not written ({type(exc).__name__})", err=True)
+            return 1
+        _plain_report(report, out, as_json=as_json)
+        typer.echo(_PLAIN_READERS, err=True)
+        return 0
+
+    _with_solo(directory, body)
+
+
+def _plain_report(report: FallbackReport, out: Path, *, as_json: bool) -> None:
+    if as_json:
+        typer.echo(json.dumps({"path": str(out), **report.model_dump(mode="json")}))
+        return
+    if not report.changed:
+        typer.echo(f"unchanged: {one_line_safe(str(out))}")
+        return
+    typer.echo(
+        f"wrote {sum(report.scopes.values())} items of {len(report.scopes)} scopes to "
+        f"{one_line_safe(str(out))}"
+    )
 
 
 def _report(report: ExportReport, *, as_json: bool) -> None:

@@ -162,3 +162,62 @@ def test_export_into_a_missing_directory_says_so(tmp_path: Path) -> None:
     d = _init(tmp_path / "kb")
     code, out = run("export", "--out", str(tmp_path / "missing" / "a"), "--dir", d)
     assert (code, out) == (2, "--out's parent directory does not exist\n")
+
+
+def test_export_plain_writes_what_the_runner_reads(tmp_path: Path) -> None:
+    d = _init(tmp_path / "kb")
+    claim = "Deploys happen on Tuesday."
+    item_id = _added(claim, d)
+    plain = tmp_path / "plain"
+    code, out = run("export", "--plain", "--out", str(plain), "--dir", d)
+    assert code == 0, out
+    assert out.splitlines()[0].startswith("wrote 1 items of 1 scopes to "), out
+    # Positive control: the probe reads the export's files, which hold the claim.
+    shown = claim.encode() in _tree_bytes(plain)
+    assert shown
+    leaked = claim in out
+    assert not leaked
+    code, out = run("export", "--plain", "--out", str(plain), "--dir", d)
+    assert code == 0, out
+    assert out.splitlines()[0].startswith("unchanged: "), out
+    code, out = run("export", "--plain", "--out", str(plain), "--json", "--dir", d)
+    assert code == 0, out
+    report = json.loads(out.splitlines()[0])
+    assert (report["path"], report["changed"], sum(report["scopes"].values())) == (
+        str(plain),
+        False,
+        1,
+    )
+    code, out = run("forget", item_id, "--dir", d)
+    assert code == 0, out
+    code, out = run("export", "--plain", "--out", str(plain), "--dir", d)
+    assert code == 0, out
+    assert out.splitlines()[0].startswith("wrote 0 items of 0 scopes to "), out
+    left = claim.encode() in _tree_bytes(plain)
+    assert not left
+    secret_out = tmp_path / "s"
+    code, out = run(
+        "export",
+        "--plain",
+        "--out",
+        str(tmp_path / "p2"),
+        "--secret-out",
+        str(secret_out),
+        "--dir",
+        d,
+    )
+    assert code == 2, out
+    assert not (tmp_path / "p2").exists() and not secret_out.exists()
+
+
+def test_export_plain_refuses_a_scope_that_is_not_a_scope(tmp_path: Path) -> None:
+    d = _init(tmp_path / "kb")
+    _added("Deploys happen on Tuesday.", d)
+    plain = tmp_path / "plain"
+    code, out = run("export", "--plain", "--out", str(plain), "--scope", "nowhere", "--dir", d)
+    assert (code, out) == (2, "--scope is not a scope\n")
+    assert not plain.exists()
+    # A scope is for the plain-file export alone: the operator archive holds every scope.
+    code, out = run("export", "--out", str(plain), "--scope", "person:solo", "--dir", d)
+    assert (code, out) == (2, "--scope needs --plain\n")
+    assert not plain.exists()
