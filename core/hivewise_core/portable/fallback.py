@@ -30,6 +30,7 @@ from pydantic import BaseModel
 
 from hivewise_core.errors import NotAuthorised, PortableError
 from hivewise_core.portable.layout import (
+    LAYOUT,
     MANIFEST,
     Manifest,
     clear_leftovers,
@@ -176,7 +177,7 @@ def _manifest(created_at: datetime, hashes: dict[str, str], items: int) -> Manif
     """The manifest of a plain-file export of these files, made at `created_at`."""
     return Manifest(
         format="hivewise-export",
-        layout=1,
+        layout=LAYOUT,
         kind="fallback",
         created_at=created_at,
         schema_version=SCHEMA_VERSION,
