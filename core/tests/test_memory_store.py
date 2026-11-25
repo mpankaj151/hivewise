@@ -4,13 +4,13 @@ from collections.abc import Sequence
 import pytest
 
 from hivewise_core.errors import StoreError
-from hivewise_core.memory_store import MemoryStore
+from hivewise_core.memory_store import MemoryStore, _state_of
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.records import AuditEvent
 from hivewise_core.schema import Status
 from hivewise_core.store import SEARCH_MAX, SearchQuery, Store, StoreSnapshot
 from hivewise_core.testing.contract import StoreContract
-from hivewise_core.testing.factories import ALICE_PERSON, SOLO, FakeClock, make_item
+from hivewise_core.testing.factories import ALICE_PERSON, SOLO, FakeClock, make_item, make_key
 from hivewise_core.testing.portability import seed_everything
 
 # MemoryStore attributes that are configuration, not state a batch must restore.
@@ -77,21 +77,35 @@ def _seeded(
 
 
 def _held(clock: FakeClock) -> MemoryStore:
-    """A memory store holding two inserted items and a person."""
+    """A memory store holding two inserted items, a person and a key record seed_everything
+    does not write (its key_id is another public key's)."""
     target = MemoryStore(FakeEmbedder(16), clock=clock)
     target.insert(
         [make_item(claim="Queues drain at noon."), make_item(claim="Logs rotate hourly.")],
         actor="ingest",
     )
     target.put_person(ALICE_PERSON, actor="op")
+    target.put_key(make_key("p1", public_key="Q" * 43), actor="op")
     return target
+
+
+def test_one_builder_fills_every_state_attribute(clock: FakeClock) -> None:
+    # restore and load_state assign every snapshot-derived attribute from _state_of, so a
+    # container added to the store later and not to _state_of keeps a populated store's
+    # stale records in load_state: this fails first.
+    store = MemoryStore(FakeEmbedder(16), clock=clock)
+    state = set(vars(store)) - NOT_STATE - {"_on_behalf_of"}
+    _, snap = _seeded(clock)
+    vector_of = {item.core.id: [0.0] * 16 for item in snap.items}
+    assert set(_state_of(snap, vector_of)) == state
 
 
 def test_load_state_replaces_everything_and_audits_nothing(clock: FakeClock) -> None:
     source, snap = _seeded(clock)
     target = _held(clock)
     held = target.snapshot()
-    assert held.items and held.audit and held.persons
+    assert held.items and held.audit and held.persons and held.keys
+    assert {key.key_id for key in held.keys}.isdisjoint(key.key_id for key in snap.keys)
 
     embedded = target.load_state(snap, meta=source.get_meta(), vectors={})
 

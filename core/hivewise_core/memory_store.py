@@ -119,12 +119,12 @@ class _Row:
     vector: list[float]
 
 
-def _rows_of(
-    snapshot: StoreSnapshot, vector_of: Mapping[str, list[float]]
-) -> tuple[dict[str, _Row], list[str], dict[str, dict[str, Vote]]]:
-    """The rows, merge order and votes restore and load_state build from a snapshot: each
-    item with its merged sources and corroborations in `merged_in_order`'s order, and the
-    vector `vector_of` gives its id."""
+def _state_of(snapshot: StoreSnapshot, vector_of: Mapping[str, list[float]]) -> dict[str, object]:
+    """Every state attribute a snapshot fills, by attribute name, as restore and load_state
+    assign them: all but _on_behalf_of and the configuration (_NOT_STATE). Each item with its
+    merged sources and corroborations in `merged_in_order`'s order and the vector `vector_of`
+    gives its id; the keys and audit rows the snapshot holds, and nothing the store held.
+    restore replaces _keys and _audit with its merged ones; nothing else differs."""
     merged, corroborations = merged_in_order(snapshot)
     merged_of: dict[str, list[MergedSource]] = {}
     for target_id, merged_source in merged:
@@ -150,7 +150,23 @@ def _rows_of(
     merge_order = [entry.entry_id for _, entry in merged] + [
         entry.entry_id for _, entry in corroborations
     ]
-    return rows, merge_order, votes
+    return {
+        "_rows": rows,
+        "_merge_order": merge_order,
+        "_votes": votes,
+        "_tombstones": {stone.keyed_hash: stone for stone in snapshot.tombstones},
+        "_cursors": {(c.connector, c.scope): c for c in snapshot.cursors},
+        "_persons": {person.person_id: person for person in snapshot.persons},
+        "_keys": {key.key_id: key for key in snapshot.keys},
+        "_tokens": {token.token_id: token for token in snapshot.tokens},
+        "_disputes": {dispute.id: dispute for dispute in snapshot.disputes},
+        "_notices": {notice.id: notice for notice in snapshot.notices},
+        "_source_states": {state.name: state for state in snapshot.source_states},
+        "_outbox": {message.id: message for message in snapshot.messages},
+        "_needs_review": {chunk.id: chunk for chunk in snapshot.needs_review},
+        "_erased": set(snapshot.erased),
+        "_audit": list(snapshot.audit),
+    }
 
 
 class MemoryStore(ActingFor):
@@ -756,32 +772,20 @@ class MemoryStore(ActingFor):
         restore_checks(snapshot, secret)
         claims = [item.core.claim for item in snapshot.items]
         vectors = self._embedder.embed(claims) if claims else []
-        rows, merge_order, votes = _rows_of(
+        state = _state_of(
             snapshot,
             {item.core.id: vector for item, vector in zip(snapshot.items, vectors, strict=True)},
         )
-        keys = {**self._keys, **{key.key_id: key for key in snapshot.keys}}
+        # Restore keeps the key records and audit rows an empty store may already hold.
+        state["_keys"] = {**self._keys, **{key.key_id: key for key in snapshot.keys}}
         audit = [*self._audit, *snapshot.audit]
         if self._holds_records():
             raise StoreError(RESTORE_NEEDS_AN_EMPTY_STORE)
         # The clock is read once, for the restore row, after every other record is built.
         audit.append(self._audit_event(actor, "restore", None))
+        state["_audit"] = audit
         meta = self._meta if secret is None else self._meta.replace(secret=secret)
-        self._rows = rows
-        self._merge_order = merge_order
-        self._votes = votes
-        self._tombstones = {stone.keyed_hash: stone for stone in snapshot.tombstones}
-        self._cursors = {(c.connector, c.scope): c for c in snapshot.cursors}
-        self._persons = {person.person_id: person for person in snapshot.persons}
-        self._keys = keys
-        self._tokens = {token.token_id: token for token in snapshot.tokens}
-        self._disputes = {dispute.id: dispute for dispute in snapshot.disputes}
-        self._notices = {notice.id: notice for notice in snapshot.notices}
-        self._source_states = {state.name: state for state in snapshot.source_states}
-        self._outbox = {message.id: message for message in snapshot.messages}
-        self._needs_review = {chunk.id: chunk for chunk in snapshot.needs_review}
-        self._erased = set(snapshot.erased)
-        self._audit = audit
+        vars(self).update(state)
         self._meta = meta
 
     def load_state(
@@ -813,22 +817,8 @@ class MemoryStore(ActingFor):
         made = self._embedder.embed([item.core.claim for item in missing]) if missing else []
         vector_of = {item_id: list(vector) for item_id, vector in vectors.items()}
         vector_of.update((item.core.id, vector) for item, vector in zip(missing, made, strict=True))
-        rows, merge_order, votes = _rows_of(snapshot, vector_of)
-        self._rows = rows
-        self._merge_order = merge_order
-        self._votes = votes
-        self._tombstones = {stone.keyed_hash: stone for stone in snapshot.tombstones}
-        self._cursors = {(c.connector, c.scope): c for c in snapshot.cursors}
-        self._persons = {person.person_id: person for person in snapshot.persons}
-        self._keys = {key.key_id: key for key in snapshot.keys}
-        self._tokens = {token.token_id: token for token in snapshot.tokens}
-        self._disputes = {dispute.id: dispute for dispute in snapshot.disputes}
-        self._notices = {notice.id: notice for notice in snapshot.notices}
-        self._source_states = {state.name: state for state in snapshot.source_states}
-        self._outbox = {message.id: message for message in snapshot.messages}
-        self._needs_review = {chunk.id: chunk for chunk in snapshot.needs_review}
-        self._erased = set(snapshot.erased)
-        self._audit = list(snapshot.audit)
+        # Every state attribute but _on_behalf_of, keys and audit rows the snapshot's alone.
+        vars(self).update(_state_of(snapshot, vector_of))
         self._meta = meta
         return sorted(item.core.id for item in missing)
 
