@@ -1,6 +1,7 @@
 """The scope-leak suite on the git store, and the git-only leak test (ruling M5b-R7-1): a
 reader who opens one scope's repository alone finds no other scope's text, source link or
-Slack ref in any of its git objects, loose or packed, reachable or not.
+Slack ref in any of its git objects, loose or packed, reachable or not, nor in any of its
+working-tree files.
 
 The per-scope repositories are the scope filter's second enforcement: `ScopeLeakContract`
 pins the first (the filter inside every query) on git, and the tests below pin the second
@@ -28,7 +29,7 @@ from hivewise_core.testing.scope_leaks import ScopeLeakContract
 from hivewise_git.git import Git
 from hivewise_git.repos import RepoSet
 from hivewise_git.store import GitStore
-from hivewise_git.testing import _forms, _no_sync, _objects
+from hivewise_git.testing import _files, _forms, _no_sync, _objects, _repositories
 
 # What the first test adds in team:finance: a notice on C, its SENT message, a Slack answer.
 FINANCE_LINK = "notice://finance-1"
@@ -40,6 +41,8 @@ FINANCE_ANSWER = "F7:1"
 CONTESTED_LINK = "notice://n1"
 A_ANSWER = "C9:1"
 THREAD_REF = "slack:C9:3"
+# The Slack answer citing F, which the seed forgets (ruling M5b-R7-2: its row moves to p1's).
+F_ANSWER = "C9:2"
 # Decision 16's message: it names two unrelated teams, so it goes to its recipient's own.
 TWO_TEAMS_REF = "slack:D1:5"
 TEAMS = ("team:platform", "team:finance")
@@ -118,24 +121,48 @@ def _missing_kinds(snap: StoreSnapshot, home: str, held: set[str]) -> list[str]:
     return [kind for kind, texts in kinds.items() if not held & texts]
 
 
-def _alone(root: Path, git: Git, held: Mapping[str, set[str]]) -> None:
-    """Each text of held[h] is in h's repository's objects (the control) and in no other
-    repository's objects, the root's included: both booleans are computed before the one
-    assertion, which names only the home and the repositories it leaked into."""
-    repositories = RepoSet(root, git).repositories()
+def _probed(root: Path, git: Git) -> list[Path]:
+    """The store's repositories, found by walking the files (not by the code under test),
+    and checked against the set the store itself names."""
+    repositories = _repositories(root)
+    assert repositories == RepoSet(root, git).repositories()
     assert root in repositories
+    return repositories
+
+
+def _tree_bytes(root: Path, repo: Path) -> bytes:
+    """The working-tree files of one repository: `records/**` for the root (never the nested
+    scope repositories), every regular file under a scope's directory less its `.git`."""
+    if repo == root:
+        top = root / "records"
+        return b"\0".join(path.read_bytes() for path in _files(top)) if top.is_dir() else b""
+    return b"\0".join(  # a NUL between files, so no text is found across two of them
+        path.read_bytes() for path in _files(repo) if ".git" not in path.relative_to(repo).parts
+    )
+
+
+def _alone(root: Path, git: Git, held: Mapping[str, set[str]]) -> None:
+    """Each text of held[h] is in both the objects and the working-tree files of h's
+    repository (the control), and in neither the objects nor the files of any other
+    repository, the root's included: the booleans are computed before the one assertion,
+    which names only the home and the repositories (and which part) it leaked into."""
+    repositories = _probed(root, git)
     objects = {repo: _objects(git, repo) for repo in repositories}
+    trees = {repo: _tree_bytes(root, repo) for repo in repositories}
     for home, texts in sorted(held.items()):
         own = _repo(root, home)
         for text in sorted(texts):
             forms = _forms(text)
-            found = any(form in objects.get(own, b"") for form in forms)
+            in_objects = any(form in objects.get(own, b"") for form in forms)
+            in_files = any(form in trees.get(own, b"") for form in forms)
             leaks = [
-                str(repo.relative_to(root))
-                for repo, data in objects.items()
-                if repo != own and any(form in data for form in forms)
+                f"{repo.relative_to(root)} {part}"
+                for repo in repositories
+                if repo != own
+                for part, data in (("objects", objects[repo]), ("files", trees[repo]))
+                if any(form in data for form in forms)
             ]
-            assert (found, leaks) == (True, []), home
+            assert (in_objects, in_files, leaks) == (True, True, []), home
 
 
 def test_one_scopes_repository_holds_no_other_scopes_text(
@@ -187,8 +214,12 @@ def test_one_scopes_repository_holds_no_other_scopes_text(
         )
 
         finance = {FINANCE_LINK, FINANCE_EXCERPT, FINANCE_REF, FINANCE_ANSWER}
-        _alone(root, git, {"team:finance": finance, "team:platform": {CONTESTED_LINK, A_ANSWER}})
-        _alone(root, git, {"team:platform": {THREAD_REF}})
+        pinned = {
+            "team:finance": finance,
+            "team:platform": {CONTESTED_LINK, A_ANSWER, THREAD_REF},
+            "person:p1": {F_ANSWER},  # F's row, moved out of team:platform by the seed's forget
+        }
+        _alone(root, git, pinned)
         snap = store.snapshot()
         held = _held_by_home(snap)
         for home in (*TEAMS, "org:acme"):
@@ -219,7 +250,7 @@ def test_a_message_of_two_unrelated_teams_is_in_the_recipients_repository(
         seed_everything(store, clock)
         contested = next(n for n in store.snapshot().notices if n.source_link == CONTESTED_LINK)
         clock.tick(minutes=1)
-        message = OutboxMessage.build(
+        sent = dict(
             id=new_item_id(),
             kind=MessageKind.NOTICE,
             recipients=["p1"],
@@ -229,13 +260,18 @@ def test_a_message_of_two_unrelated_teams_is_in_the_recipients_repository(
             state=MessageState.SENT,
             sent_at=clock.now,
             transport_ref=TWO_TEAMS_REF,
-            named_scopes=["team:finance", "team:platform"],
         )
-        store.put_message(message, actor="notifier")
+        # First with its scopes not recorded: it is filed with the notice it names, on A.
+        store.put_message(OutboxMessage.build(**sent), actor="notifier")
+        _alone(root, git, {"team:platform": {TWO_TEAMS_REF}})
+        # Then with the two unrelated teams it concerns recorded: it moves to p1's own, and
+        # neither team's repository keeps it in a file or an object.
+        named = ["team:finance", "team:platform"]
+        store.put_message(OutboxMessage.build(**sent, named_scopes=named), actor="notifier")
     finally:
         store.close()
 
-    repositories = RepoSet(root, git).repositories()
+    repositories = _probed(root, git)
     for required in (root, *(_repo(root, team) for team in TEAMS)):
         assert required in repositories  # so neither team's nor the root's probe is vacuous
     _alone(root, git, {"person:p1": {TWO_TEAMS_REF}})
