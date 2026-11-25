@@ -156,7 +156,8 @@ def _read[**P, R](
 @dataclass(frozen=True)
 class _Plan:
     """What one batch commits: its name, the names and files after it, the paths it writes and
-    deletes, the claim of each item whose file it writes, and every item id."""
+    deletes, the claim of each item whose file it writes, every item id, and every item's
+    claim."""
 
     name: str
     names: TreeNames
@@ -165,6 +166,7 @@ class _Plan:
     deletes: list[str]
     written: dict[str, str]  # item id -> claim
     items: frozenset[str]
+    claims: dict[str, str]  # item id -> claim, every item after the batch
 
 
 def _exists(path: Path) -> bool:
@@ -489,12 +491,41 @@ class GitStore:
             deletes=sorted(set(self._files) - set(after)),
             written=written,
             items=frozenset(claims),
+            claims=claims,
         )
 
     def _drop_changed(self, plan: _Plan) -> None:
         """Before the commit: drop the index row of every item the batch removed or whose file
-        it writes. A row dropped for a batch that then fails is embedded again at a load."""
-        self._vector_index().replace({}, keep=plan.items - plan.written.keys())
+        it writes. A row dropped for a batch that then fails is embedded again at a load.
+
+        A file the drop cannot use (`INDEX_FAILED`) is rebuilt here, under the exclusive lock
+        the write holds (ruling FW-2), so a corrupt index never blocks a write, a forget
+        included: the new file is empty, so no dropped row survives, and it is refilled with
+        the vectors memory holds for the items the batch leaves as they were. A refill that
+        fails leaves the empty file, whose missing rows a load embeds again. `INDEX_FAILED`,
+        and no commit, when the rebuild itself fails."""
+        index = self._vector_index()
+        kept = plan.items - plan.written.keys()
+        failed = False
+        try:
+            index.replace({}, keep=kept)
+        except StoreError as exc:  # ruling T6-2: INDEX_FAILED is all replace raises
+            if str(exc) != INDEX_FAILED:
+                raise
+            failed = True
+        if not failed:
+            return
+        index.rebuild()
+        secret = self._state.get_meta().secret
+        held = self._state.vectors()
+        rows = {
+            item_id: (claim_tag(secret, plan.claims[item_id]), held[item_id]) for item_id in kept
+        }
+        try:
+            index.replace(rows, keep=kept)
+        except StoreError as exc:
+            if str(exc) != INDEX_FAILED:
+                raise
 
     def _rows(self, plan: _Plan) -> dict[str, tuple[str, list[float]]]:
         """The index rows of the items whose file the plan writes, computed before the

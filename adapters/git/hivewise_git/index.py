@@ -199,24 +199,33 @@ class VectorIndex:
         if damaged and not rebuild:
             return {}
         if damaged:
-            self.close()
-            try:
-                self._conn = _rebuild(
-                    self._path, model_id=self._model_id, dimension=self._dimension
-                )
-            except (sqlite3.Error, OSError):
-                failed = True
-            found = {}
+            self.rebuild()
+            return {}
         if failed:
             raise StoreError(INDEX_FAILED)
         return found
+
+    def rebuild(self) -> None:
+        """Close the file, delete it with any journal beside it and make the index anew,
+        empty: what a load does with a corrupt file, and what a write under the store's
+        exclusive lock does when `replace` finds one (ruling FW-2). `INDEX_FAILED` when the new
+        file cannot be made."""
+        self.close()
+        failed = False
+        try:
+            self._conn = _rebuild(self._path, model_id=self._model_id, dimension=self._dimension)
+        except (sqlite3.Error, OSError):
+            failed = True
+        if failed:
+            raise StoreError(INDEX_FAILED)
 
     def replace(
         self, rows: Mapping[str, tuple[str, Sequence[float]]], *, keep: Collection[str]
     ) -> None:
         """Store each id's (tag, vector), then delete every id not in `keep`, in one
         transaction: a failure, a vector of another length among them, changes no row. A file
-        found corrupt here is `INDEX_FAILED` too; the next open's `load` rebuilds it."""
+        found corrupt here is `INDEX_FAILED` too; the store's next write (`rebuild`) or next
+        open's `load` rebuilds it."""
         if any(len(vector) != self._dimension for _, vector in rows.values()):
             raise StoreError(INDEX_FAILED)
         kept = set(keep)

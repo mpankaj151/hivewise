@@ -3,7 +3,7 @@ history of each repository it touched, so what it removed is in no commit, tree,
 reflog afterwards, and in no row of the vector index."""
 
 import base64
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -11,11 +11,12 @@ import pytest
 
 import hivewise_git.repos
 from hivewise_core.erasure import forget_person
+from hivewise_core.errors import StoreError
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.portable.layout import record_json
 from hivewise_core.records import NeedsReviewChunk, Notice, NoticeKind, Person, TombstoneKind
 from hivewise_core.schema import Item, Scope, Source, Status, new_item_id
-from hivewise_core.store import Capabilities, Store
+from hivewise_core.store import SEARCH_MAX, Capabilities, SearchQuery, Store
 from hivewise_core.testing.erasure import ErasureContract, context
 from hivewise_core.testing.factories import (
     ALICE_HUMAN,
@@ -30,17 +31,21 @@ from hivewise_core.testing.factories import (
 from hivewise_core.testing.portability import seed_everything
 from hivewise_core.wire import ERASURE_SURFACES
 from hivewise_git.git import Git
-from hivewise_git.index import claim_tag
+from hivewise_git.index import INDEX_FAILED, claim_tag
 from hivewise_git.repos import LOCAL
 from hivewise_git.store import REMOVERS, GitStore
 from hivewise_git.testing import (
     CrashingGit,
     _after_moves,
     _commits,
+    _corrupt_page,
     _Crash,
+    _forms,
     _head,
     _held,
+    _journal,
     _no_sync,
+    _objects,
     _repositories,
 )
 
@@ -109,6 +114,13 @@ def _index_bytes(root: Path) -> bytes:
     )
 
 
+def _in_objects(git: Git, repo: Path, text: str) -> bool:
+    """Whether any of `_forms(text)` is in an object of `repo`, loose or packed: the objects
+    probe alone, not met by a working-tree file."""
+    objects = _objects(git, repo)
+    return any(form in objects for form in _forms(text))
+
+
 def _parents(git: Git, repo: Path, commit: str) -> int:
     text = git.run(repo, "cat-file", "commit", commit).stdout.decode()
     header = text.split("\n\n", 1)[0]
@@ -124,6 +136,8 @@ def test_forget_leaves_the_claim_in_no_object(tmp_path: Path, git: Git) -> None:
         b = _item_of(store, "Rollbacks need a ticket.")
         found = _held(root, git, a.core.claim)  # positive control (ruling PF-7)
         assert found
+        in_objects = _in_objects(git, root / PLATFORM, a.core.claim)  # the objects probe works
+        assert in_objects
         store.forget(a.core.id, actor="p1")
         held = _held(root, git, a.core.claim)
         assert not held
@@ -152,12 +166,14 @@ def test_a_forget_cut_short_after_its_refs_move_leaves_no_vector(tmp_path: Path)
         crashing.error, crashing.when = _Crash(), _after_moves()
         with pytest.raises(_Crash):
             store.forget(a.core.id, actor="p1")
+        assert _journal(root)["phase"] == "moving"  # the crash came after the refs moved
         left = tag in _index_bytes(root)
         assert not left
 
         crashing.error = None  # the next write finishes the forget, then puts the candidate
         c = make_item(Status.CANDIDATE, claim="Pagers are tested every Friday.")
         store.put_candidate(c)
+        assert store.get(a.core.id, SOLO) is None  # the batch stood, and recovery finished it
         before = claim_tag(secret, c.core.claim).encode()
         found = before in _index_bytes(root)  # positive control (ruling PF-7)
         assert found
@@ -165,8 +181,14 @@ def test_a_forget_cut_short_after_its_refs_move_leaves_no_vector(tmp_path: Path)
         edited = c.core.model_copy(update={"claim": "Pagers are tested every Thursday."})
         with pytest.raises(_Crash):
             store.edit_candidate(c.core.id, edited)
+        assert _journal(root)["phase"] == "moving"  # the crash came after the refs moved
         left = before in _index_bytes(root)
         assert not left
+    with _opened(tmp_path, clock) as reopened:
+        assert reopened.get(a.core.id, SOLO) is None
+        served = reopened.get(c.core.id, SOLO)
+        assert served is not None
+        assert served.core.claim == "Pagers are tested every Thursday."
 
 
 def test_forget_person_leaves_nothing_of_the_person(tmp_path: Path, git: Git) -> None:
@@ -197,6 +219,65 @@ def test_forget_person_leaves_nothing_of_the_person(tmp_path: Path, git: Git) ->
         assert not indexed
     with _opened(tmp_path, clock) as reopened:
         assert reopened.is_erased("p1")
+
+
+class _Counting(FakeEmbedder):
+    """A FakeEmbedder that records every text it embeds."""
+
+    def __init__(self, dimension: int = 16) -> None:
+        super().__init__(dimension)
+        self.texts: list[str] = []
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        self.texts.extend(texts)
+        return super().embed(texts)
+
+
+def test_a_corrupt_index_is_rebuilt_by_the_next_write(tmp_path: Path, git: Git) -> None:
+    # Ruling FW-2: a vector index found corrupt under an open store is rebuilt by its next
+    # write, under the exclusive lock, so a forget is never refused for it.
+    clock = FakeClock()
+    root = tmp_path / "kb"
+    index_path = root / LOCAL / "vectors.sqlite"
+    x = make_item(claim=MARKER)
+    y = make_item(claim="Rollbacks need two approvals.")
+    with _opened(tmp_path, clock) as store:
+        store.insert([x, y], actor="ingest")
+        secret = store.get_meta().secret
+        tag_x, tag_y = (claim_tag(secret, item.core.claim).encode() for item in (x, y))
+        index = _index_bytes(root)
+        indexed = tag_x in index and tag_y in index
+        assert indexed  # positive control: both rows are in the index before
+        in_objects = _in_objects(git, root / PLATFORM, MARKER)
+        assert in_objects  # positive control: the objects probe finds the claim
+        _corrupt_page(index_path)
+        assert store._index is not None
+        with pytest.raises(StoreError) as refused:  # control: the open index is corrupt
+            store._index.replace({}, keep=set())
+        assert str(refused.value) == INDEX_FAILED
+        store.forget(x.core.id, actor="p1")
+        assert store._state.get(x.core.id, SOLO) is None  # memory
+        assert store.get(x.core.id, SOLO) is None
+        held = _held(root, git, MARKER)  # every object, file and index byte of the store
+        assert not held
+        index = _index_bytes(root)
+        dropped = tag_x not in index
+        assert dropped
+        assert tag_y in index  # refilled from memory
+        z = make_item(claim="Pagers are tested every Friday.")
+        store.insert([z], actor="ingest")  # the rebuilt index takes the next write's rows
+        assert claim_tag(secret, z.core.claim).encode() in _index_bytes(root)
+    counting = _Counting(16)
+    reopened = GitStore(root, counting, clock=clock)
+    try:
+        assert counting.texts == []  # every vector came from the index
+        assert reopened.get(x.core.id, SOLO) is None
+        vector = FakeEmbedder(16).embed([y.core.claim])[0]
+        query = SearchQuery(vector=vector, k=SEARCH_MAX, statuses=set(Status))
+        hits = reopened.search(query, SOLO)
+        assert [hit.item.core.id for hit in hits if hit.vector_rank == 1] == [y.core.id]
+    finally:
+        reopened.close()
 
 
 def _vote_item(store: Store) -> Item:
@@ -300,6 +381,8 @@ def test_every_removing_call_rewrites(tmp_path: Path, git: Git, call: str) -> No
         marker, remove = _case(store, call)
         found = _held(root, git, marker)  # positive control (ruling PF-7)
         assert found
+        in_objects = any(_in_objects(git, repo, marker) for repo in _repositories(root))
+        assert in_objects  # the objects probe works, not only the working-tree file
         remove()
         held = _held(root, git, marker)
         assert not held
@@ -315,6 +398,8 @@ def test_a_removal_inside_a_batch_rewrites_at_its_end(tmp_path: Path, git: Git) 
         store.insert([born], actor="ingest")
         found = _held(root, git, y.core.claim)  # positive control (ruling PF-7)
         assert found
+        in_objects = _in_objects(git, root / PLATFORM, y.core.claim)  # the objects probe works
+        assert in_objects
         heads = {repo: _head(git, repo) for repo in _repositories(root)}
         with store.batch():
             store.insert([x], actor="ingest")
