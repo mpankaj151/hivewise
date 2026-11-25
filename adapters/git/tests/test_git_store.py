@@ -343,15 +343,19 @@ def test_a_batch_is_one_commit_in_each_repository_it_touches(
         [make_item(claim="Finance closes on Friday.", scope=FINANCE_SCOPE)], actor="ingest"
     )
     platform, finance = root / SCOPE, root / "scopes/team/finance"
-    before = {repo: _commits(git, repo) for repo in (root, platform, finance)}
+    repositories = RepoSet(root, git).repositories()
+    assert {root, platform, finance} <= set(repositories)
+    before = {repo: _commits(git, repo) for repo in repositories}
     item = make_item(claim="Rollbacks need two approvals.")
     with store.batch():
         store.insert([item], actor="ingest")
         store.put_person(BOB_PERSON, actor="admin")
-    after = {repo: _commits(git, repo) for repo in (root, platform, finance)}
+    assert RepoSet(root, git).repositories() == repositories
+    after = {repo: _commits(git, repo) for repo in repositories}
     assert after[root][1:] == before[root]
     assert after[platform][1:] == before[platform]
-    assert after[finance] == before[finance]
+    for repo in set(repositories) - {root, platform}:
+        assert after[repo] == before[repo]
     files = RepoSet(root, git).read()
     heads = {repo: _commits(git, repo)[0] for repo in (root, platform, finance)}
     other = make_item(claim="Releases freeze on Fridays.")
@@ -511,6 +515,8 @@ def test_the_secret_is_a_file_beside_the_repositories(
     held = _secret(root).encode() in objects
     assert not held
     texts = RepoSet(root, git).read().values()
+    stone_in_tree = any(stone in text for text in texts)  # positive control (ruling PF-7)
+    assert stone_in_tree
     in_tree = any(_secret(root) in text for text in texts)
     assert not in_tree
     store.close()
@@ -609,6 +615,8 @@ def test_a_damaged_tree_fails_closed(
     before = _state(root, repos)
     _damaged(lambda: stale.insert([make_item(claim="Written stale.")], actor="ingest"))
     assert _state(root, repos) == before
+    # the stale write reached nothing outside, on its own
+    assert (_probe(git, linked), _hash_tree(linked, skip=frozenset())) == probe
     head = _main_of(linked)
     journal = {
         "phase": "moving",
@@ -859,6 +867,121 @@ def test_a_failed_commit_leaves_the_store_as_the_disk_is(
     fresh = _opened(tmp_path, embedder, clock)
     assert fresh.get(item.core.id, SOLO) is not None
     assert fresh.get_person(HAL.person_id) == HAL
+    assert store.snapshot() == fresh.snapshot()
+    fresh.close()
+    store.close()
+
+
+def _branches_are_trees(root: Path, git: Git) -> bool:
+    """Whether every repository's branch tip holds exactly the files its working tree holds."""
+    repos = RepoSet(root, git)
+    files = repos.read()
+    for repo in repos.repositories():
+        prefix = "records/" if repo == root else f"{repo.relative_to(root)}/"
+        out = git.run(repo, "ls-tree", "-r", "--name-only", "refs/heads/main").stdout
+        cut = "" if repo == root else prefix
+        branch = {f"{cut}{path}" for path in out.decode().split()}
+        held = {path for path in files if path.startswith(prefix)}
+        if branch != held:
+            return False
+    return True
+
+
+def test_a_failed_reload_makes_the_next_write_recover_first(
+    tmp_path: Path, git: Git, embedder: FakeEmbedder, clock: FakeClock
+) -> None:  # ruling T7-1
+    armed: dict[str, Any] = {}
+
+    def when(count: int, repo: Path, args: tuple[str, ...]) -> bool:
+        if not armed or args[0] != armed["command"]:
+            return False
+        return count - armed["base"] in armed["at"]
+
+    crashing = CrashingGit(tmp_path / "home", GitError("x", 1), when)
+    store = _opened(tmp_path, embedder, clock, git=crashing)
+    root = tmp_path / "kb"
+    store.insert([make_item(claim="Platform deploys on Tuesday.")], actor="ingest")
+    # The batch's second update-ref fails, then the commit's own recover(), the batch's
+    # reload, and the next write's reload: each fails on its update-ref.
+    armed.update(command="update-ref", base=crashing.counts.get("update-ref", 0), at={2, 3, 4, 5})
+    item = make_item(claim="Rollbacks need two approvals.")
+    with pytest.raises(StoreError), store.batch():
+        store.insert([item], actor="ingest")
+        store.put_person(HAL, actor="admin")
+    assert json.loads((root / JOURNAL).read_text())["phase"] == "moving"  # control
+    kept = (root / JOURNAL).read_bytes()
+    repos = [root, root / SCOPE]
+    before = _state(root, repos)
+    other = make_item(claim="Releases freeze on Fridays.")
+    with pytest.raises(StoreError):  # its reload fails, so it writes nothing
+        store.insert([other], actor="ingest")
+    assert (root / JOURNAL).read_bytes() == kept
+    assert _state(root, repos) == before
+    armed.clear()
+    store.insert([other], actor="ingest")  # it recovers first, then commits
+    assert not (root / JOURNAL).exists()
+    assert _branches_are_trees(root, git)
+    fresh = _opened(tmp_path, embedder, clock)
+    assert fresh.get(item.core.id, SOLO) is not None
+    assert fresh.get_person(HAL.person_id) == HAL
+    assert fresh.get(other.core.id, SOLO) is not None
+    assert store.snapshot() == fresh.snapshot()
+    fresh.close()
+    store.close()
+
+
+def test_an_interrupt_after_the_commit_leaves_memory_as_the_disk_is(
+    tmp_path: Path,
+    git: Git,
+    embedder: FakeEmbedder,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # ruling T7-3
+    store = _opened(tmp_path, embedder, clock)
+    root = tmp_path / "kb"
+    store.insert([make_item(claim="Platform deploys on Tuesday.")], actor="ingest")
+    index = store._index
+    assert index is not None
+    real = index.replace
+    calls: list[int] = []
+
+    def interrupted(rows: Any, *, keep: Any) -> None:
+        calls.append(1)
+        if len(calls) == 2:  # the update after the commit; the first is the drop before it
+            raise KeyboardInterrupt
+        real(rows, keep=keep)
+
+    monkeypatch.setattr(index, "replace", interrupted)
+    item = make_item(claim="Rollbacks need two approvals.")
+    with pytest.raises(KeyboardInterrupt):
+        store.insert([item], actor="ingest")
+    monkeypatch.setattr(index, "replace", real)
+    assert len(calls) == 2
+    assert store.get(item.core.id, SOLO) is not None
+    fresh = _opened(tmp_path, embedder, clock)
+    assert fresh.get(item.core.id, SOLO) is not None  # control: the commit stands
+    assert store.snapshot() == fresh.snapshot()
+    fresh.close()
+    store.set_cursor("sessions", "person:p1", "c1")
+    assert _branches_are_trees(root, git)
+    store.close()
+    # A process interrupt inside the commit itself, after one ref moved: memory is rolled back
+    # behind the disk, so the store is stale and its next write recovers first.
+    crashing = CrashingGit(git.home, _Crash(), _crash_on("update-ref", 2))
+    store = _opened(tmp_path, embedder, clock, git=crashing)
+    other = make_item(claim="Releases freeze on Fridays.")
+    with pytest.raises(_Crash), store.batch():
+        store.insert([other], actor="ingest")
+        store.put_person(HAL, actor="admin")
+    assert (root / JOURNAL).exists()  # control: the batch stands half-moved
+    assert store.get(other.core.id, SOLO) is None
+    last = make_item(claim="Builds are cached for a day.")
+    store.insert([last], actor="ingest")
+    assert not (root / JOURNAL).exists()
+    assert _branches_are_trees(root, git)
+    fresh = _opened(tmp_path, embedder, clock)
+    assert fresh.get(other.core.id, SOLO) is not None
+    assert fresh.get(last.core.id, SOLO) is not None
     assert store.snapshot() == fresh.snapshot()
     fresh.close()
     store.close()

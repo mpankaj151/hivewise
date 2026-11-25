@@ -886,7 +886,8 @@ class RepoSet:
         """Commit one batch in every repository it touches (the caller holds the store's
         exclusive lock). False, doing nothing, when there is no write, no delete and no
         secret; True when the batch stands. ValueError, before anything is written, for a
-        name that is not a batch name or a path outside the tree.
+        name that is not a batch name or a path outside the tree; StoreError(DAMAGED), before
+        anything is written, while a journal is on disk (`recover()` comes first).
 
         With `rewrite`, and always when `deletes` is not empty, each repository the batch
         touches is left with one root commit, `rewrite <name>`, and no other ref or object:
@@ -916,6 +917,10 @@ class RepoSet:
             return False
         # Ruling T5-3: a batch that removes a path always rewrites, whatever the caller says.
         rewrite = rewrite or bool(removed)
+        # Ruling T7-2: a journal on disk is a batch only `recover()` may finish or undo; step 1
+        # never writes over it, so a `moving` batch is never lost behind a later one.
+        if _reading(_mode, self.root / JOURNAL) is not None:
+            raise StoreError(DAMAGED)
         touched = sorted(groups)
         for repo in touched:  # step 0
             if repo not in self._tips:

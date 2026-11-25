@@ -357,6 +357,27 @@ def _moved(root: Path, git: Git, journal: dict[str, Any]) -> None:
     assert not _staged_anywhere(root, git)
 
 
+def test_a_commit_never_writes_over_a_journal(tmp_path: Path, git: Git) -> None:  # ruling T7-2
+    for phase, crash in (("moving", ("update-ref", 2)), ("staging", ("fast-import", 2))):
+        root = _root(tmp_path, phase)
+        assert RepoSet(root, git).commit(NAME1, FIRST, [], at=T0)
+        crashing = CrashingGit(git.home, _Crash(), _crash_on(*crash))
+        with pytest.raises(_Crash):
+            RepoSet(root, crashing).commit(NAME2, SECOND, [], at=T0)
+        assert _journal(root)["phase"] == phase  # control: the batch's journal is left
+        kept = (root / JOURNAL).read_bytes()
+        heads = (_head(git, root), _head(git, root / SCOPE))
+        files = {path: (root / path).read_bytes() for path in FIRST}
+        _damaged(lambda r=root: RepoSet(r, git).commit(NAME3, {KEY: '{"k": 3}\n'}, [], at=T0))
+        assert (root / JOURNAL).read_bytes() == kept
+        assert (_head(git, root), _head(git, root / SCOPE)) == heads
+        assert {path: (root / path).read_bytes() for path in FIRST} == files
+        assert RepoSet(root, git).recover() is True
+        assert RepoSet(root, git).commit(NAME3, {KEY: '{"k": 3}\n'}, [], at=T0) is True
+        expected = SECOND if phase == "moving" else FIRST
+        assert RepoSet(root, git).read() == {**expected, KEY: '{"k": 3}\n'}
+
+
 def test_a_crash_between_two_ref_moves_is_rolled_forward(
     tmp_path: Path, git: Git, monkeypatch: pytest.MonkeyPatch
 ) -> None:  # Review Focus 2

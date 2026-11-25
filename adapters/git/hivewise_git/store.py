@@ -208,6 +208,9 @@ class GitStore:
         self._clock: Clock = clock or (lambda: datetime.now(UTC))
         self._state = MemoryStore(embedder, clock=self._clock)
         self._in_batch = False
+        # Set while memory and disk may disagree: a reload failed, or a commit started and its
+        # memory batch did not exit cleanly. The next write reloads first (rulings T7-1, T7-3).
+        self._stale = False
         self._index: VectorIndex | None = None
         self._files: dict[str, str] = {}
         self._names = TreeNames(audit=[], merged={})
@@ -307,9 +310,19 @@ class GitStore:
             )
 
     def _reload(self) -> None:
-        """Load again from disk, after finishing or undoing an interrupted commit."""
+        """Load again from disk, after finishing or undoing an interrupted commit. Until a
+        reload succeeds the store is stale (ruling T7-1): its files and names may be behind the
+        disk and a journal may wait there, so the next write reloads first."""
+        self._stale = True
         self._repos.recover()
         self._load()
+        self._stale = False
+
+    def _fresh(self) -> None:
+        """Before a write: a stale store loads again first. If that fails, its error is the
+        write's, raised before anything is written (ruling T7-1)."""
+        if self._stale:
+            self._reload()
 
     # --- committing ----------------------------------------------------------------------
 
@@ -352,22 +365,35 @@ class GitStore:
         it writes. A row dropped for a batch that then fails is embedded again at a load."""
         self._vector_index().replace({}, keep=plan.items - plan.written.keys())
 
-    def _land(self, plan: _Plan, secret: str | None) -> None:
-        """Commit the plan. Once the commit stands nothing here raises: a failed index update
-        is dropped, and the rows it did not write were dropped before the commit."""
-        if not self._repos.commit(
-            plan.name, plan.writes, plan.deletes, at=self._clock(), secret=secret
-        ):
-            return
-        self._files, self._names = plan.after, plan.names
+    def _rows(self, plan: _Plan) -> dict[str, tuple[str, list[float]]]:
+        """The index rows of the items whose file the plan writes, computed before the
+        commit, so nothing after a commit that stands needs the memory store."""
         if not plan.written:
-            return
+            return {}
         key = self._state.get_meta().secret
         held = self._state.vectors()
-        rows = {
+        return {
             item_id: (claim_tag(key, claim), held[item_id])
             for item_id, claim in plan.written.items()
         }
+
+    def _commit(self, plan: _Plan, secret: str | None) -> bool:
+        """Commit the plan; whether it stands. Once it does, only the store's view of the files
+        changes here: nothing may raise between a commit that stands and the memory batch's
+        clean exit."""
+        if not self._repos.commit(
+            plan.name, plan.writes, plan.deletes, at=self._clock(), secret=secret
+        ):
+            return False
+        self._files, self._names = plan.after, plan.names
+        return True
+
+    def _update_index(self, plan: _Plan, rows: dict[str, tuple[str, list[float]]]) -> None:
+        """After the memory batch has exited (ruling T7-3): the index takes the rows of the
+        items the batch wrote. A failure is dropped: those rows were dropped before the commit
+        and are embedded again at the next load."""
+        if not rows:
+            return
         try:
             self._vector_index().replace(rows, keep=plan.items)
         except StoreError as exc:  # ruling T6-2: INDEX_FAILED is all replace raises
@@ -380,39 +406,58 @@ class GitStore:
         changes no file commits nothing."""
         if self._in_batch:
             raise StoreError("batches do not nest")
+        self._fresh()
         self._in_batch = True
         committing = False
+        landed: tuple[_Plan, dict[str, tuple[str, list[float]]]] | None = None
         try:
             with self._state.batch():
                 yield
                 plan = self._plan()
                 if plan.writes or plan.deletes:
+                    rows = self._rows(plan)
                     self._drop_changed(plan)
                     committing = True
-                    self._land(plan, None)
+                    # Ruling T7-3: from here until the memory batch exits cleanly, memory and
+                    # disk may disagree; a BaseException leaves the store stale.
+                    self._stale = True
+                    if self._commit(plan, None):
+                        landed = (plan, rows)
+            self._stale = False
         except Exception:
             # The memory store rolled back; the batch may stand on disk (decision 14). A
-            # BaseException leaves the journal for the next open instead.
+            # BaseException leaves the journal, and the store stale, instead.
             self._in_batch = False
             if committing:
                 self._reload()
             raise
         finally:
             self._in_batch = False
+        if landed is not None:
+            self._update_index(*landed)
 
     def restore(self, snapshot: StoreSnapshot, *, actor: str, secret: str | None = None) -> None:
         """The memory store's restore, then one commit carrying the secret. It runs outside
         the memory store's batch and is no open batch of this store (ruling PF-11)."""
         if self._in_batch:
             raise StoreError(RESTORE_NEEDS_AN_EMPTY_STORE)
+        self._fresh()
+        landed: tuple[_Plan, dict[str, tuple[str, list[float]]]] | None = None
         try:
             self._state.restore(snapshot, actor=actor, secret=secret)
+            # The memory store is ahead of the disk until the commit stands (ruling T7-3).
+            self._stale = True
             plan = self._plan()
+            rows = self._rows(plan)
             self._drop_changed(plan)
-            self._land(plan, secret)
+            if self._commit(plan, secret):
+                landed = (plan, rows)
         except Exception:
             self._reload()
             raise
+        self._stale = False
+        if landed is not None:
+            self._update_index(*landed)
 
     # --- the rest of the protocol --------------------------------------------------------
 
