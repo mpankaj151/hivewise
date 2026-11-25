@@ -15,7 +15,7 @@ from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, NoReturn
+from typing import Annotated, Any, Literal, NoReturn
 from urllib.parse import urlsplit
 
 import httpx
@@ -175,14 +175,20 @@ app.add_typer(hook_app, name="hook")
 
 
 @app.command()
-def init(directory: DirOption = Path(".")) -> None:
-    """Create kb.toml, an empty SQLite store and this device's signing key in DIRECTORY."""
+def init(
+    adapter: Annotated[
+        Literal["sqlite", "git"],
+        typer.Option(help="The store: a SQLite file, or a git store (the git extra)"),
+    ] = "sqlite",
+    directory: DirOption = Path("."),
+) -> None:
+    """Create kb.toml, an empty store and this device's signing key in DIRECTORY."""
     path = directory / CONFIG_FILENAME
     if path.exists():
         typer.echo(f"{path} already exists; refusing to overwrite", err=True)
         raise typer.Exit(1)
     directory.mkdir(parents=True, exist_ok=True)
-    path.write_text(default_config_toml())
+    path.write_text(default_config_toml(adapter))
 
     def body(solo: Solo) -> int:
         _, record = ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))

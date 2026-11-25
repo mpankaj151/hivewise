@@ -34,6 +34,9 @@ _NO_POSTGRES_EXTRA = (
     '[store] adapter = "postgres" needs the postgres extra: '
     "uv pip install 'hivewise-harvester[postgres]'"
 )
+_NO_GIT_EXTRA = (
+    "[store] adapter = \"git\" needs the git extra: uv pip install 'hivewise-harvester[git]'"
+)
 NOT_A_TEAM_PERSON = "[solo] person_id is not a person on the team store; sign in to kb server first"
 _EMPTY_ON_TEAM_STORE = (
     "[solo] person_id is empty; on the team store it must be your person id, as kb server's "
@@ -77,13 +80,20 @@ class Solo:
 
 
 def open_store(config: Config, directory: Path) -> Store:
-    """The store `[store]` names: the SQLite file at `path` in `directory`, or the Postgres
-    store on the DSN in the variable `dsn_env` names (hivewise_postgres.open_pg_store).
+    """The store `[store]` names: the SQLite file at `path` in `directory`, the git store in
+    the directory at `path` there (hivewise_git.open_git_store), or the Postgres store on the
+    DSN in the variable `dsn_env` names (hivewise_postgres.open_pg_store).
 
     It reads no `[solo]` and needs no person on the store: `open_solo` calls it, and so does
     `kb import --restore`, whose target holds no person yet."""
     if config.store.adapter == "sqlite":
         return SqliteStore(directory / config.store.path, build_embedder(config.models.embed))
+    if config.store.adapter == "git":
+        try:
+            from hivewise_git import open_git_store
+        except ImportError:
+            raise ConfigError(_NO_GIT_EXTRA) from None
+        return open_git_store(config, directory)
     try:
         from hivewise_postgres import open_pg_store
     except ImportError:

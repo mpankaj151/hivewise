@@ -881,6 +881,27 @@ def test_open_requires_server_and_oidc_sections_and_the_session_secret(
         ctx.close()
 
 
+def test_kb_server_refuses_the_git_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # User decision U2-2: kb server (and kb worker, which opens the same context) is Postgres
+    # only; the git store serves the kb on one machine. Refused before the session secret is
+    # read and before any store opens, with a DSN set so the Postgres path would be reached.
+    path = tmp_path / CONFIG_FILENAME
+    tables = (
+        '\n[server]\npublic_url = "https://kb.example.test/"\n'
+        '\n[oidc]\nissuer = "https://issuer.test"\nclient_id = "hivewise-test"\n'
+    )
+    path.write_text(default_config_toml("git") + tables)
+    monkeypatch.delenv("HIVEWISE_SESSION_SECRET", raising=False)
+    monkeypatch.setenv("HIVEWISE_PG_DSN", "postgresql://unused.invalid/x")
+    with pytest.raises(ConfigError) as e:
+        ServerContext.open(tmp_path)
+    assert str(e.value) == (
+        f'{path}: kb server needs [store] adapter = "postgres"; '
+        "the git store serves the kb on one machine"
+    )
+    assert not (tmp_path / "kb-store").exists()
+
+
 def _dispute_on(store: Store, topic: str) -> Dispute:
     """An open team:platform dispute with no owner, over two items on `topic` that Carol (p3)
     wrote: without an owners entry, routing would name her, its scope's top author."""
