@@ -507,6 +507,31 @@ def test_the_store_names_its_secret_variable(tmp_path: Path) -> None:
     assert load_config(tmp_path).store.secret_env == "TEAM_KB_SECRET"
 
 
+def test_git_is_a_store_adapter(tmp_path: Path) -> None:
+    # kb init --adapter git writes the git store's kb.toml: its two [store] lines differ.
+    (tmp_path / CONFIG_FILENAME).write_text(default_config_toml("git"))
+    store = load_config(tmp_path).store
+    assert (store.adapter, store.path) == ("git", "kb-store")
+    sqlite_lines = default_config_toml().splitlines(keepends=True)
+    git_lines = default_config_toml("git").splitlines(keepends=True)
+    assert len(git_lines) == len(sqlite_lines)
+    changed = [(a, b) for a, b in zip(sqlite_lines, git_lines, strict=True) if a != b]
+    assert changed == [
+        ('adapter = "sqlite"\n', 'adapter = "git"\n'),
+        ('path = "kb.sqlite"\n', 'path = "kb-store"\n'),
+    ]
+    assert default_config_toml("sqlite") == default_config_toml()
+    # Another adapter is refused, naming the option and never the value.
+    (tmp_path / CONFIG_FILENAME).write_text('[store]\nadapter = "hg"\n')
+    present = "hg" in (tmp_path / CONFIG_FILENAME).read_text()
+    assert present  # the positive control: the value is in the kb.toml being loaded
+    with pytest.raises(ConfigError, match=r"store\.adapter: ") as info:
+        load_config(tmp_path)
+    message = str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+    named = "hg" in message
+    assert not named
+
+
 def test_questions_settings_default_and_validate(tmp_path: Path) -> None:
     (tmp_path / CONFIG_FILENAME).write_text(default_config_toml())
     cfg = load_config(tmp_path)

@@ -15,6 +15,7 @@ dependencies = [
 [project.optional-dependencies]
 serve = ["mcp>=2.3,<3"]
 postgres = ["hivewise-postgres"]
+git = ["hivewise-git"]
 server = ["hivewise-server"]
 
 [project.scripts]

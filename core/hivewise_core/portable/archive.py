@@ -22,6 +22,7 @@ from hivewise_core.errors import NotAuthorised, PortableError
 from hivewise_core.ingest_context import audit, tombstoned
 from hivewise_core.portable import layout
 from hivewise_core.portable.layout import (
+    LAYOUT,
     Manifest,
     file_hashes,
     manifest_mac,
@@ -84,7 +85,7 @@ def export_store(
     counts = _counts(snapshot)
     unsealed = Manifest(
         format="hivewise-export",
-        layout=1,
+        layout=LAYOUT,
         kind="operator",
         created_at=now,
         schema_version=SCHEMA_VERSION,

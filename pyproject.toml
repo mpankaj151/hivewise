@@ -13,6 +13,7 @@ members = [
   "core",
   "adapters/sqlite",
   "adapters/postgres",
+  "adapters/git",
   "connectors",
   "harvester",
   "evals",
@@ -23,6 +24,7 @@ members = [
 hivewise-core = { workspace = true }
 hivewise-sqlite = { workspace = true }
 hivewise-postgres = { workspace = true }
+hivewise-git = { workspace = true }
 hivewise-connectors = { workspace = true }
 hivewise-harvester = { workspace = true }
 hivewise-evals = { workspace = true }
@@ -37,6 +39,7 @@ dev = [
   "hivewise-core",
   "hivewise-sqlite",
   "hivewise-postgres",
+  "hivewise-git",
   "hivewise-connectors",
   "hivewise-harvester",
   "hivewise-evals",
@@ -48,6 +51,7 @@ testpaths = [
   "core/tests",
   "adapters/sqlite/tests",
   "adapters/postgres/tests",
+  "adapters/git/tests",
   "connectors/tests",
   "harvester/tests",
   "evals/tests",
@@ -68,6 +72,7 @@ known-first-party = [
   "hivewise_core",
   "hivewise_sqlite",
   "hivewise_postgres",
+  "hivewise_git",
   "hivewise_connectors",
   "hivewise_harvester",
   "hivewise_evals",
@@ -81,12 +86,13 @@ packages = [
   "hivewise_core",
   "hivewise_sqlite",
   "hivewise_postgres",
+  "hivewise_git",
   "hivewise_connectors",
   "hivewise_harvester",
   "hivewise_evals",
   "hivewise_server",
 ]
-mypy_path = "core:adapters/sqlite:adapters/postgres:connectors:harvester:evals:server"
+mypy_path = "core:adapters/sqlite:adapters/postgres:adapters/git:connectors:harvester:evals:server"
 
 [[tool.mypy.overrides]]
 module = ["sqlite_vec", "rfc8785"]

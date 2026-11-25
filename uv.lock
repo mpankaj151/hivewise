@@ -12,6 +12,7 @@ members = [
     "hivewise-connectors",
     "hivewise-core",
     "hivewise-evals",
+    "hivewise-git",
     "hivewise-harvester",
     "hivewise-postgres",
     "hivewise-server",
@@ -359,6 +360,17 @@ requires-dist = [
 ]
 
 [[package]]
+name = "hivewise-git"
+version = "0.1.0"
+source = { editable = "adapters/git" }
+dependencies = [
+    { name = "hivewise-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "hivewise-core", editable = "core" }]
+
+[[package]]
 name = "hivewise-harvester"
 version = "0.1.0"
 source = { editable = "harvester" }
@@ -371,6 +383,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+git = [
+    { name = "hivewise-git" },
+]
 postgres = [
     { name = "hivewise-postgres" },
 ]
@@ -385,6 +400,7 @@ server = [
 requires-dist = [
     { name = "hivewise-connectors", editable = "connectors" },
     { name = "hivewise-core", editable = "core" },
+    { name = "hivewise-git", marker = "extra == 'git'", editable = "adapters/git" },
     { name = "hivewise-postgres", marker = "extra == 'postgres'", editable = "adapters/postgres" },
     { name = "hivewise-server", marker = "extra == 'server'", editable = "server" },
     { name = "hivewise-sqlite", editable = "adapters/sqlite" },
@@ -392,7 +408,7 @@ requires-dist = [
     { name = "mcp", marker = "extra == 'serve'", specifier = ">=2.3,<3" },
     { name = "typer", specifier = ">=0.15,<1" },
 ]
-provides-extras = ["serve", "postgres", "server"]
+provides-extras = ["serve", "postgres", "git", "server"]
 
 [[package]]
 name = "hivewise-postgres"
@@ -465,6 +481,7 @@ dev = [
     { name = "hivewise-connectors" },
     { name = "hivewise-core" },
     { name = "hivewise-evals" },
+    { name = "hivewise-git" },
     { name = "hivewise-harvester" },
     { name = "hivewise-postgres" },
     { name = "hivewise-server" },
@@ -482,6 +499,7 @@ dev = [
     { name = "hivewise-connectors", editable = "connectors" },
     { name = "hivewise-core", editable = "core" },
     { name = "hivewise-evals", editable = "evals" },
+    { name = "hivewise-git", editable = "adapters/git" },
     { name = "hivewise-harvester", editable = "harvester" },
     { name = "hivewise-postgres", editable = "adapters/postgres" },
     { name = "hivewise-server", editable = "server" },

@@ -58,6 +58,14 @@ EXPIRY_SWEEP_EVERY = timedelta(minutes=10)
 # the escalation window is days, so every ten minutes is soon enough, and it reads every open
 # question's audit rows.
 QUESTION_SWEEP_EVERY = timedelta(minutes=10)
+# kb server's and kb worker's refusal of each store but Postgres (user decision U2-2), after
+# kb.toml's path: a fixed line for each adapter `[store] adapter` accepts.
+_NOT_POSTGRES: dict[str, str] = {
+    "sqlite": 'kb server needs [store] adapter = "postgres"; SQLite serves a single user',
+    "git": (
+        'kb server needs [store] adapter = "postgres"; the git store serves the kb on one machine'
+    ),
+}
 
 logger = logging.getLogger("hivewise_server")
 
@@ -109,21 +117,20 @@ class ServerContext:
         """The context of the server whose kb.toml is in `directory`.
 
         `[server]` and `[oidc]` are required, and, unless a store is injected, `[store]
-        adapter = "postgres"`: SQLite serves a single user, and only Postgres enforces the
-        scope filter a second time. That is checked before the session secret is read and
-        before any store opens. The secret must hold at least 32 bytes. Each error names a
-        section or a variable, never a value. The owners file is loaded once, without a
-        reroute; at startup a malformed one is a ConfigError naming its path and error type.
+        adapter = "postgres"`: SQLite serves a single user, the git store the kb on one
+        machine (user decision U2-2), and only Postgres enforces the scope filter a second
+        time. That is checked before the session secret is read and before any store opens.
+        The secret must hold at least 32 bytes. Each error names a section or a variable,
+        never a value. The owners file is loaded once, without a reroute; at startup a
+        malformed one is a ConfigError naming its path and error type.
         """
         config = load_config(directory)
         path = directory / CONFIG_FILENAME
         server, oidc = config.server, config.oidc
         if server is None or oidc is None:
             raise ConfigError(f"{path}: [server] and [oidc] are required by kb server")
-        if store is None and config.store.adapter == "sqlite":
-            raise ConfigError(
-                f'{path}: kb server needs [store] adapter = "postgres"; SQLite serves a single user'
-            )
+        if store is None and config.store.adapter != "postgres":
+            raise ConfigError(f"{path}: {_NOT_POSTGRES[config.store.adapter]}")
         name = server.session_secret_env
         secret = os.environ.get(name)
         if not secret:

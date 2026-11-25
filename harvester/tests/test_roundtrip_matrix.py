@@ -8,6 +8,11 @@ restore.
 The source is seeded with one of every record (`seed_everything`) and with the erasures M5's
 plan requires the matrix to hold (`seed_erasures`). The target is compared with the source's
 snapshot field by field, and then by behaviour: both answer the same reads alike.
+
+The adapters are memory, SQLite, Postgres and git, so each pair test runs 16 ordered pairs. A
+restore into git also survives the store's close and reopen, KB secret included, and the
+archive of a snapshot restored into any adapter is the snapshot's own archive byte for byte,
+but for the manifest and the one audit row the restore appends.
 """
 
 from __future__ import annotations
@@ -18,12 +23,14 @@ import shutil
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
 
+import hivewise_git.repos
 from hivewise_core.erasure import forget_person
 from hivewise_core.errors import ErasedPerson, PortableError, StoreError
 from hivewise_core.ingest_context import INGEST_READER, tombstoned
@@ -39,11 +46,13 @@ from hivewise_core.portable.layout import (
     item_paths,
     manifest_mac,
     read_manifest,
+    read_tree,
     record_json,
     scope_dir,
+    snapshot_from,
     write_tree,
 )
-from hivewise_core.records import Notice, NoticeKind, Principal
+from hivewise_core.records import AuditEvent, Notice, NoticeKind, Principal
 from hivewise_core.schema import (
     SCHEMA_VERSION,
     Item,
@@ -53,7 +62,7 @@ from hivewise_core.schema import (
     Status,
     new_item_id,
 )
-from hivewise_core.store import Reader, SearchQuery, Store
+from hivewise_core.store import Reader, SearchQuery, Store, StoreSnapshot
 from hivewise_core.testing.erasure import context
 from hivewise_core.testing.factories import (
     ALICE,
@@ -72,12 +81,13 @@ from hivewise_core.testing.portability import (
 )
 from hivewise_core.testing.sources import graph_of
 from hivewise_core.withdrawal import forget_item
+from hivewise_git.store import GitStore
+from hivewise_git.testing import _no_sync
 from hivewise_postgres.store import PgStore
 from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_sqlite.store import SqliteStore
 
-# M5b-2 adds "git".
-ADAPTERS = ("memory", "sqlite", "postgres")
+ADAPTERS = ("memory", "sqlite", "postgres", "git")
 
 # A token secret hash no other record holds, for the leak test's positive control.
 _CONTROL_HASH = "c4" * 32
@@ -93,10 +103,49 @@ _E = "Staging is rebuilt nightly."
 _R = "The old VPN is still in use."
 
 
+# How many git stores of this module are open, and the real `durable` while any is.
+_SYNCS_OFF: dict[str, Any] = {"open": 0, "real": None}
+
+
 @contextmanager
-def _opened(name: str, tmp_path: Path, embedder: Embedder, clock: FakeClock) -> Iterator[Store]:
-    """An empty store of the adapter `name`, closed afterwards. A Postgres store lives in a
-    fresh schema of its own, and skips the test cleanly without HIVEWISE_PG_DSN."""
+def _no_syncs() -> Iterator[None]:
+    """`hivewise_git.repos.durable` is `_no_sync` while any git store of this module is open
+    (ruling PF-3), and the real helper again once the last one closes, in whatever order they
+    close: a module-scoped source may close while a later-opened store is still open, which
+    a stack of saved values would undo out of order and leave patched for the session."""
+    if _SYNCS_OFF["open"] == 0:
+        _SYNCS_OFF["real"] = hivewise_git.repos.durable
+        hivewise_git.repos.durable = _no_sync
+    _SYNCS_OFF["open"] += 1
+    try:
+        yield
+    finally:
+        _SYNCS_OFF["open"] -= 1
+        if _SYNCS_OFF["open"] == 0:
+            hivewise_git.repos.durable = _SYNCS_OFF["real"]
+            _SYNCS_OFF["real"] = None
+
+
+@contextmanager
+def _git(root: Path, embedder: Embedder, clock: FakeClock) -> Iterator[GitStore]:
+    """The git store at `root`, made when missing, closed afterwards. Each open makes its own
+    `Git` (ruling T8-3). Its syncs are no-ops while it is open (ruling PF-3): the matrix
+    checks what a store holds, and the git adapter's own tests pin the syncs."""
+    with _no_syncs():
+        store = GitStore(root, embedder, clock=clock)
+        try:
+            yield store
+        finally:
+            store.close()
+
+
+@contextmanager
+def _opened(
+    name: str, tmp_path: Path, embedder: Embedder, clock: FakeClock, *, root: Path | None = None
+) -> Iterator[Store]:
+    """An empty store of the adapter `name`, closed afterwards; a git store at `root` when
+    given, so it can be opened again there. A Postgres store lives in a fresh schema of its
+    own, and skips the test cleanly without HIVEWISE_PG_DSN."""
     store: Store
     if name == "memory":
         store = MemoryStore(embedder, clock=clock)
@@ -112,12 +161,19 @@ def _opened(name: str, tmp_path: Path, embedder: Embedder, clock: FakeClock) -> 
         finally:
             store.close()
         return
-    with fresh_schema(require_dsn()) as dsn:
-        store = PgStore(dsn, embedder, clock=clock)
-        try:
+    if name == "postgres":
+        with fresh_schema(require_dsn()) as dsn:
+            store = PgStore(dsn, embedder, clock=clock)
+            try:
+                yield store
+            finally:
+                store.close()
+        return
+    if name == "git":
+        with _git(root or tmp_path / f"{uuid.uuid4().hex}.kb", embedder, clock) as store:
             yield store
-        finally:
-            store.close()
+        return
+    raise AssertionError("no such adapter")
 
 
 def _seeded(store: Store, clock: FakeClock) -> ErasedSeed:
@@ -129,6 +185,90 @@ def _secret(store: Store) -> str:
     """The store's KB secret."""
     __tracebackhide__ = True
     return store.get_meta().secret
+
+
+# --- sources seeded once for the module (controller ruling T12-1) ---------------------------
+
+
+@dataclass(frozen=True)
+class _Source:
+    """A source store seeded once for the module, left open for the tests' reads, which never
+    write to it (its KB secret is read from it, never held here). `snapshot` is taken before
+    the export, `archive` is its operator export, and `now` is its clock's time after the
+    export: each test's own clock starts there."""
+
+    store: Store
+    snapshot: StoreSnapshot
+    archive: Path
+    now: datetime
+    seed: ErasedSeed | None
+
+
+def _exported(store: Store, seed: ErasedSeed | None, out: Path, clock: FakeClock) -> _Source:
+    snapshot = store.snapshot()
+    _export(store, out, clock)
+    return _Source(store=store, snapshot=snapshot, archive=out, now=clock.now, seed=seed)
+
+
+def _source(
+    name: str,
+    factory: pytest.TempPathFactory,
+    seed: Callable[[Store, FakeClock], ErasedSeed | None],
+) -> Iterator[_Source]:
+    """The source of the adapter `name`, seeded through `seed` and exported. A git source is
+    closed after its seeding and opened again at its root, so it is read back from its
+    repositories, not from the memory it wrote through, and it must hold what it held."""
+    clock = FakeClock()
+    top = factory.mktemp(f"{name}-source")
+    root = top / "source.kb"
+    with _opened(name, top, FakeEmbedder(64), clock, root=root) as store:
+        seeded = seed(store, clock)
+        written = store.snapshot()
+        if name != "git":
+            yield _exported(store, seeded, top / "archive", clock)
+            return
+    with _git(root, FakeEmbedder(64), clock) as reopened:
+        reread = reopened.snapshot() == written
+        assert reread
+        yield _exported(reopened, seeded, top / "archive", clock)
+
+
+def _everything(store: Store, clock: FakeClock) -> ErasedSeed:
+    """`_seeded`, then a token whose secret hash is the leak test's positive control."""
+    seed = _seeded(store, clock)
+    store.put_token(make_token(secret_hash=_CONTROL_HASH), actor="seed")
+    return seed
+
+
+def _with_carol(store: Store, clock: FakeClock) -> None:
+    """`seed_everything`, then Carol's key, vote and notice (`_with_carols_records`)."""
+    seed_everything(store, clock)
+    _with_carols_records(store, clock)
+
+
+@pytest.fixture(scope="module")
+def everything(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[_Source]:
+    """The source `request.param` names, seeded with `_everything`, once for the module."""
+    yield from _source(request.param, tmp_path_factory, _everything)
+
+
+@pytest.fixture(scope="module")
+def carols(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[_Source]:
+    """The source `request.param` names, seeded with `_with_carol`, once for the module."""
+    yield from _source(request.param, tmp_path_factory, _with_carol)
+
+
+@pytest.fixture(scope="module")
+def edged(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[_Source]:
+    """The source `request.param` names, holding the edge UTC times (`_with_edges`), once
+    for the module."""
+    yield from _source(request.param, tmp_path_factory, _with_edges)
 
 
 def _export(store: Store, out: Path, clock: FakeClock) -> None:
@@ -200,20 +340,25 @@ def _leaks(secret: str, stored: bytes, names: str) -> list[bool]:
     return [form in stored for form in forms] + [form in named for form in forms]
 
 
-@pytest.mark.parametrize("source_name", ADAPTERS)
+def _erased_seed(source: _Source) -> ErasedSeed:
+    assert source.seed is not None
+    return source.seed
+
+
+@pytest.mark.parametrize("everything", ADAPTERS, indirect=True)
 @pytest.mark.parametrize("target_name", ADAPTERS)
-def test_export_then_import_is_lossless(source_name: str, target_name: str, tmp_path: Path) -> None:
-    clock = FakeClock()
-    with (
-        _opened(source_name, tmp_path, FakeEmbedder(64), clock) as source,
-        _opened(target_name, tmp_path, FakeEmbedder(64), clock) as target,
-    ):
-        seed = _seeded(source, clock)
-        snap = source.snapshot()
-        _export(source, tmp_path / "a", clock)
-        restore_store(target, tmp_path / "a", secret=_secret(source), actor="op")
+def test_export_then_import_is_lossless(
+    everything: _Source, target_name: str, tmp_path: Path
+) -> None:
+    source, seed, snap = everything.store, _erased_seed(everything), everything.snapshot
+    clock = FakeClock(start=everything.now)
+    with _opened(target_name, tmp_path, FakeEmbedder(64), clock) as target:
+        restore_store(target, everything.archive, secret=_secret(source), actor="op")
 
         assert_restored(snap, target)
+        # The KB secret and the embedder's model and dimension came across.
+        same_meta = target.get_meta() == source.get_meta()
+        assert same_meta
         servable = _servable(source)
         assert _behaviour(target, seed, servable) == _behaviour(source, seed, servable)
         # The probes find what the seed wrote, so the comparison above is not of empty reads.
@@ -253,21 +398,97 @@ def test_export_then_import_is_lossless(source_name: str, target_name: str, tmp_
         target.put_key(make_key(seed.recreated, public_key="M" * 43), actor="op")
 
 
-@pytest.mark.parametrize("source_name", ADAPTERS)
-def test_an_archive_holds_no_secret_of_any_adapter(source_name: str, tmp_path: Path) -> None:
-    clock = FakeClock()
-    with _opened(source_name, tmp_path, FakeEmbedder(64), clock) as source:
-        _seeded(source, clock)
-        source.put_token(make_token(secret_hash=_CONTROL_HASH), actor="seed")
-        _export(source, tmp_path / "a", clock)
-        root = tmp_path / "a"
-        paths = sorted(root.rglob("*"))
-        stored = b"".join(path.read_bytes() for path in paths if path.is_file())
-        names = "\n".join(str(path.relative_to(root)) for path in paths)
-        leaks = _leaks(_secret(source), stored, names)
+@pytest.mark.parametrize("everything", ADAPTERS, indirect=True)
+def test_an_archive_holds_no_secret_of_any_adapter(everything: _Source) -> None:
+    # `_everything` put a token with the control hash before the export.
+    root = everything.archive
+    paths = sorted(root.rglob("*"))
+    stored = b"".join(path.read_bytes() for path in paths if path.is_file())
+    names = "\n".join(str(path.relative_to(root)) for path in paths)
+    leaks = _leaks(_secret(everything.store), stored, names)
     found = _CONTROL_HASH.encode() in stored
     assert found
     assert leaks == [False] * 10
+
+
+@pytest.mark.parametrize("everything", ADAPTERS, indirect=True)
+def test_a_restore_into_git_survives_a_reopen(everything: _Source, tmp_path: Path) -> None:
+    source, seed, before = everything.store, _erased_seed(everything), everything.snapshot
+    clock = FakeClock(start=everything.now)
+    root = tmp_path / "restored.kb"
+    with _git(root, FakeEmbedder(64), clock) as target:
+        # Positive control: a new git store makes a KB secret of its own, so the check
+        # after the reopen fails unless the restore's secret reached the disk.
+        fresh = _secret(target) != _secret(source)
+        assert fresh
+        restore_store(target, everything.archive, secret=_secret(source), actor="op")
+        assert_restored(before, target)
+    with _git(root, FakeEmbedder(64), clock) as reopened:
+        assert_restored(before, reopened)
+        same = _secret(reopened) == _secret(source)
+        assert same
+        servable = _servable(source)
+        assert servable != []
+        assert _behaviour(reopened, seed, servable) == _behaviour(source, seed, servable)
+        # The erased-person guard holds on the reopened store: the erased set came from disk.
+        with pytest.raises(ErasedPerson):
+            reopened.put_key(make_key(seed.erased, public_key="I" * 43), actor="op")
+
+
+def _files(root: Path) -> dict[str, bytes]:
+    """Every file under `root`, by its relative path."""
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+@pytest.mark.parametrize("target_name", ADAPTERS)
+def test_an_archive_is_the_same_from_every_adapter(target_name: str, tmp_path: Path) -> None:
+    """The archive of a seeded memory store's snapshot restored into `target_name` is the
+    memory store's own archive, taken with the same `now`: the same paths, and every file but
+    manifest.json the same bytes, except that the audit files end with the one row `restore`
+    appends (ruling PF-9; export writes no row into its own archive). Each adapter equal to
+    the one archive makes all four equal."""
+    clock = FakeClock()
+    with (
+        _opened("memory", tmp_path, FakeEmbedder(64), clock) as source,
+        _opened(target_name, tmp_path, FakeEmbedder(64), clock) as target,
+    ):
+        _seeded(source, clock)
+        snap = source.snapshot()
+        now = clock.now
+        export_store(source, tmp_path / "source", runner="p0", graph=graph_of(source), now=now)
+        target.restore(snap, actor="op", secret=_secret(source))
+        export_store(target, tmp_path / "target", runner="p0", graph=graph_of(target), now=now)
+
+    held, written = _files(tmp_path / "source"), _files(tmp_path / "target")
+    assert sorted(written) == sorted(held)
+    manifests = [read_manifest(tmp_path / name).files for name in ("source", "target")]
+    assert sorted(manifests[1]) == sorted(manifests[0])
+    audit = sorted(path for path in held if PurePosixPath(path).parent.name == "audit")
+    assert len(audit) > 1  # records/ and scope directories both hold audit rows
+    for path in sorted(held):
+        if path != MANIFEST and path not in audit:
+            assert written[path] == held[path], path
+    tails: list[str] = []
+    for path in audit:
+        assert written[path].startswith(held[path]), path
+        tails.extend(written[path][len(held[path]) :].decode().splitlines())
+
+    # The rows restore is specified to append: one, read from the clock once, by the actor,
+    # for no one and naming nothing, numbered after the snapshot's rows.
+    restore = AuditEvent(
+        time=now, actor="op", on_behalf_of=None, action="restore", item_id=None, related_id=None
+    )
+    expected = {"event": restore.model_dump(mode="json"), "n": len(snap.audit)}
+    assert [json.loads(line) for line in tails] == [expected]
+    root = tmp_path / "target"
+    archived = snapshot_from(read_tree(root, read_manifest(root)))
+    assert snap.audit != []
+    assert archived.audit[: len(snap.audit)] == snap.audit
+    assert archived.audit[len(snap.audit) :] == [restore]
 
 
 def _claims(store: Store) -> list[str]:
@@ -304,21 +525,16 @@ def _with_carols_records(store: Store, clock: FakeClock) -> None:
     clock.tick(minutes=1)
 
 
-@pytest.mark.parametrize("source_name", ADAPTERS)
+@pytest.mark.parametrize("carols", ADAPTERS, indirect=True)
 @pytest.mark.parametrize("target_name", ADAPTERS)
 @pytest.mark.parametrize("erasure", ["forget", "forget_merged", "forget_person"])
 def test_an_archive_taken_before_an_erasure_brings_nothing_back(
-    source_name: str, target_name: str, erasure: str, tmp_path: Path
+    carols: _Source, target_name: str, erasure: str, tmp_path: Path
 ) -> None:
-    clock = FakeClock()
-    before = tmp_path / "before"
-    with (
-        _opened(source_name, tmp_path, FakeEmbedder(64), clock) as source,
-        _opened(target_name, tmp_path, FakeEmbedder(64), clock) as store,
-    ):
-        seed_everything(source, clock)
-        _with_carols_records(source, clock)
-        _export(source, before, clock)
+    # The archive was taken of a source `_with_carol` seeded; only the target is written to.
+    source, before = carols.store, carols.archive
+    clock = FakeClock(start=carols.now)
+    with _opened(target_name, tmp_path, FakeEmbedder(64), clock) as store:
         restore_store(store, before, secret=_secret(source), actor="op")
 
         # Positive control: the restored store holds Carol's records, so the probes of their
@@ -489,32 +705,49 @@ def test_an_import_refuses_a_time_that_overflows_utc(store_name: str, tmp_path: 
         assert first.astimezone(UTC).year == 1
 
 
-@pytest.mark.parametrize("source_name", ADAPTERS)
+def _with_edges(store: Store, clock: FakeClock) -> None:
+    """The team's persons, and a candidate dated at each of `_EDGES`."""
+    for person in TEAM_PERSONS:  # p0, the admin who exports
+        store.put_person(person, actor="seed")
+    for n, text in enumerate(_EDGES):
+        moment = datetime.fromisoformat(text)
+        item = make_item(
+            Status.CANDIDATE,
+            claim=f"Edge claim number {n}.",
+            valid_from=moment,
+            sources=[Source(type="session", link="s://e", excerpt="e", captured_at=moment)],
+        )
+        store.put_candidate(item)
+
+
+def _years(snapshot: StoreSnapshot) -> list[int]:
+    """Each item's valid_from year and source capture year, sorted."""
+    return sorted(
+        moment.astimezone(UTC).year
+        for item in snapshot.items
+        for moment in (item.core.valid_from, *(source.captured_at for source in item.core.sources))
+    )
+
+
+@pytest.mark.parametrize("edged", ADAPTERS, indirect=True)
 @pytest.mark.parametrize("target_name", ADAPTERS)
 def test_the_edge_utc_times_round_trip_losslessly(
-    source_name: str, target_name: str, tmp_path: Path
+    edged: _Source, target_name: str, tmp_path: Path
 ) -> None:
-    clock = FakeClock()
-    with (
-        _opened(source_name, tmp_path, FakeEmbedder(64), clock) as source,
-        _opened(target_name, tmp_path, FakeEmbedder(64), clock) as target,
-    ):
-        for person in TEAM_PERSONS:  # p0, the admin who exports
-            source.put_person(person, actor="seed")
-        for n, text in enumerate(_EDGES):
-            moment = datetime.fromisoformat(text)
-            item = make_item(
-                Status.CANDIDATE,
-                claim=f"Edge claim number {n}.",
-                valid_from=moment,
-                sources=[Source(type="session", link="s://e", excerpt="e", captured_at=moment)],
-            )
-            source.put_candidate(item)
-        snap = source.snapshot()
-        assert sorted(item.core.valid_from.year for item in snap.items) == [1, 9999]
-        _export(source, tmp_path / "a", clock)
-        restore_store(target, tmp_path / "a", secret=_secret(source), actor="op")
+    snap = edged.snapshot
+    # A git source was read back from its repositories before this snapshot was taken.
+    assert _years(snap) == [1, 1, 9999, 9999]
+    clock = FakeClock(start=edged.now)
+    root = tmp_path / "target.kb"
+    with _opened(target_name, tmp_path, FakeEmbedder(64), clock, root=root) as target:
+        restore_store(target, edged.archive, secret=_secret(edged.store), actor="op")
         assert_restored(snap, target)
+    if target_name == "git":
+        # A git store answers from memory until it is opened again: read the times back
+        # from its repositories.
+        with _git(root, FakeEmbedder(64), clock) as reopened:
+            assert_restored(snap, reopened)
+            assert _years(reopened.snapshot()) == [1, 1, 9999, 9999]
 
 
 def _resealed(root: Path, secret: str) -> None:

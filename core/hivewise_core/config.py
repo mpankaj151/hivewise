@@ -43,14 +43,15 @@ class _Section(BaseModel):
 
 
 class StoreConfig(_Section):
-    """Where items are kept: this person's own SQLite file, or the team's Postgres store.
+    """Where items are kept: this person's own SQLite file or git store, or the team's
+    Postgres store. For SQLite `path` names the file, for git the store's directory.
 
     The DSN is never written here: `dsn_env` names the environment variable holding it.
     `app_role` names the Postgres role the store runs as: one per deployment when several
     share a cluster, each with its own non-superuser login (see `grant_app_role`).
     """
 
-    adapter: Literal["sqlite", "postgres"] = "sqlite"
+    adapter: Literal["sqlite", "postgres", "git"] = "sqlite"
     path: str = "kb.sqlite"
     dsn_env: str = "HIVEWISE_PG_DSN"
     app_role: str = Field(default="hivewise_app", pattern=r"^[a-z_][a-z0-9_]{0,62}$")
@@ -496,12 +497,18 @@ def missing_transport_section(config: Config) -> str | None:
     return None
 
 
-def default_config_toml() -> str:
+# The store `kb init --adapter` writes into kb.toml: each adapter's `path`.
+_INIT_STORE_PATHS: dict[str, str] = {"sqlite": "kb.sqlite", "git": "kb-store"}
+
+
+def default_config_toml(adapter: Literal["sqlite", "git"] = "sqlite") -> str:
+    """The kb.toml `kb init` writes. For `"git"` only the `[store]` `adapter` and `path`
+    lines differ: the git store is the directory `kb-store`."""
     return (
         "# Hivewise configuration. See docs/superpowers/specs for what each role does.\n"
         "[store]\n"
-        'adapter = "sqlite"\n'
-        'path = "kb.sqlite"\n'
+        f'adapter = "{adapter}"\n'
+        f'path = "{_INIT_STORE_PATHS[adapter]}"\n'
         'dsn_env = "HIVEWISE_PG_DSN"  # environment variable holding the Postgres DSN when '
         'adapter = "postgres"\n'
         'app_role = "hivewise_app"  # one role per deployment when several share a Postgres '

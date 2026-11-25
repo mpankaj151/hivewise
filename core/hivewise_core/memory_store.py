@@ -6,7 +6,7 @@ import copy
 import secrets
 import uuid
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -119,6 +119,56 @@ class _Row:
     vector: list[float]
 
 
+def _state_of(snapshot: StoreSnapshot, vector_of: Mapping[str, list[float]]) -> dict[str, object]:
+    """Every state attribute a snapshot fills, by attribute name, as restore and load_state
+    assign them: all but _on_behalf_of and the configuration (_NOT_STATE). Each item with its
+    merged sources and corroborations in `merged_in_order`'s order and the vector `vector_of`
+    gives its id; the keys and audit rows the snapshot holds, and nothing the store held.
+    restore replaces _keys and _audit with its merged ones; nothing else differs."""
+    merged, corroborations = merged_in_order(snapshot)
+    merged_of: dict[str, list[MergedSource]] = {}
+    for target_id, merged_source in merged:
+        merged_of.setdefault(target_id, []).append(merged_source)
+    corroborations_of: dict[str, list[Corroboration]] = {}
+    for target_id, corroboration in corroborations:
+        corroborations_of.setdefault(target_id, []).append(corroboration)
+    rows = {
+        item.core.id: _Row(
+            item=item.model_copy(
+                update={
+                    "merged_sources": merged_of.get(item.core.id, []),
+                    "corroborated_by": corroborations_of.get(item.core.id, []),
+                }
+            ),
+            vector=vector_of[item.core.id],
+        )
+        for item in snapshot.items
+    }
+    votes: dict[str, dict[str, Vote]] = {}
+    for vote in snapshot.votes:
+        votes.setdefault(vote.item_id, {})[vote.principal.id] = vote
+    merge_order = [entry.entry_id for _, entry in merged] + [
+        entry.entry_id for _, entry in corroborations
+    ]
+    return {
+        "_rows": rows,
+        "_merge_order": merge_order,
+        "_votes": votes,
+        "_tombstones": {stone.keyed_hash: stone for stone in snapshot.tombstones},
+        "_cursors": {(c.connector, c.scope): c for c in snapshot.cursors},
+        "_persons": {person.person_id: person for person in snapshot.persons},
+        "_keys": {key.key_id: key for key in snapshot.keys},
+        "_tokens": {token.token_id: token for token in snapshot.tokens},
+        "_disputes": {dispute.id: dispute for dispute in snapshot.disputes},
+        "_notices": {notice.id: notice for notice in snapshot.notices},
+        "_source_states": {state.name: state for state in snapshot.source_states},
+        "_outbox": {message.id: message for message in snapshot.messages},
+        "_needs_review": {chunk.id: chunk for chunk in snapshot.needs_review},
+        "_erased": set(snapshot.erased),
+        "_audit": list(snapshot.audit),
+    }
+
+
 class MemoryStore(ActingFor):
     def __init__(self, embedder: Embedder, *, clock: Clock | None = None) -> None:
         self._embedder = embedder
@@ -163,10 +213,16 @@ class MemoryStore(ActingFor):
         Writes apply as they are made, so reads inside see them. Every state attribute (all but
         _NOT_STATE) is deep-copied on entry and restored when an exception leaves the block.
         Batches do not nest.
+
+        Each row is copied but its vector is shared (ruling FW-1): the store never changes a
+        vector in place, only puts a new list in a row or a new row in `_rows`, so a rolled-back
+        row's vector is the one it had. Copying every vector cost most of a write at 10,000
+        items of 1,536 dimensions.
         """
         if self._in_batch:
             raise StoreError("batches do not nest")
-        saved = copy.deepcopy({k: v for k, v in vars(self).items() if k not in _NOT_STATE})
+        shared: dict[int, object] = {id(row.vector): row.vector for row in self._rows.values()}
+        saved = copy.deepcopy({k: v for k, v in vars(self).items() if k not in _NOT_STATE}, shared)
         self._in_batch = True
         try:
             yield
@@ -722,54 +778,59 @@ class MemoryStore(ActingFor):
         restore_checks(snapshot, secret)
         claims = [item.core.claim for item in snapshot.items]
         vectors = self._embedder.embed(claims) if claims else []
-        merged, corroborations = merged_in_order(snapshot)
-        merged_of: dict[str, list[MergedSource]] = {}
-        for target_id, merged_source in merged:
-            merged_of.setdefault(target_id, []).append(merged_source)
-        corroborations_of: dict[str, list[Corroboration]] = {}
-        for target_id, corroboration in corroborations:
-            corroborations_of.setdefault(target_id, []).append(corroboration)
-        rows = {
-            item.core.id: _Row(
-                item=item.model_copy(
-                    update={
-                        "merged_sources": merged_of.get(item.core.id, []),
-                        "corroborated_by": corroborations_of.get(item.core.id, []),
-                    }
-                ),
-                vector=vector,
-            )
-            for item, vector in zip(snapshot.items, vectors, strict=True)
-        }
-        votes: dict[str, dict[str, Vote]] = {}
-        for vote in snapshot.votes:
-            votes.setdefault(vote.item_id, {})[vote.principal.id] = vote
-        keys = {**self._keys, **{key.key_id: key for key in snapshot.keys}}
-        merge_order = [entry.entry_id for _, entry in merged] + [
-            entry.entry_id for _, entry in corroborations
-        ]
+        state = _state_of(
+            snapshot,
+            {item.core.id: vector for item, vector in zip(snapshot.items, vectors, strict=True)},
+        )
+        # Restore keeps the key records and audit rows an empty store may already hold.
+        state["_keys"] = {**self._keys, **{key.key_id: key for key in snapshot.keys}}
         audit = [*self._audit, *snapshot.audit]
         if self._holds_records():
             raise StoreError(RESTORE_NEEDS_AN_EMPTY_STORE)
         # The clock is read once, for the restore row, after every other record is built.
         audit.append(self._audit_event(actor, "restore", None))
+        state["_audit"] = audit
         meta = self._meta if secret is None else self._meta.replace(secret=secret)
-        self._rows = rows
-        self._merge_order = merge_order
-        self._votes = votes
-        self._tombstones = {stone.keyed_hash: stone for stone in snapshot.tombstones}
-        self._cursors = {(c.connector, c.scope): c for c in snapshot.cursors}
-        self._persons = {person.person_id: person for person in snapshot.persons}
-        self._keys = keys
-        self._tokens = {token.token_id: token for token in snapshot.tokens}
-        self._disputes = {dispute.id: dispute for dispute in snapshot.disputes}
-        self._notices = {notice.id: notice for notice in snapshot.notices}
-        self._source_states = {state.name: state for state in snapshot.source_states}
-        self._outbox = {message.id: message for message in snapshot.messages}
-        self._needs_review = {chunk.id: chunk for chunk in snapshot.needs_review}
-        self._erased = set(snapshot.erased)
-        self._audit = audit
+        vars(self).update(state)
         self._meta = meta
+
+    def load_state(
+        self,
+        snapshot: StoreSnapshot,
+        *,
+        meta: KBMeta,
+        vectors: Mapping[str, Sequence[float]],
+    ) -> list[str]:
+        """Replace everything the store holds with `snapshot`'s records, as given, and its
+        KBMeta with `meta`; the ids of the items whose claims were embedded, sorted.
+
+        It audits nothing and reads no clock. It checks nothing but `restore_checks` with the
+        erased ids left out, and then, of the erased ids, only that none is listed twice and
+        none has a Person: `erasable_ids` is not run, since `delete_person` erases any id a
+        Person had. An item's vector is `vectors[id]` when given; the claims of the others
+        are embedded in one `embed` call. The person an `acting_for` block acts for is kept.
+        Refused inside a batch. A failure changes nothing: the new state is built in local
+        variables and assigned at the end.
+        """
+        if self._in_batch:
+            raise StoreError("load_state does not run inside a batch")
+        restore_checks(snapshot.model_copy(update={"erased": []}), None)
+        if len(set(snapshot.erased)) != len(snapshot.erased):
+            raise StoreError("restore refuses two records under one id")
+        if not {person.person_id for person in snapshot.persons}.isdisjoint(snapshot.erased):
+            raise StoreError("restore refuses an erased id that has a person record")
+        missing = [item for item in snapshot.items if item.core.id not in vectors]
+        made = self._embedder.embed([item.core.claim for item in missing]) if missing else []
+        vector_of = {item_id: list(vector) for item_id, vector in vectors.items()}
+        vector_of.update((item.core.id, vector) for item, vector in zip(missing, made, strict=True))
+        # Every state attribute but _on_behalf_of, keys and audit rows the snapshot's alone.
+        vars(self).update(_state_of(snapshot, vector_of))
+        self._meta = meta
+        return sorted(item.core.id for item in missing)
+
+    def vectors(self) -> dict[str, list[float]]:
+        """Every item's vector, by item id."""
+        return {item_id: list(row.vector) for item_id, row in self._rows.items()}
 
     def counts_by_status(self, reader: Reader | None = None) -> dict[str, int]:
         items = [row.item for row in self._rows.values()]
