@@ -46,10 +46,18 @@ from hivewise_git.testing import (
     _LEFTOVERS,
     CrashingGit,
     Plant,
+    _commits,
     _Crash,
+    _crash_on,
+    _head,
     _idx_less,
+    _journal,
+    _main_of,
+    _message,
     _objects,
     _plant_orphan,
+    _refs,
+    _root,
     _save_pack,
 )
 
@@ -66,14 +74,6 @@ SECOND = {KEY: '{"k": 2}\n', ITEM: "claim two\n"}
 @pytest.fixture
 def git(tmp_path: Path) -> Git:
     return Git(tmp_path / "home")
-
-
-def _root(tmp_path: Path, name: str = "kb") -> Path:
-    """A store's root holding only its `local/` directory (0700)."""
-    root = tmp_path / name
-    root.mkdir()
-    (root / LOCAL).mkdir(mode=0o700)
-    return root
 
 
 @pytest.fixture
@@ -101,28 +101,8 @@ def _within(seconds: float) -> Iterator[None]:
         signal.signal(signal.SIGALRM, previous)
 
 
-def _head(git: Git, repo: Path) -> str | None:
-    done = git.run(repo, "rev-parse", "-q", "--verify", MAIN, ok=(0, 1))
-    return done.stdout.decode().strip() or None
-
-
-def _commits(git: Git, repo: Path) -> list[str]:
-    if _head(git, repo) is None:
-        return []
-    return git.run(repo, "rev-list", MAIN).stdout.decode().split()
-
-
 def _names(git: Git, repo: Path) -> list[str]:
     return git.run(repo, "ls-tree", "-r", "--name-only", MAIN).stdout.decode().split()
-
-
-def _message(git: Git, repo: Path, commit: str) -> str:
-    text = git.run(repo, "cat-file", "commit", commit).stdout.decode()
-    return text.split("\n\n", 1)[1]
-
-
-def _refs(git: Git, repo: Path) -> list[str]:
-    return git.run(repo, "for-each-ref", "--format=%(refname)").stdout.decode().split()
 
 
 def _state(root: Path, git: Git) -> tuple[dict[str, str], dict[Path, list[str]], int]:
@@ -147,22 +127,6 @@ def _held(root: Path, git: Git, text: bytes) -> bool:
     return any(text in _objects(git, repo) for repo in RepoSet(root, git).repositories())
 
 
-def _journal(root: Path) -> dict[str, Any]:
-    loaded: dict[str, Any] = json.loads((root / JOURNAL).read_text())
-    return loaded
-
-
-def _main_of(repo: Path) -> str:
-    """The branch tip, read from the files (a planted entry may redirect git itself)."""
-    loose = repo / ".git" / MAIN
-    if loose.exists():
-        return loose.read_text().strip()
-    for line in (repo / ".git" / "packed-refs").read_text().splitlines():
-        if line.endswith(f" {MAIN}"):
-            return line.split(" ")[0]
-    raise AssertionError("no main")
-
-
 def _damaged(action: Callable[[], object]) -> StoreError:
     with pytest.raises(StoreError) as found:
         action()
@@ -171,10 +135,6 @@ def _damaged(action: Callable[[], object]) -> StoreError:
     quoted = "zebrafish" in str(found.value)
     assert not quoted
     return found.value
-
-
-def _crash_on(command: str, count: int) -> Callable[[int, Path, tuple[str, ...]], bool]:
-    return lambda n, repo, args: args[0] == command and n == count
 
 
 def _item(i: int) -> str:

@@ -8,17 +8,87 @@ must clear. `CrashingGit` stands in for a process killed at a chosen git call.
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import stat
+import zlib
 from collections.abc import Callable, Collection
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from hivewise_git.git import Done, Git
-from hivewise_git.repos import MAIN, PACK_FILE
+from hivewise_git.repos import JOURNAL, LOCAL, MAIN, PACK_FILE
 
 Plant = Callable[[Git, Path, str], Path]
+
+
+def _root(tmp_path: Path, name: str = "kb") -> Path:
+    """A store's root holding only its `local/` directory (0700)."""
+    root = tmp_path / name
+    root.mkdir()
+    (root / LOCAL).mkdir(mode=0o700)
+    return root
+
+
+def _head(git: Git, repo: Path) -> str | None:
+    """The repository's `main`; None when it is unborn."""
+    done = git.run(repo, "rev-parse", "-q", "--verify", MAIN, ok=(0, 1))
+    return done.stdout.decode().strip() or None
+
+
+def _commits(git: Git, repo: Path) -> list[str]:
+    """Every commit reachable from `main`, newest first."""
+    if _head(git, repo) is None:
+        return []
+    return git.run(repo, "rev-list", MAIN).stdout.decode().split()
+
+
+def _message(git: Git, repo: Path, commit: str) -> str:
+    """A commit's message: its text after the first blank line."""
+    text = git.run(repo, "cat-file", "commit", commit).stdout.decode()
+    return text.split("\n\n", 1)[1]
+
+
+def _refs(git: Git, repo: Path) -> list[str]:
+    """Every ref's name, as `for-each-ref` lists them."""
+    return git.run(repo, "for-each-ref", "--format=%(refname)").stdout.decode().split()
+
+
+def _journal(root: Path) -> dict[str, Any]:
+    """The store's journal, as it stands on disk."""
+    loaded: dict[str, Any] = json.loads((root / JOURNAL).read_text())
+    return loaded
+
+
+def _main_of(repo: Path) -> str:
+    """The branch tip, read from the files (a planted entry may redirect git itself)."""
+    loose = repo / ".git" / MAIN
+    if loose.exists():
+        return loose.read_text().strip()
+    for line in (repo / ".git" / "packed-refs").read_text().splitlines():
+        if line.endswith(f" {MAIN}"):
+            return line.split(" ")[0]
+    raise AssertionError("no main")
+
+
+def _crash_on(command: str, count: int) -> Callable[[int, Path, tuple[str, ...]], bool]:
+    """`CrashingGit`'s `when` for the `count`th call of `command`."""
+    return lambda n, repo, args: args[0] == command and n == count
+
+
+def _inflated(path: Path) -> bytes:
+    """What inflates at every offset of a file's bytes: a pack's objects, read without its
+    `.idx`."""
+    data = path.read_bytes()
+    found: list[bytes] = []
+    for i in range(len(data)):
+        try:
+            found.append(zlib.decompressobj().decompress(data[i:]))
+        except zlib.error:
+            continue
+    return b"".join(found)
 
 
 class _Crash(BaseException):

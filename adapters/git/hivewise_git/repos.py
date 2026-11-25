@@ -13,6 +13,10 @@ The store's root is the repository of `records/`, and each scope's repository is
 6. the working tree is written; 7. the new secret is renamed in; 8. the generation rises and
    the journal goes; 9. a repository holding too many packs is repacked.
 
+A batch that removes something is a rewrite: in each repository it touches, step 2 also makes a
+root commit of the staged tree, and between steps 7 and 8 the rewrite clean-up deletes every
+ref but `main` and prunes every other object, so nothing it removed survives anywhere in git.
+
 A failure before step 4 undoes the batch; one after it finishes the batch (`recover`). Every
 repository is reached only through the walk: each directory from the root to it is a real
 directory (no link), and its `.git` holds only what the store itself makes (`_check_git`). The
@@ -396,12 +400,14 @@ class _Journal:
     rewrite: bool
 
 
-def _journal(phase: Phase, name: str, entries: Mapping[str, _Entry]) -> dict[str, object]:
+def _journal(
+    phase: Phase, name: str, entries: Mapping[str, _Entry], rewrite: bool
+) -> dict[str, object]:
     repos = {
         repo: {"old": entry.old, "new": entry.new, "made": entry.made}
         for repo, entry in entries.items()
     }
-    return {"phase": phase, "batch": name, "repos": repos}
+    return {"phase": phase, "batch": name, "repos": repos, "rewrite": rewrite}
 
 
 def _oid_or_none(value: object) -> str | None:
@@ -698,9 +704,12 @@ class RepoSet:
         if _mode(self.root / SECRET_NEXT) is not None:
             os.replace(self.root / SECRET_NEXT, self.root / SECRET)
 
-    def _finish_batch(self) -> None:
-        """Steps 7 and 8."""
+    def _finish_batch(self, rewritten: Collection[Path] = ()) -> None:
+        """Step 7, then the rewrite clean-up of each repository in `rewritten`, then step 8:
+        a crash in a clean-up leaves the journal, and the next `recover()` runs it again."""
         self._promote_secret()
+        for directory in rewritten:
+            self._clean_rewrite(directory)
         self._raise_generation()
         self._remove_journal()
 
@@ -749,6 +758,42 @@ class RepoSet:
             )
             if (orphan or LEFTOVER.fullmatch(name)) and _is_file(pack / name):
                 os.unlink(pack / name)
+
+    def _clean_rewrite(self, repo: Path) -> None:
+        """The rewrite clean-up: the walk (so nothing the allowlist does not name, which gc
+        would take as a root, survives into the prune), `_clear_leftovers`, every ref but
+        `main` deleted (a ref written after the walk among them), every empty directory under
+        `.git/refs` outside `REF_DIRS` removed, then every reflog expired, `gc --prune=now`
+        and `_sync_git`."""
+        if not self._walk(repo):
+            raise StoreError(DAMAGED)
+        self._clear_leftovers(repo)
+        listed = self.git.run(repo, "for-each-ref", "--format=%(refname)").stdout
+        for ref in listed.split(b"\n"):
+            if ref and ref != MAIN.encode():
+                self.git.run(repo, "update-ref", "--no-deref", "-d", os.fsdecode(ref))
+        self._remove_ref_dirs(repo)
+        self.git.run(repo, "reflog", "expire", "--expire=all", "--expire-unreachable=all", "--all")
+        self.git.run(repo, "gc", "--prune=now", "--quiet")
+        self._sync_git(repo)
+
+    def _remove_ref_dirs(self, repo: Path) -> None:
+        """Remove every empty directory under `.git/refs` that `REF_DIRS` does not name,
+        deepest first; each `lstat`-checked as a real directory, no link followed. (`update-ref
+        -d` spares every `refs/<x>/` it empties, which the walk would then refuse.)"""
+        git = repo / ".git"
+        found: list[str] = []
+        pending = ["refs"]
+        while pending:
+            directory = pending.pop()
+            for name in os.listdir(git / directory):
+                path = f"{directory}/{name}"
+                if _is_dir(git / path):
+                    found.append(path)
+                    pending.append(path)
+        for path in sorted(found, key=lambda path: (-path.count("/"), path)):
+            if path not in REF_DIRS and _is_dir(git / path) and not os.listdir(git / path):
+                os.rmdir(git / path)
 
     def _match_tip(self, repo: Path) -> bool:
         """Make the repository's files equal its branch tip's tree (empty when unborn): write
@@ -831,11 +876,16 @@ class RepoSet:
         *,
         at: datetime,
         secret: str | None = None,
+        rewrite: bool = False,
     ) -> bool:
         """Commit one batch in every repository it touches (the caller holds the store's
         exclusive lock). False, doing nothing, when there is no write, no delete and no
         secret; True when the batch stands. ValueError, before anything is written, for a
-        name that is not a batch name or a path outside the tree."""
+        name that is not a batch name or a path outside the tree.
+
+        With `rewrite`, each repository the batch touches is left with one root commit,
+        `rewrite <name>`, and no other ref or object: what the batch removed is in no object
+        afterwards."""
         if not re.fullmatch(layout.BATCH_NAME, name):
             raise ValueError("not a batch name")
         removed = set(deletes)
@@ -869,7 +919,7 @@ class RepoSet:
         }
         error: Exception | None = None
         try:
-            entries = self._stage(name, at, secret, groups, entries)
+            entries = self._stage(name, at, secret, groups, entries, rewrite)
         except Exception as caught:
             error = caught
         if error is not None:
@@ -877,7 +927,7 @@ class RepoSet:
             _writing(self._unstage, entries, False)
             raise _public(error)
         try:
-            self._finish(groups, entries)
+            self._finish(groups, entries, rewrite)
         except Exception as caught:
             error = caught
         if error is not None:
@@ -897,9 +947,11 @@ class RepoSet:
         secret: str | None,
         groups: Mapping[str, tuple[dict[str, bytes], set[str]]],
         entries: dict[str, _Entry],
+        rewrite: bool,
     ) -> dict[str, _Entry]:
-        """Steps 1 to 4; the journal's entries with each repository's `old` and `new`."""
-        self._write_journal(_journal("staging", name, entries))  # step 1
+        """Steps 1 to 4; the journal's entries with each repository's `old` and `new`. With
+        `rewrite`, `new` is a root commit of the staged commit's tree."""
+        self._write_journal(_journal("staging", name, entries, rewrite))  # step 1
         made: list[Path] = []
         for repo in sorted(groups):  # step 2
             directory = self._dir(repo)
@@ -924,7 +976,10 @@ class RepoSet:
             os.unlink(marks)
             if found is None:
                 raise StoreError(DAMAGED)
-            entries = {**entries, repo: replace(entries[repo], old=old, new=found[1].decode())}
+            new = found[1].decode()
+            if rewrite:
+                new = self._root_commit(directory, name, at, new)
+            entries = {**entries, repo: replace(entries[repo], old=old, new=new)}
         if secret is not None:  # step 3
             _write_new(self.root / SECRET_NEXT, secret.encode("utf-8"))
             durable(self.root / LOCAL)
@@ -933,8 +988,18 @@ class RepoSet:
         for directory in made:
             self._sync_dir(directory)
             self._sync_dir(directory.parent)
-        self._write_journal(_journal("moving", name, entries))  # step 4
+        self._write_journal(_journal("moving", name, entries, rewrite))  # step 4
         return entries
+
+    def _root_commit(self, directory: Path, name: str, at: datetime, staged: str) -> str:
+        """A commit of the staged commit's tree with no parent, `rewrite <name>`."""
+        done = self.git.run(
+            directory, "commit-tree", f"{staged}^{{tree}}", "-m", f"rewrite {name}", at=at
+        )
+        tip = done.stdout.decode("ascii").strip()
+        if not _OID.fullmatch(tip):
+            raise StoreError(DAMAGED)
+        return tip
 
     def _make_dirs(self, repo: str) -> list[Path]:
         """A scope repository's directory and parents, each made 0700 when missing and
@@ -973,9 +1038,12 @@ class RepoSet:
         self._sync_dir(directory)
 
     def _finish(
-        self, groups: Mapping[str, tuple[dict[str, bytes], set[str]]], entries: dict[str, _Entry]
+        self,
+        groups: Mapping[str, tuple[dict[str, bytes], set[str]]],
+        entries: dict[str, _Entry],
+        rewrite: bool,
     ) -> None:
-        """Steps 5 to 8."""
+        """Steps 5 to 8, with the rewrite clean-up between steps 7 and 8."""
         for repo in sorted(entries):  # step 5
             entry = entries[repo]
             if entry.new is None:
@@ -995,7 +1063,8 @@ class RepoSet:
             for path in sorted(groups[repo][1]):
                 self._delete_file(path)
         self._sync_dirty()
-        self._finish_batch()  # steps 7 and 8
+        rewritten = [self._dir(repo) for repo in sorted(entries)] if rewrite else []
+        self._finish_batch(rewritten)  # steps 7 and 8
 
     def _unstage(self, entries: Mapping[str, _Entry], match: bool) -> None:
         """Undo a batch whose refs never moved: every `.git` it made removed with the
@@ -1072,10 +1141,13 @@ class RepoSet:
         if journal.phase == "staging":
             _writing(self._unstage, journal.entries, True)
             return "staging"
-        _writing(self._roll_forward, journal.entries)
+        _writing(self._roll_forward, journal.entries, journal.rewrite)
         return "moving"
 
-    def _roll_forward(self, entries: Mapping[str, _Entry]) -> None:
+    def _roll_forward(self, entries: Mapping[str, _Entry], rewrite: bool) -> None:
+        """Finish a batch whose refs may have moved: each branch moved to `new` (a staging
+        ref beside one already there deleted), the files made equal to each tip, then step 7,
+        the rewrite clean-up when the journal says `rewrite`, and step 8."""
         directories = {repo: self._dir(repo) for repo in sorted(entries)}
         for directory in directories.values():
             if not self._walk(directory):
@@ -1088,8 +1160,10 @@ class RepoSet:
                 raise StoreError(DAMAGED)
             if branch != entry.new:
                 self.git.run(directory, "update-ref", "--stdin", stdin=_move(entry.new, entry.old))
+            else:
+                self.git.run(directory, "update-ref", "--no-deref", "-d", STAGED)
         for directory in directories.values():
             self._sync_git(directory)
         for directory in directories.values():
             self._match_tip(directory)
-        self._finish_batch()
+        self._finish_batch(list(directories.values()) if rewrite else [])
