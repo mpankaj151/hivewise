@@ -420,10 +420,11 @@ def _oid_or_none(value: object) -> str | None:
 
 def _parse_journal(data: bytes) -> _Journal:
     journal = json.loads(data)
-    if not isinstance(journal, dict) or not set(journal) <= {"phase", "batch", "repos", "rewrite"}:
+    # Every key is required: a journal that lost `rewrite` would finish a removal unpruned.
+    if not isinstance(journal, dict) or set(journal) != {"phase", "batch", "repos", "rewrite"}:
         raise _Damaged
-    phase, batch, repos = journal.get("phase"), journal.get("batch"), journal.get("repos")
-    rewrite = journal.get("rewrite", False)
+    phase, batch, repos = journal["phase"], journal["batch"], journal["repos"]
+    rewrite = journal["rewrite"]
     if phase not in ("staging", "moving") or not isinstance(rewrite, bool):
         raise _Damaged
     if not isinstance(batch, str) or not re.fullmatch(layout.BATCH_NAME, batch):
@@ -763,8 +764,8 @@ class RepoSet:
         """The rewrite clean-up: the walk (so nothing the allowlist does not name, which gc
         would take as a root, survives into the prune), `_clear_leftovers`, every ref but
         `main` deleted (a ref written after the walk among them), every empty directory under
-        `.git/refs` outside `REF_DIRS` removed, then every reflog expired, `gc --prune=now`
-        and `_sync_git`."""
+        `.git/refs` outside `REF_DIRS` removed, then every reflog expired, `gc --prune=now`,
+        `_sync_git`, and `_check_git` again (ruling T5-1)."""
         if not self._walk(repo):
             raise StoreError(DAMAGED)
         self._clear_leftovers(repo)
@@ -776,6 +777,10 @@ class RepoSet:
         self.git.run(repo, "reflog", "expire", "--expire=all", "--expire-unreachable=all", "--all")
         self.git.run(repo, "gc", "--prune=now", "--quiet")
         self._sync_git(repo)
+        # Ruling T5-1: a root gc honours that is no ref (an index, a detached HEAD, a reflog),
+        # written after the walk, may have kept what the batch removed. Refused here, before
+        # step 8, the journal stays and the next `recover()` prunes again. No git call.
+        self._check_git(repo)
 
     def _remove_ref_dirs(self, repo: Path) -> None:
         """Remove every empty directory under `.git/refs` that `REF_DIRS` does not name,
@@ -883,9 +888,9 @@ class RepoSet:
         secret; True when the batch stands. ValueError, before anything is written, for a
         name that is not a batch name or a path outside the tree.
 
-        With `rewrite`, each repository the batch touches is left with one root commit,
-        `rewrite <name>`, and no other ref or object: what the batch removed is in no object
-        afterwards."""
+        With `rewrite`, and always when `deletes` is not empty, each repository the batch
+        touches is left with one root commit, `rewrite <name>`, and no other ref or object:
+        what the batch removed is in no object afterwards."""
         if not re.fullmatch(layout.BATCH_NAME, name):
             raise ValueError("not a batch name")
         removed = set(deletes)
@@ -909,6 +914,8 @@ class RepoSet:
             groups[repo_of(path)][1].add(path)
         if not groups and secret is None:
             return False
+        # Ruling T5-3: a batch that removes a path always rewrites, whatever the caller says.
+        rewrite = rewrite or bool(removed)
         touched = sorted(groups)
         for repo in touched:  # step 0
             if repo not in self._tips:

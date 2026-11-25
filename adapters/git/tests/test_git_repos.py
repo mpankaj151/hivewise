@@ -255,7 +255,9 @@ def test_a_delete_removes_the_file_and_its_empty_directory(repos: RepoSet, git: 
     assert not (scope / "items").exists()
     assert (scope / ".git").is_dir()
     assert _names(git, scope) == []
-    assert len(_commits(git, scope)) == 2
+    commits = _commits(git, scope)  # ruling T5-3: a delete always rewrites, to one root commit
+    assert len(commits) == 1
+    assert _message(git, scope, commits[0]) == f"rewrite {NAME2}\n"
 
 
 def test_a_failure_while_staging_leaves_nothing(
@@ -537,7 +539,8 @@ def test_a_batch_leaves_no_loose_object(repos: RepoSet, git: Git) -> None:
     assert repos.commit(NAME1, FIRST, [], at=T0)
     many = {f"{SCOPE}/items/{i:026d}.md": f"claim {i}\n" for i in range(50)}
     assert repos.commit(NAME2, many, [], at=T0)
-    assert repos.commit(NAME3, {}, [ITEM], at=T0)
+    assert len(_packs(repos.root / SCOPE)) == 2  # one a batch
+    assert repos.commit(NAME3, {}, [ITEM], at=T0)  # a delete: rewritten, and its gc repacks
     for repo in repos.repositories():
         objects = repo / ".git" / "objects"
         assert not [name for name in os.listdir(objects) if re.fullmatch("[0-9a-f]{2}", name)]
@@ -545,7 +548,7 @@ def test_a_batch_leaves_no_loose_object(repos: RepoSet, git: Git) -> None:
         assert "count: 0" in counted
         assert all(PACK_FILE.fullmatch(name) for name in os.listdir(objects / "pack"))
         assert _fsck(git, repo, "--no-dangling") == 0
-    assert len(_packs(repos.root / SCOPE)) == 3  # one a batch
+    assert len(_packs(repos.root / SCOPE)) == 1
 
 
 def test_many_batches_keep_few_packs(repos: RepoSet, git: Git) -> None:  # ruling M5b2-R18-1
@@ -811,6 +814,7 @@ def test_a_staging_recovery_raises_the_generation_even_with_nothing_to_match(
         "phase": "staging",
         "batch": NAME2,
         "repos": {repo: {"old": None, "new": None, "made": False} for repo in ("", SCOPE)},
+        "rewrite": False,
     }
     RepoSet(root, git)._write_journal(journal)
     generation = RepoSet(root, git).generation()
@@ -972,6 +976,7 @@ def test_a_damaged_tree_is_a_fixed_phrase(
         "phase": "staging",
         "batch": NAME1,
         "repos": {"scopes/team/../../../outside": {"old": None, "new": None, "made": True}},
+        "rewrite": False,
     }
     (root / JOURNAL).write_text(json.dumps(journal))
     _damaged(RepoSet(root, git).recover)

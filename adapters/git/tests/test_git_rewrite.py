@@ -4,6 +4,7 @@ what it removed survives anywhere in git."""
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from hivewise_git.git import Git
 from hivewise_git.repos import (
     DAMAGED,
     GENERATION,
+    HEAD_TEXT,
     JOURNAL,
     LEFTOVER,
     MAIN,
@@ -189,6 +191,57 @@ def test_nothing_else_pins_a_removed_object_hand_left(
     assert not (tmp_path / "hook-ran").exists()
 
 
+def _a_raced_root(tmp_path: Path, git: Git, kind: str) -> None:
+    """A gc root that is no ref, written between the clean-up's walk and its gc: the rewrite
+    is refused after the prune with its journal kept, and finishes at recovery once the root
+    is removed by hand (ruling T5-1)."""
+    root = _root(tmp_path, f"raced-{kind}")
+    scope = _two_batches(RepoSet(root, git))
+    dot = scope / ".git"
+    old = _head(git, scope)
+    found = ZEBRA in _objects(git, scope)  # positive control
+    assert found
+    rooted: list[str] = []
+
+    class RootingGit(Git):
+        def run(self, repo: Path, *args: str, **kwargs: Any) -> Any:
+            window = args == ("for-each-ref", "--format=%(refname)") and repo == scope
+            if window and not rooted:
+                rooted.append(kind)
+                if kind == "index":
+                    super().run(scope, "read-tree", f"{old}")
+                elif kind == "detached-head":
+                    (dot / "HEAD").write_text(f"{old}\n")
+                else:
+                    log = dot / "logs" / "refs" / "heads" / "main"
+                    log.parent.mkdir(parents=True)
+                    # dated now, as a hand-run git dates it: gc's own default expiry keeps
+                    # it, so only the clean-up's `reflog expire --expire=all` drops it
+                    now = int(time.time())
+                    log.write_text(f"{'0' * 40} {old} {IDENTITY} {now} +0000\tbatch\n")
+            return super().run(repo, *args, **kwargs)
+
+    with pytest.raises(StoreError) as refused:
+        _rewrite(RepoSet(root, RootingGit(git.home)))
+    assert str(refused.value) == DAMAGED
+    assert rooted == [kind]
+    assert _journal(root)["rewrite"] is True
+    held = ZEBRA in _objects(git, scope)
+    # the index and the detached HEAD kept the text; the reflog was expired before the gc
+    assert held is (kind != "reflog"), kind
+    if kind == "index":
+        (dot / "index").unlink()
+    elif kind == "detached-head":
+        (dot / "HEAD").write_bytes(HEAD_TEXT)
+    else:
+        shutil.rmtree(dot / "logs")
+    assert RepoSet(root, git).recover() is True
+    held = ZEBRA in _objects(git, scope)
+    assert not held, kind
+    assert not (root / JOURNAL).exists()
+    _rewritten(git, root)
+
+
 def test_nothing_else_pins_a_removed_object(
     tmp_path: Path, git: Git, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -266,6 +319,9 @@ def test_nothing_else_pins_a_removed_object(
     assert RepoSet(root, git)._check_git(scope) is None
     assert set(os.listdir(scope / ".git" / "refs")) <= {"heads", "tags", "hivewise"}
     _rewritten(git, root)
+    # raced roots that are no ref (ruling T5-1): refused after the prune, the journal kept
+    for kind in ("index", "detached-head", "reflog"):
+        _a_raced_root(tmp_path, git, kind)
 
 
 _CASES = [
@@ -422,11 +478,92 @@ def test_a_roll_forward_drops_a_staging_ref_beside_a_moved_branch(tmp_path: Path
     assert RepoSet(root, git).read() == {KEY: '{"k": 2}\n', OTHER: "other two\n"}
 
 
-def test_a_batch_without_rewrite_keeps_its_history(repos: RepoSet, git: Git) -> None:
-    # control for the rewrite: the same removal, unflagged, keeps the commits and the text
+def test_an_overwrite_without_rewrite_keeps_its_history(repos: RepoSet, git: Git) -> None:
+    # control for the rewrite: an overwrite, unflagged, removes nothing and keeps the history
     scope = _two_batches(repos)
-    assert repos.commit(NAME3, {}, [CLAIM], at=T0) is True
+    assert repos.commit(NAME3, {CLAIM: "claim rewritten\n"}, [], at=T0) is True
     assert len(_commits(git, scope)) == 3
     kept = ZEBRA in _objects(git, scope)
     assert kept
+    assert repos.read() == {**AFTER, CLAIM: "claim rewritten\n"}
+
+
+def test_a_delete_always_rewrites(repos: RepoSet, git: Git) -> None:  # ruling T5-3
+    scope = _two_batches(repos)
+    found = ZEBRA in _objects(git, scope)  # positive control
+    assert found
+    assert repos.commit(NAME3, {}, [CLAIM], at=T0, rewrite=False) is True
+    held = ZEBRA in _objects(git, scope)
+    assert not held
+    tip = _one_root(git, scope)
+    assert _message(git, scope, tip) == f"rewrite {NAME3}\n"
+    assert _refs(git, scope) == [MAIN]
     assert repos.read() == AFTER
+
+
+def test_the_clean_up_checks_the_git_before_its_first_git_call(
+    tmp_path: Path, git: Git, monkeypatch: pytest.MonkeyPatch
+) -> None:  # ruling M5b2-R10-1: again at the start of every rewrite clean-up
+    root = _root(tmp_path)
+    scope = _two_batches(RepoSet(root, git))
+    old = _head(git, scope)
+    found = ZEBRA in _objects(git, scope)  # positive control
+    assert found
+    calls: list[str] = []
+
+    class RecordingGit(Git):
+        def run(self, repo: Path, *args: str, **kwargs: Any) -> Any:
+            calls.append(args[0])
+            return super().run(repo, *args, **kwargs)
+
+    repos = RepoSet(root, RecordingGit(git.home))
+    real_promote = repos._promote_secret
+    rebase = scope / ".git" / "rebase-merge"
+
+    def planting() -> None:  # step 7: after step 6's walk, before the clean-up's
+        rebase.mkdir()
+        (rebase / "orig-head").write_text(f"{old}\n")
+        calls.clear()
+        real_promote()
+
+    monkeypatch.setattr(repos, "_promote_secret", planting)
+    with pytest.raises(StoreError) as refused:
+        _rewrite(repos)
+    assert str(refused.value) == DAMAGED
+    assert calls == []  # neither the clean-up nor the recovery it fell back on ran git
+    assert _journal(root)["rewrite"] is True
+    assert (rebase / "orig-head").exists()
+    held = ZEBRA in _objects(git, scope)  # the text stays until the rewrite finishes
+    assert held
+    shutil.rmtree(rebase)  # whoever added it removes it
+    assert RepoSet(root, git).recover() is True
+    held = ZEBRA in _objects(git, scope)
+    assert not held
+    assert not (root / JOURNAL).exists()
+    _rewritten(git, root)
+
+
+def test_a_journal_without_its_rewrite_key_is_refused(tmp_path: Path, git: Git) -> None:
+    # ruling T5-2: a journal that lost `rewrite` would finish a removal without the prune
+    root = _root(tmp_path)
+    scope = _two_batches(RepoSet(root, git))
+    crashing = CrashingGit(git.home, _Crash(), _crash_on("gc", 1))
+    with pytest.raises(_Crash):
+        _rewrite(RepoSet(root, crashing))
+    journal = _journal(root)
+    assert journal["rewrite"] is True
+    left = ZEBRA in _objects(git, scope)  # positive control: the crash came before the prune
+    assert left
+    del journal["rewrite"]
+    RepoSet(root, git)._write_journal(journal)
+    with pytest.raises(StoreError) as refused:
+        RepoSet(root, git).recover()
+    assert str(refused.value) == DAMAGED
+    assert (root / JOURNAL).exists()
+    left = ZEBRA in _objects(git, scope)
+    assert left
+    RepoSet(root, git)._write_journal({**journal, "rewrite": True})
+    assert RepoSet(root, git).recover() is True
+    held = ZEBRA in _objects(git, scope)
+    assert not held
+    _rewritten(git, root)
