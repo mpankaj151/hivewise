@@ -701,12 +701,15 @@ def test_check_files_refuses_what_a_load_refuses(monkeypatch: pytest.MonkeyPatch
     for path, text in files.items():
         check_files({path: text})
 
-    def refused(path: str, text: str) -> None:
+    def refused(path: str, text: str, phrase: str = "not a record file") -> None:
         __tracebackhide__ = True
         with pytest.raises(ValueError) as caught:
             check_files({path: text})
         leaked = MARKER in str(caught.value)
         assert not leaked
+        # One of check_files' fixed phrases, so no other ValueError (a UnicodeEncodeError, a
+        # pydantic error, an overflow) passes for the guard it stands in for.
+        assert str(caught.value) == phrase
 
     # A time out of range, in a notice and in a tombstone (ruling PF-1), and in an item.
     notice = snap.notices[0].model_copy(update={"created_at": OVERFLOWING})
@@ -745,9 +748,9 @@ def test_check_files_refuses_what_a_load_refuses(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(layout, "MAX_FILE_BYTES", size)
     check_files({person: text})
     monkeypatch.setattr(layout, "MAX_FILE_BYTES", size - 1)
-    refused(person, text)
+    refused(person, text, "a file over the size cap")
     monkeypatch.setattr(layout, "MAX_FILE_BYTES", 64)
-    refused(person, text)
+    refused(person, text, "a file over the size cap")
 
 
 def test_a_record_of_two_unrelated_scopes_goes_to_a_person() -> None:  # decision 16

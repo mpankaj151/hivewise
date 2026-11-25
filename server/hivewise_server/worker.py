@@ -17,16 +17,16 @@ store call or a batch, which Postgres serialises with the server's under the wri
 With `[worker] enabled` the server leaves the two sweeps to it (`resolve_caller`).
 
 One worker runs per store, and the store enforces it (ruling T14-1). `kb worker` is
-Postgres-only (`ServerContext.open` refuses SQLite; the memory store is for tests), and it
-holds a Postgres session advisory lock (`hivewise_postgres.worker_lock`) on a connection of
-its own: a second worker refuses to start, and each tick first checks that the lock is
-still held, taking it again after a lost connection, or is skipped. The server never calls
-`deliver_due`, `recall_due` or an `enqueue_*`, so no two delivery or recall runs overlap.
-Without the lock, two workers would each list a due message. `_deliver_one` would still send
-it once, since step 3 skips a message another run attempted after its listing. But both
-would harvest a due source, each sending its documents to the models on a budget of its
-own, and both would settle the same recall, so a deleted message could be recorded as
-undeletable.
+Postgres-only (`ServerContext.open` refuses every store but Postgres; the memory store is
+for tests), and it holds a Postgres session advisory lock (`hivewise_postgres.worker_lock`)
+on a connection of its own: a second worker refuses to start, and each tick first checks
+that the lock is still held, taking it again after a lost connection, or is skipped. The
+server never calls `deliver_due`, `recall_due` or an `enqueue_*`, so no two delivery or
+recall runs overlap. Without the lock, two workers would each list a due message.
+`_deliver_one` would still send it once, since step 3 skips a message another run attempted
+after its listing. But both would harvest a due source, each sending its documents to the
+models on a budget of its own, and both would settle the same recall, so a deleted message
+could be recorded as undeletable.
 
 One source's failure, or one stage's, stops nothing: each source and each stage runs in its
 own `try`. An error is reported as `<stage>:<exception type name>`, never its message, and

@@ -5,6 +5,7 @@ system without flock."""
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -145,6 +146,17 @@ def test_a_kb_moves_between_git_and_sqlite_by_the_cli(
     assert code == 0, out + err
     assert (tmp_path / "sqlite-kb" / "kb.sqlite").exists()
     assert _found(s)
+    # The positive control: the probe finds the secret where it belongs, in the source's
+    # local/secret and in the restored SQLite store's meta.
+    source_holds = _leaks((tmp_path / "git-kb" / "kb-store" / "local" / "secret").read_text(), s1)
+    assert source_holds
+    db = sqlite3.connect(tmp_path / "sqlite-kb" / "kb.sqlite")
+    try:
+        row = db.execute("SELECT value FROM meta WHERE key = 'secret'").fetchone()
+    finally:
+        db.close()
+    target_holds = row is not None and _leaks(str(row[0]), s1)
+    assert target_holds
 
     # SQLite to git.
     a2, s2 = tmp_path / "a2", tmp_path / "s2"
@@ -159,6 +171,10 @@ def test_a_kb_moves_between_git_and_sqlite_by_the_cli(
     assert code == 0, out + err
     assert (tmp_path / "git-kb-2" / "kb-store" / ".git").is_dir()
     assert _found(g2)
+    # The positive control: the restore wrote the secret to the git store's local/secret.
+    restored = (tmp_path / "git-kb-2" / "kb-store" / "local" / "secret").read_text()
+    target_holds = _leaks(restored, s2)
+    assert target_holds
 
 
 def test_the_git_extra_is_named_when_it_is_missing(

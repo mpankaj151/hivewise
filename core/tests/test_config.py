@@ -523,6 +523,8 @@ def test_git_is_a_store_adapter(tmp_path: Path) -> None:
     assert default_config_toml("sqlite") == default_config_toml()
     # Another adapter is refused, naming the option and never the value.
     (tmp_path / CONFIG_FILENAME).write_text('[store]\nadapter = "hg"\n')
+    present = "hg" in (tmp_path / CONFIG_FILENAME).read_text()
+    assert present  # the positive control: the value is in the kb.toml being loaded
     with pytest.raises(ConfigError, match=r"store\.adapter: ") as info:
         load_config(tmp_path)
     message = str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))

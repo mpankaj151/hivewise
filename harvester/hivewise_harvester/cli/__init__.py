@@ -1100,7 +1100,8 @@ _TEAM_STORE_SERVE = (
 @app.command()
 def serve(directory: DirOption = Path(".")) -> None:
     """Serve kb_search, kb_answer, kb_brief, kb_add, kb_ask and kb_feedback to an agent over
-    MCP on stdio, from a SQLite store; on the team store agents use kb server's /mcp."""
+    MCP on stdio, from a SQLite or git store; on the team store agents use kb server's
+    /mcp."""
     if importlib.util.find_spec("mcp") is None:
         typer.echo(_NO_SERVE_EXTRA, err=True)
         raise typer.Exit(1)
