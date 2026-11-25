@@ -47,6 +47,50 @@ def test_batch_rollback_restores_every_state_attribute() -> None:
     assert {name: getattr(store, name) for name in state} == before
 
 
+def _rollback_store() -> tuple[MemoryStore, str, str]:
+    """A memory store holding an inserted item and a candidate; their ids."""
+    store = MemoryStore(FakeEmbedder(dimension=8), clock=FakeClock())
+    kept = make_item(claim="Queues drain at noon.")
+    candidate = make_item(Status.CANDIDATE, claim="Logs rotate hourly.")
+    store.insert([kept], actor="ingest")
+    store.put_candidate(candidate)
+    return store, kept.core.id, candidate.core.id
+
+
+def test_a_failed_batch_rolls_back_every_row_vectors_included() -> None:  # ruling FW-1
+    store, kept, candidate = _rollback_store()
+    snapshot, vectors = store.snapshot(), store.vectors()
+    edited = store.get(candidate, SOLO)
+    assert edited is not None
+    with pytest.raises(RuntimeError), store.batch():
+        store.edit_candidate(candidate, edited.core.model_copy(update={"claim": "Logs rotate."}))
+        store.insert([make_item(claim="Builds are cached for a day.")], actor="ingest")
+        store.delete_item(kept, actor="p1")
+        assert store.vectors() != vectors  # control: the batch changed rows and vectors
+        raise RuntimeError("roll back")
+    assert store.snapshot() == snapshot
+    assert store.vectors() == vectors
+
+
+def test_a_batch_shares_each_vector_and_copies_each_row() -> None:  # ruling FW-1
+    store, kept, candidate = _rollback_store()
+    rows = dict(store._rows)
+    held = {item_id: row.vector for item_id, row in rows.items()}
+    edited = store.get(candidate, SOLO)
+    assert edited is not None
+    with pytest.raises(RuntimeError), store.batch():
+        store.edit_candidate(candidate, edited.core.model_copy(update={"claim": "Logs rotate."}))
+        assert store._rows[candidate].vector is not held[candidate]  # control: a new vector
+        raise RuntimeError("roll back")
+    # The rolled-back rows are copies, each holding the very vector it held before.
+    assert all(store._rows[item_id] is not rows[item_id] for item_id in rows)
+    assert store._rows.keys() == held.keys()
+    assert all(store._rows[item_id].vector is held[item_id] for item_id in held)
+    with store.batch():  # a batch that stands keeps its rows, and so its vectors
+        store.insert([make_item(claim="Builds are cached for a day.")], actor="ingest")
+    assert store._rows[kept].vector is held[kept]
+
+
 # --- load_state --------------------------------------------------------------------------
 
 

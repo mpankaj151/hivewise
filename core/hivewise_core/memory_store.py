@@ -213,10 +213,16 @@ class MemoryStore(ActingFor):
         Writes apply as they are made, so reads inside see them. Every state attribute (all but
         _NOT_STATE) is deep-copied on entry and restored when an exception leaves the block.
         Batches do not nest.
+
+        Each row is copied but its vector is shared (ruling FW-1): the store never changes a
+        vector in place, only puts a new list in a row or a new row in `_rows`, so a rolled-back
+        row's vector is the one it had. Copying every vector cost most of a write at 10,000
+        items of 1,536 dimensions.
         """
         if self._in_batch:
             raise StoreError("batches do not nest")
-        saved = copy.deepcopy({k: v for k, v in vars(self).items() if k not in _NOT_STATE})
+        shared: dict[int, object] = {id(row.vector): row.vector for row in self._rows.values()}
+        saved = copy.deepcopy({k: v for k, v in vars(self).items() if k not in _NOT_STATE}, shared)
         self._in_batch = True
         try:
             yield
