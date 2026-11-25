@@ -8,6 +8,11 @@ restore.
 The source is seeded with one of every record (`seed_everything`) and with the erasures M5's
 plan requires the matrix to hold (`seed_erasures`). The target is compared with the source's
 snapshot field by field, and then by behaviour: both answer the same reads alike.
+
+The adapters are memory, SQLite, Postgres and git, so each pair test runs 16 ordered pairs. A
+restore into git also survives the store's close and reopen, KB secret included, and the
+archive of a snapshot restored into any adapter is the snapshot's own archive byte for byte,
+but for the manifest and the one audit row the restore appends.
 """
 
 from __future__ import annotations
@@ -19,11 +24,12 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
 
+import hivewise_git.repos
 from hivewise_core.erasure import forget_person
 from hivewise_core.errors import ErasedPerson, PortableError, StoreError
 from hivewise_core.ingest_context import INGEST_READER, tombstoned
@@ -39,11 +45,13 @@ from hivewise_core.portable.layout import (
     item_paths,
     manifest_mac,
     read_manifest,
+    read_tree,
     record_json,
     scope_dir,
+    snapshot_from,
     write_tree,
 )
-from hivewise_core.records import Notice, NoticeKind, Principal
+from hivewise_core.records import AuditEvent, Notice, NoticeKind, Principal
 from hivewise_core.schema import (
     SCHEMA_VERSION,
     Item,
@@ -72,12 +80,13 @@ from hivewise_core.testing.portability import (
 )
 from hivewise_core.testing.sources import graph_of
 from hivewise_core.withdrawal import forget_item
+from hivewise_git.store import GitStore
+from hivewise_git.testing import _no_sync
 from hivewise_postgres.store import PgStore
 from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_sqlite.store import SqliteStore
 
-# M5b-2 adds "git".
-ADAPTERS = ("memory", "sqlite", "postgres")
+ADAPTERS = ("memory", "sqlite", "postgres", "git")
 
 # A token secret hash no other record holds, for the leak test's positive control.
 _CONTROL_HASH = "c4" * 32
@@ -91,6 +100,20 @@ _B = "Rollbacks need a ticket."
 _D = "Every org service uses one SSO provider."
 _E = "Staging is rebuilt nightly."
 _R = "The old VPN is still in use."
+
+
+@contextmanager
+def _git(root: Path, embedder: Embedder, clock: FakeClock) -> Iterator[GitStore]:
+    """The git store at `root`, made when missing, closed afterwards. Each open makes its own
+    `Git` (ruling T8-3). Its syncs are no-ops while it is open (ruling PF-3): the matrix
+    checks what a store holds, and the git adapter's own tests pin the syncs."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(hivewise_git.repos, "durable", _no_sync)
+        store = GitStore(root, embedder, clock=clock)
+        try:
+            yield store
+        finally:
+            store.close()
 
 
 @contextmanager
@@ -112,12 +135,19 @@ def _opened(name: str, tmp_path: Path, embedder: Embedder, clock: FakeClock) -> 
         finally:
             store.close()
         return
-    with fresh_schema(require_dsn()) as dsn:
-        store = PgStore(dsn, embedder, clock=clock)
-        try:
+    if name == "postgres":
+        with fresh_schema(require_dsn()) as dsn:
+            store = PgStore(dsn, embedder, clock=clock)
+            try:
+                yield store
+            finally:
+                store.close()
+        return
+    if name == "git":
+        with _git(tmp_path / f"{uuid.uuid4().hex}.kb", embedder, clock) as store:
             yield store
-        finally:
-            store.close()
+        return
+    raise AssertionError("no such adapter")
 
 
 def _seeded(store: Store, clock: FakeClock) -> ErasedSeed:
@@ -268,6 +298,86 @@ def test_an_archive_holds_no_secret_of_any_adapter(source_name: str, tmp_path: P
     found = _CONTROL_HASH.encode() in stored
     assert found
     assert leaks == [False] * 10
+
+
+@pytest.mark.parametrize("source_name", ADAPTERS)
+def test_a_restore_into_git_survives_a_reopen(source_name: str, tmp_path: Path) -> None:
+    clock = FakeClock()
+    root = tmp_path / "restored.kb"
+    with _opened(source_name, tmp_path, FakeEmbedder(64), clock) as source:
+        seed = _seeded(source, clock)
+        before = source.snapshot()
+        _export(source, tmp_path / "a", clock)
+        with _git(root, FakeEmbedder(64), clock) as target:
+            # Positive control: a new git store makes a KB secret of its own, so the check
+            # after the reopen fails unless the restore's secret reached the disk.
+            fresh = _secret(target) != _secret(source)
+            assert fresh
+            restore_store(target, tmp_path / "a", secret=_secret(source), actor="op")
+            assert_restored(before, target)
+        with _git(root, FakeEmbedder(64), clock) as reopened:
+            assert_restored(before, reopened)
+            same = _secret(reopened) == _secret(source)
+            assert same
+            servable = _servable(source)
+            assert servable != []
+            assert _behaviour(reopened, seed, servable) == _behaviour(source, seed, servable)
+
+
+def _files(root: Path) -> dict[str, bytes]:
+    """Every file under `root`, by its relative path."""
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+@pytest.mark.parametrize("target_name", ADAPTERS)
+def test_an_archive_is_the_same_from_every_adapter(target_name: str, tmp_path: Path) -> None:
+    """The archive of a seeded memory store's snapshot restored into `target_name` is the
+    memory store's own archive, taken with the same `now`: the same paths, and every file but
+    manifest.json the same bytes, except that the audit files end with the one row `restore`
+    appends (ruling PF-9; export writes no row into its own archive). Each adapter equal to
+    the one archive makes all four equal."""
+    clock = FakeClock()
+    with (
+        _opened("memory", tmp_path, FakeEmbedder(64), clock) as source,
+        _opened(target_name, tmp_path, FakeEmbedder(64), clock) as target,
+    ):
+        _seeded(source, clock)
+        snap = source.snapshot()
+        now = clock.now
+        export_store(source, tmp_path / "source", runner="p0", graph=graph_of(source), now=now)
+        target.restore(snap, actor="op", secret=_secret(source))
+        export_store(target, tmp_path / "target", runner="p0", graph=graph_of(target), now=now)
+
+    held, written = _files(tmp_path / "source"), _files(tmp_path / "target")
+    assert sorted(written) == sorted(held)
+    manifests = [read_manifest(tmp_path / name).files for name in ("source", "target")]
+    assert sorted(manifests[1]) == sorted(manifests[0])
+    audit = sorted(path for path in held if PurePosixPath(path).parent.name == "audit")
+    assert len(audit) > 1  # records/ and scope directories both hold audit rows
+    for path in sorted(held):
+        if path != MANIFEST and path not in audit:
+            assert written[path] == held[path], path
+    tails: list[str] = []
+    for path in audit:
+        assert written[path].startswith(held[path]), path
+        tails.extend(written[path][len(held[path]) :].decode().splitlines())
+
+    # The rows restore is specified to append: one, read from the clock once, by the actor,
+    # for no one and naming nothing, numbered after the snapshot's rows.
+    restore = AuditEvent(
+        time=now, actor="op", on_behalf_of=None, action="restore", item_id=None, related_id=None
+    )
+    expected = {"event": restore.model_dump(mode="json"), "n": len(snap.audit)}
+    assert [json.loads(line) for line in tails] == [expected]
+    root = tmp_path / "target"
+    archived = snapshot_from(read_tree(root, read_manifest(root)))
+    assert snap.audit != []
+    assert archived.audit[: len(snap.audit)] == snap.audit
+    assert archived.audit[len(snap.audit) :] == [restore]
 
 
 def _claims(store: Store) -> list[str]:
