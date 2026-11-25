@@ -119,6 +119,42 @@ def test_another_model_or_a_broken_file_starts_empty(tmp_path: Path) -> None:
     other.close()
     _stores_again(foreign)
 
+    shaped = tmp_path / "shape.sqlite"
+    other = sqlite3.connect(shaped)
+    other.execute("CREATE TABLE meta (k)")
+    other.execute("CREATE TABLE vectors (x)")
+    other.commit()
+    other.close()
+    _stores_again(shaped)
+
+    # The right meta, but a vectors table with no key an upsert could name.
+    keyless = tmp_path / "keyless.sqlite"
+    other = sqlite3.connect(keyless)
+    other.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    other.execute("CREATE TABLE vectors (id TEXT, tag TEXT, vector BLOB)")
+    other.executemany(
+        "INSERT INTO meta VALUES (?, ?)",
+        [("format", "hivewise-vector-v1"), ("model_id", MODEL), ("dimension", str(DIMENSION))],
+    )
+    other.commit()
+    other.close()
+    _stores_again(keyless)
+
+    # A file that opens, but whose vectors table has a corrupt page: load finds it.
+    corrupt = tmp_path / "corrupt.sqlite"
+    first = _index(corrupt)
+    ids = [f"id{n}" for n in range(500)]
+    first.replace({i: (_tag(i), [1.0, 2.0, 3.0, 4.0]) for i in ids}, keep=ids)
+    first.close()
+    other = sqlite3.connect(corrupt)
+    root = other.execute("SELECT rootpage FROM sqlite_master WHERE name = 'vectors'").fetchone()[0]
+    size = other.execute("PRAGMA page_size").fetchone()[0]
+    other.close()
+    data = bytearray(corrupt.read_bytes())
+    data[(root - 1) * size : root * size] = b"\xff" * size
+    corrupt.write_bytes(bytes(data))
+    _stores_again(corrupt)
+
 
 def test_a_dropped_row_leaves_no_bytes(tmp_path: Path) -> None:
     path = tmp_path / "vectors.sqlite"
@@ -167,6 +203,22 @@ def test_a_locked_file_is_a_fixed_phrase(tmp_path: Path) -> None:
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
     assert index.load({"a": _tag("claim a"), "b": _tag("claim b")}) == {"a": [1.0, 0, 0, 0]}
+    index.close()
+
+
+def test_a_vector_of_another_length_is_a_fixed_phrase(tmp_path: Path) -> None:
+    index = _index(tmp_path / "vectors.sqlite")
+    index.replace({"a": (_tag("claim a"), [1.0, 0, 0, 0])}, keep=["a"])
+    with pytest.raises(StoreError) as caught:
+        index.replace(
+            {"a": (_tag("claim a2"), [2.0, 0, 0, 0]), "b": (_tag("claim b"), [1.0, 0, 0])},
+            keep=["a", "b"],
+        )
+    assert str(caught.value) == INDEX_FAILED
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    tags = {"a": _tag("claim a"), "b": _tag("claim b")}
+    assert index.load(tags) == {"a": [1.0, 0, 0, 0]}
     index.close()
 
 

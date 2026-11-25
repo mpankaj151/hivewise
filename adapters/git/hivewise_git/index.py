@@ -31,7 +31,20 @@ _FORMAT = "hivewise-vector-v1"
 _BUSY_TIMEOUT_MS = 5000
 # SQLite's primary result codes for a file that is not a database, or is corrupt.
 _UNREADABLE = frozenset({sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT})
+# SQLite's primary result codes for a file another connection holds: never damage.
+_HELD = frozenset({sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED})
 _SIDE_FILES = ("-journal", "-wal", "-shm")
+_META_TABLE = "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+_VECTORS_TABLE = (
+    "CREATE TABLE vectors (id TEXT PRIMARY KEY, tag TEXT NOT NULL, vector BLOB NOT NULL)"
+)
+# Every row of sqlite_master in a file this index made, as SQLite records it.
+_SCHEMA = {
+    ("table", "meta", _META_TABLE),
+    ("index", "sqlite_autoindex_meta_1", None),
+    ("table", "vectors", _VECTORS_TABLE),
+    ("index", "sqlite_autoindex_vectors_1", None),
+}
 
 
 def claim_tag(secret: str, claim: str) -> str:
@@ -62,6 +75,11 @@ def _connect(path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _code(exc: sqlite3.Error) -> int:
+    """SQLite's primary result code for `exc`; 0 for an error SQLite did not raise."""
+    return int(getattr(exc, "sqlite_errorcode", 0)) & 0xFF
+
+
 def _create(path: Path, *, model_id: str, dimension: int) -> sqlite3.Connection:
     """A new, empty index at `path`, which must not exist."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -72,10 +90,8 @@ def _create(path: Path, *, model_id: str, dimension: int) -> sqlite3.Connection:
     conn = _connect(path)
     try:
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        conn.execute(
-            "CREATE TABLE vectors (id TEXT PRIMARY KEY, tag TEXT NOT NULL, vector BLOB NOT NULL)"
-        )
+        conn.execute(_META_TABLE)
+        conn.execute(_VECTORS_TABLE)
         conn.executemany(
             "INSERT INTO meta (key, value) VALUES (?, ?)",
             [("format", _FORMAT), ("model_id", model_id), ("dimension", str(dimension))],
@@ -87,46 +103,61 @@ def _create(path: Path, *, model_id: str, dimension: int) -> sqlite3.Connection:
     return conn
 
 
+def _rebuild(path: Path, *, model_id: str, dimension: int) -> sqlite3.Connection:
+    """Delete the file at `path`, with any journal beside it (a hot journal would otherwise be
+    played back into the new file), and make the index anew."""
+    path.unlink(missing_ok=True)
+    for suffix in _SIDE_FILES:
+        Path(f"{path}{suffix}").unlink(missing_ok=True)
+    return _create(path, model_id=model_id, dimension=dimension)
+
+
 def _check(conn: sqlite3.Connection, *, model_id: str, dimension: int) -> None:
-    """`_Unreadable` unless the file holds this index's tables, for this model and dimension."""
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    if tables != {"meta", "vectors"}:
-        raise _Unreadable
-    meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+    """`_Unreadable` unless the file holds exactly this index's tables, for this model and
+    dimension. A lock is not damage: a file another connection holds is never rebuilt."""
+    meta: dict[str, str] | None = None
+    try:
+        schema = set(conn.execute("SELECT type, name, sql FROM sqlite_master").fetchall())
+        if schema == _SCHEMA:
+            meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+            conn.execute("SELECT id, tag, vector FROM vectors LIMIT 0").fetchall()
+    except sqlite3.Error as exc:
+        if _code(exc) in _HELD:
+            raise
+        meta = None
     if meta != {"format": _FORMAT, "model_id": model_id, "dimension": str(dimension)}:
         raise _Unreadable
 
 
 def _open(path: Path, *, model_id: str, dimension: int) -> sqlite3.Connection:
-    """The index at `path`; a file this index cannot use is deleted, with any journal beside
-    it (a hot journal would otherwise be played back into the new file), and made anew."""
-    if os.path.lexists(path):
-        conn: sqlite3.Connection | None = None
-        try:
-            conn = _connect(path)
-            _check(conn, model_id=model_id, dimension=dimension)
-        except _Unreadable:
-            pass
-        except sqlite3.DatabaseError as exc:
-            if exc.sqlite_errorcode & 0xFF not in _UNREADABLE:
-                if conn is not None:
-                    conn.close()
-                raise
-        else:
-            assert conn is not None
-            return conn
+    """The index at `path`; a file this index cannot use is rebuilt empty."""
+    if not os.path.lexists(path):
+        return _create(path, model_id=model_id, dimension=dimension)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _connect(path)
+        _check(conn, model_id=model_id, dimension=dimension)
+    except _Unreadable:
+        pass
+    except sqlite3.Error as exc:
         if conn is not None:
             conn.close()
-        path.unlink()
-        for suffix in _SIDE_FILES:
-            Path(f"{path}{suffix}").unlink(missing_ok=True)
-    return _create(path, model_id=model_id, dimension=dimension)
+        if _code(exc) not in _UNREADABLE:
+            raise
+    else:
+        assert conn is not None
+        return conn
+    if conn is not None:
+        conn.close()
+    return _rebuild(path, model_id=model_id, dimension=dimension)
 
 
 class VectorIndex:
     """The stored vector of each item, kept only for the claim it was made from."""
 
     def __init__(self, path: Path, *, model_id: str, dimension: int) -> None:
+        self._path = path
+        self._model_id = model_id
         self._dimension = dimension
         self._conn: sqlite3.Connection | None = None
         failed = False
@@ -143,10 +174,11 @@ class VectorIndex:
         return self._conn
 
     def load(self, tags: Mapping[str, str]) -> dict[str, list[float]]:
-        """The stored vector of each id in `tags` whose stored tag is `tags[id]`."""
+        """The stored vector of each id in `tags` whose stored tag is `tags[id]`. A file found
+        corrupt here is rebuilt empty, and the answer is `{}`: every claim is embedded again."""
         width = self._dimension * array("d").itemsize
         found: dict[str, list[float]] = {}
-        failed = False
+        damaged = failed = False
         try:
             for item_id, tag, blob in self._connection().execute(
                 "SELECT id, tag, vector FROM vectors"
@@ -156,8 +188,20 @@ class VectorIndex:
                 vector = array("d")
                 vector.frombytes(blob)
                 found[item_id] = vector.tolist()
-        except (sqlite3.Error, OSError):
+        except sqlite3.Error as exc:
+            damaged = _code(exc) in _UNREADABLE
+            failed = not damaged
+        except OSError:
             failed = True
+        if damaged:
+            self.close()
+            try:
+                self._conn = _rebuild(
+                    self._path, model_id=self._model_id, dimension=self._dimension
+                )
+            except (sqlite3.Error, OSError):
+                failed = True
+            found = {}
         if failed:
             raise StoreError(INDEX_FAILED)
         return found
@@ -166,10 +210,10 @@ class VectorIndex:
         self, rows: Mapping[str, tuple[str, Sequence[float]]], *, keep: Collection[str]
     ) -> None:
         """Store each id's (tag, vector), then delete every id not in `keep`, in one
-        transaction: a failure changes no row."""
-        for _, vector in rows.values():
-            if len(vector) != self._dimension:
-                raise ValueError("a vector's length is not the index's dimension")
+        transaction: a failure, a vector of another length among them, changes no row. A file
+        found corrupt here is `INDEX_FAILED` too; the next open's `load` rebuilds it."""
+        if any(len(vector) != self._dimension for _, vector in rows.values()):
+            raise StoreError(INDEX_FAILED)
         kept = set(keep)
         failed = False
         try:
