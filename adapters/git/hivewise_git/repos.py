@@ -1001,8 +1001,8 @@ class RepoSet:
         """Undo a batch whose refs never moved: every `.git` it made removed with the
         directories that leaves empty; in every other repository it lists that passes the
         walk, the leftovers, the staging ref and every unreachable object removed; with
-        `match` (recovery), the files made equal to each such branch tip. Then the next
-        secret and the journal go."""
+        `match` (recovery), the files made equal to each such branch tip and the generation
+        raised. Then the next secret goes, durably, and then the journal."""
         for repo in sorted(entries):
             if entries[repo].made:
                 self._remove_made(repo)
@@ -1019,12 +1019,18 @@ class RepoSet:
             self.git.run(directory, "gc", "--prune=now", "--quiet")
             self._sync_git(directory)
             cleaned.append(directory)
-        if match:
-            changed = [self._match_tip(directory) for directory in cleaned]
-            if any(changed):
-                self._raise_generation()
+        if match and cleaned:
+            for directory in cleaned:
+                self._match_tip(directory)
+            # Raised whether or not this run changed a file (ruling T4-2): a run killed after
+            # its match and before this bump changes nothing when it runs again, and a reader
+            # that kept its view would never see the files the first run changed.
+            self._raise_generation()
         if _mode(self.root / SECRET_NEXT) is not None:
+            # Durable before the journal goes (ruling T4-1): a journal gone beside a
+            # secret.next that survived would let a later batch promote a rolled-back secret.
             os.unlink(self.root / SECRET_NEXT)
+            durable(self.root / LOCAL)
         self._remove_journal()
 
     def _remove_made(self, repo: str) -> None:

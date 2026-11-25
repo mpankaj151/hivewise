@@ -131,6 +131,14 @@ def _state(root: Path, git: Git) -> tuple[dict[str, str], dict[Path, list[str]],
     return repos.read(), commits, repos.generation()
 
 
+def _bumped(
+    state: tuple[dict[str, str], dict[Path, list[str]], int],
+) -> tuple[dict[str, str], dict[Path, list[str]], int]:
+    """The same files and commits, one generation on (a recovery that ran raises it)."""
+    files, commits, generation = state
+    return files, commits, generation + 1
+
+
 def _staged_anywhere(root: Path, git: Git) -> bool:
     return any(STAGED in _refs(git, repo) for repo in RepoSet(root, git).repositories())
 
@@ -346,7 +354,7 @@ def test_a_crash_before_the_refs_move_is_rolled_back(
     staged = _held(root, git, b"zebrafish")  # positive control: the root's stage holds it
     assert staged
     assert RepoSet(root, git).recover() is True
-    assert _state(root, git) == before
+    assert _state(root, git) == _bumped(before)  # ruling T4-2: a staging recovery bumps
     assert not (root / JOURNAL).exists()
     assert not _staged_anywhere(root, git)
     held = _held(root, git, b"zebrafish")
@@ -373,7 +381,7 @@ def test_a_crash_before_the_refs_move_is_rolled_back(
             _damaged(lambda r=control, s=scope: r._check_git(s))
         assert RepoSet(root, git).recover() is True
         assert not scope.exists()
-        assert _state(root, git) == before
+        assert _state(root, git) == _bumped(before)
         assert RepoSet(root, git).commit(NAME3, {ITEM: "claim\n"}, [], at=T0) is True
         assert len(_commits(git, scope)) == 1
 
@@ -716,6 +724,13 @@ def test_every_file_is_synced_before_the_journal_goes(
     last = max(i for i, event in enumerate(events) if event[0] == "git")
     for path in (SCOPE, "records", ""):  # the parents of items/, records/keys/ and records/
         assert sync(root, path) in events[last:j], path
+    # step 3: each directory step 2 made, and its parent, durable before the moving journal
+    for path in ("scopes/team", "scopes", ""):
+        assert sync(root, path) in events[:m], path
+    # step 8: local/ durable after the generation's rename (which also makes step 7's rename of
+    # local/secret.next durable) and before the journal goes
+    g = events.index(sync(root, GENERATION))
+    assert sync(root, LOCAL) in events[g + 1 : j]
     assert sync(root, LOCAL) in events[j + 1 :]
     # a loose-object directory present at the batch is synced
     scope = root / SCOPE
@@ -823,6 +838,32 @@ def test_recovery_makes_the_tree_equal_to_the_tip(
     assert fresh.recover() is False
 
 
+def test_a_staging_recovery_raises_the_generation_even_with_nothing_to_match(
+    tmp_path: Path, git: Git
+) -> None:  # ruling T4-2
+    # a recovery killed after its match and before its bump leaves the tree equal to the tip;
+    # run again, it changes no file, and must still raise the generation a reader watches
+    root = _root(tmp_path)
+    assert RepoSet(root, git).commit(NAME1, FIRST, [], at=T0)
+    files = RepoSet(root, git).read()
+    heads = {repo: _head(git, repo) for repo in RepoSet(root, git).repositories()}
+    journal = {
+        "phase": "staging",
+        "batch": NAME2,
+        "repos": {repo: {"old": None, "new": None, "made": False} for repo in ("", SCOPE)},
+    }
+    RepoSet(root, git)._write_journal(journal)
+    generation = RepoSet(root, git).generation()
+    fresh = RepoSet(root, git)
+    assert fresh.recover() is True
+    assert fresh.read() == files  # nothing to match
+    assert {repo: _head(git, repo) for repo in fresh.repositories()} == heads
+    assert fresh.generation() == generation + 1
+    assert not (root / JOURNAL).exists()
+    assert fresh.recover() is False
+    assert fresh.generation() == generation + 1
+
+
 def test_a_file_error_quotes_no_path(
     tmp_path: Path, git: Git, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -875,7 +916,27 @@ def test_a_new_secret_lands_with_its_batch(
         repos.commit(NAME2, {KEY: '{"k": 2}\n'}, [], at=T0, secret=OTHER_SECRET)
     assert (root / SECRET_NEXT).exists()
     assert _journal(root)["phase"] == "staging"
-    assert RepoSet(root, git).recover() is True
+    events: list[tuple[str, object]] = []
+    real_durable = hivewise_git.repos.durable
+    real_unlink = os.unlink
+
+    def recording_durable(target: int | Path, *, follow: bool = False) -> None:
+        inode = os.fstat(target).st_ino if isinstance(target, int) else os.lstat(target).st_ino
+        events.append(("sync", inode))
+        real_durable(target, follow=follow)
+
+    def recording_unlink(path: Any, *, dir_fd: int | None = None) -> None:
+        events.append(("unlink", str(path)))
+        real_unlink(path, dir_fd=dir_fd)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(hivewise_git.repos, "durable", recording_durable)
+        patched.setattr(os, "unlink", recording_unlink)
+        assert RepoSet(root, git).recover() is True
+    # ruling T4-1: the next secret's removal is durable before the journal's
+    gone = events.index(("unlink", str(root / SECRET_NEXT)))
+    unjournalled = events.index(("unlink", str(root / JOURNAL)))
+    assert ("sync", os.lstat(root / LOCAL).st_ino) in events[gone + 1 : unjournalled]
     assert not (root / SECRET_NEXT).exists()
     kept = hmac.compare_digest(_secret_of(root), SYNTHETIC_SECRET)
     assert kept
