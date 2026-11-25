@@ -1,0 +1,522 @@
+"""The git store: the memory store's logic over one git repository per scope.
+
+`GitStore` holds a `MemoryStore` and loads it from the working tree when it opens. A batch runs
+inside the memory store's own batch; on a clean exit every file whose rendering changed is
+written and committed through `RepoSet`, and the vector index (`local/vectors.sqlite`) follows.
+A commit that fails rolls the memory store back and loads it again from disk, since the batch
+may stand (decision 14). A write the load would refuse is refused before anything on disk
+changes. Every error names a fixed phrase, never a path, a text or what `meta.json` holds.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import secrets
+import stat
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Concatenate
+
+from hivewise_core.errors import EmbedderMismatch, StoreError
+from hivewise_core.memory_store import MemoryStore
+from hivewise_core.models import Embedder
+from hivewise_core.portable import layout
+from hivewise_core.portable.layout import (
+    LAYOUT,
+    META,
+    OtherLayout,
+    TreeMeta,
+    TreeNames,
+    batch_name,
+    extend_names,
+    meta_from,
+    names_from,
+    next_sequence,
+    record_json,
+    snapshot_from,
+    tree_files,
+)
+from hivewise_core.records import KBMeta
+from hivewise_core.schema import SCHEMA_VERSION
+from hivewise_core.store import (
+    KB_SECRET_PATTERN,
+    RESTORE_NEEDS_AN_EMPTY_STORE,
+    Capabilities,
+    Clock,
+    StoreSnapshot,
+)
+from hivewise_git.git import Git
+from hivewise_git.index import INDEX_FAILED, VectorIndex, claim_tag
+from hivewise_git.repos import (
+    CANNOT_WRITE,
+    DAMAGED,
+    LOCAL,
+    SECRET,
+    RepoSet,
+    _read_file,
+    _reading,
+    durable,
+)
+
+if TYPE_CHECKING:
+    from hivewise_core.store import Store
+
+OTHER_LAYOUT = (
+    "the git store was written in another layout; move it with kb export and kb import --restore"
+)
+EMBEDDER_MISMATCH = (
+    "the git store was built with another embedder; re-embed before switching models"
+)
+CANNOT_HOLD = "the git store cannot hold this write"
+NOT_A_DIRECTORY = "the git store's path is not a directory"
+
+_DIR_MODE = 0o700
+_SECRET_BYTES = 4096
+
+
+def _write[**P, R](
+    method: Callable[Concatenate[MemoryStore, P], R],
+) -> Callable[Concatenate[GitStore, P], R]:
+    """A mutating method: the memory store's, inside the store's open batch, else as a batch
+    of its own."""
+
+    def call(self: GitStore, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        if self._in_batch:
+            return method(self._state, *args, **kwargs)
+        with self.batch():
+            result = method(self._state, *args, **kwargs)
+        return result
+
+    call.__name__ = method.__name__
+    call.__doc__ = method.__doc__
+    setattr(call, "mutates", True)  # noqa: B010 - a function attribute mypy would refuse
+    return call
+
+
+def _read[**P, R](
+    method: Callable[Concatenate[MemoryStore, P], R],
+) -> Callable[Concatenate[GitStore, P], R]:
+    """A read: the memory store's, which holds the state the store last loaded or wrote."""
+
+    def call(self: GitStore, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        return method(self._state, *args, **kwargs)
+
+    call.__name__ = method.__name__
+    call.__doc__ = method.__doc__
+    setattr(call, "mutates", False)  # noqa: B010 - a function attribute mypy would refuse
+    return call
+
+
+@dataclass(frozen=True)
+class _Plan:
+    """What one batch commits: its name, the names and files after it, the paths it writes and
+    deletes, the claim of each item whose file it writes, and every item id."""
+
+    name: str
+    names: TreeNames
+    after: dict[str, str]
+    writes: dict[str, str]
+    deletes: list[str]
+    written: dict[str, str]  # item id -> claim
+    items: frozenset[str]
+
+
+def _exists(path: Path) -> bool:
+    """Whether anything, a dangling link included, is at `path`."""
+    return os.path.lexists(path)
+
+
+def _make_root(root: Path) -> None:
+    """Open steps (2) and (4): `root` made 0700 when missing, then its parent durable; a root
+    that is not a directory refused; `root/local` made 0700 when missing, then `root` durable.
+    A root without `local/` that holds a `.git` is a checkout the store did not make (step 3):
+    `.git` is looked for before `local/`, since the store makes `local/` before it."""
+    failed = not_dir = foreign = False
+    try:
+        try:
+            mode: int | None = os.stat(root).st_mode
+        except FileNotFoundError:
+            mode = None
+        if mode is None:
+            os.mkdir(root, _DIR_MODE)
+            os.chmod(root, _DIR_MODE)
+            durable(root.parent, follow=True)
+        elif not stat.S_ISDIR(mode):
+            not_dir = True
+        if not not_dir:
+            held_git = _exists(root / ".git")
+            local = root / LOCAL
+            if not _exists(local):
+                if held_git:
+                    foreign = True
+                else:
+                    os.mkdir(local, _DIR_MODE)
+                    os.chmod(local, _DIR_MODE)
+                    durable(root, follow=True)
+            elif not stat.S_ISDIR(os.lstat(local).st_mode):
+                foreign = True
+    except OSError:
+        failed = True
+    if not_dir:
+        raise StoreError(NOT_A_DIRECTORY)
+    if foreign:
+        raise StoreError(DAMAGED)
+    if failed:
+        raise StoreError(CANNOT_WRITE)
+
+
+def _parsed(files: dict[str, str]) -> tuple[TreeMeta, StoreSnapshot, TreeNames]:
+    """The tree's meta, snapshot and names. `meta_from` runs first, so a tree of another
+    layout is OTHER_LAYOUT and not damage; any other refusal is DAMAGED. Both are raised
+    outside every handler, so no error carries what a file held."""
+    other = False
+    parsed: tuple[TreeMeta, StoreSnapshot, TreeNames] | None = None
+    try:
+        meta = meta_from(files)
+        if meta is not None:
+            parsed = (meta, snapshot_from(files), names_from(files))
+    except OtherLayout:
+        other = True
+    except (ValueError, RecursionError):
+        parsed = None
+    if other:
+        raise StoreError(OTHER_LAYOUT)
+    if parsed is None:
+        raise StoreError(DAMAGED)
+    return parsed
+
+
+class GitStore:
+    """The store over the git repositories under `root`: the root's own, which holds
+    `records/`, and one at `scopes/<kind>/<n>` for each scope."""
+
+    def __init__(
+        self,
+        root: Path,
+        embedder: Embedder,
+        *,
+        clock: Clock | None = None,
+        git: Git | None = None,
+    ) -> None:
+        root = Path(os.path.abspath(root))  # never resolve(): the walk must see a link
+        self._root = root
+        self._embedder = embedder
+        self._clock: Clock = clock or (lambda: datetime.now(UTC))
+        self._state = MemoryStore(embedder, clock=self._clock)
+        self._in_batch = False
+        self._index: VectorIndex | None = None
+        self._files: dict[str, str] = {}
+        self._names = TreeNames(audit=[], merged={})
+        self._tree_meta: TreeMeta | None = None
+        git = git if git is not None else Git(root / LOCAL / "home")
+        git.check_version()  # before anything is made: `git version` needs no home
+        _make_root(root)
+        self._repos = RepoSet(root, git)
+        self._repos.recover()
+        # After recover(): a first open that died is undone, its root `.git` removed with it.
+        if self._repos.unborn("") and not self._repos.read():
+            self._first_commit()
+        try:
+            self._load()
+        except BaseException:
+            self.close()
+            raise
+
+    def _first_commit(self) -> None:
+        """Open step (6): `records/meta.json` for this embedder, and a new KB secret unless
+        one is there; the commit makes the root's `.git` before it writes the secret."""
+        meta = TreeMeta(
+            layout=LAYOUT,
+            embedding_model=self._embedder.model_id,
+            embedding_dimension=self._embedder.dimension,
+            schema_version=SCHEMA_VERSION,
+        )
+        secret = None if _exists(self._root / SECRET) else secrets.token_hex(32)
+        self._repos.commit(
+            batch_name(0, secrets.token_hex(4)),
+            {META: record_json(meta)},
+            (),
+            at=self._clock(),
+            secret=secret,
+        )
+
+    # --- loading -------------------------------------------------------------------------
+
+    def _read_secret(self) -> str:
+        """`local/secret`: a regular file holding exactly a KB secret, else DAMAGED."""
+        data = _reading(_read_file, self._root / SECRET, _SECRET_BYTES)
+        text = data.decode("ascii", "replace")
+        if not re.fullmatch(KB_SECRET_PATTERN, text):
+            raise StoreError(DAMAGED)
+        return text
+
+    def _vector_index(self) -> VectorIndex:
+        if self._index is None:
+            raise StoreError(INDEX_FAILED)
+        return self._index
+
+    def _load(self) -> None:
+        """Replace the memory store's state with the working tree's, its vectors from the
+        index where the index holds them for the same claim, the others embedded and stored."""
+        files = self._repos.read()
+        meta, snapshot, names = _parsed(files)
+        embedder = self._embedder
+        if meta.embedding_model != embedder.model_id or (
+            meta.embedding_dimension != embedder.dimension
+        ):
+            raise EmbedderMismatch(EMBEDDER_MISMATCH)
+        secret = self._read_secret()
+        if self._index is None:
+            # Opened only after the meta check: it deletes a file of another model.
+            self._index = VectorIndex(
+                self._root / LOCAL / "vectors.sqlite",
+                model_id=embedder.model_id,
+                dimension=embedder.dimension,
+            )
+        index = self._index
+        tags = {item.core.id: claim_tag(secret, item.core.claim) for item in snapshot.items}
+        stored = index.load(tags)  # before any replace: only load finds a corrupt page
+        # load_state takes a vector as given; one of another length would fail a search.
+        vectors = {
+            item_id: vector
+            for item_id, vector in stored.items()
+            if len(vector) == meta.embedding_dimension
+        }
+        kb_meta = KBMeta(
+            embedding_model=meta.embedding_model,
+            embedding_dimension=meta.embedding_dimension,
+            schema_version=meta.schema_version,
+            secret=secret,
+        )
+        refused = False
+        try:
+            embedded = self._state.load_state(snapshot, meta=kb_meta, vectors=vectors)
+        except StoreError:
+            refused = True
+        if refused:
+            raise StoreError(DAMAGED)
+        self._files, self._names, self._tree_meta = files, names, meta
+        if embedded:
+            held = self._state.vectors()
+            index.replace(
+                {item_id: (tags[item_id], held[item_id]) for item_id in embedded}, keep=tags
+            )
+
+    def _reload(self) -> None:
+        """Load again from disk, after finishing or undoing an interrupted commit."""
+        self._repos.recover()
+        self._load()
+
+    # --- committing ----------------------------------------------------------------------
+
+    def _plan(self) -> _Plan:
+        """The batch's commit, computed from the memory store's snapshot. CANNOT_HOLD, raised
+        outside every handler, for a file the load would refuse."""
+        snapshot = self._state.snapshot()
+        name = batch_name(next_sequence(self._names), secrets.token_hex(4))
+        held: tuple[TreeNames, dict[str, str], dict[str, str]] | None = None
+        try:
+            names = extend_names(self._names, snapshot, name)
+            after = tree_files(snapshot, names=names, meta=self._tree_meta)
+            writes = {path: text for path, text in after.items() if self._files.get(path) != text}
+            layout.check_files(writes)  # read from the module: its size cap is read at each call
+            held = (names, after, writes)
+        except (ValueError, RecursionError):
+            held = None
+        if held is None:
+            raise StoreError(CANNOT_HOLD)
+        names, after, writes = held
+        claims = {item.core.id: item.core.claim for item in snapshot.items}
+        written = {
+            item_id: claims[item_id]
+            for item_id in (
+                layout.parse_item(writes[path]).core.id for path in layout.item_paths(writes)
+            )
+        }
+        return _Plan(
+            name=name,
+            names=names,
+            after=after,
+            writes=writes,
+            deletes=sorted(set(self._files) - set(after)),
+            written=written,
+            items=frozenset(claims),
+        )
+
+    def _drop_changed(self, plan: _Plan) -> None:
+        """Before the commit: drop the index row of every item the batch removed or whose file
+        it writes. A row dropped for a batch that then fails is embedded again at a load."""
+        self._vector_index().replace({}, keep=plan.items - plan.written.keys())
+
+    def _land(self, plan: _Plan, secret: str | None) -> None:
+        """Commit the plan. Once the commit stands nothing here raises: a failed index update
+        is dropped, and the rows it did not write were dropped before the commit."""
+        if not self._repos.commit(
+            plan.name, plan.writes, plan.deletes, at=self._clock(), secret=secret
+        ):
+            return
+        self._files, self._names = plan.after, plan.names
+        if not plan.written:
+            return
+        key = self._state.get_meta().secret
+        held = self._state.vectors()
+        rows = {
+            item_id: (claim_tag(key, claim), held[item_id])
+            for item_id, claim in plan.written.items()
+        }
+        try:
+            self._vector_index().replace(rows, keep=plan.items)
+        except StoreError as exc:  # ruling T6-2: INDEX_FAILED is all replace raises
+            if str(exc) != INDEX_FAILED:
+                raise
+
+    @contextmanager
+    def batch(self) -> Iterator[None]:
+        """One commit for every mutating call inside the block (see Store.batch). A batch that
+        changes no file commits nothing."""
+        if self._in_batch:
+            raise StoreError("batches do not nest")
+        self._in_batch = True
+        committing = False
+        try:
+            with self._state.batch():
+                yield
+                plan = self._plan()
+                if plan.writes or plan.deletes:
+                    self._drop_changed(plan)
+                    committing = True
+                    self._land(plan, None)
+        except Exception:
+            # The memory store rolled back; the batch may stand on disk (decision 14). A
+            # BaseException leaves the journal for the next open instead.
+            self._in_batch = False
+            if committing:
+                self._reload()
+            raise
+        finally:
+            self._in_batch = False
+
+    def restore(self, snapshot: StoreSnapshot, *, actor: str, secret: str | None = None) -> None:
+        """The memory store's restore, then one commit carrying the secret. It runs outside
+        the memory store's batch and is no open batch of this store (ruling PF-11)."""
+        if self._in_batch:
+            raise StoreError(RESTORE_NEEDS_AN_EMPTY_STORE)
+        try:
+            self._state.restore(snapshot, actor=actor, secret=secret)
+            plan = self._plan()
+            self._drop_changed(plan)
+            self._land(plan, secret)
+        except Exception:
+            self._reload()
+            raise
+
+    # --- the rest of the protocol --------------------------------------------------------
+
+    def acting_for(self, person_id: str | None) -> AbstractContextManager[None]:
+        return self._state.acting_for(person_id)
+
+    def close(self) -> None:
+        """Close the vector index; a second call does nothing."""
+        if self._index is not None:
+            self._index.close()
+        self._state.close()
+
+    @property
+    def capabilities(self) -> Capabilities:
+        return Capabilities(vector_search=True, row_level_security=False, history_rewrite=False)
+
+    put_candidate = _write(MemoryStore.put_candidate)
+    edit_candidate = _write(MemoryStore.edit_candidate)
+    list_candidates = _read(MemoryStore.list_candidates)
+    list_expired = _read(MemoryStore.list_expired)
+    discard_candidate = _write(MemoryStore.discard_candidate)
+    approve = _write(MemoryStore.approve)
+    insert = _write(MemoryStore.insert)
+    merge = _write(MemoryStore.merge)
+    unmerge = _write(MemoryStore.unmerge)
+    update_state = _write(MemoryStore.update_state)
+    link = _write(MemoryStore.link)
+    unlink = _write(MemoryStore.unlink)
+    update_question = _write(MemoryStore.update_question)
+    get = _read(MemoryStore.get)
+    search = _read(MemoryStore.search)
+    neighbours = _read(MemoryStore.neighbours)
+    history = _read(MemoryStore.history)
+    list_items = _read(MemoryStore.list_items)
+    find_by_content_hash = _read(MemoryStore.find_by_content_hash)
+    list_questions = _read(MemoryStore.list_questions)
+    forget = _write(MemoryStore.forget)
+    items_of_person = _read(MemoryStore.items_of_person)
+    merged_sources_of_person = _read(MemoryStore.merged_sources_of_person)
+    corroborations_of_person = _read(MemoryStore.corroborations_of_person)
+    votes_of = _read(MemoryStore.votes_of)
+    delete_vote = _write(MemoryStore.delete_vote)
+    delete_notices_to = _write(MemoryStore.delete_notices_to)
+    delete_person = _write(MemoryStore.delete_person)
+    is_erased = _read(MemoryStore.is_erased)
+    erased_person_ids = _read(MemoryStore.erased_person_ids)
+    mark_erased = _write(MemoryStore.mark_erased)
+    delete_key = _write(MemoryStore.delete_key)
+    get_cursor = _read(MemoryStore.get_cursor)
+    set_cursor = _write(MemoryStore.set_cursor)
+    append_audit = _write(MemoryStore.append_audit)
+    query_audit = _read(MemoryStore.query_audit)
+    put_tombstone = _write(MemoryStore.put_tombstone)
+    has_tombstone = _read(MemoryStore.has_tombstone)
+    tombstones_since = _read(MemoryStore.tombstones_since)
+    get_meta = _read(MemoryStore.get_meta)
+    snapshot = _read(MemoryStore.snapshot)
+    counts_by_status = _read(MemoryStore.counts_by_status)
+    put_person = _write(MemoryStore.put_person)
+    get_person = _read(MemoryStore.get_person)
+    list_persons = _read(MemoryStore.list_persons)
+    put_key = _write(MemoryStore.put_key)
+    get_key = _read(MemoryStore.get_key)
+    list_keys = _read(MemoryStore.list_keys)
+    revoke_key = _write(MemoryStore.revoke_key)
+    put_token = _write(MemoryStore.put_token)
+    get_token = _read(MemoryStore.get_token)
+    list_tokens = _read(MemoryStore.list_tokens)
+    revoke_token = _write(MemoryStore.revoke_token)
+    open_dispute = _write(MemoryStore.open_dispute)
+    update_dispute = _write(MemoryStore.update_dispute)
+    close_dispute = _write(MemoryStore.close_dispute)
+    get_dispute = _read(MemoryStore.get_dispute)
+    list_disputes = _read(MemoryStore.list_disputes)
+    record_vote = _write(MemoryStore.record_vote)
+    clear_votes = _write(MemoryStore.clear_votes)
+    list_votes = _read(MemoryStore.list_votes)
+    flagged_votes = _read(MemoryStore.flagged_votes)
+    put_notice = _write(MemoryStore.put_notice)
+    get_notice = _read(MemoryStore.get_notice)
+    list_notices = _read(MemoryStore.list_notices)
+    dismiss_notice = _write(MemoryStore.dismiss_notice)
+    notices_for = _read(MemoryStore.notices_for)
+    delete_notices_for = _write(MemoryStore.delete_notices_for)
+    put_source_state = _write(MemoryStore.put_source_state)
+    get_source_state = _read(MemoryStore.get_source_state)
+    list_source_states = _read(MemoryStore.list_source_states)
+    put_message = _write(MemoryStore.put_message)
+    get_message = _read(MemoryStore.get_message)
+    list_messages = _read(MemoryStore.list_messages)
+    count_messages = _read(MemoryStore.count_messages)
+    count_message_errors = _read(MemoryStore.count_message_errors)
+    put_needs_review = _write(MemoryStore.put_needs_review)
+    list_needs_review = _read(MemoryStore.list_needs_review)
+    delete_needs_review = _write(MemoryStore.delete_needs_review)
+    links_to = _read(MemoryStore.links_to)
+    delete_item = _write(MemoryStore.delete_item)
+    items_signed_by = _read(MemoryStore.items_signed_by)
+    live_items_flagged = _read(MemoryStore.live_items_flagged)
+    merged_entries_by_key = _read(MemoryStore.merged_entries_by_key)
+    merged_entry = _read(MemoryStore.merged_entry)
+
+
+if TYPE_CHECKING:
+
+    def _is_a_store(store: GitStore) -> Store:
+        return store
