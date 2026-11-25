@@ -974,7 +974,9 @@ def test_an_interrupt_after_the_commit_leaves_memory_as_the_disk_is(
         store.insert([other], actor="ingest")
         store.put_person(HAL, actor="admin")
     assert (root / JOURNAL).exists()  # control: the batch stands half-moved
-    assert store.get(other.core.id, SOLO) is None
+    # Memory itself, not a read: since Task 8 a read that finds the journal and gets the lock
+    # finishes the batch first, as the write below does.
+    assert store._state.get(other.core.id, SOLO) is None
     last = make_item(claim="Builds are cached for a day.")
     store.insert([last], actor="ingest")
     assert not (root / JOURNAL).exists()

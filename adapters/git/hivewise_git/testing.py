@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import stat
 import zlib
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 from hivewise_git.git import Done, Git
@@ -89,6 +92,27 @@ def _inflated(path: Path) -> bytes:
         except zlib.error:
             continue
     return b"".join(found)
+
+
+class _Blocked(BaseException):
+    """A block that ran past its time: not an `Exception`, so no handler of the store takes it."""
+
+
+@contextmanager
+def _within(seconds: float) -> Iterator[None]:
+    """Fail, rather than hang, a block still running after `seconds` (the timer guard: a
+    `signal.setitimer` on the main thread, whose handler raises `_Blocked` there)."""
+
+    def expired(signum: int, frame: FrameType | None) -> None:
+        raise _Blocked
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 class _Crash(BaseException):

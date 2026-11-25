@@ -6,6 +6,15 @@ written and committed through `RepoSet`, and the vector index (`local/vectors.sq
 A commit that fails rolls the memory store back and loads it again from disk, since the batch
 may stand (decision 14). A write the load would refuse is refused before anything on disk
 changes. Every error names a fixed phrase, never a path, a text or what `meta.json` holds.
+
+Two stores on one directory, in two processes or two threads, share it through `local/lock`
+(`StoreLock`) and `local/generation`. A write holds the lock exclusive from before its first
+read to after its commit, and first loads again if the disk moved; a read loads again under the
+lock shared only when the generation moved, and otherwise answers from memory with no lock
+(decision 7). A journal on disk is a writer at work or one that died: a write, holding the lock,
+finishes it; a read finishes it only when it gets the lock at its one try, and else answers from
+the state it has, so no reader ever loads half a batch. Each store holds one `threading.RLock`
+for the length of every public call.
 """
 
 from __future__ import annotations
@@ -14,8 +23,9 @@ import os
 import re
 import secrets
 import stat
+import threading
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -51,9 +61,11 @@ from hivewise_core.store import (
 )
 from hivewise_git.git import Git
 from hivewise_git.index import INDEX_FAILED, VectorIndex, claim_tag
+from hivewise_git.lock import LOCK, LOCK_TIMEOUT, StoreLock
 from hivewise_git.repos import (
     CANNOT_WRITE,
     DAMAGED,
+    JOURNAL,
     LOCAL,
     SECRET,
     RepoSet,
@@ -85,11 +97,12 @@ def _write[**P, R](
     of its own."""
 
     def call(self: GitStore, /, *args: P.args, **kwargs: P.kwargs) -> R:
-        if self._in_batch:
-            return method(self._state, *args, **kwargs)
-        with self.batch():
-            result = method(self._state, *args, **kwargs)
-        return result
+        with self._mutex:
+            if self._in_batch:
+                return method(self._state, *args, **kwargs)
+            with self.batch():
+                result = method(self._state, *args, **kwargs)
+            return result
 
     call.__name__ = method.__name__
     call.__doc__ = method.__doc__
@@ -100,10 +113,12 @@ def _write[**P, R](
 def _read[**P, R](
     method: Callable[Concatenate[MemoryStore, P], R],
 ) -> Callable[Concatenate[GitStore, P], R]:
-    """A read: the memory store's, which holds the state the store last loaded or wrote."""
+    """A read: the memory store's, after the read's refresh (`GitStore._refresh_read`)."""
 
     def call(self: GitStore, /, *args: P.args, **kwargs: P.kwargs) -> R:
-        return method(self._state, *args, **kwargs)
+        with self._mutex:
+            self._refresh_read()
+            return method(self._state, *args, **kwargs)
 
     call.__name__ = method.__name__
     call.__doc__ = method.__doc__
@@ -201,30 +216,41 @@ class GitStore:
         *,
         clock: Clock | None = None,
         git: Git | None = None,
+        lock_timeout: float = LOCK_TIMEOUT,
     ) -> None:
         root = Path(os.path.abspath(root))  # never resolve(): the walk must see a link
         self._root = root
         self._embedder = embedder
         self._clock: Clock = clock or (lambda: datetime.now(UTC))
         self._state = MemoryStore(embedder, clock=self._clock)
+        self._mutex = threading.RLock()
         self._in_batch = False
         # Set while memory and disk may disagree: a reload failed, or a commit started and its
-        # memory batch did not exit cleanly. The next write reloads first (rulings T7-1, T7-3).
+        # memory batch did not exit cleanly. The next access loads again (rulings T7-1, T7-3).
         self._stale = False
+        # The generation the memory store's state is of: set by a load, and by this store's
+        # own commit once its memory batch has exited cleanly (ruling PF-12).
+        self._seen = -1
         self._index: VectorIndex | None = None
+        self._lock: StoreLock | None = None
         self._files: dict[str, str] = {}
         self._names = TreeNames(audit=[], merged={})
         self._tree_meta: TreeMeta | None = None
         git = git if git is not None else Git(root / LOCAL / "home")
+        self._git = git
         git.check_version()  # before anything is made: `git version` needs no home
-        _make_root(root)
+        _make_root(root)  # open steps (2) to (4): no lock yet, since `local/` holds it
+        self._lock = StoreLock(root / LOCK, timeout=lock_timeout)
+        git.hold = self._lock.fileno()  # every git from here on inherits the lock
         self._repos = RepoSet(root, git)
-        self._repos.recover()
-        # After recover(): a first open that died is undone, its root `.git` removed with it.
-        if self._repos.unborn("") and not self._repos.read():
-            self._first_commit()
         try:
-            self._load()
+            with self._lock.exclusive():
+                self._repos.recover()
+                # After recover(): a first open that died is undone, its root `.git` with it.
+                if self._repos.unborn("") and not self._repos.read():
+                    self._first_commit()
+                self._load()
+                self._seen = self._repos.generation()
         except BaseException:
             self.close()
             raise
@@ -262,9 +288,10 @@ class GitStore:
             raise StoreError(INDEX_FAILED)
         return self._index
 
-    def _load(self) -> None:
+    def _load(self, *, write_index: bool = True) -> None:
         """Replace the memory store's state with the working tree's, its vectors from the
-        index where the index holds them for the same claim, the others embedded and stored."""
+        index where the index holds them for the same claim, the others embedded and, under
+        the exclusive lock (`write_index`), stored."""
         files = self._repos.read()
         meta, snapshot, names = _parsed(files)
         embedder = self._embedder
@@ -303,26 +330,88 @@ class GitStore:
         if refused:
             raise StoreError(DAMAGED)
         self._files, self._names, self._tree_meta = files, names, meta
-        if embedded:
+        if embedded and write_index:
             held = self._state.vectors()
             index.replace(
                 {item_id: (tags[item_id], held[item_id]) for item_id in embedded}, keep=tags
             )
 
     def _reload(self) -> None:
-        """Load again from disk, after finishing or undoing an interrupted commit. Until a
-        reload succeeds the store is stale (ruling T7-1): its files and names may be behind the
-        disk and a journal may wait there, so the next write reloads first."""
+        """Under the exclusive lock: load again from disk, after finishing or undoing an
+        interrupted commit. Until a reload succeeds the store is stale (ruling T7-1): its files
+        and names may be behind the disk and a journal may wait there, so the next access
+        loads again."""
         self._stale = True
         self._repos.recover()
         self._load()
+        self._seen = self._repos.generation()
         self._stale = False
 
-    def _fresh(self) -> None:
-        """Before a write: a stale store loads again first. If that fails, its error is the
-        write's, raised before anything is written (ruling T7-1)."""
-        if self._stale:
+    def _journal(self) -> bool:
+        """Whether a journal is on disk: a writer at work, or one that died."""
+        return os.path.lexists(self._root / JOURNAL)
+
+    def _current(self) -> bool:
+        """Whether the memory store holds the disk's state, as far as a look with no lock can
+        tell: not stale, and the generation is the one it was loaded or committed at."""
+        return not self._stale and self._repos.generation() == self._seen
+
+    def _refresh_write(self) -> None:
+        """Before a write, under the exclusive lock: memory loaded again, after the journal's
+        batch is finished or undone (its writer died, since this store holds the lock), when
+        the store is stale, a journal is there or the generation moved. A failure is the
+        write's error, raised before anything is written (ruling T7-1)."""
+        if self._journal() or not self._current():
             self._reload()
+
+    def _refresh_read(self) -> None:
+        """Before a read, with no lock while the generation is the one seen (decision 7).
+        Inside the store's own open batch nothing refreshes."""
+        if self._in_batch:
+            return
+        if self._journal():
+            self._finish_if_free()
+            return
+        if self._current():
+            return
+        with self._lock_of().shared():
+            # A writer that died between the two looks left its journal: finished below.
+            died = self._journal()
+            if not died:
+                self._stale = True
+                seen = self._repos.generation()
+                self._load(write_index=False)
+                self._seen = seen
+                self._stale = False
+        if died:
+            self._finish_if_free()
+
+    def _finish_if_free(self) -> None:
+        """A read that found a journal: one try at the exclusive lock. Got, the journal's batch
+        is finished or undone and memory loaded again; not got, a writer is at work, and the
+        read answers from the state it has."""
+        with ExitStack() as held:
+            try:
+                held.enter_context(self._lock_of().exclusive(timeout=0))
+            except StoreError:
+                return
+            self._reload()
+
+    def _lock_of(self) -> StoreLock:
+        """The store's lock; CANNOT_WRITE once the store is closed."""
+        if self._lock is None:
+            raise StoreError(CANNOT_WRITE)
+        return self._lock
+
+    def _generation_seen(self) -> None:
+        """After this store's own commit, once its memory batch has exited cleanly and still
+        under the exclusive lock: the generation it raised is the one its memory is of (ruling
+        PF-12). A generation that cannot be read leaves the store stale, so the next access
+        loads again (and fails closed) rather than this write, which stands, raising."""
+        try:
+            self._seen = self._repos.generation()
+        except StoreError:
+            self._stale = True
 
     # --- committing ----------------------------------------------------------------------
 
@@ -402,73 +491,93 @@ class GitStore:
 
     @contextmanager
     def batch(self) -> Iterator[None]:
-        """One commit for every mutating call inside the block (see Store.batch). A batch that
-        changes no file commits nothing."""
-        if self._in_batch:
-            raise StoreError("batches do not nest")
-        self._fresh()
-        self._in_batch = True
-        committing = False
-        landed: tuple[_Plan, dict[str, tuple[str, list[float]]]] | None = None
-        try:
-            with self._state.batch():
-                yield
-                plan = self._plan()
-                if plan.writes or plan.deletes:
-                    rows = self._rows(plan)
-                    self._drop_changed(plan)
-                    committing = True
-                    # Ruling T7-3: from here until the memory batch exits cleanly, memory and
-                    # disk may disagree; a BaseException leaves the store stale.
-                    self._stale = True
-                    if self._commit(plan, None):
-                        landed = (plan, rows)
-            self._stale = False
-        except Exception:
-            # The memory store rolled back; the batch may stand on disk (decision 14). A
-            # BaseException leaves the journal, and the store stale, instead.
-            self._in_batch = False
-            if committing:
-                self._reload()
-            raise
-        finally:
-            self._in_batch = False
-        if landed is not None:
-            self._update_index(*landed)
+        """One commit for every mutating call inside the block (see Store.batch), under the
+        store's lock and the exclusive `StoreLock` from before its first read to after its
+        commit. A batch that changes no file commits nothing."""
+        with self._mutex:
+            if self._in_batch:
+                raise StoreError("batches do not nest")
+            with self._lock_of().exclusive():
+                self._refresh_write()
+                self._in_batch = True
+                committing = False
+                landed: tuple[_Plan, dict[str, tuple[str, list[float]]]] | None = None
+                try:
+                    with self._state.batch():
+                        yield
+                        plan = self._plan()
+                        if plan.writes or plan.deletes:
+                            rows = self._rows(plan)
+                            self._drop_changed(plan)
+                            committing = True
+                            # Ruling T7-3: from here until the memory batch exits cleanly,
+                            # memory and disk may disagree; a BaseException leaves it stale.
+                            self._stale = True
+                            if self._commit(plan, None):
+                                landed = (plan, rows)
+                    self._stale = False
+                except Exception:
+                    # The memory store rolled back; the batch may stand on disk (decision 14).
+                    # A BaseException leaves the journal, and the store stale, instead.
+                    self._in_batch = False
+                    if committing:
+                        self._reload()
+                    raise
+                finally:
+                    self._in_batch = False
+                if landed is not None:
+                    self._generation_seen()
+                    self._update_index(*landed)
 
     def restore(self, snapshot: StoreSnapshot, *, actor: str, secret: str | None = None) -> None:
         """The memory store's restore, then one commit carrying the secret. It runs outside
-        the memory store's batch and is no open batch of this store (ruling PF-11)."""
-        if self._in_batch:
-            raise StoreError(RESTORE_NEEDS_AN_EMPTY_STORE)
-        self._fresh()
-        landed: tuple[_Plan, dict[str, tuple[str, list[float]]]] | None = None
-        try:
-            self._state.restore(snapshot, actor=actor, secret=secret)
-            # The memory store is ahead of the disk until the commit stands (ruling T7-3).
-            self._stale = True
-            plan = self._plan()
-            rows = self._rows(plan)
-            self._drop_changed(plan)
-            if self._commit(plan, secret):
-                landed = (plan, rows)
-        except Exception:
-            self._reload()
-            raise
-        self._stale = False
-        if landed is not None:
-            self._update_index(*landed)
+        the memory store's batch and is no open batch of this store (ruling PF-11). It holds
+        the exclusive `StoreLock` from before its first read to after its commit."""
+        with self._mutex:
+            if self._in_batch:
+                raise StoreError(RESTORE_NEEDS_AN_EMPTY_STORE)
+            with self._lock_of().exclusive():
+                self._refresh_write()
+                landed: tuple[_Plan, dict[str, tuple[str, list[float]]]] | None = None
+                try:
+                    self._state.restore(snapshot, actor=actor, secret=secret)
+                    # The memory store is ahead of the disk until the commit stands (T7-3).
+                    self._stale = True
+                    plan = self._plan()
+                    rows = self._rows(plan)
+                    self._drop_changed(plan)
+                    if self._commit(plan, secret):
+                        landed = (plan, rows)
+                except Exception:
+                    self._reload()
+                    raise
+                self._stale = False
+                if landed is not None:
+                    self._generation_seen()
+                    self._update_index(*landed)
 
     # --- the rest of the protocol --------------------------------------------------------
 
+    @contextmanager
+    def _acting_for(self, person_id: str | None) -> Iterator[None]:
+        with self._mutex, self._state.acting_for(person_id):
+            yield
+
     def acting_for(self, person_id: str | None) -> AbstractContextManager[None]:
-        return self._state.acting_for(person_id)
+        return self._acting_for(person_id)
 
     def close(self) -> None:
-        """Close the vector index; a second call does nothing."""
-        if self._index is not None:
-            self._index.close()
-        self._state.close()
+        """Close the vector index and the lock, whose flock goes with its descriptor; a second
+        call does nothing (it closes no descriptor twice)."""
+        with self._mutex:
+            if self._index is not None:
+                self._index.close()
+            if self._lock is not None:
+                if self._git.hold == self._lock.fileno():
+                    self._git.hold = None  # the number may be given out again
+                self._lock.close()
+                self._lock = None
+            self._state.close()
 
     @property
     def capabilities(self) -> Capabilities:
