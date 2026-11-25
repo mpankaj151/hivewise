@@ -3,7 +3,8 @@ store itself.
 
 `_HAND_LEFT` plants each entry a git run by hand leaves in a `.git`, which the allowlist
 (ruling M5b2-R10-1) must refuse; `_LEFTOVERS` lists what a killed git leaves, which the store
-must clear. `CrashingGit` stands in for a process killed at a chosen git call.
+must clear. `CrashingGit` stands in for a process killed at a chosen git call. `_held` asks
+whether a text survives anywhere in a store's repositories, in any of the forms `_forms` gives.
 """
 
 from __future__ import annotations
@@ -26,6 +27,11 @@ from hivewise_git.git import Done, Git
 from hivewise_git.repos import JOURNAL, LOCAL, MAIN, PACK_FILE
 
 Plant = Callable[[Git, Path, str], Path]
+
+
+def _no_sync(target: object, *, follow: bool = False) -> None:
+    """`hivewise_git.repos.durable` as a no-op, for the contract suites' store fixtures only
+    (ruling PF-3); never in a test of durability or crash recovery."""
 
 
 def _root(tmp_path: Path, name: str = "kb") -> Path:
@@ -80,6 +86,24 @@ def _main_of(repo: Path) -> str:
 def _crash_on(command: str, count: int) -> Callable[[int, Path, tuple[str, ...]], bool]:
     """`CrashingGit`'s `when` for the `count`th call of `command`."""
     return lambda n, repo, args: args[0] == command and n == count
+
+
+def _after_moves() -> Callable[[int, Path, tuple[str, ...]], bool]:
+    """`CrashingGit`'s `when` for the first git call after a run of `update-ref --stdin` calls,
+    which is the first after a batch's last ref move (step 5): it picks that one call, once."""
+    moved = fired = False
+
+    def when(count: int, repo: Path, args: tuple[str, ...]) -> bool:
+        nonlocal moved, fired
+        if fired:
+            return False
+        if args[:2] == ("update-ref", "--stdin"):
+            moved = True
+            return False
+        fired = moved
+        return fired
+
+    return when
 
 
 def _inflated(path: Path) -> bytes:
@@ -351,3 +375,49 @@ def _idx_less(repo: Path) -> list[str]:
         and not name.endswith(".idx")
         and f"{name[:45]}.idx" not in names
     )
+
+
+def _forms(text: str) -> list[bytes]:
+    """`text` as a file of the layout writes it (a JSON string with `ensure_ascii`, without its
+    quotes, `<` and `>` as JSON escapes), and as raw UTF-8."""
+    dumped = json.dumps(text, ensure_ascii=True)[1:-1]
+    escaped = dumped.replace("<", "\\u003c").replace(">", "\\u003e")
+    return [escaped.encode("ascii"), text.encode("utf-8")]
+
+
+def _repositories(root: Path) -> list[Path]:
+    """Every directory under the store's `root` (the root included) that holds a `.git`,
+    found by walking the files, no link followed: the repositories git itself would see."""
+    found: list[Path] = []
+    for directory, names, _ in os.walk(root, followlinks=False):
+        if ".git" in names:
+            found.append(Path(directory))
+        names[:] = [name for name in names if name != ".git"]
+    return sorted(found)
+
+
+def _files(top: Path) -> Iterator[Path]:
+    """Every regular file under `top`, no link followed."""
+    for directory, _, names in os.walk(top, followlinks=False):
+        for name in sorted(names):
+            path = Path(directory) / name
+            if stat.S_ISREG(os.lstat(path).st_mode):
+                yield path
+
+
+def _held(root: Path, git: Git, text: str) -> bool:
+    """Whether any of `_forms(text)` is anywhere in the store at `root`: in any object, loose
+    or packed, reachable or not, of any of its repositories; in the bytes of any file under
+    it (a working tree, a reflog, a ref, a journal, `local/`); or in what inflates from any
+    file under a `.git` (a pack without its `.idx` included)."""
+    forms = _forms(text)
+
+    def has(data: bytes) -> bool:
+        return any(form in data for form in forms)
+
+    repositories = _repositories(root)
+    if any(has(_objects(git, repo)) for repo in repositories):
+        return True
+    if any(has(path.read_bytes()) for path in _files(root)):
+        return True
+    return any(has(_inflated(path)) for repo in repositories for path in _files(repo / ".git"))

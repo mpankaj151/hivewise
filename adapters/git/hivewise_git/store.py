@@ -90,18 +90,44 @@ CLOSED = "the git store is closed"
 _DIR_MODE = 0o700
 _SECRET_BYTES = 4096
 
+# Decision 8: the mutating calls that remove text. A batch in which any of them ran is
+# committed as a rewrite, as is one whose commit deletes a path (`RepoSet.commit`, ruling
+# T5-3), so what it removed is in no object of any repository it touched.
+REMOVERS: frozenset[str] = frozenset(
+    {
+        "forget",
+        "delete_item",
+        "discard_candidate",
+        "unmerge",
+        "clear_votes",
+        "delete_vote",
+        "delete_notices_for",
+        "delete_notices_to",
+        "delete_person",
+        "delete_key",
+        "delete_needs_review",
+        "edit_candidate",
+    }
+)
+
 
 def _write[**P, R](
     method: Callable[Concatenate[MemoryStore, P], R],
 ) -> Callable[Concatenate[GitStore, P], R]:
     """A mutating method: the memory store's, inside the store's open batch, else as a batch
-    of its own."""
+    of its own. A method named in `REMOVERS` marks the batch it runs in, before it runs, so
+    that batch is committed as a rewrite (decision 8)."""
+    removes = method.__name__ in REMOVERS
 
     def call(self: GitStore, /, *args: P.args, **kwargs: P.kwargs) -> R:
         with self._mutex:
             if self._in_batch:
+                if removes:
+                    self._removing = True
                 return method(self._state, *args, **kwargs)
             with self.batch():
+                if removes:
+                    self._removing = True
                 result = method(self._state, *args, **kwargs)
             return result
 
@@ -226,6 +252,9 @@ class GitStore:
         self._state = MemoryStore(embedder, clock=self._clock)
         self._mutex = threading.RLock()
         self._in_batch = False
+        # Set by a call in REMOVERS inside the open batch, and cleared when that batch ends,
+        # whatever its outcome: the batch's commit is then a rewrite (decision 8).
+        self._removing = False
         # Set while memory and disk may disagree: a reload failed, or a commit started and its
         # memory batch did not exit cleanly. The next access loads again (rulings T7-1, T7-3).
         self._stale = False
@@ -479,12 +508,13 @@ class GitStore:
             for item_id, claim in plan.written.items()
         }
 
-    def _commit(self, plan: _Plan, secret: str | None) -> bool:
-        """Commit the plan; whether it stands. Once it does, only the store's view of the files
-        changes here: nothing may raise between a commit that stands and the memory batch's
-        clean exit."""
+    def _commit(self, plan: _Plan, secret: str | None, *, rewrite: bool = False) -> bool:
+        """Commit the plan, as a rewrite of every repository it touches when `rewrite` (and
+        always when it deletes a path); whether it stands. Once it does, only the store's view
+        of the files changes here: nothing may raise between a commit that stands and the
+        memory batch's clean exit."""
         if not self._repos.commit(
-            plan.name, plan.writes, plan.deletes, at=self._clock(), secret=secret
+            plan.name, plan.writes, plan.deletes, at=self._clock(), secret=secret, rewrite=rewrite
         ):
             return False
         self._files, self._names = plan.after, plan.names
@@ -506,7 +536,8 @@ class GitStore:
     def batch(self) -> Iterator[None]:
         """One commit for every mutating call inside the block (see Store.batch), under the
         store's lock and the exclusive `StoreLock` from before its first read to after its
-        commit. A batch that changes no file commits nothing."""
+        commit. A batch that changes no file commits nothing; one in which a call of
+        `REMOVERS` ran commits as a rewrite (decision 8)."""
         with self._mutex:
             if self._in_batch:
                 raise StoreError("batches do not nest")
@@ -526,7 +557,7 @@ class GitStore:
                             # Ruling T7-3: from here until the memory batch exits cleanly,
                             # memory and disk may disagree; a BaseException leaves it stale.
                             self._stale = True
-                            if self._commit(plan, None):
+                            if self._commit(plan, None, rewrite=self._removing):
                                 landed = (plan, rows)
                     self._stale = False
                 except Exception:
@@ -538,6 +569,7 @@ class GitStore:
                     raise
                 finally:
                     self._in_batch = False
+                    self._removing = False  # the batch's mark, whatever its outcome
                 if landed is not None:
                     self._generation_seen()
                     self._update_index(*landed)
@@ -594,7 +626,8 @@ class GitStore:
 
     @property
     def capabilities(self) -> Capabilities:
-        return Capabilities(vector_search=True, row_level_security=False, history_rewrite=False)
+        # Decision 13: information only; the rewrite is the commit path's own duty.
+        return Capabilities(vector_search=True, row_level_security=False, history_rewrite=True)
 
     put_candidate = _write(MemoryStore.put_candidate)
     edit_candidate = _write(MemoryStore.edit_candidate)

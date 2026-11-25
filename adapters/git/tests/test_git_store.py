@@ -44,6 +44,7 @@ from hivewise_git.testing import (
     _crash_on,
     _idx_less,
     _main_of,
+    _no_sync,
     _objects,
     _plant_orphan,
     _save_pack,
@@ -98,10 +99,6 @@ MUTATING = frozenset(
     }
 )
 WRITTEN_OUT = frozenset({"batch", "acting_for", "restore", "close", "capabilities"})
-
-
-def _no_sync(target: object, *, follow: bool = False) -> None:
-    """`durable` as a no-op, for the contract suite only (ruling PF-3)."""
 
 
 @pytest.fixture

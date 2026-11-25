@@ -94,6 +94,8 @@ ERASURE_SURFACES: dict[str, str] = {
     "copies_taken_elsewhere": "out_of_reach",
     # The plain-file export: the next regeneration swaps in a tree without the erased item.
     "derived_exports": "regenerated_on_next_export",
+    # The git store: history is rewritten after every batch that removes something.
+    "git_history": "rewritten_every_clone_must_reclone",
 }
 
 
