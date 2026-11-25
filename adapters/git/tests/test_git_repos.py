@@ -643,6 +643,42 @@ def test_a_killed_compaction_reopens_whole(
     assert fresh.read() == {_item(i): f"claim {i}\n" for i in range(1, 5)}
 
 
+@pytest.mark.parametrize(
+    "error", [GitError("repack", None), StoreError(CANNOT_WRITE)], ids=["git", "store"]
+)
+def test_a_failed_compaction_leaves_the_batch_standing(
+    tmp_path: Path, git: Git, monkeypatch: pytest.MonkeyPatch, error: StoreError
+) -> None:  # ruling FW-3
+    monkeypatch.setattr(hivewise_git.repos, "PACK_LIMIT", 2)
+    root = _root(tmp_path)
+    scope = root / SCOPE
+    plain = RepoSet(root, git)
+    assert plain.commit(NAME1, {_item(1): "claim 1\n"}, [], at=T0)
+    assert plain.commit(NAME2, {_item(2): "claim 2\n"}, [], at=T0)
+    tip = _head(git, scope)
+    failing = CrashingGit(git.home, error, _crash_on("repack", 1))
+    repos = RepoSet(root, failing)
+    assert repos.commit(NAME3, {_item(3): "claim 3\n"}, [], at=T0) is True
+    assert failing.counts.get("repack") == 1  # control: the compaction ran, and failed
+    assert len(_packs(scope)) == 3  # over the limit, as the failed repack left it
+    assert not (root / JOURNAL).exists()
+    head = _head(git, scope)
+    assert head is not None
+    assert _message(git, scope, head) == f"batch {NAME3}\n"
+    assert git.run(scope, "rev-parse", f"{MAIN}^").stdout.decode().strip() == tip
+    expected = {_item(i): f"claim {i}\n" for i in range(1, 4)}
+    assert repos.read() == expected
+    assert RepoSet(root, git).read() == expected
+    assert repos._check_git(scope) is None
+    assert _fsck(git, scope) == 0
+    # The next batch in that repository repacks it.
+    assert repos.commit(batch_name(4, "0000abcd"), {_item(4): "claim 4\n"}, [], at=T0) is True
+    assert failing.counts.get("repack") == 2
+    assert len(_packs(scope)) == 1
+    assert _fsck(git, scope) == 0
+    assert repos.read() == {**expected, _item(4): "claim 4\n"}
+
+
 def test_every_file_is_synced_before_the_journal_goes(
     tmp_path: Path, git: Git, monkeypatch: pytest.MonkeyPatch
 ) -> None:

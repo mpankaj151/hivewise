@@ -74,7 +74,8 @@ class StoreLock:
     again until a timeout (the lock's own, or the one `exclusive` is given; 0 means one try),
     then `StoreError(LOCKED)`. Inside its own `exclusive` block, `exclusive` and `shared` pass
     straight through; inside its own `shared` block, `shared` passes through and `exclusive` is
-    a `StoreError`."""
+    a `StoreError`. Any other `OSError` from `flock`, taking or releasing (ENOLCK, say), is
+    `StoreError(CANNOT_WRITE)`, raised outside every handler, quoting nothing."""
 
     def __init__(self, path: Path, *, timeout: float = LOCK_TIMEOUT) -> None:
         self._timeout = timeout
@@ -94,16 +95,23 @@ class StoreLock:
         if gap > 0:
             time.sleep(gap)  # a waiter's turn (ruling T8-2)
         deadline = time.monotonic() + timeout
+        failed = False
         while True:
             try:
                 fcntl.flock(fd, operation | fcntl.LOCK_NB)
                 return
             except BlockingIOError:
                 pass
+            except OSError:
+                failed = True
+            if failed:
+                break
             left = deadline - time.monotonic()
             if left <= 0:
                 break
             time.sleep(min(_POLL, left))
+        if failed:
+            raise StoreError(repos.CANNOT_WRITE)
         raise StoreError(LOCKED)
 
     @contextmanager
@@ -114,12 +122,24 @@ class StoreLock:
         self._held = kind
         try:
             yield
-        finally:
-            self._held = None
-            if self._fd is not None:
+        except BaseException:
+            self._release(kind)  # the block's own error is the one raised
+            raise
+        if not self._release(kind):
+            raise StoreError(repos.CANNOT_WRITE)
+
+    def _release(self, kind: Literal["shared", "exclusive"]) -> bool:
+        """The flock released; False when `flock` failed to release it."""
+        self._held = None
+        released = True
+        if self._fd is not None:
+            try:
                 fcntl.flock(self._fd, fcntl.LOCK_UN)
-            if kind == "exclusive":
-                self._released = time.monotonic()
+            except OSError:
+                released = False
+        if kind == "exclusive":
+            self._released = time.monotonic()
+        return released
 
     @contextmanager
     def _through(self) -> Iterator[None]:

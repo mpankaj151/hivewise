@@ -3,6 +3,8 @@ open file description of `local/lock`, so their flocks exclude each other as two
 do. A writer holds the lock exclusive; a reader loads under it shared only when the generation
 moved, and a journal it finds is finished only by a reader that gets the lock at once."""
 
+import errno
+import fcntl
 import json
 import os
 import re
@@ -10,6 +12,7 @@ import stat
 import threading
 import time
 from collections.abc import Callable, Collection
+from contextlib import AbstractContextManager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -419,6 +422,52 @@ def test_the_lock_excludes_and_shares(
     finally:
         for fd in opened:
             os.close(fd)
+
+
+@pytest.mark.parametrize("kind", ["shared", "exclusive"])
+@pytest.mark.parametrize("failing", ["take", "release"])
+def test_a_flock_error_is_a_fixed_phrase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str, kind: str
+) -> None:
+    path = tmp_path / "lock"
+    real = fcntl.flock
+
+    def flock(fd: int, operation: int) -> None:
+        if (operation == fcntl.LOCK_UN) == (failing == "release"):
+            raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK), str(path))
+        real(fd, operation)
+
+    def held(lock: StoreLock) -> AbstractContextManager[None]:
+        return lock.shared() if kind == "shared" else lock.exclusive()
+
+    lock = StoreLock(path, timeout=0.2)
+    monkeypatch.setattr(fcntl, "flock", flock)
+    with _within(GUARD):
+        with pytest.raises(StoreError) as refused, held(lock):
+            pass
+        assert str(refused.value) == CANNOT_WRITE  # a fixed phrase, never the path
+        assert refused.value.__context__ is None  # raised outside every handler
+        assert refused.value.__cause__ is None
+        if failing == "release":
+            with pytest.raises(RuntimeError), held(lock):  # the block's own error wins
+                raise RuntimeError("the block failed")
+        monkeypatch.undo()
+        lock.close()  # releases whatever flock the failed release left
+        with held(StoreLock(path, timeout=0.2)):  # control: the real flock works here
+            pass
+
+
+def test_a_store_on_a_system_whose_flock_fails_is_refused(
+    tmp_path: Path, embedder: FakeEmbedder, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def flock(fd: int, operation: int) -> None:
+        raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    with _within(GUARD), pytest.raises(StoreError) as refused:
+        GitStore(tmp_path / "kb", embedder, clock=clock)
+    assert str(refused.value) == CANNOT_WRITE
+    assert refused.value.__context__ is None
 
 
 def test_a_write_finishes_a_dead_writers_journal(

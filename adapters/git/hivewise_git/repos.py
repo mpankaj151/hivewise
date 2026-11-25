@@ -11,7 +11,8 @@ The store's root is the repository of `records/`, and each scope's repository is
 4. the journal says `moving`: from here the batch stands;
 5. one `update-ref` transaction a repository moves `main` and drops the staging ref;
 6. the working tree is written; 7. the new secret is renamed in; 8. the generation rises and
-   the journal goes; 9. a repository holding too many packs is repacked.
+   the journal goes; 9. a repository holding too many packs is repacked, and a repack that
+   fails is left for the next batch (ruling FW-3).
 
 A batch that removes something is a rewrite: in each repository it touches, step 2 also makes a
 root commit of the staged tree, and between steps 7 and 8 the rewrite clean-up deletes every
@@ -949,7 +950,11 @@ class RepoSet:
         for repo in touched:
             self._tips[repo] = entries[repo].new
         for repo in touched:  # step 9
-            _writing(self._compact, self._dir(repo))
+            # Ruling FW-3: the batch already stands. A repack that fails (a GitError, which is a
+            # StoreError, or any other StoreError) leaves only states ruling M5b2-R18-1 calls
+            # valid, so it is ignored and the next batch in that repository tries again.
+            with contextlib.suppress(StoreError):
+                _writing(self._compact, self._dir(repo))
         return True
 
     def _stage(
