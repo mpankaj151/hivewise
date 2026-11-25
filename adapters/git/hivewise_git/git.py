@@ -170,21 +170,30 @@ class Git:
         at: datetime | None = None,
     ) -> Done:
         """Run `git <args>` on the repository at `repo`, which must be absolute; a status not in
-        `ok`, or a timeout, is a `GitError` naming `args[0]`."""
+        `ok`, a timeout, or a failed start (status -1) is a `GitError` naming `args[0]`."""
         if not repo.is_absolute():
             raise ValueError("the repository path must be absolute")
         command = args[0]
         env = git_environment(self.home)
         if at is not None:
             env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = git_date(at)
-        done = _execute(
-            [self._executable, f"--git-dir={repo}/.git", *GIT_OPTIONS, *args],
-            cwd=repo,
-            env=env,
-            stdin=stdin,
-            pass_fds=self._pass_fds(),
-            timeout=self._timeout,
-        )
+        # A failed start (no executable, a repository directory that is gone, no descriptor
+        # left) is an OSError whose message quotes a path; the GitError raised for it below,
+        # outside the handler, carries none of it.
+        failed = False
+        try:
+            done = _execute(
+                [self._executable, f"--git-dir={repo}/.git", *GIT_OPTIONS, *args],
+                cwd=repo,
+                env=env,
+                stdin=stdin,
+                pass_fds=self._pass_fds(),
+                timeout=self._timeout,
+            )
+        except OSError:
+            failed = True
+        if failed:
+            raise GitError(command, -1)
         if done is None:
             raise GitError(command, None)
         if done.returncode not in ok:

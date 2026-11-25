@@ -212,6 +212,21 @@ def test_an_error_quotes_nothing(git: Git, repo: Path, capfd: pytest.CaptureFixt
     assert done.returncode == 1
 
 
+def test_a_git_that_cannot_start_quotes_no_path(tmp_path: Path, git: Git) -> None:
+    gone = tmp_path / "scopes" / "person" / "zebrafish"
+    planted = "zebrafish" in str(gone)
+    assert planted
+    with pytest.raises(GitError) as found:
+        git.run(gone, "rev-parse", "--git-dir")
+    e = found.value
+    quoted = "zebrafish" in str(e) or "zebrafish" in repr(e)
+    assert not quoted
+    assert str(e) == "git rev-parse failed (-1)"
+    assert (e.command, e.returncode) == ("rev-parse", -1)
+    assert e.__cause__ is None
+    assert e.__context__ is None
+
+
 def _fake(tmp_path: Path, line: str) -> Path:
     """An executable that prints `line` and nothing else."""
     index = sum(1 for _ in tmp_path.glob("fake-*"))
@@ -241,6 +256,8 @@ def test_an_old_missing_or_odd_git_is_refused(tmp_path: Path, git: Git) -> None:
     with pytest.raises(ConfigError) as found:
         Git(home, executable=str(tmp_path / "absent")).check_version()
     assert str(found.value) == "the git store needs the git executable"
+    assert found.value.__cause__ is None
+    assert found.value.__context__ is None
     git.check_version()
 
 
@@ -267,6 +284,7 @@ def test_a_hung_git_is_a_git_error(tmp_path: Path) -> None:
     assert str(found.value) == "git gc failed (timeout)"
     assert found.value.returncode is None
     assert found.value.__cause__ is None
+    assert found.value.__context__ is None
     assert started.exists()  # the background child was running when git was stopped
     time.sleep(2)
     orphaned = orphan.exists()
