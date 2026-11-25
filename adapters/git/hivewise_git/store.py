@@ -61,7 +61,7 @@ from hivewise_core.store import (
 )
 from hivewise_git.git import Git
 from hivewise_git.index import INDEX_FAILED, VectorIndex, claim_tag
-from hivewise_git.lock import LOCK, LOCK_TIMEOUT, StoreLock
+from hivewise_git.lock import LOCK, LOCK_TIMEOUT, LOCKED, StoreLock
 from hivewise_git.repos import (
     CANNOT_WRITE,
     DAMAGED,
@@ -85,6 +85,7 @@ EMBEDDER_MISMATCH = (
 )
 CANNOT_HOLD = "the git store cannot hold this write"
 NOT_A_DIRECTORY = "the git store's path is not a directory"
+CLOSED = "the git store is closed"
 
 _DIR_MODE = 0o700
 _SECRET_BYTES = 4096
@@ -237,6 +238,10 @@ class GitStore:
         self._names = TreeNames(audit=[], merged={})
         self._tree_meta: TreeMeta | None = None
         git = git if git is not None else Git(root / LOCAL / "home")
+        if git.hold is not None:
+            # Another open store's lock (ruling T8-3): taking the Git over would send its gits
+            # out without that lock's descriptor. Refused before anything is made.
+            raise StoreError(CANNOT_WRITE)
         self._git = git
         git.check_version()  # before anything is made: `git version` needs no home
         _make_root(root)  # open steps (2) to (4): no lock yet, since `local/` holds it
@@ -309,7 +314,9 @@ class GitStore:
             )
         index = self._index
         tags = {item.core.id: claim_tag(secret, item.core.claim) for item in snapshot.items}
-        stored = index.load(tags)  # before any replace: only load finds a corrupt page
+        # Before any replace: only load finds a corrupt page. Under the shared lock a corrupt
+        # file is left for a load under the exclusive lock to rebuild (ruling T8-1).
+        stored = index.load(tags, rebuild=write_index)
         # load_state takes a vector as given; one of another length would fail a search.
         vectors = {
             item_id: vector
@@ -366,9 +373,10 @@ class GitStore:
 
     def _refresh_read(self) -> None:
         """Before a read, with no lock while the generation is the one seen (decision 7).
-        Inside the store's own open batch nothing refreshes."""
+        Inside the store's own open batch nothing refreshes; a closed store answers nothing."""
         if self._in_batch:
             return
+        self._lock_of()
         if self._journal():
             self._finish_if_free()
             return
@@ -391,16 +399,21 @@ class GitStore:
         is finished or undone and memory loaded again; not got, a writer is at work, and the
         read answers from the state it has."""
         with ExitStack() as held:
+            refused: StoreError | None = None
             try:
                 held.enter_context(self._lock_of().exclusive(timeout=0))
-            except StoreError:
-                return
+            except StoreError as exc:
+                refused = exc
+            if refused is not None:
+                if str(refused) == LOCKED:
+                    return  # a writer is at work
+                raise refused
             self._reload()
 
     def _lock_of(self) -> StoreLock:
-        """The store's lock; CANNOT_WRITE once the store is closed."""
+        """The store's lock; CLOSED once the store is closed."""
         if self._lock is None:
-            raise StoreError(CANNOT_WRITE)
+            raise StoreError(CLOSED)
         return self._lock
 
     def _generation_seen(self) -> None:

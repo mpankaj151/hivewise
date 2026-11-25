@@ -173,9 +173,12 @@ class VectorIndex:
             raise sqlite3.ProgrammingError("closed")
         return self._conn
 
-    def load(self, tags: Mapping[str, str]) -> dict[str, list[float]]:
+    def load(self, tags: Mapping[str, str], *, rebuild: bool = True) -> dict[str, list[float]]:
         """The stored vector of each id in `tags` whose stored tag is `tags[id]`. A file found
-        corrupt here is rebuilt empty, and the answer is `{}`: every claim is embedded again."""
+        corrupt here is rebuilt empty, and the answer is `{}`: every claim is embedded again.
+        With `rebuild` False (a load under the store's shared lock, which writes nothing:
+        ruling T8-1), a corrupt file answers `{}` and is left as it is, unlinked and remade by
+        no one but a later load that may rebuild."""
         width = self._dimension * array("d").itemsize
         found: dict[str, list[float]] = {}
         damaged = failed = False
@@ -193,6 +196,8 @@ class VectorIndex:
             failed = not damaged
         except OSError:
             failed = True
+        if damaged and not rebuild:
+            return {}
         if damaged:
             self.close()
             try:

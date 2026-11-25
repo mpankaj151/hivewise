@@ -12,6 +12,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import stat
 import zlib
 from collections.abc import Callable, Collection, Iterator
@@ -92,6 +93,27 @@ def _inflated(path: Path) -> bytes:
         except zlib.error:
             continue
     return b"".join(found)
+
+
+def _corrupt_page(path: Path) -> None:
+    """Overwrite, in place, the root page of a vector index's `vectors` table with 0xff, and
+    raise the header's change counter, so every connection, an open one too, reads the page
+    again and finds it corrupt."""
+    reader = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        query = "SELECT rootpage FROM sqlite_master WHERE name = 'vectors'"
+        root = reader.execute(query).fetchone()[0]
+        size = reader.execute("PRAGMA page_size").fetchone()[0]
+    finally:
+        reader.close()
+    with path.open("r+b") as handle:
+        handle.seek(24)
+        counter = int.from_bytes(handle.read(4), "big") + 1
+        for offset in (24, 92):  # the change counter, and the version-valid-for number
+            handle.seek(offset)
+            handle.write(counter.to_bytes(4, "big"))
+        handle.seek((root - 1) * size)
+        handle.write(b"\xff" * size)
 
 
 class _Blocked(BaseException):

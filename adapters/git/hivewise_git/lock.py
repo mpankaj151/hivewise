@@ -31,6 +31,10 @@ NOT_RAISED = "the git store's shared lock cannot be made exclusive"
 _FILE_MODE = 0o600
 _OPEN = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _POLL = 0.005  # seconds between two tries at a lock another holder has
+# After it releases its exclusive lock, a lock waits this long before it tries to take it again,
+# so a holder that writes in a loop leaves a waiter (which tries every `_POLL`) the gap
+# (ruling T8-2): flock itself is not fair.
+_YIELD = _POLL
 
 
 def _open(path: Path) -> int:
@@ -76,6 +80,7 @@ class StoreLock:
         self._timeout = timeout
         self._fd: int | None = _open(path)
         self._held: Literal["shared", "exclusive"] | None = None
+        self._released = -_YIELD  # time.monotonic() when it last released its exclusive lock
 
     def fileno(self) -> int:
         """The descriptor `flock` is taken on."""
@@ -85,6 +90,9 @@ class StoreLock:
 
     def _take(self, operation: int, timeout: float) -> None:
         fd = self.fileno()
+        gap = self._released + _YIELD - time.monotonic()
+        if gap > 0:
+            time.sleep(gap)  # a waiter's turn (ruling T8-2)
         deadline = time.monotonic() + timeout
         while True:
             try:
@@ -110,6 +118,8 @@ class StoreLock:
             self._held = None
             if self._fd is not None:
                 fcntl.flock(self._fd, fcntl.LOCK_UN)
+            if kind == "exclusive":
+                self._released = time.monotonic()
 
     @contextmanager
     def _through(self) -> Iterator[None]:

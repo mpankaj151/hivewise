@@ -15,6 +15,7 @@ import pytest
 from hivewise_core.errors import StoreError
 from hivewise_core.testing.portability import SYNTHETIC_SECRET
 from hivewise_git.index import INDEX_FAILED, VectorIndex, claim_tag
+from hivewise_git.testing import _corrupt_page
 
 SECRET = SYNTHETIC_SECRET
 MODEL = "test-model"
@@ -154,6 +155,25 @@ def test_another_model_or_a_broken_file_starts_empty(tmp_path: Path) -> None:
     data[(root - 1) * size : root * size] = b"\xff" * size
     corrupt.write_bytes(bytes(data))
     _stores_again(corrupt)
+
+
+def test_a_load_that_may_not_rebuild_leaves_a_corrupt_file(tmp_path: Path) -> None:
+    # ruling T8-1: a load under the store's shared lock writes nothing
+    path = tmp_path / "vectors.sqlite"
+    index = _index(path)
+    ids = [f"id{n}" for n in range(500)]
+    tags = {i: _tag(i) for i in ids}
+    index.replace({i: (tags[i], [1.0, 2.0, 3.0, 4.0]) for i in ids}, keep=ids)
+    assert len(index.load(tags, rebuild=False)) == 500  # control: a sound file answers
+    _corrupt_page(path)
+    kept, inode = path.read_bytes(), path.stat().st_ino
+    assert index.load(tags, rebuild=False) == {}
+    assert (path.read_bytes(), path.stat().st_ino) == (kept, inode)
+    assert index.load(tags) == {}  # control: a load that may rebuild finds it corrupt too
+    assert path.read_bytes() != kept  # and rebuilds it
+    index.replace({"a": (_tag("x"), [0.5] * DIMENSION)}, keep=["a"])
+    assert index.load({"a": _tag("x")}) == {"a": [0.5] * DIMENSION}
+    index.close()
 
 
 def test_a_dropped_row_leaves_no_bytes(tmp_path: Path) -> None:
