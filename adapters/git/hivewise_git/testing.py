@@ -16,7 +16,7 @@ import socket
 import sqlite3
 import stat
 import zlib
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -194,6 +194,8 @@ class CrashingGit(Git):
         stdin: bytes | None = None,
         ok: Collection[int] = (0,),
         at: datetime | None = None,
+        bare: bool = False,
+        options: Sequence[str] = (),
     ) -> Done:
         self.counts[args[0]] = self.counts.get(args[0], 0) + 1
         picked = self.when(self.counts[args[0]], repo, args)
@@ -201,7 +203,7 @@ class CrashingGit(Git):
             stdin = self.replacement
         if picked and self.error is not None and not self.after:
             raise self.error
-        done = super().run(repo, *args, stdin=stdin, ok=ok, at=at)
+        done = super().run(repo, *args, stdin=stdin, ok=ok, at=at, bare=bare, options=options)
         if picked and self.error is not None:
             raise self.error
         return done
