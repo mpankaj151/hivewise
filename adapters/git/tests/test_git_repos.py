@@ -38,6 +38,7 @@ from hivewise_git.repos import (
     SECRET_NEXT,
     STAGED,
     RepoSet,
+    _stream,
     durable,
     repo_of,
 )
@@ -69,6 +70,9 @@ OTHER_SECRET = "cd" * 32
 IDENTITY = "Hivewise <store@hivewise.invalid>"
 FIRST = {KEY: "{}\n", ITEM: "claim one\n"}
 SECOND = {KEY: '{"k": 2}\n', ITEM: "claim two\n"}
+FINANCE = "scopes/team/finance"
+FINANCE_ITEM = f"{FINANCE}/items/01ARZ3NDEKTSV4RRFFQ69G5FB1.md"
+PINNED = {FINANCE_ITEM: "finance claim\n", KEY: "{}\n"}  # batch 2 of the pins tests
 
 
 @pytest.fixture
@@ -103,6 +107,17 @@ def _within(seconds: float) -> Iterator[None]:
 
 def _names(git: Git, repo: Path) -> list[str]:
     return git.run(repo, "ls-tree", "-r", "--name-only", MAIN).stdout.decode().split()
+
+
+def _listing(git: Git, repo: Path, rev: str) -> list[tuple[str, str, str, str]]:
+    """Every entry of `ls-tree -r -z <rev>`: its mode, type, object id and path."""
+    entries: list[tuple[str, str, str, str]] = []
+    for record in git.run(repo, "ls-tree", "-r", "-z", rev).stdout.split(b"\0"):
+        if record:
+            meta, _, path = record.partition(b"\t")
+            mode, kind, oid = meta.decode().split(" ")
+            entries.append((mode, kind, oid, path.decode()))
+    return entries
 
 
 def _state(root: Path, git: Git) -> tuple[dict[str, str], dict[Path, list[str]], int]:
@@ -176,7 +191,7 @@ def test_a_batch_commits_once_in_every_repository_it_touches(repos: RepoSet, git
     assert repos.generation() == 1
     assert repos.repositories() == [root, scope]
     assert len(_commits(git, root)) == len(_commits(git, scope)) == 1
-    assert _names(git, root) == ["records/keys/k1.json"]
+    assert _names(git, root) == ["records/keys/k1.json", "scopes/team/platform"]
     assert _names(git, scope) == ["items/01ARZ3NDEKTSV4RRFFQ69G5FAV.md"]
     assert repos.read() == FIRST
     for path in _tree_files(root):  # ruling PF-14: never .git/**
@@ -184,9 +199,15 @@ def test_a_batch_commits_once_in_every_repository_it_touches(repos: RepoSet, git
         assert mode == (0o700 if path.is_dir() else 0o600), path
     first = _commits(git, scope)[0]
     assert repos.commit(NAME2, {ITEM: "claim two\n"}, [], at=T0) is True
-    assert len(_commits(git, root)) == 1
+    assert len(_commits(git, root)) == 2  # the scope's batch moves its link in the root
     assert len(_commits(git, scope)) == 2
     assert git.run(scope, "rev-parse", f"{MAIN}^").stdout.decode().strip() == first
+    parent = set(_listing(git, root, f"{MAIN}^"))
+    tip = set(_listing(git, root, MAIN))
+    assert parent ^ tip == {
+        ("160000", "commit", first, SCOPE),
+        ("160000", "commit", _commits(git, scope)[0], SCOPE),
+    }
     assert repos.generation() == 2
     before = {repo: _commits(git, repo) for repo in (root, scope)}
     assert repos.commit(NAME3, {}, [], at=T0) is False
@@ -610,7 +631,13 @@ def test_a_killed_compaction_reopens_whole(
     tip = _head(git, scope)
     pack = scope / ".git" / "objects" / "pack"
     saved = (pack / _packs(scope)[0]).read_bytes()
-    crashing = CrashingGit(git.home, _Crash(), _crash_on("repack", 1), after=case == "after")
+    # ruling PF-1: the root joins the batch and repacks first, so the crash keys on the scope
+    crashing = CrashingGit(
+        git.home,
+        _Crash(),
+        lambda n, repo, args: args[0] == "repack" and repo == scope,
+        after=case == "after",
+    )
     with pytest.raises(_Crash):
         RepoSet(root, crashing).commit(NAME3, {_item(3): "claim 3\n"}, [], at=T0)
     planted = [
@@ -656,10 +683,19 @@ def test_a_failed_compaction_leaves_the_batch_standing(
     assert plain.commit(NAME1, {_item(1): "claim 1\n"}, [], at=T0)
     assert plain.commit(NAME2, {_item(2): "claim 2\n"}, [], at=T0)
     tip = _head(git, scope)
-    failing = CrashingGit(git.home, error, _crash_on("repack", 1))
+    repacks: list[int] = []
+
+    def when(n: int, repo: Path, args: tuple[str, ...]) -> bool:
+        # ruling PF-1: the root joins the batch and repacks first; the failure is the scope's
+        if args[0] != "repack" or repo != scope:
+            return False
+        repacks.append(n)
+        return len(repacks) == 1
+
+    failing = CrashingGit(git.home, error, when)
     repos = RepoSet(root, failing)
     assert repos.commit(NAME3, {_item(3): "claim 3\n"}, [], at=T0) is True
-    assert failing.counts.get("repack") == 1  # control: the compaction ran, and failed
+    assert len(repacks) == 1  # control: the scope's compaction ran, and failed
     assert len(_packs(scope)) == 3  # over the limit, as the failed repack left it
     assert not (root / JOURNAL).exists()
     head = _head(git, scope)
@@ -673,7 +709,7 @@ def test_a_failed_compaction_leaves_the_batch_standing(
     assert _fsck(git, scope) == 0
     # The next batch in that repository repacks it.
     assert repos.commit(batch_name(4, "0000abcd"), {_item(4): "claim 4\n"}, [], at=T0) is True
-    assert failing.counts.get("repack") == 2
+    assert len(repacks) == 2
     assert len(_packs(scope)) == 1
     assert _fsck(git, scope) == 0
     assert repos.read() == {**expected, _item(4): "claim 4\n"}
@@ -1098,3 +1134,201 @@ def test_a_damaged_tree_is_a_fixed_phrase_hand_left(
     assert not (root / JOURNAL).exists()
     assert planted.read_bytes() == kept
     assert not (tmp_path / "hook-ran").exists()
+
+
+# --- pins: the root records each scope's commit (U2-1) ---------------------------------------
+
+
+def _scope_names(repos: RepoSet) -> list[str]:
+    """Every scope repository's name, as `repo_of` gives it."""
+    return [str(repo.relative_to(repos.root)) for repo in repos.repositories()[1:]]
+
+
+def _pins_hold(repos: RepoSet, git: Git) -> None:
+    """The invariant: the root pins every scope repository at its tip, as git links only."""
+    root = repos.root
+    scopes = _scope_names(repos)
+    assert scopes  # control: there is a scope to pin
+    assert repos.pins() == {name: repos.tip(name) for name in scopes}
+    listed = _listing(git, root, MAIN)
+    assert sorted(path for _, _, _, path in listed if path.startswith("scopes/")) == scopes
+    for mode, kind, _, path in listed:
+        if path.startswith("scopes/"):
+            assert (mode, kind) == ("160000", "commit"), path
+        else:
+            assert (mode, kind) == ("100644", "blob"), path
+    raw = git.run(root, "ls-tree", "-r", "-z", MAIN).stdout.split(b"\0")
+    assert all(record.startswith(b"160000 commit ") for record in raw if b"\tscopes/" in record)
+    assert all(path.startswith("records/") for path in repos._files_of(""))
+    assert repos._match_tip(root) is False
+    assert _fsck(git, root) == 0
+
+
+def test_the_root_pins_every_scope_after_every_batch(repos: RepoSet, git: Git) -> None:
+    root = repos.root
+    assert repos.pins() == {}  # no .git yet
+    assert repos.commit(NAME1, {ITEM: "claim one\n"}, [], at=T0) is True
+    _pins_hold(repos, git)
+    assert len(_commits(git, root)) == 1  # a commit in the root, which wrote no records/ file
+    assert repos._files_of("") == {}
+    assert repos.pins() == {SCOPE: _head(git, root / SCOPE)}
+    assert repos.commit(NAME2, PINNED, [], at=T0) is True
+    _pins_hold(repos, git)
+    assert set(repos.pins()) == {FINANCE, SCOPE}
+    assert repos.commit(NAME3, {}, [ITEM], at=T0) is True  # a rewrite
+    _pins_hold(repos, git)
+    assert len(_commits(git, root)) == 1
+    assert _message(git, root, _commits(git, root)[0]) == f"rewrite {NAME3}\n"
+    assert repos.read() == PINNED
+
+
+def test_a_crash_at_any_call_keeps_the_pins_true(tmp_path: Path, git: Git) -> None:
+    class RecordingGit(Git):
+        def __init__(self, home: Path) -> None:
+            super().__init__(home)
+            self.calls: list[tuple[Path, tuple[str, ...]]] = []
+
+        def run(self, repo: Path, *args: str, **kwargs: Any) -> Any:
+            self.calls.append((repo, args))
+            return super().run(repo, *args, **kwargs)
+
+    def batch_one(name: str) -> Path:
+        root = _root(tmp_path, name)
+        assert RepoSet(root, git).commit(NAME1, {ITEM: "claim one\n"}, [], at=T0)
+        return root
+
+    recording = RecordingGit(git.home)
+    assert RepoSet(batch_one("recorded"), recording).commit(NAME2, PINNED, [], at=T0)
+    calls = recording.calls
+    assert len(calls) > 5  # control
+    outcomes: set[bool] = set()
+    for i in range(len(calls)):
+        cmd = calls[i][1][0]
+        k = sum(1 for _, args in calls[: i + 1] if args[0] == cmd)
+        for after in (False, True):
+            root = batch_one(f"kb-{i}-{after}")
+            crashing = CrashingGit(git.home, _Crash(), _crash_on(cmd, k), after=after)
+            with pytest.raises(_Crash):
+                RepoSet(root, crashing).commit(NAME2, PINNED, [], at=T0)
+            RepoSet(root, Git(git.home)).recover()
+            fresh = RepoSet(root, git)
+            assert fresh.pins() == {name: fresh.tip(name) for name in _scope_names(fresh)}
+            for repo in fresh.repositories():
+                assert fresh._match_tip(repo) is False, (i, after, repo)
+            files = fresh.read()
+            present = {path in files for path in PINNED}
+            assert len(present) == 1, (i, after)  # both there or both absent
+            outcomes |= present
+            assert not (root / JOURNAL).exists()
+    assert outcomes == {True, False}
+
+
+def _unlink(git: Git, root: Path) -> None:
+    """Replace the root's main by a commit holding no link, as M5b-2a made it: its top level
+    less `scopes`, which holds every link (mktree takes one level only)."""
+    old = _head(git, root)
+    assert old is not None
+    top = git.run(root, "ls-tree", "-z", MAIN).stdout.split(b"\0")
+    kept = b"".join(record + b"\0" for record in top if record and record[-7:] != b"\tscopes")
+    tree = git.run(root, "mktree", "-z", stdin=kept).stdout.decode().strip()
+    commit = git.run(root, "commit-tree", tree, "-p", old, "-m", "unlinked", at=T0)
+    git.run(root, "update-ref", MAIN, commit.stdout.decode().strip(), old)
+
+
+def test_a_store_made_before_pins_gains_its_links_at_its_next_batch(
+    repos: RepoSet, git: Git
+) -> None:
+    root, platform, finance = repos.root, repos.root / SCOPE, repos.root / FINANCE
+    assert repos.commit(NAME1, {ITEM: "claim one\n"}, [], at=T0)
+    assert repos.commit(NAME2, PINNED, [], at=T0)
+    _unlink(git, root)
+    assert _names(git, root) == [KEY]  # only records
+    assert repos.pins() == {}  # control: an M5b-2a root
+    finance_tip = _head(git, finance)
+    other = f"{SCOPE}/items/01ARZ3NDEKTSV4RRFFQ69G5FB0.md"
+    assert repos.commit(NAME3, {other: "claim two\n"}, [], at=T0) is True
+    assert repos.pins() == {SCOPE: _head(git, platform), FINANCE: finance_tip}
+    _pins_hold(repos, git)
+    _unlink(git, root)
+    assert repos.pins() == {}
+    commits = {repo: _commits(git, repo) for repo in (root, platform, finance)}
+    assert repos.commit(batch_name(9, "0000abcd"), {}, (), at=T0) is True  # the links alone
+    assert _commits(git, root)[1:] == commits[root]  # exactly one commit more
+    assert _commits(git, platform) == commits[platform]
+    assert _commits(git, finance) == commits[finance]
+    assert repos.pins() == {SCOPE: _head(git, platform), FINANCE: finance_tip}
+    _pins_hold(repos, git)
+    linked = {repo: _commits(git, repo) for repo in (root, platform, finance)}
+    generation = repos.generation()
+    assert repos.commit(batch_name(10, "0000abcd"), {}, (), at=T0) is False
+    assert {repo: _commits(git, repo) for repo in (root, platform, finance)} == linked
+    assert repos.generation() == generation
+
+
+def _plant_tip(git: Git, repo: Path, stream: bytes) -> None:
+    """Run a stream through fast-import and move `main` to the commit it staged."""
+    git.run(repo, "fast-import", "--quiet", "--done", "--force", stdin=stream)
+    staged = git.run(repo, "rev-parse", STAGED).stdout.decode().strip()
+    git.run(repo, "update-ref", MAIN, staged)
+    git.run(repo, "update-ref", "--no-deref", "-d", STAGED)
+
+
+def test_a_link_anywhere_else_is_damage(tmp_path: Path, git: Git) -> None:
+    root = _root(tmp_path)
+    scope = root / SCOPE
+    repos = RepoSet(root, git)
+    assert repos.commit(NAME1, FIRST, [], at=T0)
+    assert repos._match_tip(root) is False  # control: a linked root is no damage
+    commit = _head(git, scope)
+    assert commit is not None
+    assert repos.pins() == {SCOPE: commit}
+    old = _head(git, root)
+    _plant_tip(git, root, _stream(NAME2, T0, old, {}, (), "", links={"records/x": commit}))
+    assert ("160000", "commit", commit, "records/x") in _listing(git, root, MAIN)  # control
+    _damaged(lambda: repos._match_tip(root))
+    _damaged(repos.pins)
+    for path in ("scopes/team", f"{SCOPE}/items", "scopes/team/.x/y"):  # not scopes/<kind>/<n>
+        assert old is not None
+        git.run(root, "update-ref", MAIN, old)
+        _plant_tip(git, root, _stream(NAME2, T0, old, {}, (), "", links={path: commit}))
+        _damaged(lambda: repos._match_tip(root))
+        _damaged(repos.pins)
+    # a link in a scope repository
+    assert old is not None
+    git.run(root, "update-ref", MAIN, old)
+    assert repos._match_tip(root) is False
+    link = {f"{SCOPE}/items/x": commit}
+    _plant_tip(git, scope, _stream(NAME2, T0, commit, {}, (), SCOPE, links=link))
+    assert ("160000", "commit", commit, "items/x") in _listing(git, scope, MAIN)  # control
+    _damaged(lambda: repos._match_tip(scope))
+    git.run(scope, "update-ref", MAIN, commit)
+    assert repos._match_tip(scope) is False
+    # a 120000 entry in the root, refused as before
+    stream = _stream(NAME2, T0, old, {"records/y": b"target"}, (), "")
+    assert stream.count(b"M 100644 ") == 1
+    _plant_tip(git, root, stream.replace(b"M 100644 ", b"M 120000 "))
+    assert ("120000", "blob") in [entry[:2] for entry in _listing(git, root, MAIN)]  # control
+    _damaged(lambda: repos._match_tip(root))
+    _damaged(repos.pins)
+
+
+def test_descends_is_true_only_for_an_ancestor(repos: RepoSet, git: Git) -> None:
+    assert repos.commit(NAME1, {ITEM: "claim one\n"}, [], at=T0)
+    a = repos.tip(SCOPE)
+    other = f"{SCOPE}/items/01ARZ3NDEKTSV4RRFFQ69G5FB0.md"
+    assert repos.commit(NAME2, {other: "claim two\n"}, [], at=T0)
+    b = repos.tip(SCOPE)
+    assert a is not None and b is not None and a != b
+    assert repos.descends(SCOPE, a, b) is True
+    assert repos.descends(SCOPE, a, a) is True
+    assert repos.descends(SCOPE, b, a) is False
+    assert repos.commit(NAME3, {}, [ITEM], at=T0) is True  # a rewrite
+    c = repos.tip(SCOPE)
+    assert c is not None and c not in (a, b)
+    gone = git.run(repos.root / SCOPE, "cat-file", "-e", a, ok=(0, 1, 128)).returncode
+    assert gone != 0  # control: a's object is gone, so merge-base exits 128
+    assert repos.descends(SCOPE, a, c) is False
+    assert repos.descends(SCOPE, c, a) is False
+    assert repos.tip(SCOPE) == c == _head(git, repos.root / SCOPE)
+    assert repos.tip("") == _head(git, repos.root)
+    assert repos.tip("scopes/team/nowhere") is None

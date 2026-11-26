@@ -1,12 +1,16 @@
 """The git store's repositories: a batch is one staged commit in every repository it touches.
 
 The store's root is the repository of `records/`, and each scope's repository is nested at
-`scopes/<kind>/<n>/`. A batch is committed in order, under the store's exclusive lock:
+`scopes/<kind>/<n>/`. The root pins each scope's commit as a git link at `scopes/<kind>/<n>`
+(U2-1), so it joins every batch that touches a scope, and any batch while a pin is stale; after
+every batch and every recovery, `pins()` is every scope repository's `tip`. A batch is committed
+in order, under the store's exclusive lock:
 
 0. every touched repository the set has not seen is checked to be one the store made
    (`unborn`);
 1. a `staging` journal (`local/journal.json`) names the touched repositories;
-2. each repository gets a commit on `refs/hivewise/staged` from one `fast-import`;
+2. each repository gets a commit on `refs/hivewise/staged` from one `fast-import`, every scope
+   first and then the root, whose commit links each scope at its new tip;
 3. the batch's objects, and a new KB secret beside them, are made durable;
 4. the journal says `moving`: from here the batch stands;
 5. one `update-ref` transaction a repository moves `main` and drops the staging ref;
@@ -78,6 +82,7 @@ TOP_LEFTOVER = re.compile(
     r"packed-refs\.new"
 )  # at the top of .git only: git's packed-refs tempfile
 PACK_LIMIT = 50  # packs a repository may hold after a batch (ruling M5b2-R18-1); read at each call
+LINK_MODE = "160000"  # a git link: the root's pin of a scope's commit (U2-1)
 
 _SEGMENT = re.compile(r"[A-Za-z0-9_%~-][A-Za-z0-9_%~.-]*")
 _OID = re.compile(r"[0-9a-f]{40}")
@@ -99,6 +104,12 @@ Phase = Literal["staging", "moving"]
 
 class _Damaged(Exception):
     """A file or directory a check refuses; always raised as `StoreError(DAMAGED)`."""
+
+
+def _is_scope(path: str) -> bool:
+    """Whether `path` names a scope repository, `scopes/<kind>/<n>`, each segment by `_SEGMENT`."""
+    parts = path.split("/")
+    return len(parts) == 3 and parts[0] == "scopes" and all(map(_SEGMENT.fullmatch, parts))
 
 
 def repo_of(path: str) -> str:
@@ -348,8 +359,10 @@ def _stream(
     writes: Mapping[str, bytes],
     deletes: Collection[str],
     prefix: str,
+    links: Mapping[str, str] | None = None,
 ) -> bytes:
-    """The `fast-import` stream of one repository's staged commit."""
+    """The `fast-import` stream of one repository's staged commit: each write, then a git link
+    to each commit of `links` (by path; only the root holds links), then each delete."""
     message = f"batch {name}\n".encode()
     when = max(0, int(at.timestamp()))
     parts = [
@@ -366,6 +379,10 @@ def _stream(
         data = writes[path]
         parts += [f"M 100644 inline {path[cut:]}\n".encode(), b"data %d\n" % len(data), data]
         parts.append(b"\n")
+    for path, commit in sorted((links or {}).items()):
+        if not _OID.fullmatch(commit):
+            raise ValueError("not a commit id")
+        parts.append(f"M {LINK_MODE} {commit} {path[cut:]}\n".encode())
     parts += [f"D {path[cut:]}\n".encode() for path in sorted(deletes)]
     parts.append(b"done\n")
     return b"".join(parts)
@@ -823,23 +840,73 @@ class RepoSet:
         return bool(differ or removed)
 
     def _tree(self, repo: Path, name: str) -> dict[str, str]:
-        """The branch tip's files by tree path, each its blob id; {} when unborn."""
+        """The branch tip's files by tree path, each its blob id; {} when unborn. The root's
+        git links are left out (`_listing`)."""
         if self._branch(repo) is None:
             return {}
-        out = self.git.run(repo, "ls-tree", "-r", "-z", MAIN).stdout
+        return self._listing(repo, name, MAIN)[0]
+
+    def _listing(self, repo: Path, name: str, rev: str) -> tuple[dict[str, str], dict[str, str]]:
+        """The files of `rev`'s tree by tree path, each its blob id, and, in the root, its git
+        links by path, each its commit. `_Damaged` for any entry but a `100644` blob of the
+        repository's own paths or, in the root only, a `160000` commit at `scopes/<kind>/<n>`."""
+        out = self.git.run(repo, "ls-tree", "-r", "-z", rev).stdout
         tree: dict[str, str] = {}
+        links: dict[str, str] = {}
         for record in out.split(b"\0"):
             if not record:
                 continue
             meta, _, local = record.partition(b"\t")
             mode, kind, oid = meta.decode("ascii").split(" ")
             path = local.decode("utf-8") if name == "" else f"{name}/{local.decode('utf-8')}"
-            if mode != "100644" or kind != "blob" or not _OID.fullmatch(oid):
+            if not _OID.fullmatch(oid):
                 raise _Damaged
-            if repo_of(path) != name:
+            if (mode, kind) == (LINK_MODE, "commit") and name == "" and _is_scope(path):
+                links[path] = oid
+                continue
+            if mode != "100644" or kind != "blob" or repo_of(path) != name:
                 raise _Damaged
             tree[path] = oid
-        return tree
+        return tree, links
+
+    # --- pins ----------------------------------------------------------------------------
+
+    def pins(self, rev: str = MAIN) -> dict[str, str]:
+        """The root's git links at `rev`: `scopes/<kind>/<n>` -> the commit it pins. {} when
+        the root has no `.git`, or `rev` is `MAIN` and unborn. StoreError(DAMAGED) for a tree
+        `_listing` refuses."""
+        if not self._walk(self.root):
+            return {}
+        if rev == MAIN and self._branch(self.root) is None:
+            return {}
+        return _reading(self._listing, self.root, "", rev)[1]
+
+    def tip(self, repo: str) -> str | None:
+        """A repository's `main` (`repo` as `repo_of` gives it): the walk, then the branch;
+        None with no `.git` or an unborn `main`."""
+        directory = self._dir(repo)
+        if not self._walk(directory):
+            return None
+        return self._branch(directory)
+
+    def descends(self, repo: str, old: str, new: str) -> bool:
+        """Whether `old` is `new` or an ancestor of it in the repository: `merge-base
+        --is-ancestor`, where a commit the repository lacks (exit 128) is no ancestor."""
+        if not (_OID.fullmatch(old) and _OID.fullmatch(new)):
+            raise ValueError("not a commit id")
+        directory = self._dir(repo)
+        if not self._walk(directory):
+            return False
+        done = self.git.run(directory, "merge-base", "--is-ancestor", old, new, ok=(0, 1, 128))
+        return done.returncode == 0
+
+    def _scope_tips(self) -> dict[str, str | None]:
+        """Every scope repository (one holding a `.git`) by name, each with its `main`."""
+        return {
+            _reading(self._relative, directory): self._branch(directory)
+            for directory, has_git in _reading(self._all)[1:]
+            if has_git
+        }
 
     def _blobs(self, repo: Path, oids: list[str]) -> dict[str, str]:
         """The text of each blob, through one `cat-file --batch`."""
@@ -886,9 +953,11 @@ class RepoSet:
     ) -> bool:
         """Commit one batch in every repository it touches (the caller holds the store's
         exclusive lock). False, doing nothing, when there is no write, no delete and no
-        secret; True when the batch stands. ValueError, before anything is written, for a
-        name that is not a batch name or a path outside the tree; StoreError(DAMAGED), before
-        anything is written, while a journal is on disk (`recover()` comes first).
+        secret and every scope repository's tip is its pin; True when the batch stands (a
+        batch with none of those commits the root's links alone). ValueError, before anything
+        is written, for a name that is not a batch name or a path outside the tree;
+        StoreError(DAMAGED), before anything is written, while a journal is on disk
+        (`recover()` comes first).
 
         With `rewrite`, and always when `deletes` is not empty, each repository the batch
         touches is left with one root commit, `rewrite <name>`, and no other ref or object:
@@ -914,8 +983,15 @@ class RepoSet:
             groups[repo_of(path)][0][path] = data
         for path in removed:
             groups[repo_of(path)][1].add(path)
-        if not groups and secret is None:
+        # U2-1: the root pins every scope repository at its tip. It joins every batch that
+        # touches a scope, and any batch while a pin is stale (a store M5b-2a made has none).
+        tips = self._scope_tips()
+        pinned = self.pins()
+        stale = any(tip is not None and tip != pinned.get(repo) for repo, tip in tips.items())
+        if not groups and secret is None and not stale:
             return False
+        if groups or stale:
+            groups.setdefault("", ({}, set()))
         # Ruling T5-3: a batch that removes a path always rewrites, whatever the caller says.
         rewrite = rewrite or bool(removed)
         # Ruling T7-2: a journal on disk is a batch only `recover()` may finish or undo; step 1
@@ -932,7 +1008,7 @@ class RepoSet:
         }
         error: Exception | None = None
         try:
-            entries = self._stage(name, at, secret, groups, entries, rewrite)
+            entries = self._stage(name, at, secret, groups, entries, rewrite, tips, pinned)
         except Exception as caught:
             error = caught
         if error is not None:
@@ -965,12 +1041,26 @@ class RepoSet:
         groups: Mapping[str, tuple[dict[str, bytes], set[str]]],
         entries: dict[str, _Entry],
         rewrite: bool,
+        tips: Mapping[str, str | None],
+        pinned: Mapping[str, str],
     ) -> dict[str, _Entry]:
         """Steps 1 to 4; the journal's entries with each repository's `old` and `new`. With
-        `rewrite`, `new` is a root commit of the staged commit's tree."""
+        `rewrite`, `new` is a root commit of the staged commit's tree.
+
+        Step 2 stages every scope first, sorted, then the root, whose commit links each scope
+        repository whose tip after the batch (`tips`, or the scope's `new`) differs from its
+        pin in the root's parent (`pinned`)."""
         self._write_journal(_journal("staging", name, entries, rewrite))  # step 1
         made: list[Path] = []
-        for repo in sorted(groups):  # step 2
+        for repo in sorted(groups, key=lambda repo: (repo == "", repo)):  # step 2
+            links: dict[str, str] = {}
+            if repo == "":
+                after = {**tips, **{scope: entries[scope].new for scope in groups if scope}}
+                links = {
+                    scope: tip
+                    for scope, tip in after.items()
+                    if tip is not None and tip != pinned.get(scope)
+                }
             directory = self._dir(repo)
             made += self._make_dirs(repo)
             if not self._walk(directory):
@@ -987,7 +1077,7 @@ class RepoSet:
                 "--done",
                 "--force",
                 f"--export-marks={marks}",
-                stdin=_stream(name, at, old, writes, deletes, repo),
+                stdin=_stream(name, at, old, writes, deletes, repo, links),
             )
             found = _MARKS.fullmatch(_reading(_read_file, marks, _SMALL))
             os.unlink(marks)
