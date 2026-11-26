@@ -429,6 +429,32 @@ def test_the_lock_excludes_and_shares(
             os.close(fd)
 
 
+def test_a_hard_linked_lock_is_damage_and_left_as_it_was(tmp_path: Path) -> None:
+    # Ruling T5-1: a second name for the lock file is refused before its mode is touched.
+    target = tmp_path / "elsewhere"
+    target.write_bytes(b"kept\n")
+    target.chmod(0o755)
+    path = tmp_path / "kb" / LOCK
+    path.parent.mkdir(parents=True)
+    os.link(target, path)
+    with pytest.raises(StoreError) as refused:
+        StoreLock(path, timeout=0)
+    quoted = str(tmp_path) in str(refused.value)
+    assert not quoted
+    assert str(refused.value) == DAMAGED
+    assert refused.value.__context__ is None  # raised outside every handler
+    assert stat.S_IMODE(os.stat(target).st_mode) == 0o755
+    assert target.read_bytes() == b"kept\n"
+    os.unlink(path)
+    lock = StoreLock(path, timeout=0)  # control: a lock file of one name is taken
+    try:
+        with lock.exclusive():
+            pass
+    finally:
+        lock.close()
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
 @pytest.mark.parametrize("kind", ["shared", "exclusive"])
 @pytest.mark.parametrize("failing", ["take", "release"])
 def test_a_flock_error_is_a_fixed_phrase(

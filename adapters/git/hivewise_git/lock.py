@@ -40,8 +40,8 @@ _YIELD = _POLL
 def _open(path: Path, follow_parent: bool) -> int:
     """The lock file's descriptor: made 0600 (and durable, with its directory, synced with
     `durable(path.parent, follow=follow_parent)`) when missing, never through a link, and
-    always a regular file. CANNOT_WRITE or DAMAGED, raised outside every handler, quoting
-    nothing."""
+    always a regular file of one name (a hard link is DAMAGED before its mode is touched).
+    CANNOT_WRITE or DAMAGED, raised outside every handler, quoting nothing."""
     failed = damaged = False
     fd = -1
     try:
@@ -51,7 +51,9 @@ def _open(path: Path, follow_parent: bool) -> int:
         except FileExistsError:
             fd = os.open(path, _OPEN)
             made = False
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        # Ruling T5-1: a second name (a hard link) is refused before anything changes the file.
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             damaged = True
         else:
             os.fchmod(fd, _FILE_MODE)

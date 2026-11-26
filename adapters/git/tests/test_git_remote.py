@@ -182,6 +182,7 @@ def test_a_link_at_the_remotes_lock_is_damage(tmp_path: Path, remote: RemoteSet)
     # Ruling PF-11: a link where the lock file belongs fails closed.
     target = tmp_path / "elsewhere"
     target.write_bytes(b"kept\n")
+    target.chmod(0o755)  # not the lock's 0600, so a chmod through a link would show
     directory = tmp_path / "a-directory"
     directory.mkdir()
     lock = remote.root / LOCK
@@ -199,6 +200,7 @@ def test_a_link_at_the_remotes_lock_is_damage(tmp_path: Path, remote: RemoteSet)
         _refused(lambda: _enter(remote), REMOTE_DAMAGED)
         assert remote.lock_fd() is None and remote.git.hold is None
         assert target.read_bytes() == b"kept\n"
+        assert stat.S_IMODE(os.stat(target).st_mode) == 0o755  # ruling T5-1: nothing changed
         assert not os.path.lexists(tmp_path / "never")
         assert os.listdir(directory) == []
         os.unlink(lock)

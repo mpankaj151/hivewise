@@ -115,21 +115,14 @@ class RemoteSet:
             self._released = time.monotonic()
 
     def _open_lock(self) -> lock.StoreLock:
-        """A new `StoreLock` on `<root>/lock`, which must be a regular file of one name."""
+        """A new `StoreLock` on `<root>/lock`, which `StoreLock` requires to be a regular file
+        of one name: a link there (symbolic or hard) is REMOTE_DAMAGED (ruling PF-11)."""
         phrase: str | None = None
         opened: lock.StoreLock | None = None
         try:
             opened = lock.StoreLock(self.root / LOCK, follow_parent=True)
         except StoreError as error:
             phrase = repos.REMOTE_DAMAGED if str(error) == repos.DAMAGED else REMOTE_UNREACHABLE
-        if opened is not None:
-            try:
-                if os.fstat(opened.fileno()).st_nlink != 1:  # a hard link (ruling PF-11)
-                    phrase = repos.REMOTE_DAMAGED
-            except OSError:
-                phrase = REMOTE_UNREACHABLE
-            if phrase is not None:
-                opened.close()
         if phrase is not None:
             raise StoreError(phrase)
         assert opened is not None
