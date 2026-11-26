@@ -702,11 +702,22 @@ def _parse_journal(data: bytes) -> _Journal:
 
 
 class RepoSet:
-    """The store's repositories under `root`: the root's own and every `scopes/<kind>/<n>`."""
+    """The store's repositories under `root`: the root's own and every `scopes/<kind>/<n>`.
 
-    def __init__(self, root: Path, git: Git) -> None:
+    `file_check`, when given, is the per-file rule of the layer above (ValueError for a file
+    it refuses; the store passes `layout.check_files`), run on each file a fetched tip brings
+    before it can land (ruling T7-1)."""
+
+    def __init__(
+        self,
+        root: Path,
+        git: Git,
+        *,
+        file_check: Callable[[Mapping[str, str]], None] | None = None,
+    ) -> None:
         self.root = Path(os.path.abspath(root))
         self.git = git
+        self.file_check = file_check
         # The branch tip of each repository this set committed in, so step 0 runs once.
         self._tips: dict[str, str | None] = {}
         # Directories changed since the last `_sync_dirty`: renamed into, deleted from, or the
@@ -1415,18 +1426,48 @@ class RepoSet:
 
     def _fetch(self, repo: str, fetched: Fetched) -> dict[str, str]:
         """One repository's fetch: the remote's `main` into the staging ref, which must then
-        be at `fetched.tip`, a commit whose tree `tree_of` takes. The tree's git links (the
-        root's pins); StoreError(REMOTE_DAMAGED) otherwise."""
+        be at `fetched.tip`, a commit whose tree `tree_of` takes and each of whose files the
+        local tip does not hold at that path passes `_check_blobs` (ruling T7-1: what a remote
+        holds is untrusted). The tree's git links (the root's pins); StoreError(REMOTE_DAMAGED)
+        otherwise, before anything moves."""
         directory = self._dir(repo)
+        local = _reading(self._tree, directory, repo)
         self.git.fetch(directory, fetched.source, LOCAL_STAGED)
         done = self.git.run(
             directory, "rev-parse", "-q", "--verify", f"{STAGED}^{{commit}}", ok=(0, 1)
         )
         if done.stdout.decode("ascii", "replace").strip() != fetched.tip:
             raise StoreError(REMOTE_DAMAGED)
-        with contextlib.suppress(_Damaged, ValueError):
-            return tree_of(self.git, directory, repo, fetched.tip)[1]
+        with contextlib.suppress(_Damaged, ValueError, RecursionError):
+            tree, links = tree_of(self.git, directory, repo, fetched.tip)
+            brought = {path: oid for path, oid in tree.items() if local.get(path) != oid}
+            self._check_blobs(directory, brought)
+            return links
         raise StoreError(REMOTE_DAMAGED)
+
+    def _check_blobs(self, directory: Path, files: Mapping[str, str]) -> None:
+        """`_Damaged` or ValueError unless each blob of `files` (tree path -> blob id) is one
+        `read()` and `recover()` take: a blob of at most `layout.MAX_FILE_BYTES` (read from
+        the module at each call; the size is checked by `cat-file --batch-check` before any
+        content is read), of UTF-8; then `file_check` (the per-file rules of the layer above,
+        `layout.check_files` for the store's load) over those texts by tree path."""
+        if not files:
+            return
+        oids = sorted(set(files.values()))
+        stdin = "".join(f"{oid}\n" for oid in oids).encode("ascii")
+        out = self.git.run(directory, "cat-file", "--batch-check", stdin=stdin).stdout
+        lines = out.decode("ascii").split("\n")
+        if len(lines) != len(oids) + 1 or lines[-1] != "":
+            raise _Damaged
+        for oid, line in zip(oids, lines, strict=False):
+            header = line.split(" ")
+            if len(header) != 3 or header[0] != oid or header[1] != "blob":
+                raise _Damaged
+            if not header[2].isdigit() or int(header[2]) > layout.MAX_FILE_BYTES:
+                raise _Damaged
+        texts = self._blobs(directory, oids)
+        if self.file_check is not None:
+            self.file_check({path: texts[oid] for path, oid in files.items()})
 
     def _ready(self, repo: str) -> list[Path]:
         """The repository's directories made (`_make_dirs`), and its `.git` made (`_init`)

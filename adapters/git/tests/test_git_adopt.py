@@ -18,6 +18,7 @@ import pytest
 import hivewise_git.git
 import hivewise_git.repos
 from hivewise_core.errors import StoreError
+from hivewise_core.portable import layout
 from hivewise_core.portable.layout import batch_name
 from hivewise_core.testing.factories import T0
 from hivewise_git.git import LOCAL_STAGED, REMOTE_STAGED, Git
@@ -449,6 +450,87 @@ def test_a_moving_entry_with_no_new_and_no_drop_is_damage(
     )
     assert RepoSet(clone.root, git).recover() is True
     assert not (clone.root / EXTRA).exists()
+
+
+# --- what a remote holds is untrusted (ruling T7-1) ------------------------------------------
+
+PLANTED = "01ARZ3NDEKTSV4RRFFQ69G5FB8.md"
+FINE = "01ARZ3NDEKTSV4RRFFQ69G5FB9.md"
+CAP = 4096  # layout.MAX_FILE_BYTES in these tests (a .git config must still fit)
+BAD_DATA = {
+    "not-utf8": b"\xff\xfe PLANTED claim\n",
+    "oversize": b"PLANTED " + b"x" * (CAP - 7),
+    "refused": b"REFUSED PLANTED claim\n",
+}
+
+
+def _plant(git: Git, bare: Path, parent: str, name: str, data: bytes) -> str:
+    """With plain git in the bare repository: a commit on `main` from `parent` adding
+    `items/<name>` holding `data`; the new tip."""
+    message = b"planted\n"
+    stream = (
+        b"commit refs/heads/main\nmark :1\n"
+        b"committer Hivewise <store@hivewise.invalid> 0 +0000\n"
+        + b"data %d\n" % len(message)
+        + message
+        + f"from {parent}\nM 100644 inline items/{name}\n".encode()
+        + b"data %d\n" % len(data)
+        + data
+        + b"\ndone\n"
+    )
+    git.run(bare, "fast-import", "--quiet", "--done", "--force", stdin=stream, bare=True)
+    tip = _bare_main_of(bare)
+    assert tip is not None and tip != parent
+    return tip
+
+
+@pytest.mark.parametrize("kind", sorted(BAD_DATA))
+def test_a_fetched_file_the_store_cannot_hold_is_refused(
+    tmp_path: Path, git: Git, source: RepoSet, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setattr(layout, "MAX_FILE_BYTES", CAP)
+    checked: list[dict[str, str]] = []
+
+    def file_check(files: Mapping[str, str]) -> None:
+        checked.append(dict(files))
+        if any("REFUSED" in text for text in files.values()):
+            raise ValueError("not a record file")
+
+    onto = _mirror(git, source, tmp_path / "remote")
+    root = _root(tmp_path, "b")
+    clone = RepoSet(root, git, file_check=file_check)
+    assert clone.commit(N1, {}, (), at=T0, onto=onto) is True
+    cloned = list(checked)
+    bare, parent = onto[PLATFORM].source, onto[PLATFORM].tip
+    data = BAD_DATA[kind]
+    assert len(data) > CAP if kind == "oversize" else len(data) <= CAP
+    planted = _plant(git, bare, parent, PLANTED, data)
+    before = (clone.read(), _tips(clone))
+    with pytest.raises(StoreError) as caught:
+        clone.commit(N2, {}, (), at=T0, onto={PLATFORM: Fetched(bare, planted)})
+    assert str(caught.value) == REMOTE_DAMAGED
+    quoted = "PLANTED" in str(caught.value)
+    assert not quoted
+    assert not (root / JOURNAL).exists()
+    assert not _staged_anywhere(clone, git)
+    assert (clone.read(), _tips(clone)) == before
+    held = any(b"PLANTED" in _objects(git, directory) for directory in clone.repositories())
+    assert not held  # the fetched objects were pruned
+    assert RepoSet(root, git).recover() is False
+    fresh = RepoSet(root, git, file_check=file_check)
+    assert fresh.read() == before[0]
+    assert _tips(fresh) == before[1]
+    _pins_true(fresh)
+    # control: a file the store can hold, at the cap, lands from the same remote, and only
+    # the file the tip brings is checked
+    fine = b"fine claim " + b"y" * (CAP - 12) + b"\n"
+    assert len(fine) == CAP
+    tip = _plant(git, bare, parent, FINE, fine)
+    assert fresh.commit(N3, {}, (), at=T0, onto={PLATFORM: Fetched(bare, tip)}) is True
+    assert checked[-1] == {f"{PLATFORM}/items/{FINE}": fine.decode()}
+    assert {path for files in cloned for path in files} == set(source.read())  # every file
+    assert fresh.read() == {**before[0], f"{PLATFORM}/items/{FINE}": fine.decode()}
+    _pins_true(fresh)
 
 
 # --- compaction --------------------------------------------------------------------------------
