@@ -6,7 +6,8 @@ store itself.
 must refuse (`_bare` makes one as the adapter does); `_LEFTOVERS` lists what a killed git
 leaves, which the store must clear. `CrashingGit` stands in for a process killed at a chosen
 git call. `_held` asks whether a text survives anywhere in a store's repositories, in any of
-the forms `_forms` gives.
+the forms `_forms` gives, and `_remote_held` the same of a remote's. `_fast` stubs the syncs for
+the suites that run with a remote (decision 30).
 """
 
 from __future__ import annotations
@@ -23,17 +24,38 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from types import FrameType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+import hivewise_git.git
+import hivewise_git.repos
+import hivewise_git.store
 from hivewise_git.git import Done, Git
 from hivewise_git.repos import JOURNAL, LOCAL, MAIN, PACK_FILE
+
+if TYPE_CHECKING:
+    import pytest
 
 Plant = Callable[[Git, Path, str], Path]
 
 
 def _no_sync(target: object, *, follow: bool = False) -> None:
-    """`hivewise_git.repos.durable` as a no-op, for the contract suites' store fixtures only
-    (ruling PF-3); never in a test of durability or crash recovery."""
+    """`hivewise_git.repos.durable` as a no-op, for the contract suites' and the matrix's store
+    fixtures only (ruling PF-3); never in a test of durability or crash recovery."""
+
+
+def _fast(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For the contract suites' and the matrix's fixtures with a remote only (decision 30,
+    ruling M5b2b-R0-1), through `monkeypatch`: `durable` a no-op, in `hivewise_git.repos` and
+    in `hivewise_git.store`, which imports it by name (ruling PF-10), and every git run with
+    `core.fsync=none` in place of `core.fsync=all`. Never in a test of durability, ordering or
+    crash recovery."""
+    monkeypatch.setattr(hivewise_git.repos, "durable", _no_sync)
+    monkeypatch.setattr(hivewise_git.store, "durable", _no_sync)
+    options = tuple(
+        "core.fsync=none" if option == "core.fsync=all" else option
+        for option in hivewise_git.git.GIT_OPTIONS
+    )
+    monkeypatch.setattr(hivewise_git.git, "GIT_OPTIONS", options)
 
 
 def _root(tmp_path: Path, name: str = "kb") -> Path:
@@ -565,3 +587,25 @@ def _held(root: Path, git: Git, text: str) -> bool:
     if any(has(path.read_bytes()) for path in _files(root)):
         return True
     return any(has(_inflated(path)) for repo in repositories for path in _files(repo / ".git"))
+
+
+def _remote_held(remote: Path, git: Git, text: str) -> bool:
+    """`_held` over a remote: whether any of `_forms(text)` is in any object, loose or packed,
+    reachable or not, of any bare repository under `remote` (`_bare_repositories`); in the
+    bytes of any file under it (`push.json`, `check`, `id`, a ref, a temporary); or in what
+    inflates from any file of a bare repository (a pack without its `.idx` included)."""
+    forms = _forms(text)
+
+    def has(data: bytes) -> bool:
+        return any(form in data for form in forms)
+
+    repositories = _bare_repositories(remote)
+    objects = (
+        git.run(repo, "cat-file", "--batch-all-objects", "--batch", bare=True).stdout
+        for repo in repositories
+    )
+    if any(has(data) for data in objects):
+        return True
+    if any(has(path.read_bytes()) for path in _files(remote)):
+        return True
+    return any(has(_inflated(path)) for repo in repositories for path in _files(repo))
