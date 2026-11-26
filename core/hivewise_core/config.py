@@ -57,6 +57,25 @@ class StoreConfig(_Section):
     app_role: str = Field(default="hivewise_app", pattern=r"^[a-z_][a-z0-9_]{0,62}$")
     # The variable `kb import --restore` reads the KB secret from (user decision U-1).
     secret_env: str = "HIVEWISE_KB_SECRET"
+    # The git store's remote: a directory, absolute or relative to the kb directory; never a
+    # URL or an scp-style host:path.
+    remote: str | None = None
+
+    @model_validator(mode="after")
+    def _remote_is_a_git_directory(self) -> StoreConfig:
+        """A remote needs the git adapter and is one line naming a directory: no `://`, and no
+        `:` before its first `/` (git reads `host:path` as scp-style SSH). Each message is a
+        fixed phrase; the value is never named."""
+        remote = self.remote
+        if remote is None:
+            return self
+        if self.adapter != "git":
+            raise ValueError('[store] remote needs adapter = "git"')
+        one_line = len(remote.splitlines()) == 1 and remote.strip() != ""
+        scp_style = ":" in remote.split("/", 1)[0]
+        if not one_line or "://" in remote or scp_style:
+            raise ValueError("[store] remote is a directory, never a URL")
+        return self
 
     @field_validator("app_role")
     @classmethod

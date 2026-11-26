@@ -401,10 +401,20 @@ def _host(url: str) -> str:
     return host or "an unknown host"
 
 
+# The git store's remote, named by its setting: the directory's own name can say whose machine
+# or share it is, so the path is never printed.
+REMOTE_LEAVES = (
+    "the store's records (claims, excerpts, source links, supporting records) are pushed to "
+    "the git remote [store] remote names"
+)
+
+
 def _text_leaves_machine(config: Config) -> list[str]:
     """Every path by which text leaves this machine, naming hosts only."""
     models = config.models
     leaves: list[str] = []
+    if config.store.adapter == "git" and config.store.remote is not None:
+        leaves.append(REMOTE_LEAVES)
     if config.store.adapter == "postgres":
         # The database may be on another host. The variable is named, never the DSN it holds.
         leaves.append(

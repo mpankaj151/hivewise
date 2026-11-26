@@ -1464,6 +1464,26 @@ _PUSH_LEAVES_EXAMPLE = (
 )
 
 
+def test_the_remote_is_a_way_text_leaves_the_machine(tmp_path: Path) -> None:
+    # A git store's remote receives every record the store holds. The line names the setting,
+    # never the path: a directory name can say whose machine or share it is.
+    sessions = {"sessions": {"session_browser_dir": str(tmp_path / "no-session-browser")}}
+
+    def config_with(remote: str | None) -> Config:
+        store = {"adapter": "git", "remote": remote}
+        return Config.model_validate({"store": store, "harvest": sessions})
+
+    config = config_with(str(tmp_path / "remote-secret-name"))
+    assert config.store.remote is not None
+    assert "remote-secret-name" in config.store.remote  # the positive control
+    leaves = _common._text_leaves_machine(config)
+    assert _common.REMOTE_LEAVES in leaves
+    assert leaves[0] == _common.REMOTE_LEAVES
+    named = any("remote-secret-name" in line for line in leaves)
+    assert not named
+    assert _common.REMOTE_LEAVES not in _common._text_leaves_machine(config_with(None))
+
+
 # --- device keys and the solo person -------------------------------------------------------
 
 
