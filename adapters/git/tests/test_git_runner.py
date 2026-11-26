@@ -449,6 +449,39 @@ def test_a_fetch_run_in_a_bare_repository_lands_one_pack_and_one_ref(
     assert loose
 
 
+def test_a_fetch_lands_one_pack_whatever_the_targets_config_says(
+    tmp_path: Path, git: Git, repo: Path
+) -> None:
+    # Ruling T1b-1: a fetch.unpackLimit in the repository's config outranks transfer.unpackLimit
+    # on the command line, so FETCH_OPTIONS names fetch.unpackLimit too.
+    tip = _commit(git, repo, b"one\n")
+    for name, bare, refspec in (
+        ("bare", True, f"+refs/heads/main:{REMOTE_STAGED}{tip}"),
+        ("other", False, LOCAL_STAGED),
+    ):
+        target = _bare(git, tmp_path / name) if bare else _other(git, tmp_path / name)
+        git.run(target, "config", "fetch.unpackLimit", "100", bare=bare)
+        git.fetch(target, repo, refspec, bare=bare)
+        entries = _entries(target if bare else target / ".git")
+        assert not any(_LOOSE_OBJECT.fullmatch(entry) for entry in entries), name
+        packs = sorted(entry.rsplit(".", 1)[1] for entry in entries if "/pack-" in entry)
+        assert packs == ["idx", "pack", "rev"], name
+    # Control: with that config and only transfer.unpackLimit=1, the objects arrive loose.
+    control = _bare(git, tmp_path / "control")
+    git.run(control, "config", "fetch.unpackLimit", "100", bare=True)
+    git.run(
+        control,
+        "fetch",
+        *FETCH_FLAGS,
+        str(repo),
+        f"+refs/heads/main:{REMOTE_STAGED}{tip}",
+        bare=True,
+        options=("-c", "protocol.file.allow=always", "-c", "transfer.unpackLimit=1"),
+    )
+    loose = any(_LOOSE_OBJECT.fullmatch(entry) for entry in _entries(control))
+    assert loose
+
+
 def test_a_fetch_into_a_local_repository_lands_in_the_staging_ref(
     tmp_path: Path, git: Git, repo: Path
 ) -> None:
@@ -466,20 +499,29 @@ def test_a_fetch_into_a_local_repository_lands_in_the_staging_ref(
 
 
 def test_no_fetch_may_name_main_or_another_ref(tmp_path: Path, git: Git, repo: Path) -> None:
-    _commit(git, repo, b"one\n")
+    tip = _commit(git, repo, b"one\n")
     other = _other(git, tmp_path / "other")
-    before = _entries(other)
+    bare = _bare(git, tmp_path / "bare")
+    before = (_entries(other), _entries(bare))
     for refspec in (
         "+refs/heads/main:refs/heads/main",
         "refs/heads/main:refs/hivewise/staged",
+        f"refs/heads/main:{REMOTE_STAGED}{tip}",
         "+refs/heads/main:refs/tags/t",
         f"+refs/heads/main:{REMOTE_STAGED}{'A' * 40}",
         f"+refs/heads/main:{REMOTE_STAGED}{'a' * 39}",
         f"+refs/heads/other:{LOCAL_STAGED.split(':')[1]}",
     ):
-        with pytest.raises(ValueError):
-            git.fetch(other, repo, refspec)
-    assert _entries(other) == before
+        for target, bare_target in ((other, False), (bare, True)):
+            with pytest.raises(ValueError):
+                git.fetch(target, repo, refspec, bare=bare_target)
+    # Ruling T1b-2: the refspec's form follows `bare`. A remote's fetch lands in
+    # refs/hivewise/staged/<40 hex>, a local one in refs/hivewise/staged exactly.
+    with pytest.raises(ValueError):
+        git.fetch(bare, repo, LOCAL_STAGED, bare=True)
+    with pytest.raises(ValueError):
+        git.fetch(other, repo, f"+refs/heads/main:{REMOTE_STAGED}{tip}")
+    assert (_entries(other), _entries(bare)) == before
     # Pinned on this git: a fetch into the checked-out branch is refused by git itself too.
     done = git.run(
         other,
@@ -509,9 +551,28 @@ def test_a_fetch_reaches_only_the_file_protocol(
     with pytest.raises(GitError) as found:
         git.run(other, "fetch", *FETCH_FLAGS, str(repo), LOCAL_STAGED)
     assert (found.value.command, found.value.returncode) == ("fetch", 128)
-    for url in ("https://example.invalid/x.git", "ssh://example.invalid/x", "example.invalid:x"):
+    with _within(5), pytest.raises(GitError) as found:
+        url = "https://example.invalid/x.git"
+        git.run(other, "fetch", *FETCH_FLAGS, url, LOCAL_STAGED, options=FETCH_OPTIONS)
+    assert found.value.returncode == 128
+    # An ssh transport is refused by policy before ssh starts: a fake ssh that would leave a
+    # marker never runs, and runs once the policy allows ssh (the control).
+    marker = tmp_path / "ssh-ran"
+    fake = _executable(tmp_path / "fake-ssh", f"#!/bin/sh\n: > '{marker}'\nexit 1\n")
+    ssh = ("-c", f"core.sshCommand={fake}")
+    for url in ("ssh://example.invalid/x", "example.invalid:x"):
+        with _within(5), pytest.raises(GitError) as found:
+            options = (*FETCH_OPTIONS, *ssh)
+            git.run(other, "fetch", *FETCH_FLAGS, url, LOCAL_STAGED, options=options)
+        assert found.value.returncode == 128, url
+        started = marker.exists()
+        assert not started, url
         with _within(5), pytest.raises(GitError):
-            git.run(other, "fetch", *FETCH_FLAGS, url, LOCAL_STAGED, options=FETCH_OPTIONS)
+            options = (*FETCH_OPTIONS, *ssh, "-c", "protocol.ssh.allow=always")
+            git.run(other, "fetch", *FETCH_FLAGS, url, LOCAL_STAGED, options=options)
+        started = marker.exists()
+        assert started, url
+        marker.unlink()
     assert _refs(git, other) == ""
 
 

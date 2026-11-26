@@ -50,6 +50,7 @@ GIT_OPTIONS: tuple[str, ...] = (
 FETCH_OPTIONS: tuple[str, ...] = (
     "-c", "protocol.file.allow=always",
     "-c", "transfer.unpackLimit=1",  # every fetch lands one pack, never a loose object
+    "-c", "fetch.unpackLimit=1",  # which a fetch.unpackLimit in the repository's config outranks
     "-c", "fetch.recurseSubmodules=false",
 )
 FETCH_FLAGS: tuple[str, ...] = (
@@ -61,8 +62,10 @@ LOCAL_STAGED = "+refs/heads/main:refs/hivewise/staged"  # a fetch into a local r
 REMOTE_STAGED = "refs/hivewise/staged/"  # + 40 hex: a fetch run in a remote
 
 _STOP_WAIT = 5.0
-# The only refspecs a fetch may take: `main` forced into a staging ref, never into `main` itself.
-_FETCH_REFSPEC = re.compile(r"\+refs/heads/main:refs/hivewise/staged(/[0-9a-f]{40})?")
+# The only refspecs a fetch may take: `main` forced into a staging ref, never into `main` itself;
+# in a remote (bare) one named by the fetched commit, in a local repository the one staging ref.
+_REMOTE_REFSPEC = re.compile(r"\+refs/heads/main:refs/hivewise/staged/[0-9a-f]{40}")
+_LOCAL_REFSPEC = re.compile(r"\+refs/heads/main:refs/hivewise/staged")
 _VERSION = re.compile(rb"git version (\d+)\.(\d+)")
 
 
@@ -235,12 +238,13 @@ class Git:
 
     def fetch(self, repo: Path, source: Path, refspec: str, *, bare: bool = False) -> None:
         """Fetch `refspec` from the repository at the absolute path `source` into `repo` (bare
-        when `bare`): `main` forced into `refs/hivewise/staged`, or into
-        `refs/hivewise/staged/<40 hex>` in a remote. `ValueError`, before any process, for any
-        other source or refspec."""
+        when `bare`): `main` forced into `refs/hivewise/staged/<40 hex>` in a remote (bare), and
+        into `refs/hivewise/staged` exactly in a local repository. `ValueError`, before any
+        process, for any other source or refspec."""
         if not source.is_absolute():
             raise ValueError("a fetch's source must be an absolute path")
-        if _FETCH_REFSPEC.fullmatch(refspec) is None:
+        form = _REMOTE_REFSPEC if bare else _LOCAL_REFSPEC
+        if form.fullmatch(refspec) is None:
             raise ValueError("a fetch must land main in a staging ref")
         self.run(
             repo,
