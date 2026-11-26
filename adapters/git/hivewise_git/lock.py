@@ -37,10 +37,11 @@ _POLL = 0.005  # seconds between two tries at a lock another holder has
 _YIELD = _POLL
 
 
-def _open(path: Path) -> int:
-    """The lock file's descriptor: made 0600 (and durable, with its directory) when missing,
-    never through a link, and always a regular file. CANNOT_WRITE or DAMAGED, raised outside
-    every handler, quoting nothing."""
+def _open(path: Path, follow_parent: bool) -> int:
+    """The lock file's descriptor: made 0600 (and durable, with its directory, synced with
+    `durable(path.parent, follow=follow_parent)`) when missing, never through a link, and
+    always a regular file. CANNOT_WRITE or DAMAGED, raised outside every handler, quoting
+    nothing."""
     failed = damaged = False
     fd = -1
     try:
@@ -56,7 +57,7 @@ def _open(path: Path) -> int:
             os.fchmod(fd, _FILE_MODE)
             if made:
                 repos.durable(fd)
-                repos.durable(path.parent)
+                repos.durable(path.parent, follow=follow_parent)
     except OSError as exc:
         damaged = exc.errno == errno.ELOOP  # a link where the lock file belongs
         failed = not damaged
@@ -79,11 +80,16 @@ class StoreLock:
 
     A release whose `LOCK_UN` fails may leave the flock held, so it closes the descriptor,
     which gives the flock up, and the lock is broken for good: every later `exclusive` or
-    `shared` is `CANNOT_WRITE`, and `fileno` a `ValueError`."""
+    `shared` is `CANNOT_WRITE`, and `fileno` a `ValueError`.
 
-    def __init__(self, path: Path, *, timeout: float = LOCK_TIMEOUT) -> None:
+    `follow_parent` lets the sync of a new lock file's directory follow a link there: only a
+    remote's lock passes it, since a remote's root may be a link."""
+
+    def __init__(
+        self, path: Path, *, timeout: float = LOCK_TIMEOUT, follow_parent: bool = False
+    ) -> None:
         self._timeout = timeout
-        self._fd: int | None = _open(path)
+        self._fd: int | None = _open(path, follow_parent)
         self._held: Literal["shared", "exclusive"] | None = None
         self._released = -_YIELD  # time.monotonic() when it last released its exclusive lock
 

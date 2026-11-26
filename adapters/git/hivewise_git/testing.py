@@ -2,9 +2,11 @@
 store itself.
 
 `_HAND_LEFT` plants each entry a git run by hand leaves in a `.git`, which the allowlist
-(ruling M5b2-R10-1) must refuse; `_LEFTOVERS` lists what a killed git leaves, which the store
-must clear. `CrashingGit` stands in for a process killed at a chosen git call. `_held` asks
-whether a text survives anywhere in a store's repositories, in any of the forms `_forms` gives.
+(ruling M5b2-R10-1) must refuse, and `_BARE_HAND_LEFT` each one a remote's bare repository
+must refuse (`_bare` makes one as the adapter does); `_LEFTOVERS` lists what a killed git
+leaves, which the store must clear. `CrashingGit` stands in for a process killed at a chosen
+git call. `_held` asks whether a text survives anywhere in a store's repositories, in any of
+the forms `_forms` gives.
 """
 
 from __future__ import annotations
@@ -231,12 +233,18 @@ def _commondir(git: Git, repo: Path, old: str) -> Path:
     return _write(repo / ".git" / "commondir", b"../..\n")
 
 
-def _hook(git: Git, repo: Path, old: str) -> Path:
-    marker = git.home.parent / "hook-ran"
-    script = f"#!/bin/sh\n: > '{marker}'\n".encode()
-    path = _write(repo / ".git" / "hooks" / "reference-transaction", script)
+def _marker_hook(path: Path, marker: Path) -> Path:
+    """An executable hook at `path` that touches `marker` when it runs."""
+    _write(path, f"#!/bin/sh\n: > '{marker}'\n".encode())
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return path
+
+
+def _hook(git: Git, repo: Path, old: str) -> Path:
+    """A hook in a local repository's `.git/hooks`; a bare repository's is `_bare_hook`."""
+    return _marker_hook(
+        repo / ".git" / "hooks" / "reference-transaction", git.home.parent / "hook-ran"
+    )
 
 
 def _info_exclude(git: Git, repo: Path, old: str) -> Path:
@@ -321,6 +329,140 @@ _HAND_LEFT: list[tuple[str, Plant]] = [
     ("alternates", _alternates),
     ("config-worktree", _config_worktree),
     ("config-hook", _config_hook),
+]
+
+# --- a remote's bare repositories ---------------------------------------------------------
+
+
+def _bare(git: Git, path: Path) -> Path:
+    """A bare repository as the adapter makes a remote's: its directory made 0700 (with any
+    parent missing), then `init --bare` with no template, the files ref format and `main`."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.chmod(0o700)
+    git.run(
+        path,
+        "init",
+        "-q",
+        "--bare",
+        "--template=",
+        "--ref-format=files",
+        "--initial-branch=main",
+        "--object-format=sha1",
+        bare=True,
+    )
+    return path
+
+
+def _bare_repositories(remote: Path) -> list[Path]:
+    """Every directory under `remote` holding a `HEAD` and an `objects/`, found by walking the
+    files, no link followed: the bare repositories git itself would see."""
+    found: list[Path] = []
+    for directory, names, files in os.walk(remote, followlinks=False):
+        if "HEAD" in files and "objects" in names:
+            found.append(Path(directory))
+    return sorted(found)
+
+
+def _bare_main_of(path: Path) -> str | None:
+    """A bare repository's `main`, read from the files, loose or packed; None when neither
+    holds it."""
+    loose = path / MAIN
+    if loose.is_file():
+        return loose.read_text().strip()
+    packed = path / "packed-refs"
+    if packed.is_file():
+        for line in packed.read_text().splitlines():
+            if line.endswith(f" {MAIN}"):
+                return line.split(" ")[0]
+    return None
+
+
+def _bare_hook(git: Git, repo: Path, old: str) -> Path:
+    """`<repo>/hooks/reference-transaction` in a bare repository, executable, touching
+    `git.home.parent / "hook-ran"`."""
+    return _marker_hook(repo / "hooks" / "reference-transaction", git.home.parent / "hook-ran")
+
+
+def _bare_holding(relative: str) -> Plant:
+    def plant(git: Git, repo: Path, old: str) -> Path:
+        return _write(repo / relative, f"{old}\n".encode())
+
+    return plant
+
+
+def _bare_hooks_path(git: Git, repo: Path, old: str) -> Path:
+    hooks = git.home.parent / "bare-hooks"
+    _marker_hook(hooks / "reference-transaction", git.home.parent / "hook-ran")
+    path = repo / "config"
+    with path.open("ab") as handle:
+        handle.write(f"[core]\n\thooksPath = {hooks}\n".encode())
+    return path
+
+
+def _bare_info_exclude(git: Git, repo: Path, old: str) -> Path:
+    return _write(repo / "info" / "exclude", b"*.tmp\n")
+
+
+def _bare_description(git: Git, repo: Path, old: str) -> Path:
+    return _write(repo / "description", b"Unnamed repository\n")
+
+
+def _bare_ref(name: str) -> Plant:
+    def plant(git: Git, repo: Path, old: str) -> Path:
+        git.run(repo, "update-ref", name, old, bare=True)
+        return repo / name
+
+    return plant
+
+
+def _bare_packed_tag(git: Git, repo: Path, old: str) -> Path:
+    git.run(repo, "pack-refs", "--all", bare=True)
+    path = repo / "packed-refs"
+    with path.open("ab") as handle:
+        handle.write(f"{old} refs/tags/p\n".encode())
+    return path
+
+
+def _bare_alternates(git: Git, repo: Path, old: str) -> Path:
+    other = _bare(git, git.home.parent / "bare-alternate")
+    return _write(repo / "objects" / "info" / "alternates", f"{other}/objects\n".encode())
+
+
+def _bare_bitmap(git: Git, repo: Path, old: str) -> Path:
+    git.run(repo, "repack", "-a", "-d", "-q", "--write-bitmap-index", bare=True)
+    bitmaps = sorted((repo / "objects" / "pack").glob("pack-*.bitmap"))
+    if not bitmaps:
+        raise AssertionError("no bitmap was written")
+    return bitmaps[0]
+
+
+def _bare_not_bare(git: Git, repo: Path, old: str) -> Path:
+    path = repo / "config"
+    text = path.read_text()
+    if "\tbare = true\n" not in text:
+        raise AssertionError("no bare line")
+    path.write_text(text.replace("\tbare = true\n", "\tbare = false\n"))
+    return path
+
+
+# (id, plant(git, repo, old) -> the path it planted), `old` being the bare repository's `main`:
+# one for each entry a hand-run git leaves in a bare repository, each of which `BARE_RULES`
+# refuses. Every hook plant in a bare repository is `_bare_hook`.
+_BARE_HAND_LEFT: list[tuple[str, Plant]] = [
+    ("hook", _bare_hook),
+    ("hooks-path", _bare_hooks_path),
+    ("info-exclude", _bare_info_exclude),
+    ("description", _bare_description),
+    ("fetch-head", _bare_holding("FETCH_HEAD")),
+    ("orig-head", _bare_holding("ORIG_HEAD")),
+    ("tag", _bare_ref("refs/tags/t")),
+    ("master", _bare_ref("refs/heads/master")),
+    ("remote-ref", _bare_ref("refs/remotes/origin/main")),
+    ("packed-tag", _bare_packed_tag),
+    ("alternates", _bare_alternates),
+    ("bitmap", _bare_bitmap),
+    ("not-bare", _bare_not_bare),
+    ("detached-head", _bare_holding("HEAD")),
 ]
 
 # (path under .git, bytes): what a git killed mid-run leaves, which the store clears.

@@ -39,7 +39,7 @@ import re
 import secrets
 import shutil
 import stat
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -57,6 +57,7 @@ SECRET_NEXT = "local/secret.next"
 MAIN = "refs/heads/main"
 STAGED = "refs/hivewise/staged"
 DAMAGED = "the git store is damaged"
+REMOTE_DAMAGED = "the git store's remote is damaged"
 CANNOT_WRITE = "the git store could not write its files"
 # The .git allowlist (ruling M5b2-R10-1); every pattern is matched with fullmatch
 HEAD_TEXT = b"ref: refs/heads/main\n"
@@ -68,12 +69,9 @@ GIT_ENTRIES: Mapping[str, bool] = {
     "refs": True,
 }  # name -> is a directory
 REF_DIRS = frozenset({"refs", "refs/heads", "refs/tags", "refs/hivewise"})
-REF_FILES = frozenset({MAIN, STAGED})
 PACK_FILE = re.compile(r"pack-[0-9a-f]{40}\.(pack|idx|rev)")
-CONFIG_LINE = re.compile(
-    r"\[core\]|\t(repositoryformatversion = 0|bare = false"
-    r"|(filemode|logallrefupdates|ignorecase|precomposeunicode|symlinks) = (true|false))"
-)
+_CORE_SETTING = r"(filemode|logallrefupdates|ignorecase|precomposeunicode|symlinks) = (true|false)"
+CONFIG_LINE = re.compile(rf"\[core\]|\t(repositoryformatversion = 0|bare = false|{_CORE_SETTING})")
 LEFTOVER = re.compile(
     r".+\.lock|gc\.pid|hivewise-marks|fast_import_crash_[0-9]+"
     r"|pack-[0-9a-f]{40}\.keep|tmp_.+|\.tmp-.+"
@@ -100,6 +98,26 @@ _CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 _SMALL = 4096  # the size cap of a ref, a marks file and the generation
 
 Phase = Literal["staging", "moving"]
+
+
+@dataclass(frozen=True)
+class Rules:
+    """What one kind of repository may hold within `GIT_ENTRIES` (ruling M5b2-R10-1): a local
+    repository's `.git`, or a remote's bare repository. Each pattern is matched with
+    fullmatch."""
+
+    config_line: re.Pattern[str]  # each line of `config`
+    ref_dirs: frozenset[str]  # every directory under `refs/`, `refs` itself among them
+    ref_file: re.Pattern[str]  # each ref's name, loose or packed
+
+
+LOCAL_RULES = Rules(CONFIG_LINE, REF_DIRS, re.compile(f"{MAIN}|{STAGED}"))
+# A remote's repository is bare, and a fetch run in it lands in `refs/hivewise/staged/<40 hex>`.
+BARE_RULES = Rules(
+    re.compile(rf"\[core\]|\t(repositoryformatversion = 0|bare = true|{_CORE_SETTING})"),
+    REF_DIRS | {STAGED},
+    re.compile(f"{MAIN}|{STAGED}/[0-9a-f]{{40}}"),
+)
 
 
 class _Damaged(Exception):
@@ -129,9 +147,10 @@ def durable(target: int | Path, *, follow: bool = False) -> None:
     """Make a file or directory durable: the one sync of the git store (ruling M5b2-R12-1).
 
     `target` is an open descriptor (left open), or a path opened `O_RDONLY | O_NOFOLLOW`, or
-    `O_RDONLY | O_DIRECTORY` with `follow=True` (the store's root and its parent only), and
-    closed after. It flushes the drive with `F_FULLFSYNC` where `fcntl` has it (macOS, where
-    `os.fsync` does not), else with `os.fsync`."""
+    `O_RDONLY | O_DIRECTORY` with `follow=True` (only the store's root and its parent, and a
+    remote's root, each of which may be a link; every directory below a remote's root is
+    synced without it), and closed after. It flushes the drive with `F_FULLFSYNC` where
+    `fcntl` has it (macOS, where `os.fsync` does not), else with `os.fsync`."""
     if isinstance(target, int):
         _flush(target)
         return
@@ -272,8 +291,9 @@ def _gather_at(
             raise _Damaged
 
 
-def _allowed(git: Path) -> None:
-    """Refuse (`_Damaged`) a `.git` that holds anything the allowlist does not name."""
+def allowed(git: Path, rules: Rules = LOCAL_RULES) -> None:
+    """Refuse (`_Damaged`) a `.git`, or a bare repository's own directory, that holds anything
+    the allowlist and `rules` do not name. No git call."""
     if not _is_dir(git):
         raise _Damaged
     names = os.listdir(git)
@@ -295,15 +315,15 @@ def _allowed(git: Path) -> None:
     config = _read_file(git / "config", limit).decode("ascii")
     if not config.endswith("\n"):
         raise _Damaged
-    if not all(CONFIG_LINE.fullmatch(line) for line in config[:-1].split("\n")):
+    if not all(rules.config_line.fullmatch(line) for line in config[:-1].split("\n")):
         raise _Damaged
     if "packed-refs" in names:
-        _check_packed(_read_file(git / "packed-refs", limit).decode("ascii"))
-    _check_refs(git)
+        _check_packed(_read_file(git / "packed-refs", limit).decode("ascii"), rules)
+    _check_refs(git, rules)
     _check_objects(git)
 
 
-def _check_packed(text: str) -> None:
+def _check_packed(text: str, rules: Rules) -> None:
     if not text.endswith("\n"):
         raise _Damaged
     first, *lines = text[:-1].split("\n")
@@ -311,22 +331,22 @@ def _check_packed(text: str) -> None:
         raise _Damaged
     for line in lines:
         found = _PACKED_REF.fullmatch(line)
-        if found is None or found.group(2) not in REF_FILES:
+        if found is None or rules.ref_file.fullmatch(found.group(2)) is None:
             raise _Damaged
 
 
-def _check_refs(git: Path) -> None:
+def _check_refs(git: Path, rules: Rules) -> None:
     pending = ["refs"]
     while pending:
         directory = pending.pop()
-        if directory not in REF_DIRS:
+        if directory not in rules.ref_dirs:
             raise _Damaged
         for name in os.listdir(git / directory):
             path = f"{directory}/{name}"
             mode = os.lstat(git / path).st_mode
             if stat.S_ISDIR(mode):
                 pending.append(path)
-            elif stat.S_ISREG(mode) and path in REF_FILES:
+            elif stat.S_ISREG(mode) and rules.ref_file.fullmatch(path):
                 if not _REF_TEXT.fullmatch(_read_file(git / path, _SMALL)):
                     raise _Damaged
             elif not (stat.S_ISREG(mode) and LEFTOVER.fullmatch(name)):
@@ -350,6 +370,115 @@ def _check_objects(git: Path) -> None:
                     raise _Damaged
         else:
             raise _Damaged
+
+
+def sync_git_dir(git: Path) -> None:
+    """Make durable, in order, in a `.git` or a bare repository's directory: `objects/pack`,
+    every two-hex loose-object directory, `objects`, every directory under `refs`, then the
+    directory itself (git syncs no directory). `objects/info` stays empty and is not synced;
+    none is opened through a link."""
+    objects = git / "objects"
+    if _is_dir(objects / "pack"):
+        durable(objects / "pack")
+    for name in sorted(os.listdir(objects)):
+        if _LOOSE.fullmatch(name) and _is_dir(objects / name):
+            durable(objects / name)
+    durable(objects)
+    for directory, _, _ in os.walk(git / "refs", followlinks=False):
+        durable(Path(directory))
+    durable(git)
+
+
+def clear_leftovers(git: Path, rules: Rules = LOCAL_RULES) -> None:
+    """Delete what a killed git leaves where the allowlist allows it, in a `.git` or a bare
+    repository's directory: every `LEFTOVER` at its top, in a `rules.ref_dirs` directory and in
+    `objects/pack`, a `TOP_LEFTOVER` at the top, and every pack or reverse index with no `.idx`
+    beside it. Only regular files; no link is followed."""
+    for name in sorted(os.listdir(git)):
+        leftover = LEFTOVER.fullmatch(name) or TOP_LEFTOVER.fullmatch(name)
+        if leftover and _is_file(git / name):
+            os.unlink(git / name)
+    for directory in sorted(rules.ref_dirs):
+        if not _is_dir(git / directory):
+            continue
+        for name in sorted(os.listdir(git / directory)):
+            if LEFTOVER.fullmatch(name) and _is_file(git / directory / name):
+                os.unlink(git / directory / name)
+    pack = git / "objects" / "pack"
+    if not _is_dir(pack):
+        return
+    names = set(os.listdir(pack))
+    for name in sorted(names):
+        found = PACK_FILE.fullmatch(name)
+        orphan = found is not None and found.group(1) != "idx" and f"{name[:45]}.idx" not in names
+        if (orphan or LEFTOVER.fullmatch(name)) and _is_file(pack / name):
+            os.unlink(pack / name)
+
+
+def remove_ref_dirs(git: Path, rules: Rules = LOCAL_RULES) -> None:
+    """Remove every empty directory under `refs` (of a `.git` or a bare repository's
+    directory) that `rules.ref_dirs` does not name, deepest first; each `lstat`-checked as a
+    real directory, no link followed. (`update-ref -d` spares every `refs/<x>/` it empties,
+    which the walk would then refuse.)"""
+    found: list[str] = []
+    pending = ["refs"]
+    while pending:
+        directory = pending.pop()
+        for name in os.listdir(git / directory):
+            path = f"{directory}/{name}"
+            if _is_dir(git / path):
+                found.append(path)
+                pending.append(path)
+    for path in sorted(found, key=lambda path: (-path.count("/"), path)):
+        if path not in rules.ref_dirs and _is_dir(git / path) and not os.listdir(git / path):
+            os.rmdir(git / path)
+
+
+def tree_of(
+    git: Git, directory: Path, name: str, rev: str, *, bare: bool = False
+) -> tuple[dict[str, str], dict[str, str]]:
+    """The files of `rev`'s tree in the repository `name` (at `directory`, bare when `bare`) by
+    tree path, each its blob id, and, in the root, its git links by path, each its commit.
+    `_Damaged` for any entry but a `100644` blob of the repository's own paths or, in the root
+    only, a `160000` commit at `scopes/<kind>/<n>`."""
+    out = git.run(directory, "ls-tree", "-r", "-z", rev, bare=bare).stdout
+    tree: dict[str, str] = {}
+    links: dict[str, str] = {}
+    for record in out.split(b"\0"):
+        if not record:
+            continue
+        meta, _, local = record.partition(b"\t")
+        mode, kind, oid = meta.decode("ascii").split(" ")
+        path = local.decode("utf-8") if name == "" else f"{name}/{local.decode('utf-8')}"
+        if not _OID.fullmatch(oid):
+            raise _Damaged
+        if (mode, kind) == (LINK_MODE, "commit") and name == "" and _is_scope(path):
+            links[path] = oid
+            continue
+        if mode != "100644" or kind != "blob" or repo_of(path) != name:
+            raise _Damaged
+        tree[path] = oid
+    return tree, links
+
+
+def blobs_of(
+    git: Git, directory: Path, oids: Sequence[str], *, bare: bool = False
+) -> dict[str, str]:
+    """The text of each blob in the repository at `directory` (bare when `bare`), through one
+    `cat-file --batch`; `_Damaged` for an object that is missing or not a blob."""
+    stdin = "".join(f"{oid}\n" for oid in oids).encode("ascii")
+    out = git.run(directory, "cat-file", "--batch", stdin=stdin, bare=bare).stdout
+    texts: dict[str, str] = {}
+    at = 0
+    for oid in oids:
+        end = out.index(b"\n", at)
+        header = out[at:end].decode("ascii").split(" ")
+        if len(header) != 3 or header[0] != oid or header[1] != "blob":
+            raise _Damaged
+        size = int(header[2])
+        texts[oid] = out[end + 1 : end + 1 + size].decode("utf-8")
+        at = end + 1 + size + 1
+    return texts
 
 
 def _stream(
@@ -532,7 +661,7 @@ class RepoSet:
 
     def _check_git(self, repo: Path) -> None:
         """StoreError(DAMAGED) unless `repo/.git` holds only the allowlist; no git call."""
-        _reading(_allowed, repo / ".git")
+        _reading(allowed, repo / ".git", LOCAL_RULES)
 
     def _all(self) -> list[tuple[Path, bool]]:
         """Every repository directory, walked, with whether it has a `.git`: the root, then
@@ -738,45 +867,14 @@ class RepoSet:
         """Make durable, in order: `.git/objects/pack`, every two-hex loose-object directory,
         `.git/objects`, every directory under `.git/refs`, then `.git` (git syncs no
         directory). `objects/info` stays empty and is not synced."""
-        git = repo / ".git"
-        objects = git / "objects"
-        if _is_dir(objects / "pack"):
-            durable(objects / "pack")
-        for name in sorted(os.listdir(objects)):
-            if _LOOSE.fullmatch(name) and _is_dir(objects / name):
-                durable(objects / name)
-        durable(objects)
-        for directory, _, _ in os.walk(git / "refs", followlinks=False):
-            durable(Path(directory))
-        durable(git)
+        sync_git_dir(repo / ".git")
 
     def _clear_leftovers(self, repo: Path) -> None:
         """Delete what a killed git leaves where the allowlist allows it: every `LEFTOVER` at
         the top of `.git`, in a `REF_DIRS` directory and in `objects/pack`, a `TOP_LEFTOVER`
         at the top, and every pack or reverse index with no `.idx` beside it. Only regular
         files; no link is followed."""
-        git = repo / ".git"
-        for name in sorted(os.listdir(git)):
-            leftover = LEFTOVER.fullmatch(name) or TOP_LEFTOVER.fullmatch(name)
-            if leftover and _is_file(git / name):
-                os.unlink(git / name)
-        for directory in sorted(REF_DIRS):
-            if not _is_dir(git / directory):
-                continue
-            for name in sorted(os.listdir(git / directory)):
-                if LEFTOVER.fullmatch(name) and _is_file(git / directory / name):
-                    os.unlink(git / directory / name)
-        pack = git / "objects" / "pack"
-        if not _is_dir(pack):
-            return
-        names = set(os.listdir(pack))
-        for name in sorted(names):
-            found = PACK_FILE.fullmatch(name)
-            orphan = (
-                found is not None and found.group(1) != "idx" and f"{name[:45]}.idx" not in names
-            )
-            if (orphan or LEFTOVER.fullmatch(name)) and _is_file(pack / name):
-                os.unlink(pack / name)
+        clear_leftovers(repo / ".git", LOCAL_RULES)
 
     def _clean_rewrite(self, repo: Path) -> None:
         """The rewrite clean-up: the walk (so nothing the allowlist does not name, which gc
@@ -804,19 +902,7 @@ class RepoSet:
         """Remove every empty directory under `.git/refs` that `REF_DIRS` does not name,
         deepest first; each `lstat`-checked as a real directory, no link followed. (`update-ref
         -d` spares every `refs/<x>/` it empties, which the walk would then refuse.)"""
-        git = repo / ".git"
-        found: list[str] = []
-        pending = ["refs"]
-        while pending:
-            directory = pending.pop()
-            for name in os.listdir(git / directory):
-                path = f"{directory}/{name}"
-                if _is_dir(git / path):
-                    found.append(path)
-                    pending.append(path)
-        for path in sorted(found, key=lambda path: (-path.count("/"), path)):
-            if path not in REF_DIRS and _is_dir(git / path) and not os.listdir(git / path):
-                os.rmdir(git / path)
+        remove_ref_dirs(repo / ".git", LOCAL_RULES)
 
     def _match_tip(self, repo: Path) -> bool:
         """Make the repository's files equal its branch tip's tree (empty when unborn): write
@@ -844,42 +930,19 @@ class RepoSet:
         git links are left out (`_listing`)."""
         if self._branch(repo) is None:
             return {}
-        return self._listing(repo, name, MAIN)[0]
-
-    def _listing(self, repo: Path, name: str, rev: str) -> tuple[dict[str, str], dict[str, str]]:
-        """The files of `rev`'s tree by tree path, each its blob id, and, in the root, its git
-        links by path, each its commit. `_Damaged` for any entry but a `100644` blob of the
-        repository's own paths or, in the root only, a `160000` commit at `scopes/<kind>/<n>`."""
-        out = self.git.run(repo, "ls-tree", "-r", "-z", rev).stdout
-        tree: dict[str, str] = {}
-        links: dict[str, str] = {}
-        for record in out.split(b"\0"):
-            if not record:
-                continue
-            meta, _, local = record.partition(b"\t")
-            mode, kind, oid = meta.decode("ascii").split(" ")
-            path = local.decode("utf-8") if name == "" else f"{name}/{local.decode('utf-8')}"
-            if not _OID.fullmatch(oid):
-                raise _Damaged
-            if (mode, kind) == (LINK_MODE, "commit") and name == "" and _is_scope(path):
-                links[path] = oid
-                continue
-            if mode != "100644" or kind != "blob" or repo_of(path) != name:
-                raise _Damaged
-            tree[path] = oid
-        return tree, links
+        return tree_of(self.git, repo, name, MAIN, bare=False)[0]
 
     # --- pins ----------------------------------------------------------------------------
 
     def pins(self, rev: str = MAIN) -> dict[str, str]:
         """The root's git links at `rev`: `scopes/<kind>/<n>` -> the commit it pins. {} when
         the root has no `.git`, or `rev` is `MAIN` and unborn. StoreError(DAMAGED) for a tree
-        `_listing` refuses."""
+        `tree_of` refuses."""
         if not self._walk(self.root):
             return {}
         if rev == MAIN and self._branch(self.root) is None:
             return {}
-        return _reading(self._listing, self.root, "", rev)[1]
+        return _reading(tree_of, self.git, self.root, "", rev)[1]
 
     def tip(self, repo: str) -> str | None:
         """A repository's `main` (`repo` as `repo_of` gives it): the walk, then the branch;
@@ -910,19 +973,7 @@ class RepoSet:
 
     def _blobs(self, repo: Path, oids: list[str]) -> dict[str, str]:
         """The text of each blob, through one `cat-file --batch`."""
-        stdin = "".join(f"{oid}\n" for oid in oids).encode("ascii")
-        out = self.git.run(repo, "cat-file", "--batch", stdin=stdin).stdout
-        texts: dict[str, str] = {}
-        at = 0
-        for oid in oids:
-            end = out.index(b"\n", at)
-            header = out[at:end].decode("ascii").split(" ")
-            if len(header) != 3 or header[0] != oid or header[1] != "blob":
-                raise _Damaged
-            size = int(header[2])
-            texts[oid] = out[end + 1 : end + 1 + size].decode("utf-8")
-            at = end + 1 + size + 1
-        return texts
+        return blobs_of(self.git, repo, oids, bare=False)
 
     def _compact(self, repo: Path) -> bool:
         """Commit step 9 (ruling M5b2-R18-1): the walk; when `.git/objects/pack` holds more
