@@ -11,14 +11,14 @@ import re
 import stat
 import threading
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import hivewise_git.lock
 from hivewise_core.errors import ErasedPerson, StoreError
 from hivewise_core.ingest_context import tombstoned
 from hivewise_core.memory_store import MemoryStore
@@ -130,20 +130,25 @@ class _HookedGit(Git):
         self.armed = False
         self.moves = 0
 
-    def run(
-        self,
-        repo: Path,
-        *args: str,
-        stdin: bytes | None = None,
-        ok: Collection[int] = (0,),
-        at: datetime | None = None,
-    ) -> Done:
-        done = super().run(repo, *args, stdin=stdin, ok=ok, at=at)
+    def run(self, repo: Path, *args: str, **kwargs: Any) -> Done:
+        done = super().run(repo, *args, **kwargs)
         if self.armed and args[0] == "update-ref":
             self.moves += 1
             if self.moves == 1:
                 self.hook()
         return done
+
+
+class _Counting(FakeEmbedder):
+    """A FakeEmbedder that records every text it embeds."""
+
+    def __init__(self, dimension: int) -> None:
+        super().__init__(dimension)
+        self.texts: list[str] = []
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        self.texts.extend(texts)
+        return super().embed(texts)
 
 
 def test_a_second_store_sees_the_firsts_writes(
@@ -449,10 +454,13 @@ def test_a_flock_error_is_a_fixed_phrase(
         assert refused.value.__context__ is None  # raised outside every handler
         assert refused.value.__cause__ is None
         if failing == "release":
-            with pytest.raises(RuntimeError), held(lock):  # the block's own error wins
+            # A failed release breaks the lock for good, so a new one takes it here.
+            fresh = StoreLock(path, timeout=0.2)
+            with pytest.raises(RuntimeError), held(fresh):  # the block's own error wins
                 raise RuntimeError("the block failed")
+            fresh.close()
         monkeypatch.undo()
-        lock.close()  # releases whatever flock the failed release left
+        lock.close()  # a second close of a broken lock closes nothing
         with held(StoreLock(path, timeout=0.2)):  # control: the real flock works here
             pass
 
@@ -557,6 +565,93 @@ def test_a_shared_load_leaves_the_vector_index_as_it_is(
         c = GitStore(root, embedder, clock=clock)  # an open holds the exclusive lock
         assert index.read_bytes() != kept  # control: the file was corrupt, and is rebuilt
         c.close()
+
+
+def test_a_reader_stops_embedding_after_a_writers_rebuild(
+    tmp_path: Path, embedder: FakeEmbedder, clock: FakeClock
+) -> None:  # the parked carry: a reader's index follows the file a writer's rebuild made
+    root = tmp_path / "kb"
+    index = root / LOCAL / "vectors.sqlite"
+    item = make_item(claim="Deploys are tagged on Monday.")
+    other = make_item(claim="Rollbacks need two approvals.")
+    third = make_item(claim="Pagers are tested every Friday.")
+    vector = FakeEmbedder(16).embed([item.core.claim])[0]
+    query = SearchQuery(vector=vector, k=SEARCH_MAX, statuses=set(Status))
+    counting = _Counting(16)
+    with _within(GUARD):
+        a = GitStore(root, embedder, clock=clock, lock_timeout=GUARD)
+        b = GitStore(root, counting, clock=clock, lock_timeout=GUARD)
+        a.insert([item, other], actor="ingest")
+        assert b.get(item.core.id, SOLO) is not None  # b's first reload
+        assert b._seen == b._repos.generation()  # control: b loaded
+        embedded = len(counting.texts)
+        inode = index.stat().st_ino
+        _corrupt_page(index)
+        a.forget(other.core.id, actor="p1")  # ruling FW-2: the write rebuilds and refills
+        assert index.stat().st_ino != inode  # control: a new file stands at the path
+        assert b.get(item.core.id, SOLO) is not None  # b loads again, under the shared lock
+        assert b._seen == b._repos.generation()  # control: b loaded
+        hits = b.search(query, SOLO)
+        assert [hit.item.core.id for hit in hits if hit.vector_rank == 1] == [item.core.id]
+        a.insert([third], actor="ingest")
+        assert b.get(third.core.id, SOLO) is not None
+        assert b._seen == b._repos.generation()  # control: b loaded
+        assert len(counting.texts) == embedded  # every vector came from the rebuilt index
+    a.close()
+    b.close()
+
+
+def test_a_failed_unlock_does_not_keep_the_lock(
+    tmp_path: Path, embedder: FakeEmbedder, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:  # the parked carry: a descriptor whose LOCK_UN failed may still hold its flock
+    path = tmp_path / "lock"
+    real = fcntl.flock
+    armed = [True]
+    failed: list[int] = []
+
+    def flock(fd: int, operation: int) -> None:
+        # The first LOCK_UN once armed, never keyed by descriptor: a's closed one is given out
+        # again, so b's has the same number.
+        if operation == fcntl.LOCK_UN and armed[0] and not failed:
+            failed.append(operation)
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+        real(fd, operation)
+
+    a = StoreLock(path)
+    monkeypatch.setattr(hivewise_git.lock.fcntl, "flock", flock)
+    with _within(GUARD), pytest.raises(StoreError) as refused, a.exclusive():
+        pass
+    assert str(refused.value) == CANNOT_WRITE
+    assert failed  # control: the release did fail
+    b = StoreLock(path, timeout=0)
+    with _within(5), b.exclusive():  # free at once: one try
+        pass
+    for take in (a.exclusive, a.shared):
+        with _within(GUARD), pytest.raises(StoreError) as broken, take():
+            pass
+        message = str(broken.value)
+        quoted = str(path) in message or path.name in message
+        assert not quoted
+        assert message == CANNOT_WRITE
+        assert broken.value.__context__ is None
+    with pytest.raises(ValueError):
+        a.fileno()
+    a.close()
+    b.close()
+
+    failed.clear()
+    armed[0] = False  # the open's own release is a real one
+    with _within(GUARD):
+        store = GitStore(tmp_path / "kb", embedder, clock=clock)
+        assert store._lock is not None
+        armed[0] = True
+        with pytest.raises(StoreError) as refused, store._lock.exclusive():
+            pass
+        assert str(refused.value) == CANNOT_WRITE
+        assert failed  # control: this lock's release failed too
+        store.close()
+        store.close()
+    assert store._git.hold is None
 
 
 def test_a_closed_store_answers_nothing(

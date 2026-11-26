@@ -649,8 +649,9 @@ class GitStore:
             if self._index is not None:
                 self._index.close()
             if self._lock is not None:
-                if self._git.hold == self._lock.fileno():
-                    self._git.hold = None  # the number may be given out again
+                # The number may be given out again. Never read from the lock: one broken by a
+                # failed release has no descriptor left (`fileno` is a ValueError).
+                self._git.hold = None
                 self._lock.close()
                 self._lock = None
             self._state.close()

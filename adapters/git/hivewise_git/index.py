@@ -9,6 +9,10 @@ tables, or written for another model or dimension is deleted and made empty: los
 embedding of every claim. Every other failure is `StoreError(INDEX_FAILED)`, which says nothing
 of SQLite's message or the path.
 
+Another connection's rebuild unlinks the file and makes a new one at the path, so `load` and
+`replace` first compare the file at the path with the one the connection has open (its device
+and inode) and, when they differ, open the file there.
+
 Not thread-safe by itself: every use is under `GitStore`'s lock.
 """
 
@@ -129,8 +133,15 @@ def _check(conn: sqlite3.Connection, *, model_id: str, dimension: int) -> None:
         raise _Unreadable
 
 
-def _open(path: Path, *, model_id: str, dimension: int) -> sqlite3.Connection:
-    """The index at `path`; a file this index cannot use is rebuilt empty."""
+def _identity(path: Path) -> tuple[int, int]:
+    """The device and inode of the file at `path`."""
+    found = os.stat(path)
+    return found.st_dev, found.st_ino
+
+
+def _open(path: Path, *, model_id: str, dimension: int, rebuild: bool = True) -> sqlite3.Connection:
+    """The index at `path`; a file this index cannot use is rebuilt empty, or, with `rebuild`
+    False, is `_Unreadable` and left as it is (ruling T8-1)."""
     if not os.path.lexists(path):
         return _create(path, model_id=model_id, dimension=dimension)
     conn: sqlite3.Connection | None = None
@@ -149,6 +160,8 @@ def _open(path: Path, *, model_id: str, dimension: int) -> sqlite3.Connection:
         return conn
     if conn is not None:
         conn.close()
+    if not rebuild:
+        raise _Unreadable
     return _rebuild(path, model_id=model_id, dimension=dimension)
 
 
@@ -160,12 +173,16 @@ class VectorIndex:
         self._model_id = model_id
         self._dimension = dimension
         self._conn: sqlite3.Connection | None = None
+        # The device and inode of the file `_conn` has open.
+        self._file: tuple[int, int] | None = None
         failed = False
         try:
             self._conn = _open(path, model_id=model_id, dimension=dimension)
+            self._file = _identity(path)
         except (sqlite3.Error, OSError):
             failed = True
         if failed:
+            self.close()
             raise StoreError(INDEX_FAILED)
 
     def _connection(self) -> sqlite3.Connection:
@@ -173,12 +190,52 @@ class VectorIndex:
             raise sqlite3.ProgrammingError("closed")
         return self._conn
 
+    def _follow(self, *, rebuild: bool) -> bool:
+        """Open the file now at the path when it is not the one the connection has open: the
+        old connection is closed only once the new one stands. False when there is nothing to
+        read and nothing may be made: with `rebuild` False, no file at the path, or one this
+        index cannot use (left as it is, ruling T8-1). A closed index stays closed. Every
+        other failure is `INDEX_FAILED`, raised outside every handler."""
+        if self._conn is None:
+            return True  # `_connection` says it is closed
+        failed = False
+        try:
+            try:
+                now: tuple[int, int] | None = _identity(self._path)
+            except FileNotFoundError:
+                now = None
+            if now is not None and now == self._file:
+                return True
+            if now is None and not rebuild:
+                return False
+            conn = _open(
+                self._path, model_id=self._model_id, dimension=self._dimension, rebuild=rebuild
+            )
+            try:
+                opened = _identity(self._path)
+            except BaseException:
+                conn.close()
+                raise
+        except _Unreadable:
+            return False
+        except (sqlite3.Error, OSError):
+            failed = True
+        if failed:
+            raise StoreError(INDEX_FAILED)
+        old, self._conn, self._file = self._conn, conn, opened
+        old.close()
+        return True
+
     def load(self, tags: Mapping[str, str], *, rebuild: bool = True) -> dict[str, list[float]]:
-        """The stored vector of each id in `tags` whose stored tag is `tags[id]`. A file found
-        corrupt here is rebuilt empty, and the answer is `{}`: every claim is embedded again.
+        """The stored vector of each id in `tags` whose stored tag is `tags[id]`, read from the
+        file now at the path. A file found corrupt here is rebuilt empty, and the answer is
+        `{}`: every claim is embedded again; a missing one is made empty, as an open makes it.
         With `rebuild` False (a load under the store's shared lock, which writes nothing:
         ruling T8-1), a corrupt file answers `{}` and is left as it is, unlinked and remade by
-        no one but a later load that may rebuild."""
+        no one but a later load that may rebuild, and a missing one answers `{}` and is not
+        made."""
+        if not self._follow(rebuild=rebuild):
+            return {}
         width = self._dimension * array("d").itemsize
         found: dict[str, list[float]] = {}
         damaged = failed = False
@@ -214,6 +271,7 @@ class VectorIndex:
         failed = False
         try:
             self._conn = _rebuild(self._path, model_id=self._model_id, dimension=self._dimension)
+            self._file = _identity(self._path)
         except (sqlite3.Error, OSError):
             failed = True
         if failed:
@@ -222,12 +280,14 @@ class VectorIndex:
     def replace(
         self, rows: Mapping[str, tuple[str, Sequence[float]]], *, keep: Collection[str]
     ) -> None:
-        """Store each id's (tag, vector), then delete every id not in `keep`, in one
-        transaction: a failure, a vector of another length among them, changes no row. A file
-        found corrupt here is `INDEX_FAILED` too; the store's next write (`rebuild`) or next
-        open's `load` rebuilds it."""
+        """Store each id's (tag, vector) in the file now at the path (made, as an open makes
+        it, when missing), then delete every id not in `keep`, in one transaction: a failure,
+        a vector of another length among them, changes no row. A file found corrupt here is
+        `INDEX_FAILED` too; the store's next write (`rebuild`) or next open's `load` rebuilds
+        it."""
         if any(len(vector) != self._dimension for _, vector in rows.values()):
             raise StoreError(INDEX_FAILED)
+        self._follow(rebuild=True)
         kept = set(keep)
         failed = False
         try:
@@ -260,6 +320,6 @@ class VectorIndex:
 
     def close(self) -> None:
         """Close the file; a second call does nothing."""
-        conn, self._conn = self._conn, None
+        conn, self._conn, self._file = self._conn, None, None
         if conn is not None:
             conn.close()

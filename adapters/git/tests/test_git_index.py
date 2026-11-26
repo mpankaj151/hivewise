@@ -176,6 +176,47 @@ def test_a_load_that_may_not_rebuild_leaves_a_corrupt_file(tmp_path: Path) -> No
     index.close()
 
 
+def test_a_reader_sees_another_connections_rebuild(tmp_path: Path) -> None:
+    # the parked carry: a rebuild unlinks the file and makes a new one at the path, so a
+    # connection kept on the old file reads a file no one writes any more
+    path = tmp_path / "vectors.sqlite"
+    tag1, tag2 = _tag("claim one"), _tag("claim two")
+    v1, v2 = [1.0, 2.0, 3.0, 4.0], [-4.0, 0.5, 0.25, 8.0]
+    a, b = _index(path), _index(path)
+    rows = {"i1": (tag1, v1)}
+    a.replace(rows, keep={"i1"})
+    assert b.load({"i1": tag1}) == {"i1": v1}  # control: both connections read one file
+    _corrupt_page(path)
+    a.rebuild()
+    a.replace(rows, keep={"i1"})
+    assert b.load({"i1": tag1}, rebuild=False) == {"i1": v1}  # b reopened the new file
+    b.replace({"i2": (tag2, v2)}, keep={"i1", "i2"})
+    assert a.load({"i1": tag1, "i2": tag2}) == {"i1": v1, "i2": v2}  # and writes there
+
+    path.unlink()
+    tags = {"i1": tag1, "i2": tag2}
+    assert b.load(tags, rebuild=False) == {}
+    assert not path.exists()  # a load that may not rebuild makes nothing
+    assert b.load(tags) == {}
+    assert path.exists()  # a load that may: the file is made as an open makes it
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    b.replace(rows, keep={"i1"})
+    assert a.load(tags) == {"i1": v1}  # a follows b's new file too
+
+    # A new file at the path that this index cannot use: a load that may not rebuild leaves
+    # it as it is (ruling T8-1), and one that may rebuilds it.
+    noise = tmp_path / "noise"
+    noise.write_bytes(random.Random(7).randbytes(4096))
+    noise.replace(path)
+    kept, inode = path.read_bytes(), path.stat().st_ino
+    assert b.load(tags, rebuild=False) == {}
+    assert (path.read_bytes(), path.stat().st_ino) == (kept, inode)
+    assert b.load(tags) == {}
+    assert path.read_bytes() != kept  # control: it was unusable, and is made anew
+    a.close()
+    b.close()
+
+
 def test_a_dropped_row_leaves_no_bytes(tmp_path: Path) -> None:
     path = tmp_path / "vectors.sqlite"
     v = [1.0000000000000002, -7.123456789e-123, 6.02214076e23, 2.718281828459045]

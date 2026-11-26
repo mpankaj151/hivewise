@@ -16,7 +16,7 @@ import os
 import stat
 import time
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from pathlib import Path
 from typing import Literal
 
@@ -75,7 +75,11 @@ class StoreLock:
     then `StoreError(LOCKED)`. Inside its own `exclusive` block, `exclusive` and `shared` pass
     straight through; inside its own `shared` block, `shared` passes through and `exclusive` is
     a `StoreError`. Any other `OSError` from `flock`, taking or releasing (ENOLCK, say), is
-    `StoreError(CANNOT_WRITE)`, raised outside every handler, quoting nothing."""
+    `StoreError(CANNOT_WRITE)`, raised outside every handler, quoting nothing.
+
+    A release whose `LOCK_UN` fails may leave the flock held, so it closes the descriptor,
+    which gives the flock up, and the lock is broken for good: every later `exclusive` or
+    `shared` is `CANNOT_WRITE`, and `fileno` a `ValueError`."""
 
     def __init__(self, path: Path, *, timeout: float = LOCK_TIMEOUT) -> None:
         self._timeout = timeout
@@ -90,7 +94,9 @@ class StoreLock:
         return self._fd
 
     def _take(self, operation: int, timeout: float) -> None:
-        fd = self.fileno()
+        fd = self._fd
+        if fd is None:  # closed, or broken by a failed release
+            raise StoreError(repos.CANNOT_WRITE)
         gap = self._released + _YIELD - time.monotonic()
         if gap > 0:
             time.sleep(gap)  # a waiter's turn (ruling T8-2)
@@ -129,7 +135,8 @@ class StoreLock:
             raise StoreError(repos.CANNOT_WRITE)
 
     def _release(self, kind: Literal["shared", "exclusive"]) -> bool:
-        """The flock released; False when `flock` failed to release it."""
+        """The flock released; False when `flock` failed to release it, and then the
+        descriptor is closed, which gives the flock up, and the lock holds none from here on."""
         self._held = None
         released = True
         if self._fd is not None:
@@ -137,6 +144,11 @@ class StoreLock:
                 fcntl.flock(self._fd, fcntl.LOCK_UN)
             except OSError:
                 released = False
+        if not released:
+            fd, self._fd = self._fd, None
+            assert fd is not None
+            with suppress(OSError):  # the descriptor is gone either way
+                os.close(fd)
         if kind == "exclusive":
             self._released = time.monotonic()
         return released
