@@ -30,10 +30,14 @@ import hivewise_git.git
 import hivewise_git.repos
 import hivewise_git.store
 from hivewise_git.git import Done, Git
-from hivewise_git.repos import JOURNAL, LOCAL, MAIN, PACK_FILE
+from hivewise_git.repos import JOURNAL, LOCAL, MAIN, PACK_FILE, SECRET
 
 if TYPE_CHECKING:
     import pytest
+
+    from hivewise_core.models import Embedder
+    from hivewise_core.store import Clock
+    from hivewise_git.store import GitStore
 
 Plant = Callable[[Git, Path, str], Path]
 
@@ -56,6 +60,81 @@ def _fast(monkeypatch: pytest.MonkeyPatch) -> None:
         for option in hivewise_git.git.GIT_OPTIONS
     )
     monkeypatch.setattr(hivewise_git.git, "GIT_OPTIONS", options)
+
+
+def _secret_of(root: Path) -> str:
+    """The text of the store's `local/secret`."""
+    __tracebackhide__ = True
+    return (root / SECRET).read_text()
+
+
+def _clones(
+    tmp_path: Path, embedder: Embedder, clock: Clock, count: int = 2, **kw: Any
+) -> list[GitStore]:
+    """`count` stores on one remote: `tmp_path / "remote"` (made 0700), and for clone `i` the
+    relative link `tmp_path / f"remote-{i}"` to it (so a copy made with `symlinks=True` points
+    at its own remote) and the store `tmp_path / f"kb-{i}"` opened with that link as its
+    remote. The first seeds the remote; each later one clones it with the first's secret."""
+    remote = tmp_path / "remote"
+    remote.mkdir(mode=0o700)
+    remote.chmod(0o700)
+    stores: list[GitStore] = []
+    try:
+        for i in range(count):
+            os.symlink("remote", tmp_path / f"remote-{i}")
+            secret = None if i == 0 else _secret_of(tmp_path / "kb-0")
+            stores.append(
+                hivewise_git.store.GitStore(
+                    tmp_path / f"kb-{i}",
+                    embedder,
+                    clock=clock,
+                    remote=tmp_path / f"remote-{i}",
+                    clone_secret=secret,
+                    **kw,
+                )
+            )
+    except BaseException:
+        for store in stores:
+            store.close()
+        raise
+    return stores
+
+
+@contextmanager
+def _offline(tmp_path: Path, index: int) -> Iterator[None]:
+    """Clone `index` of `_clones` without its remote for the block: its link removed, then
+    made again after, relative as before, while the other clones keep theirs."""
+    link = tmp_path / f"remote-{index}"
+    os.unlink(link)
+    try:
+        yield
+    finally:
+        os.symlink("remote", link)
+
+
+@contextmanager
+def _contract_store(
+    tmp_path: Path,
+    embedder: Embedder,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    remote: bool,
+) -> Iterator[GitStore]:
+    """A store at `tmp_path / "kb"` for a contract suite or the matrix (ruling PF-6), with the
+    syncs stubbed (`_fast`, decision 30) and, when `remote`, its remote at `tmp_path /
+    "remote"` (made 0700); closed when the block ends, however it ends."""
+    _fast(monkeypatch)
+    target: Path | None = None
+    if remote:
+        target = tmp_path / "remote"
+        target.mkdir(mode=0o700)
+        target.chmod(0o700)
+    store = hivewise_git.store.GitStore(tmp_path / "kb", embedder, clock=clock, remote=target)
+    try:
+        yield store
+    finally:
+        store.close()
 
 
 def _root(tmp_path: Path, name: str = "kb") -> Path:

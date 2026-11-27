@@ -15,6 +15,15 @@ lock shared only when the generation moved, and otherwise answers from memory wi
 finishes it; a read finishes it only when it gets the lock at its one try, and else answers from
 the state it has, so no reader ever loads half a batch. Each store holds one `threading.RLock`
 for the length of every public call.
+
+A store with a remote (a directory of bare repositories, `RemoteSet`) synchronises with it under
+its exclusive lock and the remote's (`RemoteSet.held()`), at three moments: the open, before a
+write (`batch` and `restore`, after `_refresh_write`), and `sync()`; a write keeps the remote's
+lock until it ends and pushes after its commit stands (U2b-4, U2b-6). A read never synchronises.
+A store with no commit seeds an empty remote or clones one at its open, and fails its open when
+neither lands (decision 32). It writes into a remote's directory only when it is bound to that
+directory's identity, at the open's seed, or through `sync(seed=True)` (ruling M5b2b-R13-1). A
+sync failure never fails a write that stands: it is recorded in `local/sync.json` as one word.
 """
 
 from __future__ import annotations
@@ -25,7 +34,7 @@ import secrets
 import stat
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -62,16 +71,36 @@ from hivewise_core.store import (
 from hivewise_git.git import Git
 from hivewise_git.index import INDEX_FAILED, VectorIndex, claim_tag
 from hivewise_git.lock import LOCK, LOCK_TIMEOUT, LOCKED, StoreLock
+from hivewise_git.remote import (
+    REMOTE_LOCKED,
+    REMOTE_UNREACHABLE,
+    Moved,
+    RemoteSet,
+    same_check,
+    secret_check,
+)
 from hivewise_git.repos import (
     CANNOT_WRITE,
     DAMAGED,
     JOURNAL,
     LOCAL,
+    REMOTE_DAMAGED,
     SECRET,
     RepoSet,
     _read_file,
     _reading,
+    _write_new,
+    _writing,
     durable,
+)
+from hivewise_git.sync import (
+    PUSH_TRIES,
+    Blocked,
+    Last,
+    Standing,
+    Sync,
+    read_sync,
+    write_sync,
 )
 
 if TYPE_CHECKING:
@@ -86,6 +115,9 @@ EMBEDDER_MISMATCH = (
 CANNOT_HOLD = "the git store cannot hold this write"
 NOT_A_DIRECTORY = "the git store's path is not a directory"
 CLOSED = "the git store is closed"
+DIVERGED = "the git store has diverged from its remote; run kb store reclone"
+SECRET_NEEDED = "the git remote holds a store; cloning it needs its KB secret"
+SECRET_MISMATCH = "the KB secret does not match the git remote's"
 
 _DIR_MODE = 0o700
 _SECRET_BYTES = 4096
@@ -151,6 +183,43 @@ def _read[**P, R](
     call.__doc__ = method.__doc__
     setattr(call, "mutates", False)  # noqa: B010 - a function attribute mypy would refuse
     return call
+
+
+@dataclass(frozen=True)
+class SyncState:
+    """Where a store with a remote stands, read from `local/sync.json` with no lock."""
+
+    unpushed: bool  # the local root is not the one the remote last held
+    blocked: Blocked | None
+    last: Last
+
+
+# The remote's own errors, each with the word a synchronise records it as.
+_WORDS: dict[str, Last] = {
+    REMOTE_UNREACHABLE: "unreachable",
+    REMOTE_LOCKED: "locked",
+    REMOTE_DAMAGED: "damaged",
+}
+# The errors a store with no commit fails its open with as REMOTE_UNREACHABLE (rule 7).
+_FIRST_REFUSED = frozenset(_WORDS)
+
+
+class _NoMeta(Exception):
+    """A remote root whose `records/meta.json` is missing or does not parse (rule 6)."""
+
+
+def _word(error: StoreError) -> Last:
+    """The word a sync failure is recorded as: the remote's own error's, else "failed"."""
+    return _WORDS.get(str(error), "failed")
+
+
+def _write_secret(root: Path, secret: str) -> None:
+    """`local/secret` (0600) written through a temporary beside it, durable, renamed in, then
+    `local/` durable."""
+    temporary = root / LOCAL / f"secret.tmp-{secrets.token_hex(4)}"
+    _write_new(temporary, secret.encode("ascii"))
+    os.replace(temporary, root / SECRET)
+    durable(root / LOCAL)
 
 
 @dataclass(frozen=True)
@@ -246,6 +315,9 @@ class GitStore:
         clock: Clock | None = None,
         git: Git | None = None,
         lock_timeout: float = LOCK_TIMEOUT,
+        remote: Path | None = None,
+        remote_git: Git | None = None,
+        clone_secret: str | None = None,
     ) -> None:
         root = Path(os.path.abspath(root))  # never resolve(): the walk must see a link
         self._root = root
@@ -268,25 +340,46 @@ class GitStore:
         self._files: dict[str, str] = {}
         self._names = TreeNames(audit=[], merged={})
         self._tree_meta: TreeMeta | None = None
+        self._remote_git: Git | None = None
+        self._sync: Sync | None = None
         git = git if git is not None else Git(root / LOCAL / "home")
-        if git.hold is not None:
-            # Another open store's lock (ruling T8-3): taking the Git over would send its gits
-            # out without that lock's descriptor. Refused before anything is made.
-            raise StoreError(CANNOT_WRITE)
+        if remote is not None and remote_git is None:
+            remote_git = Git(root / LOCAL / "home")  # the remote's runner is its own
+        for runner in (git, remote_git):
+            if runner is not None and (runner.hold is not None or runner.also_hold is not None):
+                # Another open store's lock (ruling T8-3): taking the Git over would send its
+                # gits out without that lock's descriptor. Refused before anything is made.
+                raise StoreError(CANNOT_WRITE)
+        if remote_git is git:
+            raise StoreError(CANNOT_WRITE)  # one Git serves one lock set (ruling T8-3)
         self._git = git
         git.check_version()  # before anything is made: `git version` needs no home
         _make_root(root)  # open steps (2) to (4): no lock yet, since `local/` holds it
         self._lock = StoreLock(root / LOCK, timeout=lock_timeout)
         git.hold = self._lock.fileno()  # every git from here on inherits the lock
-        self._repos = RepoSet(root, git)
+        # Ruling T7-1: a pulled file must pass the load's per-file rule before it lands.
+        self._repos = RepoSet(root, git, file_check=layout.check_files)
+        if remote is not None and remote_git is not None:
+            remote_git.also_hold = self._lock.fileno()  # its gits inherit the store's lock too
+            self._remote_git = remote_git
+            # No lock_timeout: REMOTE_LOCK_TIMEOUT is read at each held().
+            self._sync = Sync(self._repos, RemoteSet(remote, remote_git))
         try:
             with self._lock.exclusive():
                 self._repos.recover()
                 # After recover(): a first open that died is undone, its root `.git` with it.
-                if self._repos.unborn("") and not self._repos.read():
+                first = self._repos.unborn("") and not self._repos.read()
+                if first and self._sync is None:
                     self._first_commit()
+                elif first:
+                    self._seed_or_clone(clone_secret)  # rules 5 to 7, before the load
                 self._load()
                 self._seen = self._repos.generation()
+                if self._sync is not None and not first:
+                    # Only after the load, so a rebase merges the loaded files, never none.
+                    self._link()
+                    with self._synchronised(write=False):
+                        pass
         except BaseException:
             self.close()
             raise
@@ -308,6 +401,358 @@ class GitStore:
             at=self._clock(),
             secret=secret,
         )
+
+    # --- the remote ----------------------------------------------------------------------
+
+    def _link(self) -> None:
+        """At the open of a store with commits and a remote, after the load: one batch with no
+        writes and no deletes, which only links, when the root's pins are not its scopes' tips
+        (a store M5b-2a made has none), so that its push passes P2. `RepoSet.commit` does
+        nothing when they are."""
+        name = batch_name(next_sequence(self._names), secrets.token_hex(4))
+        if self._repos.commit(name, {}, (), at=self._clock()):
+            self._seen = self._repos.generation()
+
+    def _record(self, **update: object) -> None:
+        """`local/sync.json` with `update` applied, written only when that changes it. A
+        failure to read or write it is dropped: a sync failure never fails a write that
+        stands, and the next synchronise records again."""
+        with suppress(StoreError):
+            state = read_sync(self._root)
+            changed = state.model_copy(update=update)
+            if changed != state:
+                write_sync(self._root, changed)
+
+    @contextmanager
+    def _remote_held(self, sync: Sync) -> Iterator[None]:
+        """The remote's lock for the block (`RemoteSet.held()`), always taken inside the
+        store's exclusive lock, with the store's runner holding its descriptor too
+        (`also_hold`), so a local fetch's `upload-pack` inherits both locks. A StoreError of
+        its entry passes. One its clean exit raises (a failed release, the block's work done)
+        is recorded as "failed" and never raised (rule 8); the next block opens a fresh lock."""
+        block = sync.remote.held()
+        block.__enter__()
+        self._git.also_hold = sync.remote.lock_fd()
+        try:
+            yield
+        except BaseException as error:
+            self._git.also_hold = None
+            block.__exit__(type(error), error, error.__traceback__)
+            raise
+        self._git.also_hold = None
+        released = True
+        try:
+            block.__exit__(None, None, None)
+        except StoreError:
+            released = False
+        if not released:
+            self._record(last="failed")
+
+    @contextmanager
+    def _synchronised(self, *, write: bool, seed: bool = False) -> Iterator[bool]:
+        """Synchronise a store with commits (rules 1 to 5, 8 and 10) under its exclusive lock;
+        the block runs inside the remote's lock when that was taken, and the value is whether
+        the store went on with the remote, after which a write pushes once its commit stands
+        (rule 9). `write` makes the remote's lock, a blocked store and a failed pull refuse:
+        each is raised before anything is written. Without a remote nothing runs (False)."""
+        sync = self._sync
+        if sync is None:
+            yield False
+            return
+        if read_sync(self._root).blocked is not None:  # rule 1
+            if write:
+                raise StoreError(DIVERGED)
+            yield False
+            return
+        with ExitStack() as stack:
+            entered: StoreError | None = None
+            try:
+                stack.enter_context(self._remote_held(sync))  # rule 2
+            except StoreError as error:
+                entered = error
+            if entered is not None:
+                if write and str(entered) == REMOTE_LOCKED:
+                    raise entered
+                self._record(last=_word(entered))
+                yield False
+                return
+            online = self._follow(sync, before_write=write, seed=seed)
+            # Rule 1 again: a write whose own synchronise has just blocked the store.
+            if write and read_sync(self._root).blocked is not None:
+                raise StoreError(DIVERGED)
+            yield online
+
+    def _standing(self, sync: Sync) -> Standing | None:
+        """`sync.standing()`; None, with the failure recorded (rule 3: "damaged" for
+        REMOTE_DAMAGED, "unreachable" for a remote gone inside the block, else "failed"), for
+        a StoreError."""
+        try:
+            return sync.standing()
+        except StoreError as error:
+            self._record(last=_word(error))
+        return None
+
+    def _follow(self, sync: Sync, *, before_write: bool, seed: bool) -> bool:
+        """Rules 3 to 5 inside the remote's lock, for a store with a commit; whether the store
+        goes on with the remote."""
+        standing = self._standing(sync)  # rule 3
+        if standing is None:
+            return False
+        mismatch = False
+        try:  # rule 4
+            found = sync.remote.check()
+            if found is not None and not same_check(found, secret_check(self._read_secret())):
+                kept = sync.current().check
+                mismatch = kept is None or not same_check(found, kept)
+        except StoreError as error:
+            self._record(last=_word(error))
+            return False
+        if mismatch:
+            self._record(last="secret")  # the word alone: nothing else of the file changes
+            return False
+        self._record(last="ok")
+        return self._by_standing(sync, standing, before_write=before_write, seed=seed)
+
+    def _by_standing(
+        self, sync: Sync, standing: Standing, *, before_write: bool, seed: bool
+    ) -> bool:
+        """Rule 5 from `standing`; whether the store goes on with the remote. Only the `ahead`
+        row goes round again, taking the standing again after a `Moved`, so it ends after at
+        most `PUSH_TRIES` pushes, with "failed" recorded when the last one moved too."""
+        tries = 0
+        while True:
+            if standing == "synced":
+                return self._record_base(sync)
+            if standing == "ahead":
+                tries += 1
+                pushed = self._push(sync)
+                if pushed is not None:
+                    return pushed
+                if tries >= PUSH_TRIES:
+                    self._record(last="failed")
+                    return False
+                again = self._standing(sync)
+                if again is None:
+                    return False
+                standing = again
+                continue
+            if standing == "behind":
+                return self._pull(sync, before_write=before_write)
+            if standing == "diverged":
+                self._record(blocked="conflict")  # Task 10 replaces this row with the rebase
+                return False
+            if standing == "stale":
+                self._record(blocked="stale")
+                return False
+            if standing == "missing" and seed:
+                return self._seed_missing(sync)
+            # `missing`: nothing is written to the directory (ruling M5b2b-R13-1). `seed` and
+            # `clone` need a store with no commit, so a store with one never stands there.
+            self._record(last="unreachable")
+            return False
+
+    def _record_base(self, sync: Sync) -> bool:
+        """The `synced` row: `base`, with `remote` the identity, recorded when it differs."""
+        try:
+            mine = self._repos.tip("")
+            identity = sync.remote.identity()
+            if sync.current().base != mine or read_sync(self._root).remote != identity:
+                self._record(base=mine, remote=identity)
+        except StoreError as error:
+            self._record(last=_word(error))
+            return False
+        return True
+
+    def _push(self, sync: Sync, *, seed: bool = False) -> bool | None:
+        """One push, carrying the local secret's check: True when it landed (`last` "ok");
+        None for `Moved`; False, with the failure recorded (rule 8: "failed", "damaged", or
+        "unreachable" for a remote gone inside the block), for any other StoreError, which is
+        never raised."""
+        moved = False
+        try:
+            sync.push(secret_check(self._read_secret()), seed=seed)
+        except Moved:
+            moved = True
+        except StoreError as error:
+            self._record(last=_word(error))
+            return False
+        return None if moved else True
+
+    def _pull(self, sync: Sync, *, before_write: bool) -> bool:
+        """The `behind` row: the pull, then `_reload()`. REMOTE_DAMAGED, and REMOTE_UNREACHABLE
+        for a remote gone inside the block, are recorded and the store goes on without the
+        remote (rule 3). Any other StoreError is raised before a write, nothing written, and
+        otherwise recorded as "failed" (rule 8), after the store has loaded again whatever its
+        disk holds (a journal finished or undone first)."""
+        name = batch_name(next_sequence(self._names), secrets.token_hex(4))
+        failed: StoreError | None = None
+        try:
+            sync.pull(name, at=self._clock())
+        except StoreError as error:
+            failed = error
+        if failed is None:
+            self._reload()
+            return True
+        self._refresh_write()
+        if str(failed) in (REMOTE_DAMAGED, REMOTE_UNREACHABLE):
+            self._record(last=_word(failed))
+            return False
+        if before_write:
+            raise failed
+        self._record(last="failed")
+        return False
+
+    def _seed_missing(self, sync: Sync) -> bool:
+        """`sync(seed=True)` at the `missing` row (U2b-3, the operator's explicit seed): when
+        the remote has no root `main`, bound afresh to its identity or a new one, then the seed
+        push; else `last = "unreachable"`. The standing taken first has settled the remote."""
+        try:
+            empty = sync.remote.tip("") is None
+            identity = sync.remote.identity()
+        except StoreError as error:
+            self._record(last=_word(error))
+            return False
+        if not empty:
+            self._record(last="unreachable")
+            return False
+        return self._seed(sync, identity or secrets.token_hex(16))
+
+    def _seed(self, sync: Sync, identity: str) -> bool:
+        """Bind to `identity` (durable before any git call in the remote), then the seed push;
+        a `Moved` or any other failure is recorded, never raised."""
+        sync.bind(identity)
+        pushed = self._push(sync, seed=True)
+        if pushed is None:
+            self._record(last="failed")
+            return False
+        return pushed
+
+    def _push_written(self) -> None:
+        """Rule 9: after a write's commit stands, inside both locks, the `ahead` row. Nothing
+        it meets is raised: the write stands."""
+        sync = self._sync
+        if sync is not None:
+            self._by_standing(sync, "ahead", before_write=False, seed=False)
+
+    def _seed_or_clone(self, clone_secret: str | None) -> None:
+        """Rules 5 to 7 at the open of a store with no commit, before the load: the seed of an
+        empty remote (case (b): no `clone_secret` and no `local/secret`; Task 8's `seed` row
+        already means no binding), or the clone; otherwise the open fails, with no commit
+        (decision 32). The remote unreachable, locked or damaged, or a standing that is
+        neither, is REMOTE_UNREACHABLE; any other StoreError passes, never recorded as `last`.
+        Nothing outside `local/` is left, where a clone's binding and `local/secret` may
+        stand."""
+        sync = self._sync
+        if sync is None:
+            return
+        if read_sync(self._root).blocked is not None:
+            raise StoreError(DIVERGED)
+        refused = meta = False
+        try:
+            with self._remote_held(sync):
+                standing = sync.standing()
+                if standing == "seed" and clone_secret is None and not _exists(self._root / SECRET):
+                    self._first_commit()
+                    self._seed(sync, secrets.token_hex(16))
+                elif standing == "clone":
+                    self._clone(sync, clone_secret)
+                else:
+                    refused = True
+        except _NoMeta:
+            meta = True
+        except StoreError as error:
+            if str(error) not in _FIRST_REFUSED:
+                raise
+            refused = True
+        if meta:
+            raise StoreError(REMOTE_DAMAGED)
+        if refused:
+            raise StoreError(REMOTE_UNREACHABLE)
+
+    def _clone(self, sync: Sync, clone_secret: str | None) -> None:
+        """Rule 6, inside the remote's lock: the secret (`local/secret`, else `clone_secret`;
+        SECRET_NEEDED with neither) checked against the remote's check before anything is
+        written, the binding made durable before the first git call that touches the remote
+        and the standing taken again, settled; the check again, then the remote's meta
+        (EmbedderMismatch, OTHER_LAYOUT, or `_NoMeta`); then `local/secret` when it is missing,
+        and the pull, whose commit records `base` through its journal (ruling M5b2b-R15-1)."""
+        remote = sync.remote
+        held = _exists(self._root / SECRET)
+        secret = self._read_secret() if held else clone_secret
+        if secret is None:
+            raise StoreError(SECRET_NEEDED)
+        if not re.fullmatch(KB_SECRET_PATTERN, secret):
+            raise StoreError(SECRET_MISMATCH)
+        mine = secret_check(secret)
+        if read_sync(self._root).remote is None:
+            found = remote.check()
+            if found is not None and not same_check(found, mine):
+                raise StoreError(SECRET_MISMATCH)
+            identity = remote.identity()
+            if identity is None:
+                raise StoreError(REMOTE_UNREACHABLE)
+            sync.bind(identity)
+            if sync.standing() != "clone":
+                raise StoreError(REMOTE_UNREACHABLE)
+        found = remote.check()
+        if found is None or not same_check(found, mine):
+            raise StoreError(SECRET_MISMATCH)
+        self._check_meta(remote)
+        if not held:
+            _writing(_write_secret, self._root, secret)
+        sync.pull(batch_name(next_sequence(self._names), secrets.token_hex(4)), at=self._clock())
+
+    def _check_meta(self, remote: RemoteSet) -> None:
+        """The remote root's `records/meta.json`, parsed with `meta_from`: OTHER_LAYOUT for
+        another layout, `_NoMeta` when it is missing or does not parse, EmbedderMismatch for a
+        model or dimension that is not the embedder's."""
+        theirs = remote.tip("")
+        if theirs is None:
+            raise _NoMeta
+        oid = remote.tree_ids("", theirs).get(META)
+        text = None if oid is None else remote.texts("", [oid]).get(oid)
+        meta: TreeMeta | None = None
+        other = False
+        if text is not None:
+            try:
+                meta = meta_from({META: text})
+            except OtherLayout:
+                other = True
+            except (ValueError, RecursionError):
+                meta = None
+        if other:
+            raise StoreError(OTHER_LAYOUT)
+        if meta is None:
+            raise _NoMeta
+        embedder = self._embedder
+        if meta.embedding_model != embedder.model_id or (
+            meta.embedding_dimension != embedder.dimension
+        ):
+            raise EmbedderMismatch(EMBEDDER_MISMATCH)
+
+    def sync(self, *, seed: bool = False) -> SyncState | None:
+        """Synchronise with the remote now, under the store's lock and its exclusive lock,
+        after `_refresh_write()`, and return `sync_state()`; with `seed`, a `missing` standing
+        over a remote with no root `main` seeds it (U2b-3). None with no remote."""
+        if self._sync is None:
+            return None
+        with self._mutex:
+            if self._in_batch:
+                raise StoreError("batches do not nest")
+            with self._lock_of().exclusive():
+                self._refresh_write()
+                with self._synchronised(write=False, seed=seed):
+                    pass
+        return self.sync_state()
+
+    def sync_state(self) -> SyncState | None:
+        """Where the store stands, from `local/sync.json`: whether the root's `main` is not the
+        recorded `base`, `blocked` and `last`. No lock and no remote call, so it works on a
+        closed store too. None with no remote."""
+        if self._sync is None:
+            return None
+        state = read_sync(self._root)
+        return SyncState(self._repos.tip("") != state.base, state.blocked, state.last)
 
     # --- loading -------------------------------------------------------------------------
 
@@ -368,8 +813,10 @@ class GitStore:
         if refused:
             raise StoreError(DAMAGED)
         self._files, self._names, self._tree_meta = files, names, meta
-        if embedded and write_index:
-            held = self._state.vectors()
+        if write_index:
+            # Always, with no row when nothing was embedded, so the row of an item that left
+            # the tree (a pull removed it) goes: `keep` holds only the items loaded.
+            held = self._state.vectors() if embedded else {}
             index.replace(
                 {item_id: (tags[item_id], held[item_id]) for item_id in embedded}, keep=tags
             )
@@ -568,69 +1015,78 @@ class GitStore:
         """One commit for every mutating call inside the block (see Store.batch), under the
         store's lock and the exclusive `StoreLock` from before its first read to after its
         commit. A batch that changes no file commits nothing; one in which a call of
-        `REMOVERS` ran commits as a rewrite (decision 8)."""
+        `REMOVERS` ran commits as a rewrite (decision 8). With a remote it synchronises first,
+        keeps the remote's lock to its end, and pushes once its commit stands (rule 9)."""
         with self._mutex:
             if self._in_batch:
                 raise StoreError("batches do not nest")
             with self._lock_of().exclusive():
                 self._refresh_write()
-                self._in_batch = True
-                committing = False
-                landed: tuple[_Plan, dict[str, tuple[str, list[float]]]] | None = None
-                try:
-                    with self._state.batch():
-                        yield
-                        plan = self._plan()
-                        if plan.writes or plan.deletes:
-                            rows = self._rows(plan)
-                            self._drop_changed(plan)
-                            committing = True
-                            # Ruling T7-3: from here until the memory batch exits cleanly,
-                            # memory and disk may disagree; a BaseException leaves it stale.
-                            self._stale = True
-                            if self._commit(plan, None, rewrite=self._removing):
-                                landed = (plan, rows)
-                    self._stale = False
-                except Exception:
-                    # The memory store rolled back; the batch may stand on disk (decision 14).
-                    # A BaseException leaves the journal, and the store stale, instead.
-                    self._in_batch = False
-                    if committing:
-                        self._reload()
-                    raise
-                finally:
-                    self._in_batch = False
-                    self._removing = False  # the batch's mark, whatever its outcome
-                if landed is not None:
-                    self._generation_seen()
-                    self._update_index(*landed)
+                with self._synchronised(write=True) as online:
+                    self._in_batch = True
+                    committing = False
+                    landed: tuple[_Plan, dict[str, tuple[str, list[float]]]] | None = None
+                    try:
+                        with self._state.batch():
+                            yield
+                            plan = self._plan()
+                            if plan.writes or plan.deletes:
+                                rows = self._rows(plan)
+                                self._drop_changed(plan)
+                                committing = True
+                                # Ruling T7-3: from here until the memory batch exits cleanly,
+                                # memory and disk may disagree; a BaseException leaves it stale.
+                                self._stale = True
+                                if self._commit(plan, None, rewrite=self._removing):
+                                    landed = (plan, rows)
+                        self._stale = False
+                    except Exception:
+                        # The memory store rolled back; the batch may stand on disk (decision
+                        # 14). A BaseException leaves the journal, and the store stale, instead.
+                        self._in_batch = False
+                        if committing:
+                            self._reload()
+                        raise
+                    finally:
+                        self._in_batch = False
+                        self._removing = False  # the batch's mark, whatever its outcome
+                    if landed is not None:
+                        self._generation_seen()
+                        self._update_index(*landed)
+                        if online:
+                            self._push_written()
 
     def restore(self, snapshot: StoreSnapshot, *, actor: str, secret: str | None = None) -> None:
         """The memory store's restore, then one commit carrying the secret. It runs outside
         the memory store's batch and is no open batch of this store (ruling PF-11). It holds
-        the exclusive `StoreLock` from before its first read to after its commit."""
+        the exclusive `StoreLock` from before its first read to after its commit. With a remote
+        it synchronises first and pushes once its commit stands, the new secret's check with
+        it (rule 9)."""
         with self._mutex:
             if self._in_batch:
                 raise StoreError(RESTORE_NEEDS_AN_EMPTY_STORE)
             with self._lock_of().exclusive():
                 self._refresh_write()
-                landed: tuple[_Plan, dict[str, tuple[str, list[float]]]] | None = None
-                try:
-                    self._state.restore(snapshot, actor=actor, secret=secret)
-                    # The memory store is ahead of the disk until the commit stands (T7-3).
-                    self._stale = True
-                    plan = self._plan()
-                    rows = self._rows(plan)
-                    self._drop_changed(plan)
-                    if self._commit(plan, secret):
-                        landed = (plan, rows)
-                except Exception:
-                    self._reload()
-                    raise
-                self._stale = False
-                if landed is not None:
-                    self._generation_seen()
-                    self._update_index(*landed)
+                with self._synchronised(write=True) as online:
+                    landed: tuple[_Plan, dict[str, tuple[str, list[float]]]] | None = None
+                    try:
+                        self._state.restore(snapshot, actor=actor, secret=secret)
+                        # The memory store is ahead of the disk until the commit stands (T7-3).
+                        self._stale = True
+                        plan = self._plan()
+                        rows = self._rows(plan)
+                        self._drop_changed(plan)
+                        if self._commit(plan, secret):
+                            landed = (plan, rows)
+                    except Exception:
+                        self._reload()
+                        raise
+                    self._stale = False
+                    if landed is not None:
+                        self._generation_seen()
+                        self._update_index(*landed)
+                        if online:
+                            self._push_written()
 
     # --- the rest of the protocol --------------------------------------------------------
 
@@ -644,7 +1100,8 @@ class GitStore:
 
     def close(self) -> None:
         """Close the vector index and the lock, whose flock goes with its descriptor; a second
-        call does nothing (it closes no descriptor twice)."""
+        call does nothing (it closes no descriptor twice). The remote's `RemoteSet` holds no
+        descriptor outside a `held()` block, so it has nothing to close."""
         with self._mutex:
             if self._index is not None:
                 self._index.close()
@@ -652,6 +1109,9 @@ class GitStore:
                 # The number may be given out again. Never read from the lock: one broken by a
                 # failed release has no descriptor left (`fileno` is a ValueError).
                 self._git.hold = None
+                self._git.also_hold = None
+                if self._remote_git is not None:
+                    self._remote_git.also_hold = None
                 self._lock.close()
                 self._lock = None
             self._state.close()
