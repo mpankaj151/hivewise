@@ -48,15 +48,37 @@ SECRET_LINE = (
 )
 
 
+# The test's own directory, where every store it makes keeps its `local/secret`.
+_TOP: list[Path] = []
+
+
+def _leaked(text: str) -> bool:
+    """Whether `text` holds a KB secret the test holds: the variable's value, or the
+    `local/secret` of any store under the test's directory."""
+    __tracebackhide__ = True
+    held = [(os.environ.get(VARIABLE) or "").strip()]
+    held += [path.read_text().strip() for top in _TOP for path in top.rglob("local/secret")]
+    return any(secret and secret in text for secret in held)
+
+
 def run(*args: str) -> tuple[int, str, str]:
+    """The command's exit code, stdout and stderr. The output is checked for every KB secret
+    the test holds before anything else sees it, so no later assertion can show one."""
+    __tracebackhide__ = True
     result = runner.invoke(app, list(args))
+    leaked = _leaked(result.stdout + result.stderr)
+    assert not leaked
     return result.exit_code, result.stdout, result.stderr
 
 
 @pytest.fixture(autouse=True)
-def _no_secret(monkeypatch: pytest.MonkeyPatch) -> None:
-    """No test starts with the variable set; a test that clones sets it itself."""
+def _no_secret(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
+    """No test starts with the variable set; a test that clones sets it itself. Every run's
+    output is checked against the secrets under `tmp_path` (`_leaked`)."""
     monkeypatch.delenv(VARIABLE, raising=False)
+    _TOP[:] = [tmp_path]
+    yield
+    _TOP.clear()
 
 
 def _directory(path: Path) -> Path:
@@ -70,19 +92,19 @@ def _init(d: Path, remote: Path | str | None = None) -> str:
     if remote is not None:
         args += ["--remote", str(remote)]
     code, out, err = run(*args)
-    assert code == 0, out + err
+    assert code == 0
     return str(d)
 
 
 def _added(claim: str, d: Path | str) -> str:
     code, out, err = run("add", claim, "--dir", str(d))
-    assert code == 0 and out.startswith("added "), out + err
+    assert code == 0 and out.startswith("added ")
     return out.split()[1]
 
 
 def _found(word: str, claim: str, d: Path | str) -> bool:
     code, out, err = run("search", word, "--dir", str(d))
-    assert code == 0, out + err
+    assert code == 0
     return claim in out
 
 
@@ -95,12 +117,6 @@ def _cloned_with(monkeypatch: pytest.MonkeyPatch, store: Path, suffix: str = "")
     """The variable set to the secret of the store at `store`, with `suffix` after it."""
     __tracebackhide__ = True
     monkeypatch.setenv(VARIABLE, _secret_of(store) + suffix)
-
-
-def _leaks(text: str, store: Path) -> bool:
-    """Whether `text` holds the KB secret of the store at `store`."""
-    __tracebackhide__ = True
-    return _secret_of(store) in text
 
 
 def _store(d: Path) -> GitStore:
@@ -196,7 +212,7 @@ def _conflicted(
     finally:
         store.close()
     code, lines, err = _lines("store", "sync", "--dir", str(two))
-    assert code == 1, err
+    assert code == 1
     assert "git remote: diverged (conflict); run kb store reclone" in lines
     return remote, one, two
 
@@ -237,28 +253,26 @@ def test_a_clone_without_the_secret_names_the_variable(
     _init(one, remote)
     _added(CLAIM, one)
     code, out, err = run("init", "--adapter", "git", "--remote", str(remote), "--dir", str(two))
-    assert code == 1, out + err
+    assert code == 1
     assert SECRET_NEEDED in err and VARIABLE in err
     assert "run kb status in this directory" in err
     assert not (two / "kb-store" / ".git").exists()
     # As the line says: the variable set, then kb status in that directory.
     _cloned_with(monkeypatch, one / "kb-store")
     code, out, err = run("status", "--dir", str(two))
-    printed = [out, err]
-    assert code == 0, err
+    assert code == 0
     assert _found("deploys", CLAIM, two)
 
     # The variable set, facing a new, empty directory: never seeded.
     empty, third = _directory(tmp_path / "empty"), tmp_path / "third"
     code, out, err = run("init", "--adapter", "git", "--remote", str(empty), "--dir", str(third))
-    printed += [out, err]
-    assert code == 1, err
+    assert code == 1
     assert REMOTE_UNREACHABLE in err and f"unset {VARIABLE}" in err
     assert "run kb status in this directory" in err
     assert not (empty / "root").exists()
     monkeypatch.delenv(VARIABLE)  # as the line says
     code, out, err = run("status", "--dir", str(third))
-    assert code == 0, out + err
+    assert code == 0
     assert (empty / "root").is_dir()
 
     # An empty value is not set: the new directory is seeded.
@@ -272,15 +286,13 @@ def test_a_clone_without_the_secret_names_the_variable(
     code, out, err = run(
         "init", "--adapter", "git", "--remote", str(remote), "--dir", str(tmp_path / "fifth")
     )
-    printed += [out, err]
-    assert code == 0, err
+    assert code == 0
     assert _found("deploys", CLAIM, tmp_path / "fifth")
-    # No output named the secret the variable held; the control: the clone holds it.
-    leaked = any(_leaks(text, one / "kb-store") for text in printed)
-    assert not leaked
-    held = _leaks(
-        (tmp_path / "fifth" / "kb-store" / "local" / "secret").read_text(), one / "kb-store"
-    )
+    # `run` refused every output above that held a secret. The controls: the check it makes
+    # finds the variable's value, and the secret the fifth clone now holds.
+    held = _leaked(os.environ[VARIABLE])
+    assert held
+    held = _leaked((tmp_path / "fifth" / "kb-store" / "local" / "secret").read_text())
     assert held
 
 
@@ -289,7 +301,7 @@ def test_init_refuses_a_remote_without_the_git_adapter_or_as_a_url(
 ) -> None:
     d = tmp_path / "d"
     code, out, err = run("init", "--remote", "/x", "--dir", str(d))
-    assert code == 1, out + err
+    assert code == 1
     assert "--remote needs --adapter git" in err
     assert not (d / CONFIG_FILENAME).exists()
 
@@ -299,7 +311,7 @@ def test_init_refuses_a_remote_without_the_git_adapter_or_as_a_url(
         os.makedirs(os.path.abspath(value))
         assert os.path.isdir(os.path.abspath(value))  # the control
         code, out, err = run("init", "--adapter", "git", "--remote", value, "--dir", str(d))
-        assert code == 1, out + err
+        assert code == 1
         assert "[store] remote is a directory, never a URL" in err, value
         assert "--remote must be an existing directory" not in err
         named = "example.invalid" in err
@@ -309,7 +321,7 @@ def test_init_refuses_a_remote_without_the_git_adapter_or_as_a_url(
 
     missing = tmp_path / "missing-remote"
     code, out, err = run("init", "--adapter", "git", "--remote", str(missing), "--dir", str(d))
-    assert code == 1, out + err
+    assert code == 1
     assert "--remote must be an existing directory; make it first" in err
     named = str(missing) in err
     assert not named
@@ -326,16 +338,16 @@ def test_a_restore_moves_into_a_git_kb_with_an_empty_remote(
     code, out, err = run(
         "export", "--out", str(archive), "--secret-out", str(secret_file), "--dir", str(source)
     )
-    assert code == 0, out + err
+    assert code == 0
     _cloned_with(monkeypatch, source / "kb-store")
 
     # The variable already set for the restore: kb init cannot seed, the restore does.
     empty, target = _directory(tmp_path / "empty"), tmp_path / "target"
     code, out, err = run("init", "--adapter", "git", "--remote", str(empty), "--dir", str(target))
-    assert code == 1, out + err
+    assert code == 1
     assert not (empty / "root").exists()
     code, out, err = run("import", str(archive), "--restore", "--dir", str(target))
-    assert code == 0, out + err
+    assert code == 0
     assert (empty / "root").is_dir()
     assert _found("deploys", CLAIM, target)
     clone = tmp_path / "clone"
@@ -348,10 +360,10 @@ def test_a_restore_moves_into_a_git_kb_with_an_empty_remote(
     _init(later, second)
     _cloned_with(monkeypatch, source / "kb-store")
     code, out, err = run("import", str(archive), "--restore", "--dir", str(later))
-    assert code == 0, out + err
+    assert code == 0
     assert _found("deploys", CLAIM, later)
     code, lines, err = _lines("status", "--dir", str(later))
-    assert code == 0 and SYNCED in lines, err
+    assert code == 0 and SYNCED in lines
 
 
 # --- kb status ---------------------------------------------------------------------------------
@@ -365,7 +377,7 @@ def test_status_names_the_remote_and_its_state(
     _init(one, remote)
     _added(CLAIM, one)
     code, out, err = run("status", "--dir", str(one))
-    assert code == 0, out + err
+    assert code == 0
     (leaves,) = [line for line in out.splitlines() if line.startswith("text leaves this machine: ")]
     assert REMOTE_LEAVES in leaves
     assert SYNCED in out.splitlines()
@@ -373,7 +385,7 @@ def test_status_names_the_remote_and_its_state(
     assert not shown
     assert str(remote) in (one / CONFIG_FILENAME).read_text()  # the control
     code, out, err = run("status", "--json", "--dir", str(one))
-    assert code == 0, out + err
+    assert code == 0
     data = json.loads(out)
     assert REMOTE_LEAVES in data["text_leaves_machine"]
     assert data["git_remote"] == {
@@ -388,7 +400,7 @@ def test_status_names_the_remote_and_its_state(
     os.rename(remote, away)
     _added("Written while the share was away.", one)
     code, lines, err = _lines("status", "--dir", str(one))
-    assert code == 0, err
+    assert code == 0
     assert "git remote: unpushed (unreachable)" in lines
     assert "kb store sync --seed" not in "\n".join(lines)
 
@@ -402,51 +414,51 @@ def test_status_names_the_remote_and_its_state(
         text.replace("[store]\n", f"[store]\nremote = {json.dumps(str(empty))}\n", 1)
     )
     code, lines, err = _lines("status", "--dir", str(plain))
-    assert code == 0, err
+    assert code == 0
     assert SEED_HINT in lines
     code, out, err = run("status", "--json", "--dir", str(plain))
-    assert code == 0, out + err
+    assert code == 0
     assert json.loads(out)["git_remote"]["seed_hint"] is True
     code, out, err = run("store", "sync", "--seed", "--dir", str(plain))
-    assert code == 0, out + err
+    assert code == 0
     code, lines, err = _lines("status", "--dir", str(plain))
-    assert code == 0 and SYNCED in lines, err
+    assert code == 0 and SYNCED in lines
 
     # Back and synced, then a hook planted in the remote's root repository: damaged.
     os.rename(away, remote)
     code, lines, err = _lines("store", "sync", "--dir", str(one))
-    assert code == 0 and SYNCED in lines, err
+    assert code == 0 and SYNCED in lines
     git = Git(tmp_path / "home")
     main = _bare_main_of(remote / "root")
     assert main is not None
     _bare_hook(git, remote / "root", main)
     code, lines, err = _lines("store", "sync", "--dir", str(one))
-    assert code == 1, err
+    assert code == 1
     assert "git remote: damaged" in lines
     code, lines, err = _lines("status", "--dir", str(one))
-    assert code == 0, err
+    assert code == 0
     assert "git remote: damaged" in lines
     assert SYNCED not in lines
     shutil.rmtree(remote / "root" / "hooks")  # an empty hooks/ still fails BARE_RULES
     code, lines, err = _lines("status", "--dir", str(one))
-    assert code == 0 and SYNCED in lines, err  # the control
+    assert code == 0 and SYNCED in lines  # the control
 
     # The remote's check replaced, as a restore elsewhere leaves it.
     os.unlink(remote / "check")
     (remote / "check").write_text(secret_check("1" * 64) + "\n")
     code, lines, err = _lines("status", "--dir", str(one))
-    assert code == 0, err
+    assert code == 0
     assert SECRET_LINE in lines
 
     # No remote: no line, no key, and the remote is not where text leaves.
     bare = tmp_path / "bare"
     _init(bare)
     code, out, err = run("status", "--dir", str(bare))
-    assert code == 0, out + err
+    assert code == 0
     assert "git remote" not in out
     assert REMOTE_LEAVES not in out
     code, out, err = run("status", "--json", "--dir", str(bare))
-    assert code == 0, out + err
+    assert code == 0
     assert "git_remote" not in json.loads(out)
 
 
@@ -456,16 +468,16 @@ def test_status_names_the_remote_and_its_state(
 def test_store_sync_and_reclone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _, _, two = _conflicted(tmp_path, monkeypatch)
     code, lines, err = _lines("store", "sync", "--dir", str(two))
-    assert code == 1, err
+    assert code == 1
     assert "git remote: diverged (conflict); run kb store reclone" in lines
     code, out, err = run("store", "reclone", "--dir", str(two))
-    assert code == 1, out + err
+    assert code == 1
     assert UNPUSHED in err
     code, lines, err = _lines("store", "reclone", "--discard-unpushed", "--dir", str(two))
-    assert code == 0, err
+    assert code == 0
     assert lines == [RECLONED, DISCARDED]
     code, lines, err = _lines("store", "sync", "--dir", str(two))
-    assert code == 0, err
+    assert code == 0
     assert SYNCED in lines
 
 
@@ -481,8 +493,7 @@ def test_the_way_out_of_a_blocked_clone_keeps_its_claims(
     code, out, err = run(
         "export", "--out", str(archive), "--secret-out", str(secret_file), "--dir", str(two)
     )
-    printed = [out, err]
-    assert code == 0, err
+    assert code == 0
     assert archive.exists() and secret_file.exists()
     kept = secret_file.read_text() == _secret_of(two / "kb-store") + "\n"
     assert kept
@@ -495,30 +506,27 @@ def test_the_way_out_of_a_blocked_clone_keeps_its_claims(
 
     writes.clear()
     code, out, err = run("status", "--dir", str(two))
-    printed += [out, err]
-    assert code == 0, err
+    assert code == 0
     assert "git remote: diverged (conflict); run kb store reclone" in out.splitlines()
     assert writes == []
     assert _files(two) == after
 
     code, out, err = run("store", "reclone", "--discard-unpushed", "--dir", str(two))
-    printed += [out, err]
-    assert code == 0, err
+    assert code == 0
     assert writes[0] == "reclone"
     assert offline not in _claims(two)
 
     code, out, err = run("import", str(archive), "--dir", str(two))
-    printed += [out, err]
-    assert code == 0, err
-    leaked = any(_leaks(text, two / "kb-store") for text in printed)
-    assert not leaked
-    held = _leaks(secret_file.read_text(), two / "kb-store")
-    assert held  # the control: the secret file holds it
+    assert code == 0
+    # `run` refused every output above that held a secret; the control: its check finds the
+    # secret the secret file holds.
+    held = _leaked(secret_file.read_text())
+    assert held
     (queued,) = _claims(two)[offline]
     assert queued.status == Status.CANDIDATE and queued.core.approval is None
     assert queued.core.author.person_id == "solo"
     code, out, err = run("store", "sync", "--dir", str(one))
-    assert code == 0, out + err
+    assert code == 0
     (pulled,) = _claims(one)[offline]
     assert pulled.core.id == queued.core.id
     assert archive.exists() and secret_file.exists()
@@ -530,14 +538,14 @@ def test_a_blocked_clone_whose_solo_person_was_erased_has_its_way_out(
     remote, one, two = _pair(tmp_path, monkeypatch)
     os.unlink(tmp_path / "remote-two")  # two offline
     code, out, err = run("forget", "--person", "solo", "--yes", "--dir", str(two))
-    assert code == 0, out + err
+    assert code == 0
     later = "Queued by one after two erased its person."
     _added(later, one)  # pushed; its author is solo
     os.symlink(remote, tmp_path / "remote-two")
 
     writes.clear()
     code, lines, err = _lines("status", "--dir", str(two))
-    assert code == 0, err
+    assert code == 0
     assert "git remote: diverged (rules); run kb store reclone" in lines
     assert DIVERGED not in err
     # The open's own synchronise blocked the store; nothing was written after it.
@@ -553,38 +561,38 @@ def test_a_blocked_clone_whose_solo_person_was_erased_has_its_way_out(
     code, out, err = run(
         "export", "--out", str(archive), "--secret-out", str(secret_file), "--dir", str(two)
     )
-    assert code == 1, out + err
+    assert code == 1
     assert BLOCKED_EXPORT in err and DIVERGED not in err
     assert not archive.exists() and not secret_file.exists()
     assert writes == []
 
     writes.clear()
     code, lines, err = _lines("store", "sync", "--dir", str(two))
-    assert code == 1, err
+    assert code == 1
     assert "git remote: diverged (rules); run kb store reclone" in lines
     assert DIVERGED not in err
     assert writes == ["sync"]
 
     writes.clear()
     code, out, err = run("store", "reclone", "--dir", str(two))
-    assert code == 1, out + err
+    assert code == 1
     assert UNPUSHED in err and DIVERGED not in err
     assert writes == ["reclone"]
 
     writes.clear()
     code, lines, err = _lines("store", "reclone", "--discard-unpushed", "--dir", str(two))
-    assert code == 0, err
+    assert code == 0
     assert lines == [RECLONED, DISCARDED]
     assert writes[0] == "reclone"
     code, lines, err = _lines("status", "--dir", str(two))
-    assert code == 0 and SYNCED in lines, err
+    assert code == 0 and SYNCED in lines
     assert _found("queued", later, two)
 
 
 def test_store_commands_need_a_git_store_with_a_remote(tmp_path: Path) -> None:
     sqlite = tmp_path / "sqlite"
     code, out, err = run("init", "--dir", str(sqlite))
-    assert code == 0, out + err
+    assert code == 0
     plain = tmp_path / "plain"
     _init(plain)
     for d in (sqlite, plain):
@@ -595,5 +603,5 @@ def test_store_commands_need_a_git_store_with_a_remote(tmp_path: Path) -> None:
             ("store", "reclone", "--discard-unpushed"),
         ):
             code, out, err = run(*args, "--dir", str(d))
-            assert code == 1, (d, args, out + err)
+            assert code == 1, (d, args)
             assert NEEDS_A_REMOTE in err, (d, args)
