@@ -598,6 +598,34 @@ def test_a_remote_gone_inside_its_block_is_the_remotes_error(tmp_path: Path) -> 
     assert sorted(os.listdir(away)) == sorted([LOCK, "id", "check", "root", "scopes"])
 
 
+def test_a_remote_gone_inside_a_write_block_fails_push_and_pull_with_the_remotes_error(
+    tmp_path: Path,
+) -> None:
+    # Review Focus 1 (fix round 1): one held() block covers a whole write, so a remote that
+    # vanishes after its standing is the remote's error at push and pull, never a ValueError
+    a, b, remote_root = _pair(tmp_path / "t")
+    away = tmp_path / "t" / "remote-away"
+    _batch(a, 2, SECOND)
+    recorded, tips = read_sync(a.repos.root), _tips(a)
+    with a.remote.held():
+        assert a.standing() == "ahead"
+        os.rename(remote_root, away)
+        refused = [_refusal(lambda: a.push(CHECK1)), _refusal(lambda: a.push(CHECK1, seed=True))]
+    assert refused == [(StoreError, REMOTE_UNREACHABLE)] * 2
+    assert (read_sync(a.repos.root), _tips(a)) == (recorded, tips)
+    os.rename(away, remote_root)
+    _push(a)  # control: with the directory back, the push lands
+    recorded, before = read_sync(b.repos.root), (b.repos.read(), _tips(b))
+    with b.remote.held():
+        assert b.standing() == "behind"
+        os.rename(remote_root, away)
+        refused = [_refusal(lambda: b.pull(batch_name(2, "0000beef"), at=T0))]
+    assert refused == [(StoreError, REMOTE_UNREACHABLE)]
+    assert read_sync(b.repos.root) == recorded
+    assert (b.repos.read(), _tips(b)) == before
+    assert not (b.repos.root / hivewise_git.repos.JOURNAL).exists()
+
+
 # --- the sync file -------------------------------------------------------------------------
 
 

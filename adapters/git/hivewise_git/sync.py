@@ -113,8 +113,7 @@ class Sync:
         Bound to the identity, the remote is settled first, then: no R is `missing`, no L
         `clone`, L == R `synced`, R == base `ahead`, L == base `behind`, L an ancestor of R at
         the remote `behind`, base an ancestor of R there `diverged`, otherwise `stale`."""
-        if not self.remote.reachable():
-            raise StoreError(remotes.REMOTE_UNREACHABLE)
+        self._reachable()
         bound = read_sync(self.repos.root).remote
         identity = self.remote.identity()
         mine = self.repos.tip("")
@@ -147,6 +146,14 @@ class Sync:
             return "diverged"
         return "stale"
 
+    def _reachable(self) -> None:
+        """StoreError(REMOTE_UNREACHABLE) when the remote's directory is no longer there
+        inside the block (Review Focus 1): `standing`, `pull` and `push` each ask it first, so
+        a remote that vanishes mid-block is the remote's error, never a standing or a
+        ValueError, and nothing is written."""
+        if not self.remote.reachable():
+            raise StoreError(remotes.REMOTE_UNREACHABLE)
+
     def _has_root(self) -> bool:
         return repos._mode(self.remote.directory("")) is not None
 
@@ -166,7 +173,9 @@ class Sync:
         else StoreError(REMOTE_DAMAGED) before any fetch. The commit is a rewrite when the
         base is set and is not an ancestor of R at the remote. Its journal carries the new
         sync record (`base` R, `remote` the identity, the rest kept), which the commit or
-        `recover()` writes (ruling M5b2b-R15-1)."""
+        `recover()` writes (ruling M5b2b-R15-1). A remote no longer there is REMOTE_UNREACHABLE,
+        asked first."""
+        self._reachable()
         self._bound()
         standing = self.standing()
         if standing not in ("clone", "behind"):
@@ -195,7 +204,9 @@ class Sync:
         with `check` to stand there, then record `base` L, that check, the identity and `last`
         "ok", `blocked` kept. ValueError before `receive` unless the store is bound and, without
         `seed`, the directory's identity is its binding, or, with `seed`, the remote has no
-        root `main` and its identity is None or the binding. `Moved` passes to the caller."""
+        root `main` and its identity is None or the binding. `Moved` passes to the caller. A
+        remote no longer there is REMOTE_UNREACHABLE, asked first."""
+        self._reachable()
         state = read_sync(self.repos.root)
         bound = state.remote
         if bound is None:
