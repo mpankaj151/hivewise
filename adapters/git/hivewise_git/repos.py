@@ -96,6 +96,7 @@ _REF_TEXT = re.compile(rb"[0-9a-f]{40}\n")
 _PACKED_REF = re.compile(r"([0-9a-f]{40}) (\S+)")
 _MARKS = re.compile(rb":1 ([0-9a-f]{40})\n")
 _GENERATION = re.compile(rb"[0-9]{1,18}\n")
+_REWRITE = re.compile(rf"rewrite {layout.BATCH_NAME}")  # a removing batch's root commit
 _REQUIRED = frozenset({"HEAD", "config", "objects", "refs"})
 _DIR_MODE = 0o700
 _FILE_MODE = 0o600
@@ -1090,6 +1091,35 @@ class RepoSet:
             return False
         done = self.git.run(directory, "merge-base", "--is-ancestor", old, new, ok=(0, 1, 128))
         return done.returncode == 0
+
+    def rewrote_since(self, base: str) -> bool:
+        """Whether the root's history since `base` holds a removing batch (decision 28): one
+        `rev-list --first-parent --parents --format=%s` of the root's `main`, read from its tip
+        back. False on reaching `base` first; True at a commit whose subject is `rewrite
+        <batch name>` (a removing batch's root commit, which has no parent: decision 35), and
+        at any other commit with no parent (the history never held `base`).
+        StoreError(DAMAGED) for an answer of another shape."""
+        if not _OID.fullmatch(base):
+            raise ValueError("not a commit id")
+        if not self._walk(self.root):
+            raise StoreError(DAMAGED)
+        out = self.git.run(
+            self.root, "rev-list", "--first-parent", "--parents", "--format=%s", MAIN
+        ).stdout
+        lines = out.decode("ascii", "replace").split("\n")
+        if len(lines) % 2 != 1 or lines[-1] != "":
+            raise StoreError(DAMAGED)
+        for header, subject in zip(lines[:-1:2], lines[1:-1:2], strict=True):
+            words = header.split(" ")
+            if len(words) < 2 or words[0] != "commit":
+                raise StoreError(DAMAGED)
+            if not all(_OID.fullmatch(word) for word in words[1:]):
+                raise StoreError(DAMAGED)
+            if words[1] == base:
+                return False
+            if _REWRITE.fullmatch(subject) or len(words) == 2:
+                return True
+        raise StoreError(DAMAGED)  # the walk ends only at a commit with no parent
 
     def _scope_tips(self) -> dict[str, str | None]:
         """Every scope repository (one holding a `.git`) by name, each with its `main`."""

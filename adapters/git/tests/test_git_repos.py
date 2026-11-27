@@ -1332,3 +1332,42 @@ def test_descends_is_true_only_for_an_ancestor(repos: RepoSet, git: Git) -> None
     assert repos.tip(SCOPE) == c == _head(git, repos.root / SCOPE)
     assert repos.tip("") == _head(git, repos.root)
     assert repos.tip("scopes/team/nowhere") is None
+
+
+def test_rewrote_since_reads_the_backlog(repos: RepoSet, git: Git) -> None:  # Task 10
+    assert repos.commit(NAME1, {ITEM: "claim one\n"}, [], at=T0)
+    t1 = repos.tip("")
+    assert repos.commit(NAME2, dict(PINNED), [], at=T0)  # an item in scopes/team/finance
+    t2 = repos.tip("")
+    assert t1 is not None and t2 is not None and t1 != t2
+    assert repos.rewrote_since(t1) is False
+    assert repos.rewrote_since(t2) is False
+    # A base the walk never reaches: it ends at batch 1's parentless "batch <name>" commit.
+    assert _message(git, repos.root, _commits(git, repos.root)[-1]) == f"batch {NAME1}\n"
+    assert repos.rewrote_since("ab" * 20) is True
+    # Batch 3 rewrites and deletes nothing: the shape of delete_vote's and edit_candidate's.
+    platform = f"{SCOPE}/items/01ARZ3NDEKTSV4RRFFQ69G5FB0.md"
+    assert repos.commit(NAME3, {platform: "claim three\n"}, [], at=T0, rewrite=True)
+    t3 = repos.tip("")
+    assert t3 is not None
+    assert _message(git, repos.root, t3) == f"rewrite {NAME3}\n"  # control: a root commit
+    assert repos.rewrote_since(t2) is True
+    name4 = batch_name(4, "0000abcd")
+    assert repos.commit(name4, {KEY: '{"k": 4}\n'}, [], at=T0)  # a plain write on top
+    assert repos.rewrote_since(t3) is False
+    assert repos.rewrote_since(t2) is True
+
+    class RecordingGit(Git):
+        def __init__(self, home: Path) -> None:
+            super().__init__(home)
+            self.calls: list[tuple[Path, tuple[str, ...]]] = []
+
+        def run(self, repo: Path, *args: str, **kwargs: Any) -> hivewise_git.git.Done:
+            self.calls.append((repo, args))
+            return super().run(repo, *args, **kwargs)
+
+    for base, expected in ((t3, False), (t2, True), ("ab" * 20, True)):
+        recording = RecordingGit(git.home)
+        assert RepoSet(repos.root, recording).rewrote_since(base) is expected
+        assert len(recording.calls) == 1  # exactly one git command
+        assert recording.calls[0][0] == repos.root and recording.calls[0][1][0] == "rev-list"

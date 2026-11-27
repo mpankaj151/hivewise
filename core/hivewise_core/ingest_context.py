@@ -220,7 +220,7 @@ def audit_skipped(store: Store, routing: Routing, *, context: IngestContext, act
         )
 
 
-def _blocks(stone: Tombstone, item: Item) -> bool:
+def blocks(stone: Tombstone, item: Item) -> bool:
     """A forget tombstone blocks the claim; a retraction blocks only a copy whose every source
     was captured before it, so a source captured since (a fresh ruling's) passes."""
     if stone.kind is TombstoneKind.FORGET:
@@ -234,7 +234,7 @@ def tombstoned(store: Store, item: Item) -> bool:
     keys: list[str | None] = [*author_keys(item.core.author), None]
     for key in keys:
         stone = store.has_tombstone(keyed_hash(secret, item.content_hash, key))
-        if stone is not None and _blocks(stone, item):
+        if stone is not None and blocks(stone, item):
             return True
     return False
 

@@ -59,7 +59,7 @@ from hivewise_core.portable.layout import (
     snapshot_from,
     tree_files,
 )
-from hivewise_core.records import KBMeta
+from hivewise_core.records import AuditEvent, KBMeta
 from hivewise_core.schema import SCHEMA_VERSION
 from hivewise_core.store import (
     KB_SECRET_PATTERN,
@@ -79,6 +79,7 @@ from hivewise_git.remote import (
     same_check,
     secret_check,
 )
+from hivewise_git.replay import Conflict, merge_files, violations
 from hivewise_git.repos import (
     CANNOT_WRITE,
     DAMAGED,
@@ -86,12 +87,15 @@ from hivewise_git.repos import (
     LOCAL,
     REMOTE_DAMAGED,
     SECRET,
+    Fetched,
     RepoSet,
     _read_file,
     _reading,
     _write_new,
     _writing,
+    blob_id,
     durable,
+    repo_of,
 )
 from hivewise_git.sync import (
     PUSH_TRIES,
@@ -303,6 +307,45 @@ def _parsed(files: dict[str, str]) -> tuple[TreeMeta, StoreSnapshot, TreeNames]:
     return parsed
 
 
+def _remote_files(
+    remote: RemoteSet, repo: str, commit: str, own: dict[str, str], own_ids: dict[str, str]
+) -> dict[str, str]:
+    """The files of `commit`'s tree in the remote repository `repo`, by tree path: a path
+    whose blob id is that of this store's own text for it takes that text; every other blob is
+    untrusted (ruling T7-1), so it is held to the load's per-file rules before it is used: its
+    size at most `layout.MAX_FILE_BYTES`, read by one `cat-file --batch-check` in the remote
+    before any content is, then UTF-8 and `layout.check_files`. StoreError(REMOTE_DAMAGED),
+    quoting nothing, for a blob that fails them."""
+    ids = remote.tree_ids(repo, commit)
+    files = {path: own[path] for path, oid in ids.items() if own_ids.get(path) == oid}
+    wanted = {path: oid for path, oid in ids.items() if path not in files}
+    if not wanted:
+        return files
+    oids = sorted(set(wanted.values()))
+    stdin = "".join(f"{oid}\n" for oid in oids).encode("ascii")
+    out = remote.git.run(
+        remote.directory(repo), "cat-file", "--batch-check", stdin=stdin, bare=True
+    ).stdout
+    lines = out.decode("ascii", "replace").split("\n")
+    fits = len(lines) == len(oids) + 1 and lines[-1] == ""
+    for oid, line in zip(oids, lines, strict=False):
+        header = line.split(" ")
+        fits = fits and len(header) == 3 and header[:2] == [oid, "blob"]
+        fits = fits and header[2].isdigit() and int(header[2]) <= layout.MAX_FILE_BYTES
+    if not fits:
+        raise StoreError(REMOTE_DAMAGED)
+    texts = remote.texts(repo, oids)
+    brought = {path: texts[oid] for path, oid in wanted.items()}
+    refused = False
+    try:
+        layout.check_files(brought)  # read from the module: its size cap is read at each call
+    except (ValueError, RecursionError):
+        refused = True
+    if refused:
+        raise StoreError(REMOTE_DAMAGED)
+    return {**files, **brought}
+
+
 class GitStore:
     """The store over the git repositories under `root`: the root's own, which holds
     `records/`, and one at `scopes/<kind>/<n>` for each scope."""
@@ -408,7 +451,11 @@ class GitStore:
         """At the open of a store with commits and a remote, after the load: one batch with no
         writes and no deletes, which only links, when the root's pins are not its scopes' tips
         (a store M5b-2a made has none), so that its push passes P2. `RepoSet.commit` does
-        nothing when they are."""
+        nothing when they are. A blocked store commits nothing here: it writes nothing but the
+        export's own audit row (ruling M5b2b-R3-1), and never pushes, so its pins matter to no
+        push."""
+        if read_sync(self._root).blocked is not None:
+            return
         name = batch_name(next_sequence(self._names), secrets.token_hex(4))
         if self._repos.commit(name, {}, (), at=self._clock()):
             self._seen = self._repos.generation()
@@ -449,18 +496,22 @@ class GitStore:
             self._record(last="failed")
 
     @contextmanager
-    def _synchronised(self, *, write: bool, seed: bool = False) -> Iterator[bool]:
+    def _synchronised(
+        self, *, write: bool, seed: bool = False, export: bool = False
+    ) -> Iterator[bool]:
         """Synchronise a store with commits (rules 1 to 5, 8 and 10) under its exclusive lock;
         the block runs inside the remote's lock when that was taken, and the value is whether
         the store went on with the remote, after which a write pushes once its commit stands
-        (rule 9). `write` makes the remote's lock, a blocked store and a failed pull refuse:
-        each is raised before anything is written. Without a remote nothing runs (False)."""
+        (rule 9). `write` makes the remote's lock, a blocked store and a failed pull or rebase
+        refuse: each is raised before anything is written. `export` is the export's own audit
+        row (ruling M5b2b-R3-1), which a blocked store takes with no synchronise and no push
+        (`_only_the_export_row` holds it to that row). Without a remote nothing runs (False)."""
         sync = self._sync
         if sync is None:
             yield False
             return
         if read_sync(self._root).blocked is not None:  # rule 1
-            if write:
+            if write and not export:
                 raise StoreError(DIVERGED)
             yield False
             return
@@ -478,7 +529,7 @@ class GitStore:
                 return
             online = self._follow(sync, before_write=write, seed=seed)
             # Rule 1 again: a write whose own synchronise has just blocked the store.
-            if write and read_sync(self._root).blocked is not None:
+            if write and not export and read_sync(self._root).blocked is not None:
                 raise StoreError(DIVERGED)
             yield online
 
@@ -516,10 +567,12 @@ class GitStore:
     def _by_standing(
         self, sync: Sync, standing: Standing, *, before_write: bool, seed: bool
     ) -> bool:
-        """Rule 5 from `standing`; whether the store goes on with the remote. Only the `ahead`
-        row goes round again, taking the standing again after a `Moved`, so it ends after at
-        most `PUSH_TRIES` pushes, with "failed" recorded when the last one moved too."""
-        tries = 0
+        """Rule 5 from `standing`; whether the store goes on with the remote. The `ahead` row
+        goes round again, taking the standing again after a `Moved`, so it ends after at most
+        `PUSH_TRIES` pushes, with "failed" recorded when the last one moved too; the
+        `diverged` row (Task 10) takes the standing again after a rebase that committed, which
+        is then `ahead`, at most `PUSH_TRIES` times."""
+        tries = rebases = 0
         while True:
             if standing == "synced":
                 return self._record_base(sync)
@@ -539,8 +592,17 @@ class GitStore:
             if standing == "behind":
                 return self._pull(sync, before_write=before_write)
             if standing == "diverged":
-                self._record(blocked="conflict")  # Task 10 replaces this row with the rebase
-                return False
+                rebases += 1
+                if rebases > PUSH_TRIES:
+                    self._record(last="failed")
+                    return False
+                if not self._rebase(sync, before_write=before_write):
+                    return False
+                again = self._standing(sync)  # step 6: the standing again, now `ahead`
+                if again is None:
+                    return False
+                standing = again
+                continue
             if standing == "stale":
                 self._record(blocked="stale")
                 return False
@@ -601,6 +663,148 @@ class GitStore:
             raise failed
         self._record(last="failed")
         return False
+
+    def _rebase(self, sync: Sync, *, before_write: bool) -> bool:
+        """The `diverged` row (Task 10): the backlog replayed onto the remote's tip
+        (`_replay`), then `_reload()`; whether it committed. A refusal (`conflict` at step 2,
+        `rules` at steps 3 and 4) is recorded as `blocked`, kept until `kb store reclone`. A
+        StoreError of steps 1 and 5 is never a refusal and never sets `blocked`: handled as
+        `_pull` handles a pull's (REMOTE_DAMAGED, or REMOTE_UNREACHABLE for a remote gone
+        inside the block, is recorded and the store goes on without the remote; any other is
+        raised before a write, nothing written, else recorded as "failed"), after the store
+        has loaded again whatever its disk holds. A BaseException passes."""
+        failed: StoreError | None = None
+        refused: Blocked | None = None
+        try:
+            refused = self._replay(sync)
+        except StoreError as error:
+            failed = error
+        if failed is None:
+            if refused is not None:
+                self._record(blocked=refused)
+                return False
+            self._reload()
+            return True
+        self._refresh_write()
+        if str(failed) in (REMOTE_DAMAGED, REMOTE_UNREACHABLE):
+            self._record(last=_word(failed))
+            return False
+        if before_write:
+            raise failed
+        self._record(last="failed")
+        return False
+
+    def _replay(self, sync: Sync) -> Blocked | None:
+        """The rebase's steps 1 to 5, under both locks; None once its commit stands, else the
+        refusal. Nothing is fetched into the clone before step 5, and a refusal changes no
+        ref, file or object of the clone or the remote.
+
+        1. Each repository of the remote's root tip R and its pins is walked and must be at
+           its pin (REMOTE_DAMAGED otherwise); their files are read (`_remote_files`), and the
+           ids of the base's, `base` and its pins.
+        2. `merge_files(base, ours, theirs)`; a `Conflict` is "conflict".
+        3. The merged tree and theirs parsed (`_parsed`), the merged snapshot loaded into a
+           scratch `MemoryStore` with zero vectors (nothing is embedded), and the tree it
+           commits computed (`tree_files`); any refusal is "rules".
+        4. `violations` of the merged state against ours and theirs; any is "rules".
+        5. The commit onto each fetched tip that is not the local one: the merged snapshot's
+           tree, so every record sits in its home (ruling M5b-R7-2), written over what each
+           repository holds after the fetch (theirs where R pins the repository, ours
+           elsewhere), its writes held to `layout.check_files` as a batch's plan holds its
+           own ("rules" for a refusal); a rewrite when the backlog holds a removing batch
+           (`rewrote_since`)
+           or ours deleted a path since the base (decision 28); its journal carries the sync
+           record with `base` R (ruling M5b2b-R15-1)."""
+        remote = sync.remote
+        theirs = remote.tip("")
+        base = sync.current().base
+        if theirs is None or base is None:
+            raise StoreError(REMOTE_DAMAGED)
+        secret = self._read_secret()
+        ours = self._files
+        own_ids = {path: blob_id(text.encode("utf-8")) for path, text in ours.items()}
+        tips = {"": theirs, **remote.pins(theirs)}  # step 1
+        for repo, tip in sorted(tips.items()):
+            if remote.tip(repo) != tip:
+                raise StoreError(REMOTE_DAMAGED)
+        theirs_files: dict[str, str] = {}
+        for repo, tip in sorted(tips.items()):
+            theirs_files.update(_remote_files(remote, repo, tip, ours, own_ids))
+        base_ids: dict[str, str] = {}
+        for repo, tip in sorted({"": base, **remote.pins(base)}.items()):
+            base_ids.update(remote.tree_ids(repo, tip))
+        try:  # step 2
+            merged = merge_files(base_ids, ours, theirs_files)
+        except Conflict:
+            return "conflict"
+        checked = self._checked(merged.files, theirs_files, secret)  # step 3
+        if checked is None:
+            return "rules"
+        snapshot, names, tree, theirs_snapshot = checked
+        if violations(snapshot, self._state.snapshot(), theirs_snapshot, secret=secret):
+            return "rules"  # step 4
+        # Step 5: what each repository holds once fetched, theirs where R pins it, else ours.
+        landing = {**{p: t for p, t in ours.items() if repo_of(p) not in tips}, **theirs_files}
+        writes = {path: text for path, text in tree.items() if landing.get(path) != text}
+        deletes = sorted(set(landing) - set(tree))
+        held = True
+        try:
+            layout.check_files(writes)  # as a batch's plan checks its writes
+        except (ValueError, RecursionError):
+            held = False
+        if not held:
+            return "rules"
+        onto = {
+            repo: Fetched(remote.directory(repo), tip)
+            for repo, tip in tips.items()
+            if self._repos.tip(repo) != tip
+        }
+        rewrite = self._repos.rewrote_since(base) or any(path not in ours for path in base_ids)
+        record = read_sync(self._root).model_copy(update={"base": theirs})
+        self._repos.commit(
+            batch_name(next_sequence(names), secrets.token_hex(4)),
+            writes,
+            deletes,
+            at=self._clock(),
+            rewrite=rewrite,
+            onto=onto,
+            sync_record=record.model_dump(),
+        )
+        return None
+
+    def _checked(
+        self, files: dict[str, str], theirs: dict[str, str], secret: str
+    ) -> tuple[StoreSnapshot, TreeNames, dict[str, str], StoreSnapshot] | None:
+        """The rebase's step 3: the merged snapshot, its names, the tree it commits and theirs'
+        snapshot; None for any refusal of `_parsed`, of a scratch `MemoryStore`'s `load_state`
+        (every vector given as zeros of the meta's length, so nothing is embedded), or of
+        `tree_files`."""
+        checked: tuple[StoreSnapshot, TreeNames, dict[str, str], StoreSnapshot] | None = None
+        try:
+            meta, snapshot, names = _parsed(files)
+            theirs_snapshot = _parsed(theirs)[1]
+            kb_meta = KBMeta(
+                embedding_model=meta.embedding_model,
+                embedding_dimension=meta.embedding_dimension,
+                schema_version=meta.schema_version,
+                secret=secret,
+            )
+            zeros = [0.0] * meta.embedding_dimension
+            scratch = MemoryStore(self._embedder)
+            try:
+                vectors = {item.core.id: zeros for item in snapshot.items}
+                scratch.load_state(snapshot, meta=kb_meta, vectors=vectors)
+            finally:
+                scratch.close()
+            checked = (
+                snapshot,
+                names,
+                tree_files(snapshot, names=names, meta=meta),
+                theirs_snapshot,
+            )
+        except (StoreError, ValueError, RecursionError):
+            checked = None
+        return checked
 
     def _seed_missing(self, sync: Sync) -> bool:
         """`sync(seed=True)` at the `missing` row (U2b-3, the operator's explicit seed): when
@@ -1017,12 +1221,19 @@ class GitStore:
         commit. A batch that changes no file commits nothing; one in which a call of
         `REMOVERS` ran commits as a rewrite (decision 8). With a remote it synchronises first,
         keeps the remote's lock to its end, and pushes once its commit stands (rule 9)."""
+        with self._batch(export=False):
+            yield
+
+    @contextmanager
+    def _batch(self, *, export: bool) -> Iterator[None]:
+        """`batch()`; with `export`, the block is the export's own audit row (ruling
+        M5b2b-R3-1), which a blocked store commits locally and never pushes."""
         with self._mutex:
             if self._in_batch:
                 raise StoreError("batches do not nest")
             with self._lock_of().exclusive():
                 self._refresh_write()
-                with self._synchronised(write=True) as online:
+                with self._synchronised(write=True, export=export) as online:
                     self._in_batch = True
                     committing = False
                     landed: tuple[_Plan, dict[str, tuple[str, list[float]]]] | None = None
@@ -1030,6 +1241,8 @@ class GitStore:
                         with self._state.batch():
                             yield
                             plan = self._plan()
+                            if export and read_sync(self._root).blocked is not None:
+                                self._only_the_export_row(plan)
                             if plan.writes or plan.deletes:
                                 rows = self._rows(plan)
                                 self._drop_changed(plan)
@@ -1055,6 +1268,29 @@ class GitStore:
                         self._update_index(*landed)
                         if online:
                             self._push_written()
+
+    def _only_the_export_row(self, plan: _Plan) -> None:
+        """On a blocked store, StoreError(DIVERGED), raised inside the memory batch so nothing
+        is committed, unless the plan writes exactly one new path, its own
+        `records/audit/<batch>.jsonl`, and deletes none (ruling M5b2b-R3-1)."""
+        row = f"records/audit/{plan.name}.jsonl"
+        if plan.deletes or set(plan.writes) != {row} or row in self._files:
+            raise StoreError(DIVERGED)
+
+    def append_audit(self, event: AuditEvent) -> None:
+        """The memory store's `append_audit`, inside the store's open batch, else as a batch of
+        its own. Outside a batch, an `export` row is the one write a blocked store takes
+        (ruling M5b2b-R3-1, the first step of `kb export`, `kb store reclone`, `kb import`):
+        committed locally, never pushed while the store is blocked, `blocked` and `last` kept.
+        Inside an open batch it is the batch's, which a blocked store refused at its entry."""
+        with self._mutex:
+            if self._in_batch:
+                self._state.append_audit(event)
+                return
+            with self._batch(export=event.action == "export"):
+                self._state.append_audit(event)
+
+    setattr(append_audit, "mutates", True)  # noqa: B010 - as `_write` marks its methods
 
     def restore(self, snapshot: StoreSnapshot, *, actor: str, secret: str | None = None) -> None:
         """The memory store's restore, then one commit carrying the secret. It runs outside
@@ -1155,7 +1391,6 @@ class GitStore:
     delete_key = _write(MemoryStore.delete_key)
     get_cursor = _read(MemoryStore.get_cursor)
     set_cursor = _write(MemoryStore.set_cursor)
-    append_audit = _write(MemoryStore.append_audit)
     query_audit = _read(MemoryStore.query_audit)
     put_tombstone = _write(MemoryStore.put_tombstone)
     has_tombstone = _read(MemoryStore.has_tombstone)
