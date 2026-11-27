@@ -655,6 +655,7 @@ def _held(root: Path, git: Git, text: str) -> bool:
     or packed, reachable or not, of any of its repositories; in the bytes of any file under
     it (a working tree, a reflog, a ref, a journal, `local/`); or in what inflates from any
     file under a `.git` (a pack without its `.idx` included)."""
+    __tracebackhide__ = True
     forms = _forms(text)
 
     def has(data: bytes) -> bool:
@@ -673,6 +674,7 @@ def _remote_held(remote: Path, git: Git, text: str) -> bool:
     reachable or not, of any bare repository under `remote` (`_bare_repositories`); in the
     bytes of any file under it (`push.json`, `check`, `id`, a ref, a temporary); or in what
     inflates from any file of a bare repository (a pack without its `.idx` included)."""
+    __tracebackhide__ = True
     forms = _forms(text)
 
     def has(data: bytes) -> bool:

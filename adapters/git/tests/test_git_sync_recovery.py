@@ -145,6 +145,7 @@ class _Lab:
     def open(self, top: Path, index: int, **runners: Git) -> GitStore:
         """Clone `index` of the copy `top` reopened at its copied path, with its link as its
         remote; a store with no commit yet passes the first clone's secret."""
+        __tracebackhide__ = True
         root = top / f"kb-{index}"
         secret = None if os.path.lexists(root / META) else _secret_of(top / "kb-0")
         return GitStore(

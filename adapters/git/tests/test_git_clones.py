@@ -380,6 +380,7 @@ _LANDED = ("after_the_moving_journal", "after_the_last_update_ref", "before_the_
 def _update_refs_of_a_clone(tmp_path: Path, embedder: FakeEmbedder, clock: FakeClock) -> int:
     """How many `update-ref` calls the clone of `tmp_path / "remote"` runs, counted by a
     recording Git on a copy of the remote."""
+    __tracebackhide__ = True
     copy = _directory(tmp_path / "copy")
     shutil.copytree(tmp_path / "remote", copy / "remote", symlinks=True)
     os.symlink("remote", copy / "remote-1")
