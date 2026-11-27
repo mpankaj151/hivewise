@@ -2,9 +2,11 @@
 what it removed survives anywhere in git."""
 
 import os
+import random
 import re
 import shutil
 import time
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -582,3 +584,42 @@ def test_a_journal_without_its_rewrite_key_is_refused(tmp_path: Path, git: Git) 
     held = ZEBRA in _objects(git, scope)
     assert not held
     _rewritten(git, root)
+
+
+def _inflated_at_every_offset(path: Path) -> bytes:
+    """`_inflated` as it was before the header gate (final review I-4): every offset tried,
+    each on a copy of the file's tail. The reference the gated one must equal."""
+    data = path.read_bytes()
+    found: list[bytes] = []
+    for i in range(len(data)):
+        try:
+            found.append(zlib.decompressobj().decompress(data[i:]))
+        except zlib.error:
+            continue
+    return b"".join(found)
+
+
+def test_inflated_is_what_every_offset_inflates(tmp_path: Path, git: Git) -> None:
+    rng = random.Random(7)
+    parts: list[bytes] = []
+    for n in range(24):
+        parts.append(rng.randbytes(rng.randint(1, 300)))  # noise between the streams
+        text = f"record {n} zebrafish claim {n} ".encode() * rng.randint(1, 30)
+        parts.append(zlib.compress(text, n % 10))  # every level: each header form zlib writes
+        if n % 4 == 0:
+            parts.append(zlib.compress(text)[: rng.randint(2, 20)])  # a stream cut short
+        if n % 5 == 0:
+            parts.append(bytes([0x78, 0xBB]) + rng.randbytes(40))  # a header asking a dictionary
+    sample = tmp_path / "sample"
+    sample.write_bytes(b"".join(parts))
+    root = _root(tmp_path)
+    scope = _two_batches(RepoSet(root, git))
+    saved = _save_pack(git, scope)  # a real pack, as `_held` meets one
+    packs = [sample, *(tmp_path / name for name in saved if name.endswith(".pack"))]
+    for name, data in saved.items():
+        (tmp_path / name).write_bytes(data)
+    assert len(packs) == 2
+    for path in packs:
+        expected = _inflated_at_every_offset(path)
+        assert ZEBRA in expected  # the control: the sample and the pack inflate the mark
+        assert _inflated(path) == expected

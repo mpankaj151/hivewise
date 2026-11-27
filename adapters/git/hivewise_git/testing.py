@@ -211,12 +211,19 @@ def _after_moves() -> Callable[[int, Path, tuple[str, ...]], bool]:
 
 def _inflated(path: Path) -> bytes:
     """What inflates at every offset of a file's bytes: a pack's objects, read without its
-    `.idx`."""
+    `.idx`. Only an offset that starts a valid RFC 1950 header is tried (CM 8, CINFO at most
+    7, the check bits), since `decompressobj()` refuses any other before it inflates a byte,
+    and no offset's tail is copied: what it returns is what trying every offset returns
+    (pinned by `test_inflated_is_what_every_offset_inflates`), without the quadratic cost."""
     data = path.read_bytes()
+    view = memoryview(data)
     found: list[bytes] = []
-    for i in range(len(data)):
+    for i in range(len(data) - 1):
+        cmf, flg = data[i], data[i + 1]
+        if cmf & 0x0F != 8 or cmf >> 4 > 7 or ((cmf << 8) | flg) % 31:
+            continue
         try:
-            found.append(zlib.decompressobj().decompress(data[i:]))
+            found.append(zlib.decompressobj().decompress(view[i:]))
         except zlib.error:
             continue
     return b"".join(found)

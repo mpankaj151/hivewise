@@ -666,8 +666,10 @@ def _rewrite_fixture(
 
 
 def _nowhere(top: Path, git: Git) -> bool:
-    """Whether MARK is in no clone of the copy and not at its remote."""
-    return not any(_held(path, git, MARK) for path in top.glob("kb-*")) and not _remote_held(
+    """Whether MARK is in no numbered clone of the copy (`kb-<n>`) and not at its remote.
+    `kb-new` is left out: `_whole` clones it from the remote just before, and nothing writes
+    to it after, so all it holds came from the remote, which `_remote_held` reads whole."""
+    return not any(_held(path, git, MARK) for path in top.glob("kb-[0-9]*")) and not _remote_held(
         top / "remote", git, MARK
     )
 
