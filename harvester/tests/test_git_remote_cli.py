@@ -27,10 +27,11 @@ from hivewise_git.repos import RepoSet
 from hivewise_git.store import DIVERGED, SECRET_NEEDED, UNPUSHED, GitStore
 from hivewise_git.sync import Sync
 from hivewise_git.testing import _bare_hook, _bare_main_of, _secret_of
-from hivewise_harvester.cli import app
+from hivewise_harvester.cli import NO_DEVICE_KEY_YET, app
 from hivewise_harvester.cli._common import REMOTE_LEAVES
 from hivewise_harvester.cli.export_cmd import BLOCKED_EXPORT
 from hivewise_harvester.cli.store_cmd import DISCARDED, NEEDS_A_REMOTE, RECLONED
+from hivewise_harvester.keys import DEVICE_KEY_FILENAME
 from hivewise_harvester.solo import open_solo
 
 runner = CliRunner()
@@ -243,6 +244,41 @@ def test_init_seeds_a_remote_and_a_second_init_clones_it(
     written = tomllib.loads((tmp_path / "three" / CONFIG_FILENAME).read_text())
     assert written["store"]["remote"] == str(tmp_path / "remote3")
     assert (tmp_path / "remote3" / "root").is_dir()
+
+
+def _remote_keys(remote: Path) -> list[str]:
+    """The key records the remote's root holds at its `main`: each `keys/` path of its tree."""
+    git = Git(remote.parent / "keys-home")
+    listed = git.run(remote / "root", "ls-tree", "-r", "--name-only", "main", bare=True)
+    return [path for path in listed.stdout.decode().splitlines() if "/keys/" in f"/{path}"]
+
+
+def test_init_with_a_remote_enrols_no_device_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:  # final review I-3: no key for the placeholder person `solo` reaches the remote
+    remote = _directory(tmp_path / "remote")
+    one, two = tmp_path / "one", tmp_path / "two"
+    for d in (one, two):
+        if d == two:
+            _cloned_with(monkeypatch, one / "kb-store")
+        code, out, err = run("init", "--adapter", "git", "--remote", str(remote), "--dir", str(d))
+        assert code == 0
+        assert NO_DEVICE_KEY_YET in out.splitlines()
+        assert not (d / DEVICE_KEY_FILENAME).exists()
+        store = _store(d)
+        try:
+            assert store.snapshot().keys == []
+        finally:
+            store.close()
+        assert _remote_keys(remote) == []
+    monkeypatch.delenv(VARIABLE)
+    # The control: the first signing command enrols one, and the same check finds it.
+    _added(CLAIM, one)
+    assert (one / DEVICE_KEY_FILENAME).exists()
+    assert len(_remote_keys(remote)) == 1
+    # Without a remote, kb init enrols one as before.
+    _init(tmp_path / "plain")
+    assert (tmp_path / "plain" / DEVICE_KEY_FILENAME).exists()
 
 
 def test_a_clone_without_the_secret_names_the_variable(

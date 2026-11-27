@@ -196,6 +196,15 @@ def _problems(exc: ValidationError) -> str:
     )
 
 
+# `kb init --remote`'s line in place of the device key's: a clone's `[solo]` table is copied
+# after its init, so a key enrolled then would be the placeholder person `solo`'s, pushed to
+# every clone (final review I-3). The first signing command enrols the key.
+NO_DEVICE_KEY_YET = (
+    "no device key yet: the first kb add, kb review accept or kb key list enrols one for "
+    "the [solo] person kb.toml names then"
+)
+
+
 def _refuse_init(message: str) -> NoReturn:
     typer.echo(message, err=True)
     raise typer.Exit(1)
@@ -220,7 +229,8 @@ def init(
 ) -> None:
     """Create kb.toml, an empty store and this device's signing key in DIRECTORY. With
     --remote, the git store seeds that directory when it is empty, or clones the store it
-    holds, given its KB secret in the variable [store] secret_env names."""
+    holds, given its KB secret in the variable [store] secret_env names, and no key is
+    enrolled: the first signing command enrols it, for the [solo] person copied by then."""
     path = directory / CONFIG_FILENAME
     if path.exists():
         _refuse_init(f"{path} already exists; refusing to overwrite")
@@ -247,6 +257,10 @@ def init(
     path.write_text(text)
 
     def body(solo: Solo) -> int:
+        if remote is not None:  # no key for the placeholder `[solo]` (NO_DEVICE_KEY_YET)
+            typer.echo(f"initialised {path} and {directory / solo.config.store.path}")
+            typer.echo(NO_DEVICE_KEY_YET)
+            return 0
         _, record = ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))
         typer.echo(f"initialised {path} and {directory / solo.config.store.path}")
         typer.echo(f"device key {record.key_id} in {directory / DEVICE_KEY_FILENAME}")
