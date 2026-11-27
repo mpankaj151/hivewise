@@ -22,6 +22,7 @@ import pytest
 
 import hivewise_git.git
 import hivewise_git.repos
+import hivewise_git.store
 from hivewise_core.errors import StoreError
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.portable import layout
@@ -41,9 +42,9 @@ from hivewise_core.schema import Item, Source, Status, content_hash, new_item_id
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.testing.factories import ALICE, SOLO, T0, FakeClock, make_item, make_key
 from hivewise_git.git import Git, GitError
-from hivewise_git.repos import JOURNAL, LOCAL, MAIN, RepoSet
+from hivewise_git.repos import CANNOT_WRITE, JOURNAL, LOCAL, MAIN, RepoSet
 from hivewise_git.store import DIVERGED, GitStore, SyncState
-from hivewise_git.sync import Sync, read_sync
+from hivewise_git.sync import Sync, SyncFile, read_sync
 from hivewise_git.testing import (
     CrashingGit,
     _bare_main_of,
@@ -414,6 +415,51 @@ def test_a_vote_on_one_item_from_each_clone_conflicts(
         ),
     )
     assert b.sync() == SyncState(True, "conflict", "ok")
+
+
+@pytest.mark.parametrize("case", ["conflict", "stale"])
+def test_a_write_whose_block_cannot_be_recorded_commits_nothing(
+    tmp_path: Path,
+    embedder: FakeEmbedder,
+    clock: FakeClock,
+    closing: ExitStack,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:  # final review I-2: the `blocked` mark is never dropped before a write
+    kb1 = tmp_path / "kb-1"
+    a, b = _pair(tmp_path, embedder, clock, closing)
+    if case == "conflict":
+        _trusted(tmp_path, a, b)
+    else:
+        f, _ = _forgotten(tmp_path, a, b)
+        _diverge(
+            tmp_path,
+            a,
+            b,
+            lambda s: s.insert([make_item(claim="Unpushed under a rewrite.")], actor="ingest"),
+            lambda s: s.forget(f.core.id, actor="p1"),
+        )
+    real = hivewise_git.store.write_sync
+    refused_marks: list[str] = []
+
+    def failing(root: Path, state: SyncFile) -> None:
+        if state.blocked is not None:  # only the mark fails: ENOSPC on its temporary file
+            refused_marks.append(state.blocked)
+            raise StoreError(CANNOT_WRITE)
+        real(root, state)
+
+    monkeypatch.setattr(hivewise_git.store, "write_sync", failing)
+    before = _tips(kb1)
+    z = make_item(claim="Never committed on a clone that must be read-only.")
+    with pytest.raises(StoreError) as refused:
+        b.insert([z], actor="ingest")
+    assert refused_marks == [case]  # the control: the mark was tried, and failed
+    assert str(refused.value) == DIVERGED
+    assert _tips(kb1) == before
+    assert b.get(z.core.id, SOLO) is None
+    assert read_sync(kb1).blocked is None
+    monkeypatch.undo()
+    assert b.sync().blocked == case  # once the file can be written, the next sync marks it
 
 
 # --- the export row a blocked clone takes (ruling M5b2b-R3-1) -------------------------------

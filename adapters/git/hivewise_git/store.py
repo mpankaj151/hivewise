@@ -445,12 +445,31 @@ class GitStore:
     def _record(self, **update: object) -> None:
         """`local/sync.json` with `update` applied, written only when that changes it. A
         failure to read or write it is dropped: a sync failure never fails a write that
-        stands, and the next synchronise records again."""
+        stands, and the next synchronise records again. `blocked` is never recorded here
+        (`_block`)."""
         with suppress(StoreError):
-            state = read_sync(self._root)
-            changed = state.model_copy(update=update)
-            if changed != state:
-                write_sync(self._root, changed)
+            self._update_sync(**update)
+
+    def _update_sync(self, **update: object) -> None:
+        """`local/sync.json` with `update` applied, written only when that changes it; a
+        StoreError passes."""
+        state = read_sync(self._root)
+        changed = state.model_copy(update=update)
+        if changed != state:
+            write_sync(self._root, changed)
+
+    def _block(self, word: Blocked, *, write: bool) -> None:
+        """`blocked = word`, written with no suppression: rule 1's second look reads the file
+        this writes, so a mark that was dropped would let a write commit on a clone that must
+        be read-only (U2b-1, U2b-2). When it cannot be written: before a write (`write`),
+        DIVERGED is raised, before anything is written; otherwise "failed" is recorded, as
+        `_record` records, and the next synchronise marks the store again."""
+        try:
+            self._update_sync(blocked=word)
+        except StoreError:
+            if write:
+                raise StoreError(DIVERGED) from None
+            self._record(last="failed")
 
     @contextmanager
     def _remote_held(self, sync: Sync) -> Iterator[None]:
@@ -509,7 +528,7 @@ class GitStore:
                 self._record(last=_word(entered))
                 yield False
                 return
-            online = self._follow(sync, before_write=write, seed=seed)
+            online = self._follow(sync, before_write=write, seed=seed, export=export)
             # Rule 1 again: a write whose own synchronise has just blocked the store.
             if write and not export and read_sync(self._root).blocked is not None:
                 raise StoreError(DIVERGED)
@@ -525,9 +544,11 @@ class GitStore:
             self._record(last=_word(error))
         return None
 
-    def _follow(self, sync: Sync, *, before_write: bool, seed: bool) -> bool:
+    def _follow(self, sync: Sync, *, before_write: bool, seed: bool, export: bool = False) -> bool:
         """Rules 3 to 5 inside the remote's lock, for a store with a commit; whether the store
-        goes on with the remote."""
+        goes on with the remote. `export` is the export's own audit row, which a blocked
+        store still takes (ruling M5b2b-R3-1), so a `blocked` mark that cannot be written
+        refuses every write but that one (`_block`)."""
         standing = self._standing(sync)  # rule 3
         if standing is None:
             return False
@@ -544,10 +565,18 @@ class GitStore:
             self._record(last="secret")  # the word alone: nothing else of the file changes
             return False
         self._record(last="ok")
-        return self._by_standing(sync, standing, before_write=before_write, seed=seed)
+        return self._by_standing(
+            sync, standing, before_write=before_write, seed=seed, export=export
+        )
 
     def _by_standing(
-        self, sync: Sync, standing: Standing, *, before_write: bool, seed: bool
+        self,
+        sync: Sync,
+        standing: Standing,
+        *,
+        before_write: bool,
+        seed: bool,
+        export: bool = False,
     ) -> bool:
         """Rule 5 from `standing`; whether the store goes on with the remote. The `ahead` row
         goes round again, taking the standing again after a `Moved`, so it ends after at most
@@ -578,7 +607,7 @@ class GitStore:
                 if rebases > PUSH_TRIES:
                     self._record(last="failed")
                     return False
-                if not self._rebase(sync, before_write=before_write):
+                if not self._rebase(sync, before_write=before_write, export=export):
                     return False
                 again = self._standing(sync)  # step 6: the standing again, now `ahead`
                 if again is None:
@@ -586,7 +615,7 @@ class GitStore:
                 standing = again
                 continue
             if standing == "stale":
-                self._record(blocked="stale")
+                self._block("stale", write=before_write and not export)
                 return False
             if standing == "missing" and seed:
                 return self._seed_missing(sync)
@@ -646,10 +675,12 @@ class GitStore:
         self._record(last="failed")
         return False
 
-    def _rebase(self, sync: Sync, *, before_write: bool) -> bool:
+    def _rebase(self, sync: Sync, *, before_write: bool, export: bool = False) -> bool:
         """The `diverged` row (Task 10): the backlog replayed onto the remote's tip
         (`_replay`), then `_reload()`; whether it committed. A refusal (`conflict` at step 2,
-        `rules` at steps 3 and 4) is recorded as `blocked`, kept until `kb store reclone`. A
+        `rules` at steps 3 and 4) is recorded as `blocked`, kept until `kb store reclone`, a
+        mark that cannot be written raising DIVERGED before any write but the export's row
+        (`_block`). A
         StoreError of steps 1 and 5 is never a refusal and never sets `blocked`: handled as
         `_pull` handles a pull's (REMOTE_DAMAGED, or REMOTE_UNREACHABLE for a remote gone
         inside the block, is recorded and the store goes on without the remote; any other is
@@ -663,7 +694,7 @@ class GitStore:
             failed = error
         if failed is None:
             if refused is not None:
-                self._record(blocked=refused)
+                self._block(refused, write=before_write and not export)
                 return False
             self._reload()
             return True
