@@ -591,6 +591,24 @@ def test_a_remote_needs_the_git_adapter(tmp_path: Path) -> None:
         assert (store.adapter, store.remote) == (adapter, None)
 
 
+def test_init_writes_the_remote_as_a_toml_string(tmp_path: Path) -> None:
+    # The value comes back as given: a space, a quote, a backslash and a control character
+    # are escaped, never written raw.
+    for remote in ('/srv/a dir/it\'s "here"', "/srv/back\\slash", "/srv/tab\u0009and\u007fdel"):
+        (tmp_path / CONFIG_FILENAME).write_text(default_config_toml("git", remote=remote))
+        store = load_config(tmp_path).store
+        assert (store.adapter, store.remote) == ("git", remote)
+    text = default_config_toml("git")
+    assert not any(line.startswith("remote") for line in text.splitlines())
+    assert load_config_text(tmp_path, text).store.remote is None
+
+
+def load_config_text(directory: Path, text: str) -> Config:
+    """`text` as the kb.toml in `directory`, loaded."""
+    (directory / CONFIG_FILENAME).write_text(text)
+    return load_config(directory)
+
+
 def test_questions_settings_default_and_validate(tmp_path: Path) -> None:
     (tmp_path / CONFIG_FILENAME).write_text(default_config_toml())
     cfg = load_config(tmp_path)

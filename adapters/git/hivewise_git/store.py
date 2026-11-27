@@ -104,6 +104,7 @@ from hivewise_git.sync import (
     Last,
     Standing,
     Sync,
+    SyncFile,
     read_sync,
     write_sync,
 )
@@ -123,6 +124,7 @@ CLOSED = "the git store is closed"
 DIVERGED = "the git store has diverged from its remote; run kb store reclone"
 SECRET_NEEDED = "the git remote holds a store; cloning it needs its KB secret"
 SECRET_MISMATCH = "the KB secret does not match the git remote's"
+UNPUSHED = "the git store holds changes its remote lacks; pass --discard-unpushed to drop them"
 
 _DIR_MODE = 0o700
 _SECRET_BYTES = 4096
@@ -939,6 +941,80 @@ class GitStore:
             return None
         state = read_sync(self._root)
         return SyncState(self._repos.tip("") != state.base, state.blocked, state.last)
+
+    def reclone(self, *, discard_unpushed: bool = False) -> None:
+        """The store made the remote's again, under the store's lock, its exclusive lock and
+        the remote's (`_recloned`), then loaded again: the way out of a blocked store (U2b-1,
+        U2b-2), and the operator's explicit adoption of the remote at the path, a rebuilt one
+        among them (ruling M5b2b-R13-1). It runs no synchronise and no linking batch first
+        (ruling M5b2b-R8-1). ValueError with no remote."""
+        sync = self._sync
+        if sync is None:
+            raise ValueError("the git store has no remote")
+        with self._mutex:
+            if self._in_batch:
+                raise StoreError("batches do not nest")
+            with self._lock_of().exclusive():
+                self._refresh_write()
+                with self._remote_held(sync):
+                    self._recloned(sync, discard_unpushed=discard_unpushed)
+                    self._reload()
+
+    def _recloned(self, sync: Sync, *, discard_unpushed: bool) -> None:
+        """`reclone`'s work inside both locks. The remote must have an identity
+        (REMOTE_UNREACHABLE otherwise: an empty directory is never recloned from); one that is
+        not the binding is bound (`Sync.bind`, before any git call in the remote) only when the
+        remote's check is this secret's (SECRET_MISMATCH otherwise). Then `settle()`; the
+        remote's root R (REMOTE_UNREACHABLE without one) and its check again. A local root
+        that is neither `base` nor R is UNPUSHED without `discard_unpushed`, nothing changed
+        but that binding. Every pinned scope must be at its pin at the remote (REMOTE_DAMAGED).
+        Then one rewrite onto R and its pins, dropping each local scope R does not pin, whose
+        journal carries the new sync record (`base` R, `blocked` cleared, ruling M5b2b-R15-1);
+        with nothing to fetch or drop, the record alone."""
+        remote = sync.remote
+        identity = remote.identity()
+        if identity is None:
+            raise StoreError(REMOTE_UNREACHABLE)
+        mine = secret_check(self._read_secret())
+        if identity != read_sync(self._root).remote:
+            found = remote.check()
+            if found is None or not same_check(found, mine):
+                raise StoreError(SECRET_MISMATCH)
+            sync.bind(identity)
+        remote.settle()
+        theirs = remote.tip("")
+        if theirs is None:
+            raise StoreError(REMOTE_UNREACHABLE)
+        check = remote.check()
+        if check is None or not same_check(check, mine):
+            raise StoreError(SECRET_MISMATCH)
+        local = self._repos.tip("")
+        if local not in (sync.current().base, theirs) and not discard_unpushed:
+            raise StoreError(UNPUSHED)
+        pins = remote.pins(theirs)
+        for repo, pin in sorted(pins.items()):
+            if remote.tip(repo) != pin:
+                raise StoreError(REMOTE_DAMAGED)
+        onto = {
+            repo: Fetched(remote.directory(repo), tip)
+            for repo, tip in {"": theirs, **pins}.items()
+            if self._repos.tip(repo) != tip
+        }
+        drop = sorted(set(self._repos._scope_tips()) - set(pins))
+        record = SyncFile(base=theirs, check=check, remote=identity)
+        if not onto and not drop:
+            write_sync(self._root, record)
+            return
+        self._repos.commit(
+            batch_name(next_sequence(self._names), secrets.token_hex(4)),
+            {},
+            (),
+            at=self._clock(),
+            rewrite=True,
+            onto=onto,
+            drop=drop,
+            sync_record=record.model_dump(),
+        )
 
     # --- loading -------------------------------------------------------------------------
 

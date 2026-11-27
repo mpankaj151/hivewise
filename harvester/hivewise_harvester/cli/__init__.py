@@ -1,6 +1,6 @@
 """The kb command line: init, add, search, status, forget, erasure, brief, serve, server,
 worker, enrol, push, harvest, review, hook, key, disputes, rule, feedback, confirm, retract,
-ask, questions, export and import."""
+ask, questions, export, import and store."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import re
 import secrets
 import sys
 import time
+import tomllib
 from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -21,10 +22,13 @@ from urllib.parse import urlsplit
 import httpx
 import typer
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from pydantic import ValidationError
 
 from hivewise_core import review
 from hivewise_core.config import (
     CONFIG_FILENAME,
+    Config,
+    StoreConfig,
     build_classifier,
     default_config_toml,
     load_config,
@@ -96,6 +100,7 @@ from hivewise_harvester.cli.export_cmd import export_command
 from hivewise_harvester.cli.import_cmd import import_command
 from hivewise_harvester.cli.questions_cmd import kb_ask_command, questions_app
 from hivewise_harvester.cli.review_cmd import _expire, review_app, write_line
+from hivewise_harvester.cli.store_cmd import remote_report, store_app
 from hivewise_harvester.cli.team_cmd import (
     _echo_report,
     _message_line,
@@ -150,7 +155,12 @@ from hivewise_harvester.remote import (
     sync_tombstones,
     usable_session,
 )
-from hivewise_harvester.solo import Solo, rewrite_solo_identity, set_team_server_url
+from hivewise_harvester.solo import (
+    Solo,
+    rewrite_solo_identity,
+    set_team_server_url,
+    store_blocked,
+)
 
 __all__ = ["app", "write_line"]
 
@@ -170,8 +180,25 @@ app.command(name="ask")(kb_ask_command)
 app.add_typer(questions_app, name="questions")
 app.command(name="export")(export_command)
 app.command(name="import")(import_command)
+app.add_typer(store_app, name="store")
 hook_app = typer.Typer(help="Hooks an agent harness runs.", no_args_is_help=True)
 app.add_typer(hook_app, name="hook")
+
+
+def _problems(exc: ValidationError) -> str:
+    """A ValidationError's problems as load_config builds them, never a value
+    (`errors(include_input=False)`); a model-level problem is its message alone."""
+    return "; ".join(
+        f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+        if error["loc"]
+        else error["msg"]
+        for error in exc.errors(include_input=False)
+    )
+
+
+def _refuse_init(message: str) -> NoReturn:
+    typer.echo(message, err=True)
+    raise typer.Exit(1)
 
 
 @app.command()
@@ -180,15 +207,44 @@ def init(
         Literal["sqlite", "git"],
         typer.Option(help="The store: a SQLite file, or a git store (the git extra)"),
     ] = "sqlite",
+    remote: Annotated[
+        str | None,
+        typer.Option(
+            "--remote",
+            help="With --adapter git, an existing directory to keep the store's remote in: "
+            "seeded when empty, cloned (with the KB secret) when it holds a store",
+            show_default=False,
+        ),
+    ] = None,
     directory: DirOption = Path("."),
 ) -> None:
-    """Create kb.toml, an empty store and this device's signing key in DIRECTORY."""
+    """Create kb.toml, an empty store and this device's signing key in DIRECTORY. With
+    --remote, the git store seeds that directory when it is empty, or clones the store it
+    holds, given its KB secret in the variable [store] secret_env names."""
     path = directory / CONFIG_FILENAME
     if path.exists():
-        typer.echo(f"{path} already exists; refusing to overwrite", err=True)
-        raise typer.Exit(1)
+        _refuse_init(f"{path} already exists; refusing to overwrite")
+    if remote is not None:
+        if adapter != "git":
+            _refuse_init("--remote needs --adapter git")
+        # The value as typed, first: made absolute, a URL's `//` would collapse (Task 2).
+        try:
+            StoreConfig(adapter="git", remote=remote)
+        except ValidationError as exc:
+            _refuse_init(f"kb init: {_problems(exc)}")
+        # Against the shell's directory, never resolved, so a link stays a link.
+        remote = os.path.abspath(remote)
+        if not os.path.isdir(remote):
+            _refuse_init("--remote must be an existing directory; make it first")
+    text = default_config_toml(adapter, remote=remote)
+    try:
+        Config.model_validate(tomllib.loads(text))
+    except ValidationError as exc:
+        _refuse_init(f"kb init: {_problems(exc)}")
+    except tomllib.TOMLDecodeError:
+        _refuse_init("kb init: --remote cannot be written to kb.toml")
     directory.mkdir(parents=True, exist_ok=True)
-    path.write_text(default_config_toml(adapter))
+    path.write_text(text)
 
     def body(solo: Solo) -> int:
         _, record = ensure_device_key(solo, notify=lambda line: typer.echo(line, err=True))
@@ -456,7 +512,8 @@ def status(
         # disputes reported without one are those routing finds no one for now. The context
         # classifies nothing, so it has no spend to keep.
         context = team.ingest_context(solo, build_classifier(solo.config))
-        reroute_open_disputes(solo.store, context=context, actor=solo.person_id)
+        if not store_blocked(solo.store):  # a blocked store writes nothing (M5b2b-R8-1)
+            reroute_open_disputes(solo.store, context=context, actor=solo.person_id)
         # Contested items with no eligible listed expert are an admin's, who can retract
         # them: a fallback owner from routing can only confirm (spec Data flows > Feedback).
         unlisted = (
@@ -575,6 +632,10 @@ def status(
                 else harvested.tombstones_until.isoformat()
             ),
         }
+        # A git store with a remote: where it stands, as fixed words (never a path).
+        git_remote = remote_report(solo)
+        if git_remote is not None:
+            report["git_remote"] = git_remote[1]
         if as_json:
             typer.echo(json.dumps(report, indent=2))
             return _server_failure(solo, server)
@@ -604,6 +665,8 @@ def status(
             f"{queue['expired']} expired"
         )
         typer.echo("text leaves this machine: " + ("; ".join(leaves) if leaves else "no"))
+        if git_remote is not None:
+            typer.echo(git_remote[0])
         if remote:
             signed = report["signed_in"]
             typer.echo(

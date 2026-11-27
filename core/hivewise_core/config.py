@@ -520,15 +520,36 @@ def missing_transport_section(config: Config) -> str | None:
 _INIT_STORE_PATHS: dict[str, str] = {"sqlite": "kb.sqlite", "git": "kb-store"}
 
 
-def default_config_toml(adapter: Literal["sqlite", "git"] = "sqlite") -> str:
+def toml_string(value: str) -> str:
+    """`value` as a TOML basic string: a backslash and a quote escaped, and every control
+    character TOML refuses raw (U+0000 to U+001F but tab, and U+007F) as a `\\u` escape."""
+    escaped = "".join(
+        "\\\\"
+        if char == "\\"
+        else '\\"'
+        if char == '"'
+        else f"\\u{ord(char):04x}"
+        if (ord(char) < 0x20 and char != "\t") or ord(char) == 0x7F
+        else char
+        for char in value
+    )
+    return f'"{escaped}"'
+
+
+def default_config_toml(
+    adapter: Literal["sqlite", "git"] = "sqlite", *, remote: str | None = None
+) -> str:
     """The kb.toml `kb init` writes. For `"git"` only the `[store]` `adapter` and `path`
-    lines differ: the git store is the directory `kb-store`."""
+    lines differ: the git store is the directory `kb-store`. A `remote` is written as given,
+    a TOML basic string, as `[store] remote`; with none there is no such line."""
+    remote_line = "" if remote is None else f"remote = {toml_string(remote)}\n"
     return (
         "# Hivewise configuration. See docs/superpowers/specs for what each role does.\n"
         "[store]\n"
         f'adapter = "{adapter}"\n'
         f'path = "{_INIT_STORE_PATHS[adapter]}"\n'
-        'dsn_env = "HIVEWISE_PG_DSN"  # environment variable holding the Postgres DSN when '
+        + remote_line
+        + 'dsn_env = "HIVEWISE_PG_DSN"  # environment variable holding the Postgres DSN when '
         'adapter = "postgres"\n'
         'app_role = "hivewise_app"  # one role per deployment when several share a Postgres '
         "cluster\n"

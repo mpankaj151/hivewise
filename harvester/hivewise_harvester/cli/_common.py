@@ -27,7 +27,7 @@ from hivewise_harvester.harvest import load_status, save_status
 from hivewise_harvester.keys import is_enrolled
 from hivewise_harvester.push import PushReport, push_all
 from hivewise_harvester.remote import Remote, RemoteError, open_remote, remote_mode
-from hivewise_harvester.solo import Solo, open_solo
+from hivewise_harvester.solo import Solo, open_solo, store_blocked
 
 DirOption = Annotated[
     Path, typer.Option("--dir", help="Directory holding kb.toml", show_default=False)
@@ -49,7 +49,10 @@ def _ensure_solo_person(solo: Solo) -> None:
     install's, or a member's self-erasure), before any command writes under them: no later
     `put_key` (`ensure_device_key`) or `put_candidate` calls `ensure_person` first, and the
     store refuses an erased id (ruling R10-2). On the team store it never re-creates: there
-    the `[solo]` person is a server person."""
+    the `[solo]` person is a server person. On a blocked git store it re-creates nothing:
+    the way-out commands write nothing first (ruling M5b2b-R8-1)."""
+    if store_blocked(solo.store):
+        return
     if not solo.on_team_store and solo.store.is_erased(solo.person_id):
         team.ensure_person(solo)
 

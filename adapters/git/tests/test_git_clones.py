@@ -28,7 +28,7 @@ import hivewise_git.repos
 from hivewise_core.errors import EmbedderMismatch, StoreError
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import FakeEmbedder
-from hivewise_core.schema import Item, Status
+from hivewise_core.schema import Item, Scope, Status
 from hivewise_core.store import SEARCH_MAX, SearchQuery
 from hivewise_core.testing.factories import SOLO, T0, FakeClock, make_item
 from hivewise_core.testing.portability import seed_everything
@@ -39,6 +39,7 @@ from hivewise_git.repos import CANNOT_WRITE, DAMAGED, JOURNAL, LOCAL, MAIN, SECR
 from hivewise_git.store import (
     SECRET_MISMATCH,
     SECRET_NEEDED,
+    UNPUSHED,
     GitStore,
     SyncState,
 )
@@ -61,6 +62,7 @@ from hivewise_git.testing import (
 MARK = "FORGOTTEN zebrafish claim"
 PLATFORM = "scopes/team/platform"
 PLANTED = "items/01ARZ3NDEKTSV4RRFFQ69G5FZZ.md"  # a path of the layout, holding no record
+EXTRA = Scope(kind="team", id="extra")  # a scope only a blocked clone holds
 
 
 @pytest.fixture
@@ -1149,3 +1151,278 @@ def test_a_store_without_a_remote_is_as_before(
     assert store.sync_state() is None
     store.insert([make_item(claim="Written with no remote.")], actor="ingest")
     assert not (root / LOCAL / "sync.json").exists()
+
+
+# --- the reclone (Task 11) ---------------------------------------------------------------------
+
+
+def _conflicted(
+    top: Path,
+    embedder: FakeEmbedder,
+    clock: FakeClock,
+    closing: ExitStack,
+    *,
+    extra: tuple[Item, ...] = (),
+) -> tuple[GitStore, GitStore, Item, Item]:
+    """Two clones under `top` blocked as Task 10's conflict case: one item on both, then b,
+    offline, sets its trust to 0.2 and inserts y (claim MARK) and `extra`; a sets it to 0.9,
+    pushed; b's sync refuses the rebase. The item and y."""
+    top.mkdir(exist_ok=True)
+    a, b = _clones(top, embedder, clock)
+    _kept(closing, a, b)
+    item = make_item(claim="Both clones change this record.")
+    y = make_item(claim=MARK)
+    a.insert([item], actor="ingest")
+    b.sync()
+    with _offline(top, 1):
+        b.update_state(item.core.id, trust=0.2, actor="p0")
+        b.insert([y, *extra], actor="ingest")
+    a.update_state(item.core.id, trust=0.9, actor="p0")
+    assert b.sync() == SyncState(True, "conflict", "ok")
+    return a, b, item, y
+
+
+def test_a_reclone_drops_unpushed_work_only_when_told(
+    tmp_path: Path, git: Git, embedder: FakeEmbedder, clock: FakeClock, closing: ExitStack
+) -> None:
+    kb1 = tmp_path / "kb-1"
+    a, b, _, y = _conflicted(tmp_path, embedder, clock, closing)
+    before = _tips(kb1)
+    with pytest.raises(StoreError) as refused:
+        b.reclone()
+    assert str(refused.value) == UNPUSHED
+    assert _tips(kb1) == before
+    assert b.sync_state() == SyncState(True, "conflict", "ok")
+    held = _held(kb1, git, MARK)
+    assert held  # the control: y is there before
+    assert y.core.id in _index_ids(kb1)  # the control: and has its row
+    b.reclone(discard_unpushed=True)
+    assert b.sync_state() == SyncState(False, None, "ok")
+    assert b.snapshot() == a.snapshot()
+    held = _held(kb1, git, MARK)
+    assert not held
+    assert y.core.id not in _index_ids(kb1)
+    assert _tips(kb1) == _remote_tips(tmp_path / "remote")
+    b.insert([make_item(claim="Written after the reclone.")], actor="ingest")
+    assert b.sync_state() == SyncState(False, None, "ok")
+    assert _remote_tips(tmp_path / "remote") == _tips(kb1)
+
+
+def test_a_reclone_adopts_a_rebuilt_remote_and_never_an_empty_directory(
+    tmp_path: Path, embedder: FakeEmbedder, clock: FakeClock, closing: ExitStack
+) -> None:  # ruling M5b2b-R13-1
+    kb0, kb1 = tmp_path / "kb-0", tmp_path / "kb-1"
+    a, b = _pair(tmp_path, embedder, clock, closing)
+    a.insert([make_item(claim="Held by both clones.")], actor="ingest")
+    assert b.sync() == SyncState(False, None, "ok")
+    assert _tips(kb0) == _tips(kb1)
+    empty = _directory(tmp_path / "E")
+    _point(tmp_path / "remote-1", "E")
+    before = read_sync(kb1)
+    with pytest.raises(StoreError) as refused:
+        b.reclone(discard_unpushed=True)
+    assert str(refused.value) == REMOTE_UNREACHABLE
+    assert sorted(os.listdir(empty)) == ["lock"]
+    assert read_sync(kb1) == before
+
+    rebuilt = _directory(tmp_path / "N")
+    _point(tmp_path / "remote-0", "N")
+    assert a.sync(seed=True) == SyncState(False, None, "ok")  # U2b-3's rebuild
+    identity = _identity(rebuilt)
+    assert identity is not None and identity != before.remote
+    _point(tmp_path / "remote-1", "N")
+    state = b.sync()
+    assert state is not None and state.blocked == "stale"
+    b.reclone()  # no flag: b's root is N's, so nothing is unpushed
+    assert read_sync(kb1).remote == identity
+    assert b.snapshot() == a.snapshot()
+    assert b.sync_state() == SyncState(False, None, "ok")
+
+
+def test_a_reclone_removes_a_scope_the_remote_lacks(
+    tmp_path: Path, embedder: FakeEmbedder, clock: FakeClock, closing: ExitStack
+) -> None:
+    kb1 = tmp_path / "kb-1"
+    extra = make_item(claim="Only the blocked clone holds this scope.", scope=EXTRA)
+    _, b, _, _ = _conflicted(tmp_path, embedder, clock, closing, extra=(extra,))
+    assert (kb1 / "scopes" / "team" / "extra" / ".git").is_dir()  # the control
+    b.reclone(discard_unpushed=True)
+    assert not os.path.lexists(kb1 / "scopes" / "team" / "extra")
+    assert b.get(extra.core.id, SOLO) is None
+    assert b.sync_state() == SyncState(False, None, "ok")
+
+
+def _stood(root: Path, git: Git, before: str | None) -> bool:
+    """Whether the killed commit stood: a `moving` journal, or none and the root moved."""
+    phase = _phase(root)
+    if phase is not None:
+        return phase == "moving"
+    return RepoSet(root, git).tip("") != before
+
+
+def test_a_killed_reclone_is_whole_at_the_next_open(
+    tmp_path: Path,
+    git: Git,
+    embedder: FakeEmbedder,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # ruling M5b2b-R15-1
+    template = tmp_path / "template"
+    with ExitStack() as closing:
+        _, _, item, y = _conflicted(template, embedder, clock, closing)
+    runs = iter(range(1, 10_000))
+
+    def copy() -> Path:
+        top = tmp_path / f"run-{next(runs)}"
+        shutil.copytree(template, top, symlinks=True)
+        return top
+
+    def reopen(top: Path, runner: Git) -> GitStore:
+        return GitStore(top / "kb-1", embedder, clock=clock, remote=top / "remote-1", git=runner)
+
+    def killed(top: Path, runner: Git) -> bool:
+        """b's reclone killed with `runner` as its git; whether the killed commit stood."""
+        kb1 = top / "kb-1"
+        before = RepoSet(kb1, git).tip("")
+        store = reopen(top, runner)
+        try:
+            with pytest.raises(_Crash):
+                store.reclone(discard_unpushed=True)
+        finally:
+            store.close()
+        return _stood(kb1, git, before)
+
+    def whole(top: Path, stood: bool) -> None:
+        """b opened again is in one of the two states: the one `stood` names."""
+        a = GitStore(top / "kb-0", embedder, clock=clock, remote=top / "remote-0")
+        b = GitStore(top / "kb-1", embedder, clock=clock, remote=top / "remote-1")
+        try:
+            if stood:
+                assert b.sync_state() == SyncState(False, None, "ok")
+                assert b.snapshot() == a.snapshot()
+                assert b.get(y.core.id, SOLO) is None
+            else:
+                assert b.sync_state() == SyncState(True, "conflict", "ok")
+                assert b.get(y.core.id, SOLO) is not None
+        finally:
+            a.close()
+            b.close()
+
+    def pruned_elsewhere(top: Path) -> None:
+        """a forgets an item (a rewrite, pushed: the remote prunes the root b's reclone
+        landed); then b opens synced and reclones again with no flag."""
+        a = GitStore(top / "kb-0", embedder, clock=clock, remote=top / "remote-0")
+        try:
+            a.forget(item.core.id, actor="p1")
+            assert a.sync_state() == SyncState(False, None, "ok")
+            b = GitStore(top / "kb-1", embedder, clock=clock, remote=top / "remote-1")
+            try:
+                assert b.sync_state() == SyncState(False, None, "ok")
+                assert b.snapshot() == a.snapshot()
+                b.reclone()
+            finally:
+                b.close()
+        finally:
+            a.close()
+
+    top = copy()
+    recording = RecordingGit(top / "kb-1" / LOCAL / "home")
+    store = reopen(top, recording)
+    try:
+        start = len(recording.calls)
+        store.reclone(discard_unpushed=True)
+    finally:
+        store.close()
+    calls = [args for _, args in recording.calls]
+    assert len(calls) - start > 10  # the control: the reclone's calls were recorded
+    outcomes: set[bool] = set()
+    for i in range(start, len(calls)):
+        cmd = calls[i][0]
+        k = sum(1 for args in calls[: i + 1] if args[0] == cmd)
+        top = copy()
+        runner = CrashingGit(top / "kb-1" / LOCAL / "home", _Crash(), _crash_on(cmd, k))
+        stood = killed(top, runner)
+        whole(top, stood)
+        outcomes.add(stood)
+        if stood:
+            top = copy()
+            runner = CrashingGit(top / "kb-1" / LOCAL / "home", _Crash(), _crash_on(cmd, k))
+            assert killed(top, runner)
+            pruned_elsewhere(top)
+    assert outcomes == {True, False}
+
+    # The commit's own record write killed: its journal is `moving`, so the commit stood.
+    real = hivewise_git.repos.write_sync_record
+    armed = [False]
+
+    def write_sync_record(root: Path, record: Any) -> None:
+        if armed[0]:
+            armed[0] = False
+            raise _Crash
+        real(root, record)
+
+    monkeypatch.setattr(hivewise_git.repos, "write_sync_record", write_sync_record)
+    for then_pruned in (False, True):
+        top = copy()
+        before = RepoSet(top / "kb-1", git).tip("")
+        store = reopen(top, Git(top / "kb-1" / LOCAL / "home"))
+        armed[0] = True
+        try:
+            with pytest.raises(_Crash):
+                store.reclone(discard_unpushed=True)
+        finally:
+            store.close()
+        assert not armed[0]  # the control: the record write was reached
+        assert _phase(top / "kb-1") == "moving"
+        assert _stood(top / "kb-1", git, before)
+        if then_pruned:
+            pruned_elsewhere(top)
+        else:
+            whole(top, True)
+
+
+def test_a_killed_push_pruned_elsewhere_is_recloned_with_nothing_lost(
+    tmp_path: Path, git: Git, embedder: FakeEmbedder, clock: FakeClock, closing: ExitStack
+) -> None:  # decision 39
+    kb0 = tmp_path / "kb-0"
+    a, b = _pair(tmp_path, embedder, clock, closing)
+    f = make_item(claim=MARK)
+    a.insert([f], actor="ingest")
+    assert b.sync() == SyncState(False, None, "ok")
+    a.close()
+    remote_root = tmp_path / "remote-0" / "root"
+    fired = [False]
+
+    def p6(count: int, repo: Path, args: tuple[str, ...]) -> bool:
+        if fired[0] or args[0] != "update-ref" or Path(repo) != remote_root:
+            return False
+        fired[0] = True  # the push's first update-ref in the root: the one moving its main
+        return True
+
+    crashing = CrashingGit(kb0 / LOCAL / "home", _Crash(), p6, after=True)
+    a = GitStore(kb0, embedder, clock=clock, remote=tmp_path / "remote-0", remote_git=crashing)
+    x = make_item(claim="Landed at the remote by a push that was killed.")
+    try:
+        with pytest.raises(_Crash):
+            a.insert([x], actor="ingest")
+    finally:
+        a.close()
+    assert fired[0]
+    assert b.sync() == SyncState(False, None, "ok")  # its standing settles a's push
+    assert b.get(x.core.id, SOLO) is not None
+    b.forget(f.core.id, actor="p1")  # a removing batch, pushed: the remote prunes a's root
+    a = GitStore(kb0, embedder, clock=clock, remote=tmp_path / "remote-0")
+    _kept(closing, a)
+    assert a.sync_state() == SyncState(True, "stale", "ok")
+    with pytest.raises(StoreError) as refused:
+        a.reclone()
+    assert str(refused.value) == UNPUSHED
+    held = _held(kb0, git, MARK)
+    assert held  # the control: F's text is there before the reclone
+    a.reclone(discard_unpushed=True)
+    got = a.get(x.core.id, SOLO)
+    assert got is not None and got.core.claim == x.core.claim  # nothing was lost
+    assert a.get(f.core.id, SOLO) is None
+    held = _held(kb0, git, MARK)
+    assert not held
+    assert a.sync_state() == SyncState(False, None, "ok")

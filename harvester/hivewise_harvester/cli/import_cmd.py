@@ -180,7 +180,8 @@ def _restore(path: Path | None, *, as_json: bool, directory: Path) -> None:
         raise typer.Exit(1)
     actor = config.solo.person_id or config.solo.harvester_id
     try:
-        store = open_store(config, directory)
+        # Ruling PF-2: never the clone's secret, so an empty remote seeds the target.
+        store = open_store(config, directory, clone=False)
     except HivewiseError as exc:
         _fail(exc)
     try:

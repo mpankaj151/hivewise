@@ -22,7 +22,7 @@ from hivewise_core.owners import OwnersFile
 from hivewise_core.records import Dispute, Person
 from hivewise_core.schema import Item
 from hivewise_core.scopes import ScopeGraph
-from hivewise_harvester.solo import NOT_A_TEAM_PERSON, Solo
+from hivewise_harvester.solo import NOT_A_TEAM_PERSON, Solo, store_blocked
 
 OWNERS_FILENAME = "owners.toml"
 
@@ -73,7 +73,14 @@ def graph_for(solo: Solo) -> ScopeGraph:
     On SQLite the `[solo]` person also reads the `[solo] scope`, which need not be their own
     person scope: an M2b kb.toml may set `person_id` and `scope` independently. On the team
     store `[solo] scope` grants nothing: a person reads only what their memberships give.
+
+    On a blocked git store (`store_blocked`) ensure_person is not called: the graph is built
+    from what is stored, so a `[solo]` person erased there is missing from it (ruling
+    M5b2b-R8-1).
     """
+    if store_blocked(solo.store):
+        extra = {solo.person_id: [str(solo.scope)]}
+        return ScopeGraph.from_persons(solo.store.list_persons(), extra=extra)
     person = ensure_person(solo)
     persons = solo.store.list_persons()
     if solo.on_team_store:
@@ -121,8 +128,11 @@ def adopt_legacy_pairs(solo: Solo) -> list[Dispute]:
 
     With no pair it returns [] and builds no context, so it upserts no person and reads no
     owners.toml. A pair is routed as any dispute is, with the classify role `[models]` names
-    (adoption classifies nothing, so it spends nothing).
+    (adoption classifies nothing, so it spends nothing). On a blocked git store it returns []
+    before it reads any pair (ruling M5b2b-R8-1).
     """
+    if store_blocked(solo.store):
+        return []
     if not legacy_disagreement_pairs(solo.store):
         return []
     context = ingest_context(solo, build_classifier(solo.config))

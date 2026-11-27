@@ -29,7 +29,7 @@ from hivewise_core.sanitize import one_line_safe
 from hivewise_core.schema import Scope
 from hivewise_harvester import team
 from hivewise_harvester.cli._common import DirOption, JsonOption, _with_solo
-from hivewise_harvester.solo import Solo
+from hivewise_harvester.solo import Solo, store_blocked
 
 _SENSITIVE = (
     "this archive holds every scope's text and every person's record: keep it as you keep the store"
@@ -37,6 +37,12 @@ _SENSITIVE = (
 _SECRET_EXISTS = "--secret-out exists; kb export never overwrites a file"
 _SECRET_INSIDE = "--secret-out lies inside --out; the KB secret never enters the archive"
 _PLAIN_SECRET = "--plain writes no KB secret; leave out --secret-out"
+# A blocked git store re-creates no `[solo]` person (ruling M5b2b-R8-1), so one erased there
+# cannot export: the export stops before it writes anything, a refusal row included.
+BLOCKED_EXPORT = (
+    "kb export: this read-only clone holds no admin [solo] person to export as; run kb store "
+    "reclone --discard-unpushed, then make the forget again"
+)
 _PLAIN_READERS = (
     "every agent that can read this export reads every scope it holds: "
     "export only scopes every such agent may read"
@@ -139,6 +145,11 @@ def export_command(
 
     def body(solo: Solo) -> int:
         graph = team.graph_for(solo)
+        if store_blocked(solo.store) and not graph.is_admin(solo.person_id):
+            # Before the secret file is reserved and before export_store, which would try a
+            # refused_export row the blocked store refuses: nothing is written.
+            typer.echo(BLOCKED_EXPORT, err=True)
+            return 1
         # The secret file is reserved before the archive is written, so a --secret-out that
         # cannot be created leaves no archive behind, and a failed export leaves no file.
         fd: int | None = None
