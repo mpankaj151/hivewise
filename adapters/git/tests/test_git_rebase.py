@@ -38,7 +38,7 @@ from hivewise_core.records import (
     TombstoneKind,
     keyed_hash,
 )
-from hivewise_core.schema import Item, Source, Status, content_hash, new_item_id
+from hivewise_core.schema import Item, Scope, Source, Status, content_hash, new_item_id
 from hivewise_core.scopes import ScopeGraph
 from hivewise_core.testing.factories import ALICE, SOLO, T0, FakeClock, make_item, make_key
 from hivewise_git.git import Git, GitError
@@ -337,6 +337,52 @@ def test_audit_rows_of_two_clones_keep_one_order(
     )
     closing.callback(c.close)
     assert list(c.query_audit()) == rows
+
+
+def test_a_scope_only_this_clone_holds_rebases_with_no_write(
+    tmp_path: Path,
+    git: Git,
+    embedder: FakeEmbedder,
+    clock: FakeClock,
+    closing: ExitStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # Task 10's `landing`: a repository the remote's root does not pin keeps ours
+    remote, kb1, ops = tmp_path / "remote", tmp_path / "kb-1", "scopes/team/ops"
+    a, b = _pair(tmp_path, embedder, clock, closing)
+    a.insert([make_item(claim="Seed item.")], actor="ingest")
+    b.sync()
+    only_b = make_item(claim="Only b's scope holds this.", scope=Scope(kind="team", id="ops"))
+    x = make_item(claim="a's item.")
+    _diverge(
+        tmp_path,
+        a,
+        b,
+        lambda s: s.insert([only_b], actor="ingest"),
+        lambda s: s.insert([x], actor="ingest"),
+    )
+    assert ops not in _remote_tips(remote)  # the control: the remote has no such scope
+    assert ops in RepoSet(kb1, git).pins()
+    commits: list[tuple[list[str], list[str], list[str]]] = []
+    real = RepoSet.commit
+
+    def commit(self: RepoSet, name: str, writes: Any, deletes: Any, **kw: Any) -> bool:
+        if kw.get("onto"):
+            commits.append((sorted(writes), list(deletes), sorted(kw["onto"])))
+        return real(self, name, writes, deletes, **kw)
+
+    monkeypatch.setattr(RepoSet, "commit", commit)
+    assert b.sync() == SyncState(False, None, "ok")
+    monkeypatch.undo()
+    # The rebase's one commit onto the fetched tips: nothing to write or delete, since what
+    # lands is theirs where the remote's root pins a repository and ours elsewhere.
+    assert commits == [([], [], ["", "scopes/team/platform"])]
+    assert ops in RepoSet(kb1, git).pins()  # the root links the new scope
+    a.sync()
+    assert a.get(only_b.core.id, SOLO) is not None
+    assert b.get(x.core.id, SOLO) is not None
+    assert a.snapshot() == b.snapshot()
+    assert _remote_tips(remote) == _tips(tmp_path / "kb-0") == _tips(kb1)
+    assert ops in _remote_tips(remote)
 
 
 # --- the conflict ---------------------------------------------------------------------------
