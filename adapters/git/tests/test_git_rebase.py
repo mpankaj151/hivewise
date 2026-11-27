@@ -24,6 +24,7 @@ import hivewise_git.git
 import hivewise_git.repos
 from hivewise_core.errors import StoreError
 from hivewise_core.models import FakeEmbedder
+from hivewise_core.portable import layout
 from hivewise_core.portable.archive import export_store
 from hivewise_core.portable.layout import scope_dir
 from hivewise_core.records import (
@@ -929,13 +930,65 @@ def test_a_remote_file_that_is_no_record_is_refused_at_the_rebase(
     _plant_in_platform(git, remote, PLANTED, "not a record\n")
     before, at_remote = _state(kb1, git), _remote_tips(remote)
     calls = _recorded(monkeypatch)
+    checked: list[str] = []
+    real_check = layout.check_files
+
+    def check_files(files: Any) -> None:
+        checked.extend(files)
+        real_check(files)
+
+    monkeypatch.setattr(layout, "check_files", check_files)
     # A damaged remote is the remote's error: never a block (Review Focus 1), nothing written.
     assert b.sync() == SyncState(True, None, "damaged")
     assert [args for _, args in calls if args[0] == "fetch"] == []
+    # The per-file rule refused it (T7-1), before the tree was loaded whole (ruling T10-1).
+    assert f"{PLATFORM}/{PLANTED}" in checked
     monkeypatch.undo()
     assert _state(kb1, git) == before
     assert _remote_tips(remote) == at_remote
     assert b.get(y.core.id, SOLO) is not None
+
+
+def test_a_remote_tip_that_does_not_load_is_damage_not_a_block(
+    tmp_path: Path, git: Git, embedder: FakeEmbedder, clock: FakeClock, closing: ExitStack
+) -> None:  # ruling T10-1: theirs' tree failing the store's load is the remote's damage
+    remote, kb0, kb1 = tmp_path / "remote", tmp_path / "kb-0", tmp_path / "kb-1"
+    a, b = _pair(tmp_path, embedder, clock, closing)
+    t = make_item(claim="An item with a vote, so the remote holds a votes directory.")
+    a.insert([t], actor="ingest")
+    a.record_vote(
+        t.core.id, Principal(id="p1", person_id="p1", kind="human"), "helpful", actor="p1"
+    )
+    b.sync()
+    x, y = make_item(claim="Pushed by the first clone."), make_item(claim="Unpushed on the second.")
+    _diverge(
+        tmp_path,
+        a,
+        b,
+        lambda s: s.insert([y], actor="ingest"),
+        lambda s: s.insert([x], actor="ingest"),
+    )
+    # A record file that passes every per-file check but dangles: a vote for an item the
+    # remote's tree does not hold, written as the store writes a votes file.
+    ghost = new_item_id()
+    voted = RepoSet(kb0, git).read()[f"{PLATFORM}/votes/{t.core.id}.json"]
+    layout.check_files({f"{PLATFORM}/votes/{ghost}.json": voted.replace(t.core.id, ghost)})
+    good = _remote_tips(remote)
+    _plant_in_platform(git, remote, f"votes/{ghost}.json", voted.replace(t.core.id, ghost))
+    before = _state(kb1, git)
+    assert b.sync() == SyncState(True, None, "damaged")  # no block, the store goes on
+    assert read_sync(kb1).blocked is None
+    assert _state(kb1, git) == before
+    assert b.get(y.core.id, SOLO) is not None
+    # The remote repaired with plain git: each main back where it was; the next sync rebases.
+    for name in ("", PLATFORM):
+        repo = remote / ("root" if name == "" else name)
+        old = good[name]
+        assert old is not None
+        git.run(repo, "update-ref", MAIN, old, bare=True)
+    assert b.sync() == SyncState(False, None, "ok")
+    assert b.get(x.core.id, SOLO) is not None and b.get(y.core.id, SOLO) is not None
+    assert _remote_tips(remote) == _tips(kb1)
 
 
 # --- failures and kills ---------------------------------------------------------------------

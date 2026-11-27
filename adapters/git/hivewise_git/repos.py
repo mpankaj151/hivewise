@@ -489,6 +489,59 @@ def blobs_of(
     return texts
 
 
+def check_blobs(
+    git: Git,
+    directory: Path,
+    files: Mapping[str, str],
+    *,
+    bare: bool,
+    file_check: Callable[[Mapping[str, str]], None] | None,
+) -> dict[str, str]:
+    """The text of each blob of `files` (tree path -> blob id) in the repository at `directory`
+    (bare when `bare`), by tree path, once it is one `read()` and `recover()` take (ruling
+    T7-1: what a remote holds is untrusted): a blob of at most `layout.MAX_FILE_BYTES` (read
+    from the module at each call; the size is checked by one `cat-file --batch-check` before
+    any content is read), of UTF-8; then `file_check` (the per-file rules of the layer above,
+    `layout.check_files` for the store's load) over those texts by tree path. The one check of
+    both a fetched tip (`RepoSet._fetch`) and the files a rebase reads at the remote.
+    StoreError(REMOTE_DAMAGED), raised outside every handler so it quotes nothing, for any
+    refusal; a `GitError` passes."""
+    if not files:
+        return {}
+    texts: dict[str, str] | None = None
+    with contextlib.suppress(_Damaged, ValueError, RecursionError):
+        texts = _checked_blobs(git, directory, files, bare, file_check)
+    if texts is None:
+        raise StoreError(REMOTE_DAMAGED)
+    return texts
+
+
+def _checked_blobs(
+    git: Git,
+    directory: Path,
+    files: Mapping[str, str],
+    bare: bool,
+    file_check: Callable[[Mapping[str, str]], None] | None,
+) -> dict[str, str]:
+    oids = sorted(set(files.values()))
+    stdin = "".join(f"{oid}\n" for oid in oids).encode("ascii")
+    out = git.run(directory, "cat-file", "--batch-check", stdin=stdin, bare=bare).stdout
+    lines = out.decode("ascii").split("\n")
+    if len(lines) != len(oids) + 1 or lines[-1] != "":
+        raise _Damaged
+    for oid, line in zip(oids, lines, strict=False):
+        header = line.split(" ")
+        if len(header) != 3 or header[0] != oid or header[1] != "blob":
+            raise _Damaged
+        if not header[2].isdigit() or int(header[2]) > layout.MAX_FILE_BYTES:
+            raise _Damaged
+    texts = blobs_of(git, directory, oids, bare=bare)
+    found = {path: texts[oid] for path, oid in files.items()}
+    if file_check is not None:
+        file_check(found)
+    return found
+
+
 def _stream(
     name: str,
     at: datetime,
@@ -1457,7 +1510,7 @@ class RepoSet:
     def _fetch(self, repo: str, fetched: Fetched) -> dict[str, str]:
         """One repository's fetch: the remote's `main` into the staging ref, which must then
         be at `fetched.tip`, a commit whose tree `tree_of` takes and each of whose files the
-        local tip does not hold at that path passes `_check_blobs` (ruling T7-1: what a remote
+        local tip does not hold at that path passes `check_blobs` (ruling T7-1: what a remote
         holds is untrusted). The tree's git links (the root's pins); StoreError(REMOTE_DAMAGED)
         otherwise, before anything moves."""
         directory = self._dir(repo)
@@ -1468,36 +1521,15 @@ class RepoSet:
         )
         if done.stdout.decode("ascii", "replace").strip() != fetched.tip:
             raise StoreError(REMOTE_DAMAGED)
+        parsed: tuple[dict[str, str], dict[str, str]] | None = None
         with contextlib.suppress(_Damaged, ValueError, RecursionError):
-            tree, links = tree_of(self.git, directory, repo, fetched.tip)
-            brought = {path: oid for path, oid in tree.items() if local.get(path) != oid}
-            self._check_blobs(directory, brought)
-            return links
-        raise StoreError(REMOTE_DAMAGED)
-
-    def _check_blobs(self, directory: Path, files: Mapping[str, str]) -> None:
-        """`_Damaged` or ValueError unless each blob of `files` (tree path -> blob id) is one
-        `read()` and `recover()` take: a blob of at most `layout.MAX_FILE_BYTES` (read from
-        the module at each call; the size is checked by `cat-file --batch-check` before any
-        content is read), of UTF-8; then `file_check` (the per-file rules of the layer above,
-        `layout.check_files` for the store's load) over those texts by tree path."""
-        if not files:
-            return
-        oids = sorted(set(files.values()))
-        stdin = "".join(f"{oid}\n" for oid in oids).encode("ascii")
-        out = self.git.run(directory, "cat-file", "--batch-check", stdin=stdin).stdout
-        lines = out.decode("ascii").split("\n")
-        if len(lines) != len(oids) + 1 or lines[-1] != "":
-            raise _Damaged
-        for oid, line in zip(oids, lines, strict=False):
-            header = line.split(" ")
-            if len(header) != 3 or header[0] != oid or header[1] != "blob":
-                raise _Damaged
-            if not header[2].isdigit() or int(header[2]) > layout.MAX_FILE_BYTES:
-                raise _Damaged
-        texts = self._blobs(directory, oids)
-        if self.file_check is not None:
-            self.file_check({path: texts[oid] for path, oid in files.items()})
+            parsed = tree_of(self.git, directory, repo, fetched.tip)
+        if parsed is None:
+            raise StoreError(REMOTE_DAMAGED)
+        tree, links = parsed
+        brought = {path: oid for path, oid in tree.items() if local.get(path) != oid}
+        check_blobs(self.git, directory, brought, bare=False, file_check=self.file_check)
+        return links
 
     def _ready(self, repo: str) -> list[Path]:
         """The repository's directories made (`_make_dirs`), and its `.git` made (`_init`)

@@ -94,6 +94,7 @@ from hivewise_git.repos import (
     _write_new,
     _writing,
     blob_id,
+    check_blobs,
     durable,
     repo_of,
 )
@@ -312,37 +313,16 @@ def _remote_files(
 ) -> dict[str, str]:
     """The files of `commit`'s tree in the remote repository `repo`, by tree path: a path
     whose blob id is that of this store's own text for it takes that text; every other blob is
-    untrusted (ruling T7-1), so it is held to the load's per-file rules before it is used: its
-    size at most `layout.MAX_FILE_BYTES`, read by one `cat-file --batch-check` in the remote
-    before any content is, then UTF-8 and `layout.check_files`. StoreError(REMOTE_DAMAGED),
+    untrusted (ruling T7-1), so it is held to the load's per-file rules before it is used,
+    through `check_blobs`, the check a fetched tip passes: its size checked in the remote
+    before any content is read, then UTF-8 and `layout.check_files`. StoreError(REMOTE_DAMAGED),
     quoting nothing, for a blob that fails them."""
     ids = remote.tree_ids(repo, commit)
     files = {path: own[path] for path, oid in ids.items() if own_ids.get(path) == oid}
     wanted = {path: oid for path, oid in ids.items() if path not in files}
-    if not wanted:
-        return files
-    oids = sorted(set(wanted.values()))
-    stdin = "".join(f"{oid}\n" for oid in oids).encode("ascii")
-    out = remote.git.run(
-        remote.directory(repo), "cat-file", "--batch-check", stdin=stdin, bare=True
-    ).stdout
-    lines = out.decode("ascii", "replace").split("\n")
-    fits = len(lines) == len(oids) + 1 and lines[-1] == ""
-    for oid, line in zip(oids, lines, strict=False):
-        header = line.split(" ")
-        fits = fits and len(header) == 3 and header[:2] == [oid, "blob"]
-        fits = fits and header[2].isdigit() and int(header[2]) <= layout.MAX_FILE_BYTES
-    if not fits:
-        raise StoreError(REMOTE_DAMAGED)
-    texts = remote.texts(repo, oids)
-    brought = {path: texts[oid] for path, oid in wanted.items()}
-    refused = False
-    try:
-        layout.check_files(brought)  # read from the module: its size cap is read at each call
-    except (ValueError, RecursionError):
-        refused = True
-    if refused:
-        raise StoreError(REMOTE_DAMAGED)
+    brought = check_blobs(
+        remote.git, remote.directory(repo), wanted, bare=True, file_check=layout.check_files
+    )
     return {**files, **brought}
 
 
@@ -700,21 +680,21 @@ class GitStore:
         ref, file or object of the clone or the remote.
 
         1. Each repository of the remote's root tip R and its pins is walked and must be at
-           its pin (REMOTE_DAMAGED otherwise); their files are read (`_remote_files`), and the
-           ids of the base's, `base` and its pins.
+           its pin (REMOTE_DAMAGED otherwise); their files are read (`_remote_files`) and
+           must load as a store (`_loaded`), else they are the remote's damage, REMOTE_DAMAGED,
+           never a block (ruling T10-1); then the ids of the base's, `base` and its pins.
         2. `merge_files(base, ours, theirs)`; a `Conflict` is "conflict".
-        3. The merged tree and theirs parsed (`_parsed`), the merged snapshot loaded into a
-           scratch `MemoryStore` with zero vectors (nothing is embedded), and the tree it
-           commits computed (`tree_files`); any refusal is "rules".
+        3. The merged tree loaded (`_loaded`) and the tree it commits computed (`tree_files`);
+           a refusal of either is "rules": theirs loads, so it is this clone's own replayed
+           changes the merged state cannot hold.
         4. `violations` of the merged state against ours and theirs; any is "rules".
         5. The commit onto each fetched tip that is not the local one: the merged snapshot's
            tree, so every record sits in its home (ruling M5b-R7-2), written over what each
            repository holds after the fetch (theirs where R pins the repository, ours
            elsewhere), its writes held to `layout.check_files` as a batch's plan holds its
            own ("rules" for a refusal); a rewrite when the backlog holds a removing batch
-           (`rewrote_since`)
-           or ours deleted a path since the base (decision 28); its journal carries the sync
-           record with `base` R (ruling M5b2b-R15-1)."""
+           (`rewrote_since`) or ours deleted a path since the base (decision 28); its journal
+           carries the sync record with `base` R (ruling M5b2b-R15-1)."""
         remote = sync.remote
         theirs = remote.tip("")
         base = sync.current().base
@@ -730,6 +710,9 @@ class GitStore:
         theirs_files: dict[str, str] = {}
         for repo, tip in sorted(tips.items()):
             theirs_files.update(_remote_files(remote, repo, tip, ours, own_ids))
+        their_state = self._loaded(theirs_files, secret)
+        if their_state is None:  # ruling T10-1: the remote's damage, never a block
+            raise StoreError(REMOTE_DAMAGED)
         base_ids: dict[str, str] = {}
         for repo, tip in sorted({"": base, **remote.pins(base)}.items()):
             base_ids.update(remote.tree_ids(repo, tip))
@@ -737,11 +720,16 @@ class GitStore:
             merged = merge_files(base_ids, ours, theirs_files)
         except Conflict:
             return "conflict"
-        checked = self._checked(merged.files, theirs_files, secret)  # step 3
-        if checked is None:
+        loaded = self._loaded(merged.files, secret)  # step 3
+        if loaded is None:
             return "rules"
-        snapshot, names, tree, theirs_snapshot = checked
-        if violations(snapshot, self._state.snapshot(), theirs_snapshot, secret=secret):
+        meta, snapshot, names = loaded
+        tree: dict[str, str] | None = None
+        with suppress(ValueError, RecursionError):
+            tree = tree_files(snapshot, names=names, meta=meta)
+        if tree is None:
+            return "rules"
+        if violations(snapshot, self._state.snapshot(), their_state[1], secret=secret):
             return "rules"  # step 4
         # Step 5: what each repository holds once fetched, theirs where R pins it, else ours.
         landing = {**{p: t for p, t in ours.items() if repo_of(p) not in tips}, **theirs_files}
@@ -772,17 +760,16 @@ class GitStore:
         )
         return None
 
-    def _checked(
-        self, files: dict[str, str], theirs: dict[str, str], secret: str
-    ) -> tuple[StoreSnapshot, TreeNames, dict[str, str], StoreSnapshot] | None:
-        """The rebase's step 3: the merged snapshot, its names, the tree it commits and theirs'
-        snapshot; None for any refusal of `_parsed`, of a scratch `MemoryStore`'s `load_state`
-        (every vector given as zeros of the meta's length, so nothing is embedded), or of
-        `tree_files`."""
-        checked: tuple[StoreSnapshot, TreeNames, dict[str, str], StoreSnapshot] | None = None
+    def _loaded(
+        self, files: dict[str, str], secret: str
+    ) -> tuple[TreeMeta, StoreSnapshot, TreeNames] | None:
+        """The tree's meta, snapshot and names once it loads as a store: `_parsed`, then a
+        scratch `MemoryStore`'s `load_state` with every vector given as zeros of the meta's
+        length (so nothing is embedded) and the local secret; None for any refusal of either
+        (a dangling record among them)."""
+        loaded: tuple[TreeMeta, StoreSnapshot, TreeNames] | None = None
         try:
             meta, snapshot, names = _parsed(files)
-            theirs_snapshot = _parsed(theirs)[1]
             kb_meta = KBMeta(
                 embedding_model=meta.embedding_model,
                 embedding_dimension=meta.embedding_dimension,
@@ -796,15 +783,10 @@ class GitStore:
                 scratch.load_state(snapshot, meta=kb_meta, vectors=vectors)
             finally:
                 scratch.close()
-            checked = (
-                snapshot,
-                names,
-                tree_files(snapshot, names=names, meta=meta),
-                theirs_snapshot,
-            )
+            loaded = (meta, snapshot, names)
         except (StoreError, ValueError, RecursionError):
-            checked = None
-        return checked
+            loaded = None
+        return loaded
 
     def _seed_missing(self, sync: Sync) -> bool:
         """`sync(seed=True)` at the `missing` row (U2b-3, the operator's explicit seed): when
