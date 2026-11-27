@@ -1,12 +1,16 @@
 """The git store's repositories: a batch is one staged commit in every repository it touches.
 
 The store's root is the repository of `records/`, and each scope's repository is nested at
-`scopes/<kind>/<n>/`. A batch is committed in order, under the store's exclusive lock:
+`scopes/<kind>/<n>/`. The root pins each scope's commit as a git link at `scopes/<kind>/<n>`
+(U2-1), so it joins every batch that touches a scope, and any batch while a pin is stale; after
+every batch and every recovery, `pins()` is every scope repository's `tip`. A batch is committed
+in order, under the store's exclusive lock:
 
 0. every touched repository the set has not seen is checked to be one the store made
    (`unborn`);
 1. a `staging` journal (`local/journal.json`) names the touched repositories;
-2. each repository gets a commit on `refs/hivewise/staged` from one `fast-import`;
+2. each repository gets a commit on `refs/hivewise/staged` from one `fast-import`, every scope
+   first and then the root, whose commit links each scope at its new tip;
 3. the batch's objects, and a new KB secret beside them, are made durable;
 4. the journal says `moving`: from here the batch stands;
 5. one `update-ref` transaction a repository moves `main` and drops the staging ref;
@@ -17,6 +21,12 @@ The store's root is the repository of `records/`, and each scope's repository is
 A batch that removes something is a rewrite: in each repository it touches, step 2 also makes a
 root commit of the staged tree, and between steps 7 and 8 the rewrite clean-up deletes every
 ref but `main` and prunes every other object, so nothing it removed survives anywhere in git.
+
+A batch can also land tips fetched from a remote (`onto`): a clone, a pull, a reclone or a
+rebase's commit. Step 2 then first fetches each such repository's `main` into its staging ref,
+writes and deletes onto the fetched tree, and the batch is finished from its `moving` journal
+as `recover` finishes one (`_roll_forward`), which also removes each dropped repository and
+writes the sync record the journal carries (ruling M5b2b-R15-1).
 
 A failure before step 4 undoes the batch; one after it finishes the batch (`recover`). Every
 repository is reached only through the walk: each directory from the root to it is a real
@@ -35,7 +45,7 @@ import re
 import secrets
 import shutil
 import stat
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -43,16 +53,18 @@ from typing import Literal
 
 from hivewise_core.errors import StoreError
 from hivewise_core.portable import layout
-from hivewise_git.git import IDENTITY_EMAIL, IDENTITY_NAME, ZERO, Git
+from hivewise_git.git import IDENTITY_EMAIL, IDENTITY_NAME, LOCAL_STAGED, ZERO, Git
 
 LOCAL = "local"
 JOURNAL = "local/journal.json"
 GENERATION = "local/generation"
 SECRET = "local/secret"
 SECRET_NEXT = "local/secret.next"
+SYNC = "local/sync.json"  # the journal writes it (ruling M5b2b-R15-1), and sync.py reads it
 MAIN = "refs/heads/main"
 STAGED = "refs/hivewise/staged"
 DAMAGED = "the git store is damaged"
+REMOTE_DAMAGED = "the git store's remote is damaged"
 CANNOT_WRITE = "the git store could not write its files"
 # The .git allowlist (ruling M5b2-R10-1); every pattern is matched with fullmatch
 HEAD_TEXT = b"ref: refs/heads/main\n"
@@ -64,12 +76,9 @@ GIT_ENTRIES: Mapping[str, bool] = {
     "refs": True,
 }  # name -> is a directory
 REF_DIRS = frozenset({"refs", "refs/heads", "refs/tags", "refs/hivewise"})
-REF_FILES = frozenset({MAIN, STAGED})
 PACK_FILE = re.compile(r"pack-[0-9a-f]{40}\.(pack|idx|rev)")
-CONFIG_LINE = re.compile(
-    r"\[core\]|\t(repositoryformatversion = 0|bare = false"
-    r"|(filemode|logallrefupdates|ignorecase|precomposeunicode|symlinks) = (true|false))"
-)
+_CORE_SETTING = r"(filemode|logallrefupdates|ignorecase|precomposeunicode|symlinks) = (true|false)"
+CONFIG_LINE = re.compile(rf"\[core\]|\t(repositoryformatversion = 0|bare = false|{_CORE_SETTING})")
 LEFTOVER = re.compile(
     r".+\.lock|gc\.pid|hivewise-marks|fast_import_crash_[0-9]+"
     r"|pack-[0-9a-f]{40}\.keep|tmp_.+|\.tmp-.+"
@@ -78,6 +87,7 @@ TOP_LEFTOVER = re.compile(
     r"packed-refs\.new"
 )  # at the top of .git only: git's packed-refs tempfile
 PACK_LIMIT = 50  # packs a repository may hold after a batch (ruling M5b2-R18-1); read at each call
+LINK_MODE = "160000"  # a git link: the root's pin of a scope's commit (U2-1)
 
 _SEGMENT = re.compile(r"[A-Za-z0-9_%~-][A-Za-z0-9_%~.-]*")
 _OID = re.compile(r"[0-9a-f]{40}")
@@ -86,6 +96,7 @@ _REF_TEXT = re.compile(rb"[0-9a-f]{40}\n")
 _PACKED_REF = re.compile(r"([0-9a-f]{40}) (\S+)")
 _MARKS = re.compile(rb":1 ([0-9a-f]{40})\n")
 _GENERATION = re.compile(rb"[0-9]{1,18}\n")
+_REWRITE = re.compile(rf"rewrite {layout.BATCH_NAME}")  # a removing batch's root commit
 _REQUIRED = frozenset({"HEAD", "config", "objects", "refs"})
 _DIR_MODE = 0o700
 _FILE_MODE = 0o600
@@ -97,8 +108,34 @@ _SMALL = 4096  # the size cap of a ref, a marks file and the generation
 Phase = Literal["staging", "moving"]
 
 
+@dataclass(frozen=True)
+class Rules:
+    """What one kind of repository may hold within `GIT_ENTRIES` (ruling M5b2-R10-1): a local
+    repository's `.git`, or a remote's bare repository. Each pattern is matched with
+    fullmatch."""
+
+    config_line: re.Pattern[str]  # each line of `config`
+    ref_dirs: frozenset[str]  # every directory under `refs/`, `refs` itself among them
+    ref_file: re.Pattern[str]  # each ref's name, loose or packed
+
+
+LOCAL_RULES = Rules(CONFIG_LINE, REF_DIRS, re.compile(f"{MAIN}|{STAGED}"))
+# A remote's repository is bare, and a fetch run in it lands in `refs/hivewise/staged/<40 hex>`.
+BARE_RULES = Rules(
+    re.compile(rf"\[core\]|\t(repositoryformatversion = 0|bare = true|{_CORE_SETTING})"),
+    REF_DIRS | {STAGED},
+    re.compile(f"{MAIN}|{STAGED}/[0-9a-f]{{40}}"),
+)
+
+
 class _Damaged(Exception):
     """A file or directory a check refuses; always raised as `StoreError(DAMAGED)`."""
+
+
+def _is_scope(path: str) -> bool:
+    """Whether `path` names a scope repository, `scopes/<kind>/<n>`, each segment by `_SEGMENT`."""
+    parts = path.split("/")
+    return len(parts) == 3 and parts[0] == "scopes" and all(map(_SEGMENT.fullmatch, parts))
 
 
 def repo_of(path: str) -> str:
@@ -118,9 +155,10 @@ def durable(target: int | Path, *, follow: bool = False) -> None:
     """Make a file or directory durable: the one sync of the git store (ruling M5b2-R12-1).
 
     `target` is an open descriptor (left open), or a path opened `O_RDONLY | O_NOFOLLOW`, or
-    `O_RDONLY | O_DIRECTORY` with `follow=True` (the store's root and its parent only), and
-    closed after. It flushes the drive with `F_FULLFSYNC` where `fcntl` has it (macOS, where
-    `os.fsync` does not), else with `os.fsync`."""
+    `O_RDONLY | O_DIRECTORY` with `follow=True` (only the store's root and its parent, and a
+    remote's root, each of which may be a link; every directory below a remote's root is
+    synced without it), and closed after. It flushes the drive with `F_FULLFSYNC` where
+    `fcntl` has it (macOS, where `os.fsync` does not), else with `os.fsync`."""
     if isinstance(target, int):
         _flush(target)
         return
@@ -261,8 +299,9 @@ def _gather_at(
             raise _Damaged
 
 
-def _allowed(git: Path) -> None:
-    """Refuse (`_Damaged`) a `.git` that holds anything the allowlist does not name."""
+def allowed(git: Path, rules: Rules = LOCAL_RULES) -> None:
+    """Refuse (`_Damaged`) a `.git`, or a bare repository's own directory, that holds anything
+    the allowlist and `rules` do not name. No git call."""
     if not _is_dir(git):
         raise _Damaged
     names = os.listdir(git)
@@ -284,15 +323,15 @@ def _allowed(git: Path) -> None:
     config = _read_file(git / "config", limit).decode("ascii")
     if not config.endswith("\n"):
         raise _Damaged
-    if not all(CONFIG_LINE.fullmatch(line) for line in config[:-1].split("\n")):
+    if not all(rules.config_line.fullmatch(line) for line in config[:-1].split("\n")):
         raise _Damaged
     if "packed-refs" in names:
-        _check_packed(_read_file(git / "packed-refs", limit).decode("ascii"))
-    _check_refs(git)
+        _check_packed(_read_file(git / "packed-refs", limit).decode("ascii"), rules)
+    _check_refs(git, rules)
     _check_objects(git)
 
 
-def _check_packed(text: str) -> None:
+def _check_packed(text: str, rules: Rules) -> None:
     if not text.endswith("\n"):
         raise _Damaged
     first, *lines = text[:-1].split("\n")
@@ -300,22 +339,22 @@ def _check_packed(text: str) -> None:
         raise _Damaged
     for line in lines:
         found = _PACKED_REF.fullmatch(line)
-        if found is None or found.group(2) not in REF_FILES:
+        if found is None or rules.ref_file.fullmatch(found.group(2)) is None:
             raise _Damaged
 
 
-def _check_refs(git: Path) -> None:
+def _check_refs(git: Path, rules: Rules) -> None:
     pending = ["refs"]
     while pending:
         directory = pending.pop()
-        if directory not in REF_DIRS:
+        if directory not in rules.ref_dirs:
             raise _Damaged
         for name in os.listdir(git / directory):
             path = f"{directory}/{name}"
             mode = os.lstat(git / path).st_mode
             if stat.S_ISDIR(mode):
                 pending.append(path)
-            elif stat.S_ISREG(mode) and path in REF_FILES:
+            elif stat.S_ISREG(mode) and rules.ref_file.fullmatch(path):
                 if not _REF_TEXT.fullmatch(_read_file(git / path, _SMALL)):
                     raise _Damaged
             elif not (stat.S_ISREG(mode) and LEFTOVER.fullmatch(name)):
@@ -341,6 +380,168 @@ def _check_objects(git: Path) -> None:
             raise _Damaged
 
 
+def sync_git_dir(git: Path) -> None:
+    """Make durable, in order, in a `.git` or a bare repository's directory: `objects/pack`,
+    every two-hex loose-object directory, `objects`, every directory under `refs`, then the
+    directory itself (git syncs no directory). `objects/info` stays empty and is not synced;
+    none is opened through a link."""
+    objects = git / "objects"
+    if _is_dir(objects / "pack"):
+        durable(objects / "pack")
+    for name in sorted(os.listdir(objects)):
+        if _LOOSE.fullmatch(name) and _is_dir(objects / name):
+            durable(objects / name)
+    durable(objects)
+    for directory, _, _ in os.walk(git / "refs", followlinks=False):
+        durable(Path(directory))
+    durable(git)
+
+
+def clear_leftovers(git: Path, rules: Rules = LOCAL_RULES) -> None:
+    """Delete what a killed git leaves where the allowlist allows it, in a `.git` or a bare
+    repository's directory: every `LEFTOVER` at its top, in a `rules.ref_dirs` directory and in
+    `objects/pack`, a `TOP_LEFTOVER` at the top, and every pack or reverse index with no `.idx`
+    beside it. Only regular files; no link is followed."""
+    for name in sorted(os.listdir(git)):
+        leftover = LEFTOVER.fullmatch(name) or TOP_LEFTOVER.fullmatch(name)
+        if leftover and _is_file(git / name):
+            os.unlink(git / name)
+    for directory in sorted(rules.ref_dirs):
+        if not _is_dir(git / directory):
+            continue
+        for name in sorted(os.listdir(git / directory)):
+            if LEFTOVER.fullmatch(name) and _is_file(git / directory / name):
+                os.unlink(git / directory / name)
+    pack = git / "objects" / "pack"
+    if not _is_dir(pack):
+        return
+    names = set(os.listdir(pack))
+    for name in sorted(names):
+        found = PACK_FILE.fullmatch(name)
+        orphan = found is not None and found.group(1) != "idx" and f"{name[:45]}.idx" not in names
+        if (orphan or LEFTOVER.fullmatch(name)) and _is_file(pack / name):
+            os.unlink(pack / name)
+
+
+def remove_ref_dirs(git: Path, rules: Rules = LOCAL_RULES) -> None:
+    """Remove every empty directory under `refs` (of a `.git` or a bare repository's
+    directory) that `rules.ref_dirs` does not name, deepest first; each `lstat`-checked as a
+    real directory, no link followed. (`update-ref -d` spares every `refs/<x>/` it empties,
+    which the walk would then refuse.)"""
+    found: list[str] = []
+    pending = ["refs"]
+    while pending:
+        directory = pending.pop()
+        for name in os.listdir(git / directory):
+            path = f"{directory}/{name}"
+            if _is_dir(git / path):
+                found.append(path)
+                pending.append(path)
+    for path in sorted(found, key=lambda path: (-path.count("/"), path)):
+        if path not in rules.ref_dirs and _is_dir(git / path) and not os.listdir(git / path):
+            os.rmdir(git / path)
+
+
+def tree_of(
+    git: Git, directory: Path, name: str, rev: str, *, bare: bool = False
+) -> tuple[dict[str, str], dict[str, str]]:
+    """The files of `rev`'s tree in the repository `name` (at `directory`, bare when `bare`) by
+    tree path, each its blob id, and, in the root, its git links by path, each its commit.
+    `_Damaged` for any entry but a `100644` blob of the repository's own paths or, in the root
+    only, a `160000` commit at `scopes/<kind>/<n>`."""
+    out = git.run(directory, "ls-tree", "-r", "-z", rev, bare=bare).stdout
+    tree: dict[str, str] = {}
+    links: dict[str, str] = {}
+    for record in out.split(b"\0"):
+        if not record:
+            continue
+        meta, _, local = record.partition(b"\t")
+        mode, kind, oid = meta.decode("ascii").split(" ")
+        path = local.decode("utf-8") if name == "" else f"{name}/{local.decode('utf-8')}"
+        if not _OID.fullmatch(oid):
+            raise _Damaged
+        if (mode, kind) == (LINK_MODE, "commit") and name == "" and _is_scope(path):
+            links[path] = oid
+            continue
+        if mode != "100644" or kind != "blob" or repo_of(path) != name:
+            raise _Damaged
+        tree[path] = oid
+    return tree, links
+
+
+def blobs_of(
+    git: Git, directory: Path, oids: Sequence[str], *, bare: bool = False
+) -> dict[str, str]:
+    """The text of each blob in the repository at `directory` (bare when `bare`), through one
+    `cat-file --batch`; `_Damaged` for an object that is missing or not a blob."""
+    stdin = "".join(f"{oid}\n" for oid in oids).encode("ascii")
+    out = git.run(directory, "cat-file", "--batch", stdin=stdin, bare=bare).stdout
+    texts: dict[str, str] = {}
+    at = 0
+    for oid in oids:
+        end = out.index(b"\n", at)
+        header = out[at:end].decode("ascii").split(" ")
+        if len(header) != 3 or header[0] != oid or header[1] != "blob":
+            raise _Damaged
+        size = int(header[2])
+        texts[oid] = out[end + 1 : end + 1 + size].decode("utf-8")
+        at = end + 1 + size + 1
+    return texts
+
+
+def check_blobs(
+    git: Git,
+    directory: Path,
+    files: Mapping[str, str],
+    *,
+    bare: bool,
+    file_check: Callable[[Mapping[str, str]], None] | None,
+) -> dict[str, str]:
+    """The text of each blob of `files` (tree path -> blob id) in the repository at `directory`
+    (bare when `bare`), by tree path, once it is one `read()` and `recover()` take (ruling
+    T7-1: what a remote holds is untrusted): a blob of at most `layout.MAX_FILE_BYTES` (read
+    from the module at each call; the size is checked by one `cat-file --batch-check` before
+    any content is read), of UTF-8; then `file_check` (the per-file rules of the layer above,
+    `layout.check_files` for the store's load) over those texts by tree path. The one check of
+    both a fetched tip (`RepoSet._fetch`) and the files a rebase reads at the remote.
+    StoreError(REMOTE_DAMAGED), raised outside every handler so it quotes nothing, for any
+    refusal; a `GitError` passes."""
+    if not files:
+        return {}
+    texts: dict[str, str] | None = None
+    with contextlib.suppress(_Damaged, ValueError, RecursionError):
+        texts = _checked_blobs(git, directory, files, bare, file_check)
+    if texts is None:
+        raise StoreError(REMOTE_DAMAGED)
+    return texts
+
+
+def _checked_blobs(
+    git: Git,
+    directory: Path,
+    files: Mapping[str, str],
+    bare: bool,
+    file_check: Callable[[Mapping[str, str]], None] | None,
+) -> dict[str, str]:
+    oids = sorted(set(files.values()))
+    stdin = "".join(f"{oid}\n" for oid in oids).encode("ascii")
+    out = git.run(directory, "cat-file", "--batch-check", stdin=stdin, bare=bare).stdout
+    lines = out.decode("ascii").split("\n")
+    if len(lines) != len(oids) + 1 or lines[-1] != "":
+        raise _Damaged
+    for oid, line in zip(oids, lines, strict=False):
+        header = line.split(" ")
+        if len(header) != 3 or header[0] != oid or header[1] != "blob":
+            raise _Damaged
+        if not header[2].isdigit() or int(header[2]) > layout.MAX_FILE_BYTES:
+            raise _Damaged
+    texts = blobs_of(git, directory, oids, bare=bare)
+    found = {path: texts[oid] for path, oid in files.items()}
+    if file_check is not None:
+        file_check(found)
+    return found
+
+
 def _stream(
     name: str,
     at: datetime,
@@ -348,8 +549,10 @@ def _stream(
     writes: Mapping[str, bytes],
     deletes: Collection[str],
     prefix: str,
+    links: Mapping[str, str] | None = None,
 ) -> bytes:
-    """The `fast-import` stream of one repository's staged commit."""
+    """The `fast-import` stream of one repository's staged commit: each write, then a git link
+    to each commit of `links` (by path; only the root holds links), then each delete."""
     message = f"batch {name}\n".encode()
     when = max(0, int(at.timestamp()))
     parts = [
@@ -366,6 +569,10 @@ def _stream(
         data = writes[path]
         parts += [f"M 100644 inline {path[cut:]}\n".encode(), b"data %d\n" % len(data), data]
         parts.append(b"\n")
+    for path, commit in sorted((links or {}).items()):
+        if not _OID.fullmatch(commit):
+            raise ValueError("not a commit id")
+        parts.append(f"M {LINK_MODE} {commit} {path[cut:]}\n".encode())
     parts += [f"D {path[cut:]}\n".encode() for path in sorted(deletes)]
     parts.append(b"done\n")
     return b"".join(parts)
@@ -379,18 +586,91 @@ def _move(new: str, old: str | None) -> bytes:
     ).encode()
 
 
-def _blob_id(data: bytes) -> str:
+def _scopes_first(repo: str) -> tuple[bool, str]:
+    return repo == "", repo
+
+
+def _relink(
+    after: Mapping[str, str | None], pinned: Mapping[str, str], dropped: Collection[str]
+) -> tuple[dict[str, str], set[str]]:
+    """The root's links for a batch: each scope repository whose tip after the batch differs
+    from its pin in the root's parent (`pinned`), and the pin of each dropped one to delete."""
+    links = {
+        scope: tip
+        for scope, tip in after.items()
+        if scope not in dropped and tip is not None and tip != pinned.get(scope)
+    }
+    return links, {scope for scope in pinned if scope in dropped}
+
+
+def _checked_onto(
+    onto: Mapping[str, Fetched],
+    drop: Collection[str],
+    sync_record: Mapping[str, object] | None,
+    groups: Mapping[str, object],
+) -> list[str]:
+    """The repositories to drop, sorted; ValueError for a repository of `onto` that is not
+    the root or a scope, a tip that is not a commit id or a source that is not an absolute
+    path, a dropped repository that is not a scope, is in `onto` or is written to, or a sync
+    record that is not a JSON object."""
+    for repo, fetched in onto.items():
+        if not (repo == "" or (isinstance(repo, str) and _is_scope(repo))):
+            raise ValueError("not a repository of the store")
+        if not isinstance(fetched, Fetched) or not isinstance(fetched.tip, str):
+            raise ValueError("not a fetched tip")
+        if not _OID.fullmatch(fetched.tip) or not fetched.source.is_absolute():
+            raise ValueError("not a fetched tip")
+    dropped = sorted(set(drop))
+    for repo in dropped:
+        if not (isinstance(repo, str) and _is_scope(repo)) or repo in onto or repo in groups:
+            raise ValueError("not a repository to drop")
+    if sync_record is not None:
+        encodes = True
+        try:
+            json.dumps(dict(sync_record), sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError):
+            encodes = False
+        if not encodes:
+            raise ValueError("the sync record is not a JSON object")
+    return dropped
+
+
+def blob_id(data: bytes) -> str:
+    """Git's id of a blob holding `data`."""
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+_blob_id = blob_id  # ruling PF-3: the name the earlier tasks use
+
+
+def write_sync_record(root: Path, record: Mapping[str, object]) -> None:
+    """The one writer of `local/sync.json`: `record` as sorted JSON to a temporary file in
+    `local/`, durable, renamed over `local/sync.json`, then `local/` durable, before it
+    returns."""
+    local = root / LOCAL
+    temporary = local / f"sync.json.tmp-{secrets.token_hex(4)}"
+    _write_new(temporary, json.dumps(dict(record), sort_keys=True).encode("ascii"))
+    os.replace(temporary, root / SYNC)
+    durable(local)
+
+
+@dataclass(frozen=True)
+class Fetched:
+    """A repository's tip at a remote, for `RepoSet.commit(onto=...)`."""
+
+    source: Path  # the bare repository the tip is fetched from
+    tip: str  # the commit its main must be at
 
 
 @dataclass(frozen=True)
 class _Entry:
-    """A repository the journal names: its branch before and after, and whether the batch
-    made its `.git`."""
+    """A repository the journal names: its branch before and after, whether the batch made its
+    `.git`, and whether the batch removes it (`drop`, whose `new` is None; ruling PF-4)."""
 
     old: str | None
     new: str | None
     made: bool
+    drop: bool = False
 
 
 @dataclass(frozen=True)
@@ -399,16 +679,26 @@ class _Journal:
     batch: str
     entries: dict[str, _Entry]
     rewrite: bool
+    sync: dict[str, object] | None = None  # the batch's new local/sync.json (M5b2b-R15-1)
+
+
+_JOURNAL_KEYS = frozenset({"phase", "batch", "repos", "rewrite"})  # M5b-2a's four
+_ENTRY_KEYS = frozenset({"old", "new", "made"})  # M5b-2a's three
 
 
 def _journal(
-    phase: Phase, name: str, entries: Mapping[str, _Entry], rewrite: bool
+    phase: Phase,
+    name: str,
+    entries: Mapping[str, _Entry],
+    rewrite: bool,
+    sync: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     repos = {
-        repo: {"old": entry.old, "new": entry.new, "made": entry.made}
+        repo: {"old": entry.old, "new": entry.new, "made": entry.made, "drop": entry.drop}
         for repo, entry in entries.items()
     }
-    return {"phase": phase, "batch": name, "repos": repos, "rewrite": rewrite}
+    record = None if sync is None else dict(sync)
+    return {"phase": phase, "batch": name, "repos": repos, "rewrite": rewrite, "sync": record}
 
 
 def _oid_or_none(value: object) -> str | None:
@@ -422,11 +712,17 @@ def _oid_or_none(value: object) -> str | None:
 def _parse_journal(data: bytes) -> _Journal:
     journal = json.loads(data)
     # Every key is required: a journal that lost `rewrite` would finish a removal unpruned.
-    if not isinstance(journal, dict) or set(journal) != {"phase", "batch", "repos", "rewrite"}:
+    # M5b-2a's journal has no `sync`, and reads as one whose `sync` is null.
+    if not isinstance(journal, dict) or set(journal) not in (
+        _JOURNAL_KEYS,
+        _JOURNAL_KEYS | {"sync"},
+    ):
         raise _Damaged
     phase, batch, repos = journal["phase"], journal["batch"], journal["repos"]
-    rewrite = journal["rewrite"]
+    rewrite, sync = journal["rewrite"], journal.get("sync")
     if phase not in ("staging", "moving") or not isinstance(rewrite, bool):
+        raise _Damaged
+    if sync is not None and not isinstance(sync, dict):
         raise _Damaged
     if not isinstance(batch, str) or not re.fullmatch(layout.BATCH_NAME, batch):
         raise _Damaged
@@ -440,21 +736,42 @@ def _parse_journal(data: bytes) -> _Journal:
             and parts[0] == "scopes"
             and all(_SEGMENT.fullmatch(part) for part in parts)
         )
-        if not shaped or not isinstance(value, dict) or set(value) != {"old", "new", "made"}:
+        if not shaped or not isinstance(value, dict):
             raise _Damaged
-        made = value["made"]
-        if not isinstance(made, bool):
+        if set(value) not in (_ENTRY_KEYS, _ENTRY_KEYS | {"drop"}):
             raise _Damaged
-        entries[repo] = _Entry(_oid_or_none(value["old"]), _oid_or_none(value["new"]), made)
-    return _Journal("staging" if phase == "staging" else "moving", batch, entries, rewrite)
+        made, drop = value["made"], value.get("drop", False)
+        if not isinstance(made, bool) or not isinstance(drop, bool):
+            raise _Damaged
+        entry = _Entry(_oid_or_none(value["old"]), _oid_or_none(value["new"]), made, drop)
+        # Ruling PF-4: only an explicit `drop` removes a repository, so a moving entry that
+        # lost its `new` is damage, never a drop; and a drop names a scope the batch kept.
+        if drop and (repo == "" or made or entry.new is not None):
+            raise _Damaged
+        if phase == "moving" and not drop and entry.new is None:
+            raise _Damaged
+        entries[repo] = entry
+    found: Phase = "staging" if phase == "staging" else "moving"
+    return _Journal(found, batch, entries, rewrite, sync)
 
 
 class RepoSet:
-    """The store's repositories under `root`: the root's own and every `scopes/<kind>/<n>`."""
+    """The store's repositories under `root`: the root's own and every `scopes/<kind>/<n>`.
 
-    def __init__(self, root: Path, git: Git) -> None:
+    `file_check`, when given, is the per-file rule of the layer above (ValueError for a file
+    it refuses; the store passes `layout.check_files`), run on each file a fetched tip brings
+    before it can land (ruling T7-1)."""
+
+    def __init__(
+        self,
+        root: Path,
+        git: Git,
+        *,
+        file_check: Callable[[Mapping[str, str]], None] | None = None,
+    ) -> None:
         self.root = Path(os.path.abspath(root))
         self.git = git
+        self.file_check = file_check
         # The branch tip of each repository this set committed in, so step 0 runs once.
         self._tips: dict[str, str | None] = {}
         # Directories changed since the last `_sync_dirty`: renamed into, deleted from, or the
@@ -515,7 +832,7 @@ class RepoSet:
 
     def _check_git(self, repo: Path) -> None:
         """StoreError(DAMAGED) unless `repo/.git` holds only the allowlist; no git call."""
-        _reading(_allowed, repo / ".git")
+        _reading(allowed, repo / ".git", LOCAL_RULES)
 
     def _all(self) -> list[tuple[Path, bool]]:
         """Every repository directory, walked, with whether it has a `.git`: the root, then
@@ -706,12 +1023,23 @@ class RepoSet:
         if _mode(self.root / SECRET_NEXT) is not None:
             os.replace(self.root / SECRET_NEXT, self.root / SECRET)
 
-    def _finish_batch(self, rewritten: Collection[Path] = ()) -> None:
-        """Step 7, then the rewrite clean-up of each repository in `rewritten`, then step 8:
-        a crash in a clean-up leaves the journal, and the next `recover()` runs it again."""
+    def _finish_batch(
+        self,
+        rewritten: Collection[Path] = (),
+        sync: Mapping[str, object] | None = None,
+        dropped: Collection[str] = (),
+    ) -> None:
+        """Step 7, then the rewrite clean-up of each repository in `rewritten`, then each
+        repository in `dropped` removed, then the sync record written (ruling M5b2b-R15-1),
+        then step 8: a crash in any of them leaves the journal, and the next `recover()` runs
+        it again."""
         self._promote_secret()
         for directory in rewritten:
             self._clean_rewrite(directory)
+        for repo in sorted(dropped):
+            self._remove_dropped(repo)
+        if sync is not None:
+            write_sync_record(self.root, sync)
         self._raise_generation()
         self._remove_journal()
 
@@ -721,45 +1049,14 @@ class RepoSet:
         """Make durable, in order: `.git/objects/pack`, every two-hex loose-object directory,
         `.git/objects`, every directory under `.git/refs`, then `.git` (git syncs no
         directory). `objects/info` stays empty and is not synced."""
-        git = repo / ".git"
-        objects = git / "objects"
-        if _is_dir(objects / "pack"):
-            durable(objects / "pack")
-        for name in sorted(os.listdir(objects)):
-            if _LOOSE.fullmatch(name) and _is_dir(objects / name):
-                durable(objects / name)
-        durable(objects)
-        for directory, _, _ in os.walk(git / "refs", followlinks=False):
-            durable(Path(directory))
-        durable(git)
+        sync_git_dir(repo / ".git")
 
     def _clear_leftovers(self, repo: Path) -> None:
         """Delete what a killed git leaves where the allowlist allows it: every `LEFTOVER` at
         the top of `.git`, in a `REF_DIRS` directory and in `objects/pack`, a `TOP_LEFTOVER`
         at the top, and every pack or reverse index with no `.idx` beside it. Only regular
         files; no link is followed."""
-        git = repo / ".git"
-        for name in sorted(os.listdir(git)):
-            leftover = LEFTOVER.fullmatch(name) or TOP_LEFTOVER.fullmatch(name)
-            if leftover and _is_file(git / name):
-                os.unlink(git / name)
-        for directory in sorted(REF_DIRS):
-            if not _is_dir(git / directory):
-                continue
-            for name in sorted(os.listdir(git / directory)):
-                if LEFTOVER.fullmatch(name) and _is_file(git / directory / name):
-                    os.unlink(git / directory / name)
-        pack = git / "objects" / "pack"
-        if not _is_dir(pack):
-            return
-        names = set(os.listdir(pack))
-        for name in sorted(names):
-            found = PACK_FILE.fullmatch(name)
-            orphan = (
-                found is not None and found.group(1) != "idx" and f"{name[:45]}.idx" not in names
-            )
-            if (orphan or LEFTOVER.fullmatch(name)) and _is_file(pack / name):
-                os.unlink(pack / name)
+        clear_leftovers(repo / ".git", LOCAL_RULES)
 
     def _clean_rewrite(self, repo: Path) -> None:
         """The rewrite clean-up: the walk (so nothing the allowlist does not name, which gc
@@ -787,19 +1084,7 @@ class RepoSet:
         """Remove every empty directory under `.git/refs` that `REF_DIRS` does not name,
         deepest first; each `lstat`-checked as a real directory, no link followed. (`update-ref
         -d` spares every `refs/<x>/` it empties, which the walk would then refuse.)"""
-        git = repo / ".git"
-        found: list[str] = []
-        pending = ["refs"]
-        while pending:
-            directory = pending.pop()
-            for name in os.listdir(git / directory):
-                path = f"{directory}/{name}"
-                if _is_dir(git / path):
-                    found.append(path)
-                    pending.append(path)
-        for path in sorted(found, key=lambda path: (-path.count("/"), path)):
-            if path not in REF_DIRS and _is_dir(git / path) and not os.listdir(git / path):
-                os.rmdir(git / path)
+        remove_ref_dirs(repo / ".git", LOCAL_RULES)
 
     def _match_tip(self, repo: Path) -> bool:
         """Make the repository's files equal its branch tip's tree (empty when unborn): write
@@ -823,39 +1108,83 @@ class RepoSet:
         return bool(differ or removed)
 
     def _tree(self, repo: Path, name: str) -> dict[str, str]:
-        """The branch tip's files by tree path, each its blob id; {} when unborn."""
+        """The branch tip's files by tree path, each its blob id; {} when unborn. The root's
+        git links are left out (`_listing`)."""
         if self._branch(repo) is None:
             return {}
-        out = self.git.run(repo, "ls-tree", "-r", "-z", MAIN).stdout
-        tree: dict[str, str] = {}
-        for record in out.split(b"\0"):
-            if not record:
-                continue
-            meta, _, local = record.partition(b"\t")
-            mode, kind, oid = meta.decode("ascii").split(" ")
-            path = local.decode("utf-8") if name == "" else f"{name}/{local.decode('utf-8')}"
-            if mode != "100644" or kind != "blob" or not _OID.fullmatch(oid):
-                raise _Damaged
-            if repo_of(path) != name:
-                raise _Damaged
-            tree[path] = oid
-        return tree
+        return tree_of(self.git, repo, name, MAIN, bare=False)[0]
+
+    # --- pins ----------------------------------------------------------------------------
+
+    def pins(self, rev: str = MAIN) -> dict[str, str]:
+        """The root's git links at `rev`: `scopes/<kind>/<n>` -> the commit it pins. {} when
+        the root has no `.git`, or `rev` is `MAIN` and unborn. StoreError(DAMAGED) for a tree
+        `tree_of` refuses."""
+        if not self._walk(self.root):
+            return {}
+        if rev == MAIN and self._branch(self.root) is None:
+            return {}
+        return _reading(tree_of, self.git, self.root, "", rev)[1]
+
+    def tip(self, repo: str) -> str | None:
+        """A repository's `main` (`repo` as `repo_of` gives it): the walk, then the branch;
+        None with no `.git` or an unborn `main`."""
+        directory = self._dir(repo)
+        if not self._walk(directory):
+            return None
+        return self._branch(directory)
+
+    def descends(self, repo: str, old: str, new: str) -> bool:
+        """Whether `old` is `new` or an ancestor of it in the repository: `merge-base
+        --is-ancestor`, where a commit the repository lacks (exit 128) is no ancestor."""
+        if not (_OID.fullmatch(old) and _OID.fullmatch(new)):
+            raise ValueError("not a commit id")
+        directory = self._dir(repo)
+        if not self._walk(directory):
+            return False
+        done = self.git.run(directory, "merge-base", "--is-ancestor", old, new, ok=(0, 1, 128))
+        return done.returncode == 0
+
+    def rewrote_since(self, base: str) -> bool:
+        """Whether the root's history since `base` holds a removing batch (decision 28): one
+        `rev-list --first-parent --parents --format=%s` of the root's `main`, read from its tip
+        back. False on reaching `base` first; True at a commit whose subject is `rewrite
+        <batch name>` (a removing batch's root commit, which has no parent: decision 35), and
+        at any other commit with no parent (the history never held `base`).
+        StoreError(DAMAGED) for an answer of another shape."""
+        if not _OID.fullmatch(base):
+            raise ValueError("not a commit id")
+        if not self._walk(self.root):
+            raise StoreError(DAMAGED)
+        out = self.git.run(
+            self.root, "rev-list", "--first-parent", "--parents", "--format=%s", MAIN
+        ).stdout
+        lines = out.decode("ascii", "replace").split("\n")
+        if len(lines) % 2 != 1 or lines[-1] != "":
+            raise StoreError(DAMAGED)
+        for header, subject in zip(lines[:-1:2], lines[1:-1:2], strict=True):
+            words = header.split(" ")
+            if len(words) < 2 or words[0] != "commit":
+                raise StoreError(DAMAGED)
+            if not all(_OID.fullmatch(word) for word in words[1:]):
+                raise StoreError(DAMAGED)
+            if words[1] == base:
+                return False
+            if _REWRITE.fullmatch(subject) or len(words) == 2:
+                return True
+        raise StoreError(DAMAGED)  # the walk ends only at a commit with no parent
+
+    def _scope_tips(self) -> dict[str, str | None]:
+        """Every scope repository (one holding a `.git`) by name, each with its `main`."""
+        return {
+            _reading(self._relative, directory): self._branch(directory)
+            for directory, has_git in _reading(self._all)[1:]
+            if has_git
+        }
 
     def _blobs(self, repo: Path, oids: list[str]) -> dict[str, str]:
         """The text of each blob, through one `cat-file --batch`."""
-        stdin = "".join(f"{oid}\n" for oid in oids).encode("ascii")
-        out = self.git.run(repo, "cat-file", "--batch", stdin=stdin).stdout
-        texts: dict[str, str] = {}
-        at = 0
-        for oid in oids:
-            end = out.index(b"\n", at)
-            header = out[at:end].decode("ascii").split(" ")
-            if len(header) != 3 or header[0] != oid or header[1] != "blob":
-                raise _Damaged
-            size = int(header[2])
-            texts[oid] = out[end + 1 : end + 1 + size].decode("utf-8")
-            at = end + 1 + size + 1
-        return texts
+        return blobs_of(self.git, repo, oids, bare=False)
 
     def _compact(self, repo: Path) -> bool:
         """Commit step 9 (ruling M5b2-R18-1): the walk; when `.git/objects/pack` holds more
@@ -883,18 +1212,37 @@ class RepoSet:
         at: datetime,
         secret: str | None = None,
         rewrite: bool = False,
+        onto: Mapping[str, Fetched] | None = None,
+        drop: Collection[str] = (),
+        sync_record: Mapping[str, object] | None = None,
     ) -> bool:
         """Commit one batch in every repository it touches (the caller holds the store's
         exclusive lock). False, doing nothing, when there is no write, no delete and no
-        secret; True when the batch stands. ValueError, before anything is written, for a
-        name that is not a batch name or a path outside the tree; StoreError(DAMAGED), before
-        anything is written, while a journal is on disk (`recover()` comes first).
+        secret and every scope repository's tip is its pin; True when the batch stands (a
+        batch with none of those commits the root's links alone). ValueError, before anything
+        is written, for a name that is not a batch name or a path outside the tree;
+        StoreError(DAMAGED), before anything is written, while a journal is on disk
+        (`recover()` comes first).
 
         With `rewrite`, and always when `deletes` is not empty, each repository the batch
         touches is left with one root commit, `rewrite <name>`, and no other ref or object:
-        what the batch removed is in no object afterwards."""
+        what the batch removed is in no object afterwards.
+
+        With `onto` (repository -> its `Fetched` tip at a remote), each such repository whose
+        `main` is not already that tip has it fetched into its staging ref first (a `.git`
+        made for it when it has none), StoreError(REMOTE_DAMAGED) unless the ref is then at
+        `tip`; its writes and deletes apply to the fetched tree, and with none it lands the
+        tip as it is (no root commit, even with `rewrite`). The root links every scope whose
+        tip after the batch differs from its pin in the root's parent (the fetched root tip
+        when `""` is in `onto`). Each repository in `drop` is removed with its files, and its
+        link with it. `sync_record` is the new `local/sync.json`, written as the batch lands
+        (and alone, when nothing lands: False). ValueError, before anything is written, for
+        `drop` or `sync_record` without `onto`, or a dropped repository that is `""`, in
+        `onto`, or written to."""
         if not re.fullmatch(layout.BATCH_NAME, name):
             raise ValueError("not a batch name")
+        if onto is None and (drop or sync_record is not None):
+            raise ValueError("drop and sync_record need onto")
         removed = set(deletes)
         groups: dict[str, tuple[dict[str, bytes], set[str]]] = {}
         for path in sorted({*writes, *removed}):
@@ -914,8 +1262,20 @@ class RepoSet:
             groups[repo_of(path)][0][path] = data
         for path in removed:
             groups[repo_of(path)][1].add(path)
-        if not groups and secret is None:
+        if onto is not None:
+            dropped = _checked_onto(onto, drop, sync_record, groups)
+            return self._commit_onto(
+                name, groups, rewrite or bool(removed), at, secret, onto, dropped, sync_record
+            )
+        # U2-1: the root pins every scope repository at its tip. It joins every batch that
+        # touches a scope, and any batch while a pin is stale (a store M5b-2a made has none).
+        tips = self._scope_tips()
+        pinned = self.pins()
+        stale = any(tip is not None and tip != pinned.get(repo) for repo, tip in tips.items())
+        if not groups and secret is None and not stale:
             return False
+        if groups or stale:
+            groups.setdefault("", ({}, set()))
         # Ruling T5-3: a batch that removes a path always rewrites, whatever the caller says.
         rewrite = rewrite or bool(removed)
         # Ruling T7-2: a journal on disk is a batch only `recover()` may finish or undo; step 1
@@ -932,7 +1292,7 @@ class RepoSet:
         }
         error: Exception | None = None
         try:
-            entries = self._stage(name, at, secret, groups, entries, rewrite)
+            entries = self._stage(name, at, secret, groups, entries, rewrite, tips, pinned)
         except Exception as caught:
             error = caught
         if error is not None:
@@ -965,37 +1325,30 @@ class RepoSet:
         groups: Mapping[str, tuple[dict[str, bytes], set[str]]],
         entries: dict[str, _Entry],
         rewrite: bool,
+        tips: Mapping[str, str | None],
+        pinned: Mapping[str, str],
     ) -> dict[str, _Entry]:
         """Steps 1 to 4; the journal's entries with each repository's `old` and `new`. With
-        `rewrite`, `new` is a root commit of the staged commit's tree."""
+        `rewrite`, `new` is a root commit of the staged commit's tree.
+
+        Step 2 stages every scope first, sorted, then the root, whose commit links each scope
+        repository whose tip after the batch (`tips`, or the scope's `new`) differs from its
+        pin in the root's parent (`pinned`)."""
         self._write_journal(_journal("staging", name, entries, rewrite))  # step 1
         made: list[Path] = []
-        for repo in sorted(groups):  # step 2
-            directory = self._dir(repo)
-            made += self._make_dirs(repo)
-            if not self._walk(directory):
-                if _reading(self._files_of, repo):
-                    raise StoreError(DAMAGED)
-                self._init(directory)
-            old = self._branch(directory)
+        for repo in sorted(groups, key=lambda repo: (repo == "", repo)):  # step 2
+            links: dict[str, str] = {}
+            if repo == "":
+                after = {**tips, **{scope: entries[scope].new for scope in groups if scope}}
+                links = {
+                    scope: tip
+                    for scope, tip in after.items()
+                    if tip is not None and tip != pinned.get(scope)
+                }
+            made += self._ready(repo)
+            old = self._branch(self._dir(repo))
             writes, deletes = groups[repo]
-            marks = directory / ".git" / "hivewise-marks"
-            self.git.run(
-                directory,
-                "fast-import",
-                "--quiet",
-                "--done",
-                "--force",
-                f"--export-marks={marks}",
-                stdin=_stream(name, at, old, writes, deletes, repo),
-            )
-            found = _MARKS.fullmatch(_reading(_read_file, marks, _SMALL))
-            os.unlink(marks)
-            if found is None:
-                raise StoreError(DAMAGED)
-            new = found[1].decode()
-            if rewrite:
-                new = self._root_commit(directory, name, at, new)
+            new = self._import(repo, name, at, old, writes, deletes, links, rewrite)
             entries = {**entries, repo: replace(entries[repo], old=old, new=new)}
         if secret is not None:  # step 3
             _write_new(self.root / SECRET_NEXT, secret.encode("utf-8"))
@@ -1007,6 +1360,220 @@ class RepoSet:
             self._sync_dir(directory.parent)
         self._write_journal(_journal("moving", name, entries, rewrite))  # step 4
         return entries
+
+    # --- a commit onto fetched tips ------------------------------------------------------
+
+    def _commit_onto(
+        self,
+        name: str,
+        groups: Mapping[str, tuple[dict[str, bytes], set[str]]],
+        rewrite: bool,
+        at: datetime,
+        secret: str | None,
+        onto: Mapping[str, Fetched],
+        dropped: Sequence[str],
+        sync_record: Mapping[str, object] | None,
+    ) -> bool:
+        """`commit` with `onto`. A repository whose `main` is already its fetched tip is not
+        fetched. With nothing to fetch, write, drop or link and no secret, it writes the sync
+        record alone and returns False. Otherwise steps 1 to 4 (`_stage_onto`), then the
+        batch is finished as `recover` finishes a `moving` journal (`_roll_forward`), then
+        step 9 in every repository the journal lists with a `new`."""
+        if _reading(_mode, self.root / JOURNAL) is not None:  # ruling T7-2
+            raise StoreError(DAMAGED)
+        tips = self._scope_tips()
+        olds: dict[str, str | None] = {**tips, "": self.tip("")}
+        fetching = sorted(
+            (repo for repo, fetched in onto.items() if olds.get(repo) != fetched.tip),
+            key=_scopes_first,
+        )
+        dropping = [
+            repo for repo in dropped if repo in tips or _reading(_mode, self._dir(repo)) is not None
+        ]
+        if not groups and not fetching and not dropping:
+            links, _ = _relink(tips, self.pins(), ())
+            if not links and secret is None:
+                if sync_record is not None:
+                    _writing(write_sync_record, self.root, sync_record)
+                return False
+        candidates = sorted({"", *groups, *fetching})
+        for repo in [*candidates, *dropping]:  # step 0
+            if repo not in self._tips:
+                self.unborn(repo)
+        entries = {
+            repo: _Entry(None, None, _reading(_mode, self._dir(repo) / ".git") is None)
+            for repo in candidates
+        }
+        entries.update({repo: _Entry(olds.get(repo), None, False, True) for repo in dropping})
+        error: Exception | None = None
+        try:
+            entries = self._stage_onto(
+                name, at, secret, groups, entries, rewrite, onto, fetching, olds, sync_record
+            )
+        except Exception as caught:
+            error = caught
+        if error is not None:
+            self._tips.clear()
+            _writing(self._unstage, entries, False)
+            raise _public(error)
+        try:
+            self._roll_forward(entries, rewrite, sync_record)
+        except Exception as caught:
+            error = caught
+        if error is not None:
+            if self._recover() == "moving":
+                return True
+            raise _public(error)
+        for repo, entry in entries.items():
+            if entry.drop:
+                self._tips.pop(repo, None)
+            else:
+                self._tips[repo] = entry.new
+        for repo in sorted(entries):  # step 9 (ruling M5b2-R18-1), fetched or written
+            if not entries[repo].drop:
+                with contextlib.suppress(StoreError):  # ruling FW-3
+                    _writing(self._compact, self._dir(repo))
+        return True
+
+    def _stage_onto(
+        self,
+        name: str,
+        at: datetime,
+        secret: str | None,
+        groups: Mapping[str, tuple[dict[str, bytes], set[str]]],
+        entries: dict[str, _Entry],
+        rewrite: bool,
+        onto: Mapping[str, Fetched],
+        fetching: Sequence[str],
+        olds: Mapping[str, str | None],
+        sync: Mapping[str, object] | None,
+    ) -> dict[str, _Entry]:
+        """Steps 1 to 4 of a commit onto fetched tips; the `moving` journal's entries: each
+        repository whose `new` differs from its `old`, and each dropped one.
+
+        Step 2 first fetches every repository of `fetching` (every scope first). Then each
+        scope with writes or deletes gets a commit `from` its fetched tip (or its own
+        `main`), and each other scope of `onto` takes its fetched tip as it is. The root
+        then gets a commit `from` its parent (its fetched tip, or its own `main`) when it has
+        writes or deletes, or a scope's tip after the batch differs from its pin in that
+        parent, or the parent pins a dropped scope; otherwise it takes its parent as it is."""
+        self._write_journal(_journal("staging", name, entries, rewrite, sync))  # step 1
+        made: list[Path] = []
+        pinned: dict[str, str] | None = None
+        for repo in fetching:  # step 2
+            made += self._ready(repo)
+            links = self._fetch(repo, onto[repo])
+            if repo == "":
+                pinned = links
+        news: dict[str, str | None] = {}
+        for repo in sorted({*groups, *onto} - {""}):
+            if repo not in groups:
+                news[repo] = onto[repo].tip
+                continue
+            made += self._ready(repo)
+            base = onto[repo].tip if repo in onto else olds.get(repo)
+            writes, deletes = groups[repo]
+            news[repo] = self._import(repo, name, at, base, writes, deletes, {}, rewrite)
+        dropped = {repo for repo, entry in entries.items() if entry.drop}
+        parent = onto[""].tip if "" in onto else olds.get("")
+        if pinned is None:  # the parent is the root's own main
+            pinned = self.pins()
+        after = {**{repo: olds.get(repo) for repo in olds if repo}, **news}
+        links, unlinks = _relink(after, pinned, dropped)
+        if "" in groups or links or unlinks:
+            made += self._ready("")
+            writes, deletes = groups.get("", ({}, set()))
+            news[""] = self._import(
+                "", name, at, parent, writes, {*deletes, *unlinks}, links, rewrite
+            )
+        else:
+            news[""] = parent
+        moving: dict[str, _Entry] = {}
+        for repo, entry in entries.items():
+            old, new = olds.get(repo), news.get(repo)
+            if entry.drop:
+                moving[repo] = entry
+            elif new is not None and new != old:
+                moving[repo] = replace(entry, old=old, new=new)
+        if secret is not None:  # step 3
+            _write_new(self.root / SECRET_NEXT, secret.encode("utf-8"))
+            durable(self.root / LOCAL)
+        for repo in sorted(moving):
+            if not moving[repo].drop:
+                self._sync_git(self._dir(repo))
+        for directory in made:
+            self._sync_dir(directory)
+            self._sync_dir(directory.parent)
+        self._write_journal(_journal("moving", name, moving, rewrite, sync))  # step 4
+        return moving
+
+    def _fetch(self, repo: str, fetched: Fetched) -> dict[str, str]:
+        """One repository's fetch: the remote's `main` into the staging ref, which must then
+        be at `fetched.tip`, a commit whose tree `tree_of` takes and each of whose files the
+        local tip does not hold at that path passes `check_blobs` (ruling T7-1: what a remote
+        holds is untrusted). The tree's git links (the root's pins); StoreError(REMOTE_DAMAGED)
+        otherwise, before anything moves."""
+        directory = self._dir(repo)
+        local = _reading(self._tree, directory, repo)
+        self.git.fetch(directory, fetched.source, LOCAL_STAGED)
+        done = self.git.run(
+            directory, "rev-parse", "-q", "--verify", f"{STAGED}^{{commit}}", ok=(0, 1)
+        )
+        if done.stdout.decode("ascii", "replace").strip() != fetched.tip:
+            raise StoreError(REMOTE_DAMAGED)
+        parsed: tuple[dict[str, str], dict[str, str]] | None = None
+        with contextlib.suppress(_Damaged, ValueError, RecursionError):
+            parsed = tree_of(self.git, directory, repo, fetched.tip)
+        if parsed is None:
+            raise StoreError(REMOTE_DAMAGED)
+        tree, links = parsed
+        brought = {path: oid for path, oid in tree.items() if local.get(path) != oid}
+        check_blobs(self.git, directory, brought, bare=False, file_check=self.file_check)
+        return links
+
+    def _ready(self, repo: str) -> list[Path]:
+        """The repository's directories made (`_make_dirs`), and its `.git` made (`_init`)
+        when it has none, which a directory holding files refuses; the directories made."""
+        made = self._make_dirs(repo)
+        directory = self._dir(repo)
+        if not self._walk(directory):
+            if _reading(self._files_of, repo):
+                raise StoreError(DAMAGED)
+            self._init(directory)
+        return made
+
+    def _import(
+        self,
+        repo: str,
+        name: str,
+        at: datetime,
+        base: str | None,
+        writes: Mapping[str, bytes],
+        deletes: Collection[str],
+        links: Mapping[str, str],
+        rewrite: bool,
+    ) -> str:
+        """Step 2 in one repository: one `fast-import` of a commit on the staging ref, `from`
+        `base` (none when None); with `rewrite`, a root commit of its tree. The new commit."""
+        directory = self._dir(repo)
+        marks = directory / ".git" / "hivewise-marks"
+        self.git.run(
+            directory,
+            "fast-import",
+            "--quiet",
+            "--done",
+            "--force",
+            f"--export-marks={marks}",
+            stdin=_stream(name, at, base, writes, deletes, repo, links),
+        )
+        found = _MARKS.fullmatch(_reading(_read_file, marks, _SMALL))
+        os.unlink(marks)
+        if found is None:
+            raise StoreError(DAMAGED)
+        new = found[1].decode()
+        if rewrite:
+            new = self._root_commit(directory, name, at, new)
+        return new
 
     def _root_commit(self, directory: Path, name: str, at: datetime, staged: str) -> str:
         """A commit of the staged commit's tree with no parent, `rewrite <name>`."""
@@ -1088,14 +1655,16 @@ class RepoSet:
         directories that leaves empty; in every other repository it lists that passes the
         walk, the leftovers, the staging ref and every unreachable object removed; with
         `match` (recovery), the files made equal to each such branch tip and the generation
-        raised. Then the next secret goes, durably, and then the journal."""
-        for repo in sorted(entries):
-            if entries[repo].made:
+        raised. Then the next secret goes, durably, and then the journal. A repository the
+        batch would have dropped is left as it is."""
+        kept = {repo: entry for repo, entry in entries.items() if not entry.drop}
+        for repo in sorted(kept):
+            if kept[repo].made:
                 self._remove_made(repo)
         cleaned: list[Path] = []
-        for repo in sorted(entries):
+        for repo in sorted(kept):
             directory = self._dir(repo)
-            if entries[repo].made or not self._passes(directory):
+            if kept[repo].made or not self._passes(directory):
                 continue
             self._clear_leftovers(directory)
             self.git.run(directory, "update-ref", "--no-deref", "-d", STAGED)
@@ -1158,14 +1727,21 @@ class RepoSet:
         if journal.phase == "staging":
             _writing(self._unstage, journal.entries, True)
             return "staging"
-        _writing(self._roll_forward, journal.entries, journal.rewrite)
+        _writing(self._roll_forward, journal.entries, journal.rewrite, journal.sync)
         return "moving"
 
-    def _roll_forward(self, entries: Mapping[str, _Entry], rewrite: bool) -> None:
+    def _roll_forward(
+        self,
+        entries: Mapping[str, _Entry],
+        rewrite: bool,
+        sync: Mapping[str, object] | None = None,
+    ) -> None:
         """Finish a batch whose refs may have moved: each branch moved to `new` (a staging
         ref beside one already there deleted), the files made equal to each tip, then step 7,
-        the rewrite clean-up when the journal says `rewrite`, and step 8."""
-        directories = {repo: self._dir(repo) for repo in sorted(entries)}
+        the rewrite clean-up when the journal says `rewrite`, each dropped repository removed
+        (after every other entry's git calls), the sync record written, and step 8."""
+        dropped = [repo for repo in sorted(entries) if entries[repo].drop]
+        directories = {repo: self._dir(repo) for repo in sorted(entries) if repo not in dropped}
         for directory in directories.values():
             if not self._walk(directory):
                 raise StoreError(DAMAGED)
@@ -1183,4 +1759,42 @@ class RepoSet:
             self._sync_git(directory)
         for directory in directories.values():
             self._match_tip(directory)
-        self._finish_batch(list(directories.values()) if rewrite else [])
+        self._finish_batch(list(directories.values()) if rewrite else [], sync, dropped)
+
+    def _remove_dropped(self, repo: str) -> None:
+        """Remove a dropped scope repository: each of its files and every directory that
+        leaves empty, then its `.git`, then its directory and each parent below the root that
+        this leaves empty, each parent durable. Nothing is removed through a link. What an
+        earlier, killed run left (its `.git` already gone, say) is removed, and a repository
+        already gone counts as done."""
+        directory = self._dir(repo)
+        segment = self.root
+        for part in repo.split("/"):
+            segment = segment / part
+            mode = _mode(segment)
+            if mode is None:
+                return
+            if not stat.S_ISDIR(mode):
+                raise StoreError(DAMAGED)
+        for path in sorted(_reading(self._files_of, repo)):
+            self._delete_file(path)
+        git = directory / ".git"
+        mode = _mode(git)
+        if mode is not None:
+            if not stat.S_ISDIR(mode):
+                raise StoreError(DAMAGED)
+            shutil.rmtree(git)
+            self._dirty.add(directory)
+        # A killed run may leave an empty directory `_delete_file` would have removed.
+        for top, _, _ in os.walk(directory, topdown=False, followlinks=False):
+            inner = Path(top)
+            if inner != directory and _is_dir(inner) and not os.listdir(inner):
+                os.rmdir(inner)
+                self._dirty.discard(inner)
+                self._dirty.add(inner.parent)
+        while directory != self.root and not os.listdir(directory):
+            os.rmdir(directory)
+            self._dirty.discard(directory)
+            directory = directory.parent
+            self._dirty.add(directory)
+        self._sync_dirty()

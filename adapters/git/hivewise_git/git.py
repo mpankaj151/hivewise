@@ -1,9 +1,12 @@
 """The one way the git store runs git.
 
 Every git starts from an environment built from nothing but `PATH`, names its repository with
-`--git-dir`, carries `GIT_OPTIONS`, sends its stderr to the null device and runs in a session of
-its own, so a timeout stops its whole process group. No user or system configuration, hook,
-signing key or inherited `GIT_DIR` reaches it, and no error quotes what git said.
+`--git-dir` (a local repository's `.git`, or a bare repository's own directory), carries
+`GIT_OPTIONS`, sends its stderr to the null device and runs in a session of its own, so a timeout
+stops its whole process group. No user or system configuration, hook, signing key or inherited
+`GIT_DIR` reaches it, and no error quotes what git said. A fetch is the only git that reaches
+another repository, and only by a path: no FETCH_HEAD, no tags, no submodules, no maintenance
+child, one pack, and an `upload-pack` that is this git with `GIT_OPTIONS`.
 """
 
 from __future__ import annotations
@@ -11,9 +14,10 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import shlex
 import signal
 import subprocess
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -40,10 +44,28 @@ GIT_OPTIONS: tuple[str, ...] = (
     "-c", "gc.writeCommitGraph=false",
     "-c", "gc.cruftPacks=false",
     "-c", "fastimport.unpackLimit=0",  # every fast-import writes one pack, never a loose object
+    "-c", "repack.writeBitmaps=false",  # a bare repository's gc writes no .bitmap
+)
+# A fetch alone reaches a path (U2-4): every other transport stays refused by protocol.allow.
+FETCH_OPTIONS: tuple[str, ...] = (
+    "-c", "protocol.file.allow=always",
+    "-c", "transfer.unpackLimit=1",  # every fetch lands one pack, never a loose object
+    "-c", "fetch.unpackLimit=1",  # which a fetch.unpackLimit in the repository's config outranks
+    "-c", "fetch.recurseSubmodules=false",
+)
+FETCH_FLAGS: tuple[str, ...] = (
+    "--quiet", "--no-write-fetch-head", "--no-auto-maintenance", "--no-tags",
+    "--no-recurse-submodules",
 )
 # fmt: on
+LOCAL_STAGED = "+refs/heads/main:refs/hivewise/staged"  # a fetch into a local repository
+REMOTE_STAGED = "refs/hivewise/staged/"  # + 40 hex: a fetch run in a remote
 
 _STOP_WAIT = 5.0
+# The only refspecs a fetch may take: `main` forced into a staging ref, never into `main` itself;
+# in a remote (bare) one named by the fetched commit, in a local repository the one staging ref.
+_REMOTE_REFSPEC = re.compile(r"\+refs/heads/main:refs/hivewise/staged/[0-9a-f]{40}")
+_LOCAL_REFSPEC = re.compile(r"\+refs/heads/main:refs/hivewise/staged")
 _VERSION = re.compile(rb"git version (\d+)\.(\d+)")
 
 
@@ -143,7 +165,8 @@ def _execute(
 
 
 class Git:
-    """Runs git for the store. `hold` is a descriptor every git inherits (the store lock's)."""
+    """Runs git for the store. `hold` is a descriptor every git inherits (the store lock's);
+    `also_hold` a second one (the remote's lock's, while it is held)."""
 
     def __init__(
         self,
@@ -152,14 +175,16 @@ class Git:
         executable: str = "git",
         timeout: float = GIT_TIMEOUT,
         hold: int | None = None,
+        also_hold: int | None = None,
     ) -> None:
         self.home = home
         self.hold = hold
+        self.also_hold = also_hold
         self._executable = executable
         self._timeout = timeout
 
     def _pass_fds(self) -> tuple[int, ...]:
-        return () if self.hold is None else (self.hold,)
+        return tuple(fd for fd in (self.hold, self.also_hold) if fd is not None)
 
     def run(
         self,
@@ -168,12 +193,17 @@ class Git:
         stdin: bytes | None = None,
         ok: Collection[int] = (0,),
         at: datetime | None = None,
+        bare: bool = False,
+        options: Sequence[str] = (),
     ) -> Done:
-        """Run `git <args>` on the repository at `repo`, which must be absolute; a status not in
-        `ok`, a timeout, or a failed start (status -1) is a `GitError` naming `args[0]`."""
+        """Run `git <args>` on the repository at `repo`, which must be absolute: its `.git`, or,
+        when `bare`, the directory itself. `options` follow `GIT_OPTIONS`, so a later `-c` there
+        overrides one of theirs. A status not in `ok`, a timeout, or a failed start (status -1)
+        is a `GitError` naming `args[0]`."""
         if not repo.is_absolute():
             raise ValueError("the repository path must be absolute")
         command = args[0]
+        git_dir = f"--git-dir={repo}" if bare else f"--git-dir={repo}/.git"
         env = git_environment(self.home)
         if at is not None:
             env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = git_date(at)
@@ -183,7 +213,7 @@ class Git:
         failed = False
         try:
             done = _execute(
-                [self._executable, f"--git-dir={repo}/.git", *GIT_OPTIONS, *args],
+                [self._executable, git_dir, *GIT_OPTIONS, *options, *args],
                 cwd=repo,
                 env=env,
                 stdin=stdin,
@@ -199,6 +229,33 @@ class Git:
         if done.returncode not in ok:
             raise GitError(command, done.returncode)
         return done
+
+    def upload_pack(self) -> str:
+        """The `--upload-pack` of every fetch: this git with `GIT_OPTIONS`, as one shell line
+        (git runs it through the shell, and a local fetch's child receives none of the `-c`
+        options of the git that started it)."""
+        return shlex.join([self._executable, *GIT_OPTIONS, "upload-pack"])
+
+    def fetch(self, repo: Path, source: Path, refspec: str, *, bare: bool = False) -> None:
+        """Fetch `refspec` from the repository at the absolute path `source` into `repo` (bare
+        when `bare`): `main` forced into `refs/hivewise/staged/<40 hex>` in a remote (bare), and
+        into `refs/hivewise/staged` exactly in a local repository. `ValueError`, before any
+        process, for any other source or refspec."""
+        if not source.is_absolute():
+            raise ValueError("a fetch's source must be an absolute path")
+        form = _REMOTE_REFSPEC if bare else _LOCAL_REFSPEC
+        if form.fullmatch(refspec) is None:
+            raise ValueError("a fetch must land main in a staging ref")
+        self.run(
+            repo,
+            "fetch",
+            *FETCH_FLAGS,
+            f"--upload-pack={self.upload_pack()}",
+            str(source),
+            refspec,
+            bare=bare,
+            options=FETCH_OPTIONS,
+        )
 
     def version(self) -> tuple[int, int]:
         """Git's major and minor version; `ConfigError` when there is no git, or no version in

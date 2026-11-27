@@ -27,7 +27,7 @@ from hivewise_harvester.harvest import load_status, save_status
 from hivewise_harvester.keys import is_enrolled
 from hivewise_harvester.push import PushReport, push_all
 from hivewise_harvester.remote import Remote, RemoteError, open_remote, remote_mode
-from hivewise_harvester.solo import Solo, open_solo
+from hivewise_harvester.solo import Solo, open_solo, store_blocked
 
 DirOption = Annotated[
     Path, typer.Option("--dir", help="Directory holding kb.toml", show_default=False)
@@ -49,7 +49,10 @@ def _ensure_solo_person(solo: Solo) -> None:
     install's, or a member's self-erasure), before any command writes under them: no later
     `put_key` (`ensure_device_key`) or `put_candidate` calls `ensure_person` first, and the
     store refuses an erased id (ruling R10-2). On the team store it never re-creates: there
-    the `[solo]` person is a server person."""
+    the `[solo]` person is a server person. On a blocked git store it re-creates nothing:
+    the way-out commands write nothing first (ruling M5b2b-R8-1)."""
+    if store_blocked(solo.store):
+        return
     if not solo.on_team_store and solo.store.is_erased(solo.person_id):
         team.ensure_person(solo)
 
@@ -401,10 +404,20 @@ def _host(url: str) -> str:
     return host or "an unknown host"
 
 
+# The git store's remote, named by its setting: the directory's own name can say whose machine
+# or share it is, so the path is never printed.
+REMOTE_LEAVES = (
+    "the store's records (claims, excerpts, source links, supporting records) are pushed to "
+    "the git remote [store] remote names"
+)
+
+
 def _text_leaves_machine(config: Config) -> list[str]:
     """Every path by which text leaves this machine, naming hosts only."""
     models = config.models
     leaves: list[str] = []
+    if config.store.adapter == "git" and config.store.remote is not None:
+        leaves.append(REMOTE_LEAVES)
     if config.store.adapter == "postgres":
         # The database may be on another host. The variable is named, never the DSN it holds.
         leaves.append(

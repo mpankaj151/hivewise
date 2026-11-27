@@ -79,13 +79,15 @@ class Solo:
         return self.config.store.adapter == "postgres"
 
 
-def open_store(config: Config, directory: Path) -> Store:
+def open_store(config: Config, directory: Path, *, clone: bool = True) -> Store:
     """The store `[store]` names: the SQLite file at `path` in `directory`, the git store in
     the directory at `path` there (hivewise_git.open_git_store), or the Postgres store on the
     DSN in the variable `dsn_env` names (hivewise_postgres.open_pg_store).
 
     It reads no `[solo]` and needs no person on the store: `open_solo` calls it, and so does
-    `kb import --restore`, whose target holds no person yet."""
+    `kb import --restore`, whose target holds no person yet. `clone=False` opens a git store
+    with a remote without the clone's KB secret, so an empty remote seeds (ruling PF-2: the
+    restore's variable is the clone's too)."""
     if config.store.adapter == "sqlite":
         return SqliteStore(directory / config.store.path, build_embedder(config.models.embed))
     if config.store.adapter == "git":
@@ -93,12 +95,27 @@ def open_store(config: Config, directory: Path) -> Store:
             from hivewise_git import open_git_store
         except ImportError:
             raise ConfigError(_NO_GIT_EXTRA) from None
-        return open_git_store(config, directory)
+        return open_git_store(config, directory, clone=clone)
     try:
         from hivewise_postgres import open_pg_store
     except ImportError:
         raise ConfigError(_NO_POSTGRES_EXTRA) from None
     return open_pg_store(config)
+
+
+def store_blocked(store: Store) -> bool:
+    """Whether `store` is a git store whose remote has blocked it (`sync_state().blocked`:
+    diverged or stale, until `kb store reclone`); False for any other store, and when the git
+    extra is not installed. It takes no lock. While it holds, the way-out commands make no
+    preparatory write (ruling M5b2b-R8-1)."""
+    try:
+        from hivewise_git.store import GitStore
+    except ImportError:
+        return False
+    if not isinstance(store, GitStore):
+        return False
+    state = store.sync_state()
+    return state is not None and state.blocked is not None
 
 
 def _team_reader(store: Store, person_id: str) -> Reader:

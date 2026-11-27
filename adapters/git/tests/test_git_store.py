@@ -319,7 +319,20 @@ def test_the_working_tree_is_the_layout(
 
     in_root = tree(root)
     assert "meta.json" in [path.split("/")[-1] for path in in_root]  # control
-    assert not any(path.startswith("scopes/") for path in in_root)
+    # the root's entries under scopes/ are exactly the homes, each a link to that one's main
+    links: dict[str, tuple[str, str]] = {}
+    for record in git.run(root, "ls-tree", "-r", "-z", "refs/heads/main").stdout.split(b"\0"):
+        if not record:
+            continue
+        meta, _, name = record.partition(b"\t")
+        mode, kind, oid = meta.decode().split(" ")
+        path = name.decode()
+        if path.startswith("scopes/"):
+            links[path] = (mode, oid)
+        else:
+            assert path.startswith("records/") and (mode, kind) == ("100644", "blob"), path
+    mains = {home: _commits(git, root / home)[0] for home in homes}
+    assert links == {home: ("160000", mains[home]) for home in homes}
     for home in homes:
         held = tree(root / home)
         assert held  # control
@@ -875,9 +888,11 @@ def _branches_are_trees(root: Path, git: Git) -> bool:
     files = repos.read()
     for repo in repos.repositories():
         prefix = "records/" if repo == root else f"{repo.relative_to(root)}/"
-        out = git.run(repo, "ls-tree", "-r", "--name-only", "refs/heads/main").stdout
-        cut = "" if repo == root else prefix
-        branch = {f"{cut}{path}" for path in out.decode().split()}
+        if repo == root:  # its links are left out: they are no records/ file
+            branch = set(repos._tree(root, ""))
+        else:
+            out = git.run(repo, "ls-tree", "-r", "--name-only", "refs/heads/main").stdout
+            branch = {f"{prefix}{path}" for path in out.decode().split()}
         held = {path for path in files if path.startswith(prefix)}
         if branch != held:
             return False

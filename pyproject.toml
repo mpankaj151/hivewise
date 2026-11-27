@@ -57,7 +57,7 @@ testpaths = [
   "evals/tests",
   "server/tests",
 ]
-addopts = "-q"
+addopts = "-q --tb=short"
 
 [tool.ruff]
 line-length = 100

@@ -13,12 +13,18 @@ The adapters are memory, SQLite, Postgres and git, so each pair test runs 16 ord
 restore into git also survives the store's close and reopen, KB secret included, and the
 archive of a snapshot restored into any adapter is the snapshot's own archive byte for byte,
 but for the manifest and the one audit row the restore appends.
+
+The seven pairs with git on either side run again with a remote (`REMOTE_PAIRS`, M5b's second
+exit item): a git source is exported from a second clone of its remote, and a git target is
+compared through a new clone of its remote and again reopened. A restore changes the remote's
+check, so a clone made before it is refused until it is cloned again with the new secret.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import re
 import shutil
 import uuid
 from collections.abc import Callable, Iterator
@@ -81,8 +87,9 @@ from hivewise_core.testing.portability import (
 )
 from hivewise_core.testing.sources import graph_of
 from hivewise_core.withdrawal import forget_item
-from hivewise_git.store import GitStore
-from hivewise_git.testing import _no_sync
+from hivewise_git.store import SECRET_MISMATCH, GitStore, SyncState
+from hivewise_git.sync import Last
+from hivewise_git.testing import _fast, _no_sync, _secret_of
 from hivewise_postgres.store import PgStore
 from hivewise_postgres.testing import fresh_schema, require_dsn
 from hivewise_sqlite.store import SqliteStore
@@ -345,57 +352,65 @@ def _erased_seed(source: _Source) -> ErasedSeed:
     return source.seed
 
 
+def _lossless(restored: _Source, target: Store, *, writes: bool = True) -> None:
+    """The comparison of a target `restored`'s archive was restored into with `restored`'s
+    store and snapshot. With `writes`, its final block too, which writes to the target: the
+    erased-person guard, and a key put for the re-created person."""
+    source, seed, snap = restored.store, _erased_seed(restored), restored.snapshot
+    assert_restored(snap, target)
+    # The KB secret and the embedder's model and dimension came across.
+    same_meta = target.get_meta() == source.get_meta()
+    assert same_meta
+    servable = _servable(source)
+    assert _behaviour(target, seed, servable) == _behaviour(source, seed, servable)
+    # The probes find what the seed wrote, so the comparison above is not of empty reads.
+    assert target.erased_person_ids() == sorted(["p9", seed.erased])
+    assert [token.revoked_at is not None for token in target.list_tokens(seed.erased)] == [
+        True,
+        True,
+    ]
+    kept = {
+        item.core.kind: item
+        for item in (target.get(item_id, INGEST_READER) for item_id in seed.kept_ids)
+        if item is not None
+    }
+    # The records Erin's erasure kept still name her: K's approval, QE's answer, the
+    # dispute she owned and the source she is the delegate of.
+    k, qe = kept[Kind.FACT], kept[Kind.OPEN_QUESTION]
+    assert k.core.approval is not None and k.core.approval.approver == seed.erased
+    assert qe.question_state is not None and qe.question_state.answered_by == seed.erased
+    assert seed.erased in [dispute.owner for dispute in target.snapshot().disputes]
+    retro = target.get_source_state("retro")
+    assert retro is not None and retro.delegate == seed.erased
+    assert target.merged_entry(seed.merged_id) is not None
+    assert target.merged_entries_by_key(make_key("p1").key_id) != []
+    assert servable != []
+    # Each servable item is its own nearest vector hit, so the vector probe can fail.
+    assert _nearest(target, servable) == [item.core.id for item in servable]
+    returned = target.get(seed.returned_id, INGEST_READER)
+    assert returned is not None and returned.status is Status.CANDIDATE
+    assert all(tombstoned(target, item) for item in _stoned(seed))
+    assert not target.is_erased(seed.recreated)
+    assert target.get_person(seed.recreated) is not None
+    assert [key.public_key for key in target.list_keys(seed.recreated)] == ["Q" * 43]
+    if not writes:
+        return
+
+    # The erased-person guard holds on the target, and the re-created person is not erased.
+    with pytest.raises(ErasedPerson):
+        target.put_key(make_key(seed.erased, public_key="I" * 43), actor="op")
+    target.put_key(make_key(seed.recreated, public_key="M" * 43), actor="op")
+
+
 @pytest.mark.parametrize("everything", ADAPTERS, indirect=True)
 @pytest.mark.parametrize("target_name", ADAPTERS)
 def test_export_then_import_is_lossless(
     everything: _Source, target_name: str, tmp_path: Path
 ) -> None:
-    source, seed, snap = everything.store, _erased_seed(everything), everything.snapshot
     clock = FakeClock(start=everything.now)
     with _opened(target_name, tmp_path, FakeEmbedder(64), clock) as target:
-        restore_store(target, everything.archive, secret=_secret(source), actor="op")
-
-        assert_restored(snap, target)
-        # The KB secret and the embedder's model and dimension came across.
-        same_meta = target.get_meta() == source.get_meta()
-        assert same_meta
-        servable = _servable(source)
-        assert _behaviour(target, seed, servable) == _behaviour(source, seed, servable)
-        # The probes find what the seed wrote, so the comparison above is not of empty reads.
-        assert target.erased_person_ids() == sorted(["p9", seed.erased])
-        assert [token.revoked_at is not None for token in target.list_tokens(seed.erased)] == [
-            True,
-            True,
-        ]
-        kept = {
-            item.core.kind: item
-            for item in (target.get(item_id, INGEST_READER) for item_id in seed.kept_ids)
-            if item is not None
-        }
-        # The records Erin's erasure kept still name her: K's approval, QE's answer, the
-        # dispute she owned and the source she is the delegate of.
-        k, qe = kept[Kind.FACT], kept[Kind.OPEN_QUESTION]
-        assert k.core.approval is not None and k.core.approval.approver == seed.erased
-        assert qe.question_state is not None and qe.question_state.answered_by == seed.erased
-        assert seed.erased in [dispute.owner for dispute in target.snapshot().disputes]
-        retro = target.get_source_state("retro")
-        assert retro is not None and retro.delegate == seed.erased
-        assert target.merged_entry(seed.merged_id) is not None
-        assert target.merged_entries_by_key(make_key("p1").key_id) != []
-        assert servable != []
-        # Each servable item is its own nearest vector hit, so the vector probe can fail.
-        assert _nearest(target, servable) == [item.core.id for item in servable]
-        returned = target.get(seed.returned_id, INGEST_READER)
-        assert returned is not None and returned.status is Status.CANDIDATE
-        assert all(tombstoned(target, item) for item in _stoned(seed))
-        assert not target.is_erased(seed.recreated)
-        assert target.get_person(seed.recreated) is not None
-        assert [key.public_key for key in target.list_keys(seed.recreated)] == ["Q" * 43]
-
-        # The erased-person guard holds on the target, and the re-created person is not erased.
-        with pytest.raises(ErasedPerson):
-            target.put_key(make_key(seed.erased, public_key="I" * 43), actor="op")
-        target.put_key(make_key(seed.recreated, public_key="M" * 43), actor="op")
+        restore_store(target, everything.archive, secret=_secret(everything.store), actor="op")
+        _lossless(everything, target)
 
 
 @pytest.mark.parametrize("everything", ADAPTERS, indirect=True)
@@ -433,6 +448,135 @@ def test_a_restore_into_git_survives_a_reopen(everything: _Source, tmp_path: Pat
         # The erased-person guard holds on the reopened store: the erased set came from disk.
         with pytest.raises(ErasedPerson):
             reopened.put_key(make_key(seed.erased, public_key="I" * 43), actor="op")
+
+
+# --- the git rows with a remote (M5b's second exit item) ------------------------------------
+
+# Every ordered pair of adapters with git on either side: seven.
+REMOTE_PAIRS = [(s, t) for s in ADAPTERS for t in ADAPTERS if "git" in (s, t)]
+
+
+def _remote(tmp_path: Path, name: str) -> Path:
+    """An empty remote directory `tmp_path / name`, made 0700 (the adapter never makes it,
+    decision 32)."""
+    remote = tmp_path / name
+    remote.mkdir(mode=0o700)
+    remote.chmod(0o700)
+    return remote
+
+
+@contextmanager
+def _on_remote(
+    root: Path,
+    remote: Path,
+    clock: FakeClock,
+    *,
+    clone_secret: str | None = None,
+    last: Last = "ok",
+) -> Iterator[GitStore]:
+    """The git store at `root` with `remote` as its remote, cloned with `clone_secret` when
+    given; closed afterwards. A block that ends cleanly must leave it pushed and unblocked,
+    with `last` its last sync's word, which is checked before it closes."""
+    __tracebackhide__ = True
+    store = GitStore(root, FakeEmbedder(64), clock=clock, remote=remote, clone_secret=clone_secret)
+    try:
+        yield store
+        assert store.sync_state() == SyncState(False, None, last)
+    finally:
+        store.close()
+
+
+@contextmanager
+def _remote_source(name: str, tmp_path: Path, clock: FakeClock) -> Iterator[_Source]:
+    """The source of the adapter `name`, seeded with `_everything` and exported, open for the
+    block. A git source is seeded through a store with a remote of its own, which is closed,
+    and is exported from a second clone of that remote: the export reads what the remote
+    holds, not the store that was seeded."""
+    archive = tmp_path / "archive"
+    if name != "git":
+        with _opened(name, tmp_path, FakeEmbedder(64), clock) as store:
+            seed = _everything(store, clock)
+            yield _exported(store, seed, archive, clock)
+        return
+    remote = _remote(tmp_path, "source-remote")
+    root = tmp_path / "source.kb"
+    with _on_remote(root, remote, clock) as seeded:
+        seed = _everything(seeded, clock)
+        written = seeded.snapshot()
+    clone_root = tmp_path / "source-clone.kb"
+    with _on_remote(clone_root, remote, clock, clone_secret=_secret_of(root)) as clone:
+        cloned = clone.snapshot() == written
+        assert cloned
+        yield _exported(clone, seed, archive, clock)
+
+
+@pytest.mark.parametrize(("source_name", "target_name"), REMOTE_PAIRS)
+def test_export_then_import_is_lossless_with_a_remote(
+    source_name: str, target_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fast(monkeypatch)
+    clock = FakeClock()
+    with _remote_source(source_name, tmp_path, clock) as restored:
+        if target_name != "git":
+            with _opened(target_name, tmp_path, FakeEmbedder(64), clock) as target:
+                restore_store(target, restored.archive, secret=_secret(restored.store), actor="op")
+                _lossless(restored, target)
+            return
+        remote = _remote(tmp_path, "target-remote")
+        root = tmp_path / "target.kb"
+        with _on_remote(root, remote, clock) as target:
+            restore_store(target, restored.archive, secret=_secret(restored.store), actor="op")
+        # What the restore pushed, read by a clone made after it with the archive's secret;
+        # the comparison's final block writes, so it is left to the target below.
+        clone_root = tmp_path / "target-clone.kb"
+        with _on_remote(clone_root, remote, clock, clone_secret=_secret(restored.store)) as clone:
+            _lossless(restored, clone, writes=False)
+        with _on_remote(root, remote, clock) as reopened:
+            _lossless(restored, reopened)
+
+
+def test_a_restore_reaches_a_clone_made_before_it_only_with_the_new_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fast(monkeypatch)
+    clock = FakeClock()
+    remote = _remote(tmp_path, "remote")
+    root, older_root = tmp_path / "target.kb", tmp_path / "older.kb"
+    with (
+        _opened("memory", tmp_path, FakeEmbedder(64), clock) as source,
+        _on_remote(root, remote, clock) as target,
+        _on_remote(
+            older_root, remote, clock, clone_secret=_secret_of(root), last="secret"
+        ) as older,
+    ):
+        seed_everything(source, clock)
+        _export(source, tmp_path / "archive", clock)
+        # Positive control: the older clone syncs with the target's remote before the restore.
+        before = older.sync()
+        assert before == SyncState(False, None, "ok")
+        assert older.snapshot().items == []
+
+        restore_store(target, tmp_path / "archive", secret=_secret(source), actor="op")
+        assert len(target.snapshot().items) == len(source.snapshot().items)
+
+        # The restore changed the remote's check, so the older clone is refused, and takes
+        # nothing of the restore.
+        after = older.sync()
+        assert after is not None and after.last == "secret"
+        assert older.snapshot().items == []
+        # A clone made after the restore with the old secret is refused too.
+        with pytest.raises(StoreError, match=f"^{re.escape(SECRET_MISMATCH)}$"):
+            GitStore(
+                tmp_path / "refused.kb",
+                FakeEmbedder(64),
+                clock=clock,
+                remote=remote,
+                clone_secret=_secret_of(older_root),
+            ).close()
+        # And one made with the new secret, the archive's, holds the restore.
+        newer_root = tmp_path / "newer.kb"
+        with _on_remote(newer_root, remote, clock, clone_secret=_secret(source)) as newer:
+            assert len(newer.snapshot().items) == len(source.snapshot().items)
 
 
 def _files(root: Path) -> dict[str, bytes]:

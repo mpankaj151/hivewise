@@ -16,7 +16,7 @@ import os
 import stat
 import time
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from pathlib import Path
 from typing import Literal
 
@@ -37,10 +37,11 @@ _POLL = 0.005  # seconds between two tries at a lock another holder has
 _YIELD = _POLL
 
 
-def _open(path: Path) -> int:
-    """The lock file's descriptor: made 0600 (and durable, with its directory) when missing,
-    never through a link, and always a regular file. CANNOT_WRITE or DAMAGED, raised outside
-    every handler, quoting nothing."""
+def _open(path: Path, follow_parent: bool) -> int:
+    """The lock file's descriptor: made 0600 (and durable, with its directory, synced with
+    `durable(path.parent, follow=follow_parent)`) when missing, never through a link, and
+    always a regular file of one name (a hard link is DAMAGED before its mode is touched).
+    CANNOT_WRITE or DAMAGED, raised outside every handler, quoting nothing."""
     failed = damaged = False
     fd = -1
     try:
@@ -50,13 +51,15 @@ def _open(path: Path) -> int:
         except FileExistsError:
             fd = os.open(path, _OPEN)
             made = False
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        # Ruling T5-1: a second name (a hard link) is refused before anything changes the file.
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             damaged = True
         else:
             os.fchmod(fd, _FILE_MODE)
             if made:
                 repos.durable(fd)
-                repos.durable(path.parent)
+                repos.durable(path.parent, follow=follow_parent)
     except OSError as exc:
         damaged = exc.errno == errno.ELOOP  # a link where the lock file belongs
         failed = not damaged
@@ -75,11 +78,20 @@ class StoreLock:
     then `StoreError(LOCKED)`. Inside its own `exclusive` block, `exclusive` and `shared` pass
     straight through; inside its own `shared` block, `shared` passes through and `exclusive` is
     a `StoreError`. Any other `OSError` from `flock`, taking or releasing (ENOLCK, say), is
-    `StoreError(CANNOT_WRITE)`, raised outside every handler, quoting nothing."""
+    `StoreError(CANNOT_WRITE)`, raised outside every handler, quoting nothing.
 
-    def __init__(self, path: Path, *, timeout: float = LOCK_TIMEOUT) -> None:
+    A release whose `LOCK_UN` fails may leave the flock held, so it closes the descriptor,
+    which gives the flock up, and the lock is broken for good: every later `exclusive` or
+    `shared` is `CANNOT_WRITE`, and `fileno` a `ValueError`.
+
+    `follow_parent` lets the sync of a new lock file's directory follow a link there: only a
+    remote's lock passes it, since a remote's root may be a link."""
+
+    def __init__(
+        self, path: Path, *, timeout: float = LOCK_TIMEOUT, follow_parent: bool = False
+    ) -> None:
         self._timeout = timeout
-        self._fd: int | None = _open(path)
+        self._fd: int | None = _open(path, follow_parent)
         self._held: Literal["shared", "exclusive"] | None = None
         self._released = -_YIELD  # time.monotonic() when it last released its exclusive lock
 
@@ -90,7 +102,9 @@ class StoreLock:
         return self._fd
 
     def _take(self, operation: int, timeout: float) -> None:
-        fd = self.fileno()
+        fd = self._fd
+        if fd is None:  # closed, or broken by a failed release
+            raise StoreError(repos.CANNOT_WRITE)
         gap = self._released + _YIELD - time.monotonic()
         if gap > 0:
             time.sleep(gap)  # a waiter's turn (ruling T8-2)
@@ -129,7 +143,8 @@ class StoreLock:
             raise StoreError(repos.CANNOT_WRITE)
 
     def _release(self, kind: Literal["shared", "exclusive"]) -> bool:
-        """The flock released; False when `flock` failed to release it."""
+        """The flock released; False when `flock` failed to release it, and then the
+        descriptor is closed, which gives the flock up, and the lock holds none from here on."""
         self._held = None
         released = True
         if self._fd is not None:
@@ -137,6 +152,11 @@ class StoreLock:
                 fcntl.flock(self._fd, fcntl.LOCK_UN)
             except OSError:
                 released = False
+        if not released:
+            fd, self._fd = self._fd, None
+            assert fd is not None
+            with suppress(OSError):  # the descriptor is gone either way
+                os.close(fd)
         if kind == "exclusive":
             self._released = time.monotonic()
         return released

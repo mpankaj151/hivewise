@@ -1,9 +1,11 @@
+import json
 import re
 import tomllib
 from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from hivewise_core import config as config_module
 from hivewise_core.classify import ClassifyRole
@@ -16,6 +18,7 @@ from hivewise_core.config import (
     PrivacyConfig,
     RoleConfig,
     SlackConfig,
+    StoreConfig,
     build_answerer,
     build_classifier,
     build_completer,
@@ -530,6 +533,80 @@ def test_git_is_a_store_adapter(tmp_path: Path) -> None:
     message = str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
     named = "hg" in message
     assert not named
+
+
+def _git_store_with_remote(directory: Path, remote: str) -> str:
+    """Write a kb.toml naming the git adapter and `remote`; the text written."""
+    # A JSON string is a TOML basic string: it escapes the quote and the line break.
+    text = f'[store]\nadapter = "git"\nremote = {json.dumps(remote)}\n'
+    (directory / CONFIG_FILENAME).write_text(text)
+    return text
+
+
+def test_a_remote_is_a_path_never_a_url(tmp_path: Path) -> None:
+    # A git remote is a directory: absolute, or relative to the kb directory. A space or a
+    # quote in it is a path like any other.
+    for good in ("/srv/kb-remote", "../kb-remote", 'remote dir/it\'s "here"'):
+        _git_store_with_remote(tmp_path, good)
+        assert load_config(tmp_path).store.remote == good
+    # A URL, an scp-style host:path, a blank value or a second line is refused with a fixed
+    # phrase that never names the value.
+    for bad in (
+        "https://example.invalid/kb.git",
+        "ssh://example.invalid/kb",
+        "file:///srv/kb",
+        "example.invalid:kb",
+        "git@example.invalid:kb.git",
+        # Its `://` follows a `/`, so only the `://` rule refuses it: no `:` before the `/`.
+        "srv/https://example.invalid/kb.git",
+        "",
+        " ",
+        "a\nb",
+    ):
+        text = _git_store_with_remote(tmp_path, bad)
+        assert tomllib.loads(text)["store"]["remote"] == bad  # the positive control
+        with pytest.raises(ConfigError) as info:
+            load_config(tmp_path)
+        error = str(info.value)
+        assert "[store] remote is a directory, never a URL" in error, bad
+        if "example.invalid" in bad:
+            leaked = "example.invalid" in error
+            assert not leaked, bad
+        elif bad.strip():
+            message = error.removeprefix(str(tmp_path / CONFIG_FILENAME))
+            leaked = bad in message
+            assert not leaked, bad
+
+
+def test_a_remote_needs_the_git_adapter(tmp_path: Path) -> None:
+    for adapter in ("sqlite", "postgres"):
+        with pytest.raises(ValidationError, match=r'\[store\] remote needs adapter = "git"'):
+            StoreConfig(adapter=adapter, remote="/srv/x")
+    # With no remote every adapter loads as before.
+    assert StoreConfig().remote is None
+    for adapter in ("sqlite", "postgres", "git"):
+        assert StoreConfig(adapter=adapter).remote is None
+        (tmp_path / CONFIG_FILENAME).write_text(f'[store]\nadapter = "{adapter}"\n')
+        store = load_config(tmp_path).store
+        assert (store.adapter, store.remote) == (adapter, None)
+
+
+def test_init_writes_the_remote_as_a_toml_string(tmp_path: Path) -> None:
+    # The value comes back as given: a space, a quote, a backslash and a control character
+    # are escaped, never written raw.
+    for remote in ('/srv/a dir/it\'s "here"', "/srv/back\\slash", "/srv/tab\u0009and\u007fdel"):
+        (tmp_path / CONFIG_FILENAME).write_text(default_config_toml("git", remote=remote))
+        store = load_config(tmp_path).store
+        assert (store.adapter, store.remote) == ("git", remote)
+    text = default_config_toml("git")
+    assert not any(line.startswith("remote") for line in text.splitlines())
+    assert load_config_text(tmp_path, text).store.remote is None
+
+
+def load_config_text(directory: Path, text: str) -> Config:
+    """`text` as the kb.toml in `directory`, loaded."""
+    (directory / CONFIG_FILENAME).write_text(text)
+    return load_config(directory)
 
 
 def test_questions_settings_default_and_validate(tmp_path: Path) -> None:
