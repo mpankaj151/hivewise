@@ -12,6 +12,7 @@ import pytest
 import hivewise_git.repos
 from hivewise_core.erasure import forget_person
 from hivewise_core.errors import StoreError
+from hivewise_core.ingest_context import tombstoned
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.portable.layout import record_json
 from hivewise_core.records import NeedsReviewChunk, Notice, NoticeKind, Person, TombstoneKind
@@ -19,6 +20,7 @@ from hivewise_core.schema import Item, Scope, Source, Status, new_item_id
 from hivewise_core.store import SEARCH_MAX, Capabilities, SearchQuery, Store
 from hivewise_core.testing.erasure import ErasureContract, context
 from hivewise_core.testing.factories import (
+    ALICE,
     ALICE_HUMAN,
     BOB,
     BOB_HUMAN,
@@ -202,8 +204,19 @@ def test_forget_person_leaves_nothing_of_the_person(tmp_path: Path, git: Git) ->
         alice = next(person for person in snap.persons if person.person_id == "p1")
         assert claims
         assert keys
-        # Her key's id and her person id are not probed: audit rows keep ids by design.
-        probes = [*claims, *keys, record_json(alice)]
+        # Her key's id and her person id are not probed: audit rows keep ids by design. Her
+        # partial survivals are probed too: the merged entry she authored, by its excerpt and
+        # by its claim (an entry keeps no claim text, only the claim's content hash), and the
+        # excerpt of the notice addressed to her.
+        entries = [
+            entry
+            for item in snap.items
+            for entry in item.merged_sources
+            if entry.author.person_id == "p1"
+        ]
+        assert [entry.source.excerpt for entry in entries] == ["merged excerpt 3"]
+        survivals = ["merged excerpt 3", entries[0].content_hash, "notice excerpt 1"]
+        probes = [*claims, *keys, record_json(alice), *survivals]
         missing = [probe for probe in probes if not _held(root, git, probe)]
         assert not missing  # positive control (ruling PF-7): every probe is held before
         secret = store.get_meta().secret
@@ -219,6 +232,21 @@ def test_forget_person_leaves_nothing_of_the_person(tmp_path: Path, git: Git) ->
         assert not indexed
     with _opened(tmp_path, clock) as reopened:
         assert reopened.is_erased("p1")
+
+
+def test_a_tombstone_still_blocks_after_a_reopen(tmp_path: Path) -> None:
+    clock = FakeClock()
+    claim = "Zebrafish tanks are cleaned on Tuesdays."
+    with _opened(tmp_path, clock) as store:
+        item = make_item(claim=claim, author=ALICE)
+        store.insert([item], actor="ingest")
+        store.forget(item.core.id, actor="p1")
+    with _opened(tmp_path, clock) as reopened:
+        blocked = tombstoned(reopened, make_item(claim=claim, author=ALICE))
+        assert blocked
+        # The control: another author's copy of the claim is not blocked.
+        other = tombstoned(reopened, make_item(claim=claim, author=BOB))
+        assert not other
 
 
 class _Counting(FakeEmbedder):

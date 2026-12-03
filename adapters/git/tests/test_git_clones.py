@@ -25,13 +25,15 @@ import hivewise_git.git
 import hivewise_git.lock
 import hivewise_git.remote
 import hivewise_git.repos
-from hivewise_core.errors import EmbedderMismatch, StoreError
+from hivewise_core.config import Config
+from hivewise_core.errors import ConfigError, EmbedderMismatch, StoreError
 from hivewise_core.memory_store import MemoryStore
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.schema import Item, Scope, Status
 from hivewise_core.store import SEARCH_MAX, SearchQuery
 from hivewise_core.testing.factories import SOLO, T0, FakeClock, make_item
 from hivewise_core.testing.portability import seed_everything
+from hivewise_git import open_git_store
 from hivewise_git.git import Git, GitError
 from hivewise_git.lock import StoreLock
 from hivewise_git.remote import REMOTE_LOCKED, REMOTE_UNREACHABLE, RemoteSet, secret_check
@@ -63,6 +65,8 @@ MARK = "FORGOTTEN zebrafish claim"
 PLATFORM = "scopes/team/platform"
 PLANTED = "items/01ARZ3NDEKTSV4RRFFQ69G5FZZ.md"  # a path of the layout, holding no record
 EXTRA = Scope(kind="team", id="extra")  # a scope only a blocked clone holds
+SECRET_VARIABLE = "HIVEWISE_KB_SECRET"  # `[store] secret_env`'s default
+SEED_HINT = "to seed a new remote"
 
 
 @pytest.fixture
@@ -303,9 +307,9 @@ def test_a_clone_without_the_right_secret_writes_nothing(
         with pytest.raises(StoreError) as caught:
             GitStore(kbx, embedder, clock=clock, remote=remote, clone_secret=clone_secret)
         monkeypatch.undo()
-        assert str(caught.value) == phrase
-        hex_run = re.search(r"[0-9a-f]{64}", str(caught.value)) is not None
+        hex_run = re.search(r"[0-9a-f]{64}", str(caught.value)) is not None  # the leak first
         assert not hex_run
+        assert str(caught.value) == phrase
         assert not (kbx / SECRET).exists()
         assert not (kbx / LOCAL / "sync.json").exists()
         assert _bare_of_store(kbx) == {".git": False, "records": False, "scopes": False}
@@ -494,6 +498,49 @@ def test_a_store_with_no_commit_and_a_clone_secret_never_seeds(
     seeded = GitStore(root, embedder, clock=clock, remote=empty)  # the control
     _kept(closing, seeded)
     assert (empty / "root").is_dir()
+
+
+def _git_config(remote: Path) -> Config:
+    """A config of the git adapter at `kb-store` with `remote`, embedding as the stores here."""
+    return Config.model_validate(
+        {
+            "store": {"adapter": "git", "path": "kb-store", "remote": str(remote)},
+            "models": {"embed": {"provider": "fake", "dimension": 16}},
+        }
+    )
+
+
+def test_no_seed_hint_for_a_remote_that_holds_a_store(
+    tmp_path: Path,
+    embedder: FakeEmbedder,
+    clock: FakeClock,
+    closing: ExitStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # M-1
+    remote = tmp_path / "remote"
+    _one(tmp_path, embedder, clock, closing)
+    holds = (remote / "id").is_file() and (remote / "root").is_dir()
+    assert holds  # the control: the remote holds a store
+    monkeypatch.setenv(SECRET_VARIABLE, _secret_of(tmp_path / "kb-0"))
+    monkeypatch.setattr(hivewise_git.remote, "REMOTE_LOCK_TIMEOUT", 0.1)  # read at each held()
+    second = _directory(tmp_path / "second")
+    other = RemoteSet(remote, Git(tmp_path / "other-home"))
+    # The remote's lock, held for longer than the store waits for it.
+    with other.held(), _within(10), pytest.raises((StoreError, ConfigError)) as caught:
+        open_git_store(_git_config(remote), second)
+    message = str(caught.value)
+    assert REMOTE_UNREACHABLE in message
+    assert SEED_HINT not in message
+    assert not (second / "kb-store" / ".git").exists()
+
+    # The control: a new, empty directory, the variable set, gets the hint, as before.
+    empty = _directory(tmp_path / "empty")
+    with pytest.raises(ConfigError) as hinted:
+        open_git_store(_git_config(empty), _directory(tmp_path / "third"))
+    message = str(hinted.value)
+    assert REMOTE_UNREACHABLE in message
+    assert SEED_HINT in message
+    assert not any((empty / name).exists() for name in ("root", "check", "id"))
 
 
 # --- writes, pulls and pushes ----------------------------------------------------------------
@@ -1238,6 +1285,41 @@ def test_a_reclone_adopts_a_rebuilt_remote_and_never_an_empty_directory(
     assert read_sync(kb1).remote == identity
     assert b.snapshot() == a.snapshot()
     assert b.sync_state() == SyncState(False, None, "ok")
+
+
+def test_a_clean_clone_behind_a_rebuilt_remote_reclones(
+    tmp_path: Path, embedder: FakeEmbedder, clock: FakeClock, closing: ExitStack
+) -> None:  # M-5
+    kb0, kb1, kb2 = (tmp_path / f"kb-{i}" for i in range(3))
+    a, b, c = _clones(tmp_path, embedder, clock, count=3)
+    _kept(closing, a, b, c)
+    with _offline(tmp_path, 2):  # c: one write of its own, never pushed
+        c.insert([make_item(claim="Written by the third clone alone.")], actor="ingest")
+    x = make_item(claim="Written by the first clone after the others cloned.")
+    a.insert([x], actor="ingest")
+    assert read_sync(kb0).base is not None  # a has landed
+    assert b.get(x.core.id, SOLO) is None  # the control: b has not pulled
+    old = read_sync(kb0).remote
+
+    rebuilt = _directory(tmp_path / "N")
+    _point(tmp_path / "remote-0", "N")
+    assert a.sync(seed=True) == SyncState(False, None, "ok")  # U2b-3's rebuild
+    identity = _identity(rebuilt)
+    assert identity is not None and identity != old
+    _point(tmp_path / "remote-1", "N")
+    b.reclone()  # no flag: b's root is an ancestor of N's, so nothing is unpushed
+    assert read_sync(kb1).remote == identity
+    assert b.get(x.core.id, SOLO) is not None
+    assert b.snapshot() == a.snapshot()
+    assert b.sync_state() == SyncState(False, None, "ok")
+
+    # The control: c's root holds a write N lacks, so it is refused, nothing changed.
+    _point(tmp_path / "remote-2", "N")
+    before = _tips(kb2)
+    with pytest.raises(StoreError) as refused:
+        c.reclone()
+    assert str(refused.value) == UNPUSHED
+    assert _tips(kb2) == before
 
 
 def test_a_reclone_removes_a_scope_the_remote_lacks(

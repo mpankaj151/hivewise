@@ -45,6 +45,17 @@ def _unbound(root: Path) -> bool:
     return not bound and not os.path.lexists(root / SECRET)
 
 
+def _holds_no_store(remote: Path) -> bool:
+    """Whether the remote directory holds neither an `id` file nor a `root` entry: one the
+    seed hint may name as a new, empty directory (M-1). Asked after the open failed, so a
+    remote that holds a store but was locked or damaged at the open never gets the hint. A
+    path that cannot be looked at counts as holding nothing (`os.path.lexists`), so a
+    directory that is not there still gets it."""
+    from hivewise_git.remote import ID, ROOT
+
+    return not os.path.lexists(remote / ID) and not os.path.lexists(remote / ROOT)
+
+
 def open_git_store(config: Config, directory: Path, *, clone: bool = True) -> GitStore:
     """The git store at `[store] path` in `directory`, embedding with `[models.embed]`, with
     its remote (`remote_of`) when `[store] remote` is set.
@@ -58,7 +69,8 @@ def open_git_store(config: Config, directory: Path, *, clone: bool = True) -> Gi
     when it must clone. `clone=False` (`kb import --restore`, ruling PF-2) passes none, so an
     empty remote seeds. An open that needs the secret, or that refused an empty remote because
     the variable was set, raises ConfigError naming the variable and the next step, never a
-    value.
+    value: the seed hint goes only to a store that had bound no remote, and only when, after
+    the failure, the remote directory holds neither an `id` nor a `root` (`_holds_no_store`).
     """
     if not _posix():
         raise ConfigError("the git store needs a POSIX system")
@@ -86,7 +98,8 @@ def open_git_store(config: Config, directory: Path, *, clone: bool = True) -> Gi
             raise ConfigError(
                 f"{SECRET_NEEDED}; set {variable} and run kb status in this directory"
             ) from None
-        if phrase == REMOTE_UNREACHABLE and unbound:
+        # The remote is looked at only now, after the failure (M-1).
+        if phrase == REMOTE_UNREACHABLE and unbound and remote and _holds_no_store(remote):
             raise ConfigError(
                 f"{REMOTE_UNREACHABLE}; to seed a new remote, unset {variable} and run kb "
                 "status in this directory"

@@ -1477,10 +1477,10 @@ def test_the_remote_is_a_way_text_leaves_the_machine(tmp_path: Path) -> None:
     assert config.store.remote is not None
     assert "remote-secret-name" in config.store.remote  # the positive control
     leaves = _common._text_leaves_machine(config)
+    named = any("remote-secret-name" in line for line in leaves)  # first, before any other
+    assert not named
     assert _common.REMOTE_LEAVES in leaves
     assert leaves[0] == _common.REMOTE_LEAVES
-    named = any("remote-secret-name" in line for line in leaves)
-    assert not named
     assert _common.REMOTE_LEAVES not in _common._text_leaves_machine(config_with(None))
 
 

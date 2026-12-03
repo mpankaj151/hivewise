@@ -227,10 +227,11 @@ class RemoteSet:
     # --- the lock ------------------------------------------------------------------------
 
     def reachable(self) -> bool:
-        """Whether the root is a directory (a link to one is)."""
+        """Whether the root is a directory (a link to one is). False, too, for a path the
+        system refuses outright (a NUL in it, which `os.stat` raises as ValueError)."""
         try:
             return stat.S_ISDIR(os.stat(self.root).st_mode)
-        except OSError:
+        except (OSError, ValueError):
             return False
 
     def lock_fd(self) -> int | None:

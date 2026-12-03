@@ -178,6 +178,17 @@ def test_an_unreachable_remote_is_a_fixed_phrase(
     assert linked.lock_fd() is None and linked.git.hold is None
 
 
+def test_reachable_is_false_for_a_path_the_system_refuses(remote_git: Git) -> None:
+    # A NUL in the path: `os.stat` raises ValueError, not OSError (M-4).
+    refused = RemoteSet(Path("/srv/kb\x00"), remote_git)
+    with pytest.raises(ValueError):
+        os.stat(refused.root)  # the control: the system refuses the path with a ValueError
+    assert refused.reachable() is False
+    with pytest.raises(StoreError) as caught:
+        _enter(refused)
+    assert str(caught.value) == REMOTE_UNREACHABLE
+
+
 def test_a_link_at_the_remotes_lock_is_damage(tmp_path: Path, remote: RemoteSet) -> None:
     # Ruling PF-11: a link where the lock file belongs fails closed.
     target = tmp_path / "elsewhere"

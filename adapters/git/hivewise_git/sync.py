@@ -174,7 +174,9 @@ class Sync:
         base is set and is not an ancestor of R at the remote. Its journal carries the new
         sync record (`base` R, `remote` the identity, the rest kept), which the commit or
         `recover()` writes (ruling M5b2b-R15-1). A remote no longer there is REMOTE_UNREACHABLE,
-        asked first."""
+        asked first. The standing is taken again here, whatever the caller took: that second
+        `standing()` settles the remote and walks its root again, which costs a few more git
+        calls in the remote on every pull."""
         self._reachable()
         self._bound()
         standing = self.standing()

@@ -823,8 +823,13 @@ class GitStore:
 
     def _seed_missing(self, sync: Sync) -> bool:
         """`sync(seed=True)` at the `missing` row (U2b-3, the operator's explicit seed): when
-        the remote has no root `main`, bound afresh to its identity or a new one, then the seed
-        push; else `last = "unreachable"`. The standing taken first has settled the remote."""
+        the remote has no root `main`, bound afresh, then the seed push; else `last =
+        "unreachable"`. The standing taken first has settled the remote. The identity is the
+        remote's own when it has one; else the store's binding while the store has never
+        landed a push or a pull (`base` None: a seed cut short, since `Sync.bind` leaves `base`
+        None), so a second seed keeps the identity the first one bound (M-3); else a new one,
+        so a store that has landed and rebuilds its remote in a new, empty directory gives the
+        rebuilt remote a new identity (ruling M5b2b-R13-2)."""
         try:
             empty = sync.remote.tip("") is None
             identity = sync.remote.identity()
@@ -834,11 +839,17 @@ class GitStore:
         if not empty:
             self._record(last="unreachable")
             return False
+        if identity is None:
+            state = read_sync(self._root)
+            identity = state.remote if state.base is None else None
         return self._seed(sync, identity or secrets.token_hex(16))
 
     def _seed(self, sync: Sync, identity: str) -> bool:
         """Bind to `identity` (durable before any git call in the remote), then the seed push;
-        a `Moved` or any other failure is recorded, never raised."""
+        a `Moved` or any failure of the push is recorded, never raised. `sync.bind` itself may
+        raise StoreError(CANNOT_WRITE), which passes: at the open's seed `_first_commit()` has
+        then committed, so the open fails and the store is one that waits for `kb store sync
+        --seed` (ruling M5b2b-R13-2)."""
         sync.bind(identity)
         pushed = self._push(sync, seed=True)
         if pushed is None:
@@ -997,8 +1008,10 @@ class GitStore:
         not the binding is bound (`Sync.bind`, before any git call in the remote) only when the
         remote's check is this secret's (SECRET_MISMATCH otherwise). Then `settle()`; the
         remote's root R (REMOTE_UNREACHABLE without one) and its check again. A local root
-        that is neither `base` nor R is UNPUSHED without `discard_unpushed`, nothing changed
-        but that binding. Every pinned scope must be at its pin at the remote (REMOTE_DAMAGED).
+        that is neither `base` nor R, nor an ancestor of R at the remote (a clean clone behind
+        a rebuilt remote, whose binding has just reset `base`, M-5), is UNPUSHED without
+        `discard_unpushed`, nothing changed but that binding. Every pinned scope must be at its
+        pin at the remote (REMOTE_DAMAGED).
         Then one rewrite onto R and its pins, dropping each local scope R does not pin, whose
         journal carries the new sync record (`base` R, `blocked` cleared, ruling M5b2b-R15-1);
         with nothing to fetch or drop, the record alone."""
@@ -1020,7 +1033,8 @@ class GitStore:
         if check is None or not same_check(check, mine):
             raise StoreError(SECRET_MISMATCH)
         local = self._repos.tip("")
-        if local not in (sync.current().base, theirs) and not discard_unpushed:
+        unpushed = local not in (sync.current().base, theirs) and not discard_unpushed
+        if unpushed and (local is None or not remote.descends("", local, theirs)):
             raise StoreError(UNPUSHED)
         pins = remote.pins(theirs)
         for repo, pin in sorted(pins.items()):
