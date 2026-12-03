@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from hivewise_connectors.sessions.claude import discover_claude, parse_claude
-from hivewise_connectors.sessions.transcript import Turn, render_turns
+from hivewise_connectors.sessions.transcript import Turn, parse_timestamp, render_turns
 
 PROJECT = "-Users-dev-projects-ledger"
 SESSION = "5f0c1a2e-7b3d-4e8f-9a10-2b3c4d5e6f70"
@@ -270,6 +270,24 @@ def test_parse_claude_reads_zulu_offset_and_naive_timestamps(tmp_path: Path) -> 
     assert transcript.started_at == datetime(2026, 10, 1, 9, 0, 0, tzinfo=UTC)
     assert transcript.ended_at == datetime(2026, 10, 1, 9, 5, 0, tzinfo=UTC)
     assert [turn.text for turn in transcript.turns] == ["First.", "Second.", "Third.", "Fourth."]
+
+
+def test_parse_claude_ignores_a_timestamp_that_overflows_utc(tmp_path: Path) -> None:
+    # An aware time whose conversion to UTC overflows is ignored, as an unparseable one is.
+    path = write_jsonl(
+        tmp_path / "p" / "s.jsonl",
+        [
+            user("First.", "2026-10-01T09:00:00Z"),
+            assistant(text("Second."), timestamp="0001-01-01T00:00:00+14:00"),
+        ],
+    )
+
+    transcript = parse_claude(path)
+
+    assert transcript is not None
+    assert transcript.started_at == transcript.ended_at == datetime(2026, 10, 1, 9, 0, tzinfo=UTC)
+    # control: the same moment at offset zero converts, and is read.
+    assert parse_timestamp("0001-01-01T00:00:00+00:00") == datetime(1, 1, 1, tzinfo=UTC)
 
 
 def test_render_turns_labels_roles() -> None:

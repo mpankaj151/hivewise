@@ -496,10 +496,13 @@ def test_a_write_the_load_would_refuse_is_refused(
         assert small.get(large.core.id, SOLO) is None
         small.close()
         GitStore(fresh, embedder, clock=clock).close()
-    # an id the erasure holds but no record file names, which the load still takes
+    # an id the erasure holds but no record file names, which the load still takes. put_person
+    # now refuses it (decision 57), so the patch stands for a person an older build stored.
     long_id = "p" * 65
     store = _opened(tmp_path, embedder, clock)
-    store.put_person(Person(person_id=long_id, display_name="Long"), actor="admin")
+    with monkeypatch.context() as patched:
+        patched.setattr("hivewise_core.memory_store.person_id_problem", lambda person_id: None)
+        store.put_person(Person(person_id=long_id, display_name="Long"), actor="admin")
     assert store.delete_person(long_id, actor="admin")
     store.close()
     reopened = _opened(tmp_path, embedder, clock)

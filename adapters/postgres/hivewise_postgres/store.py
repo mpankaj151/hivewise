@@ -133,6 +133,7 @@ from hivewise_core.store import (
     insert_outcome,
     merged_in_order,
     normalised_names,
+    person_id_problem,
     persons_named,
     refuse_erased,
     refuse_managed_collections,
@@ -1563,6 +1564,9 @@ class PgStore(ActingFor):
     # --- persons and keys ------------------------------------------------------------------
 
     def put_person(self, person: Person, *, actor: str, recreate: bool = False) -> None:
+        problem = person_id_problem(person.person_id)
+        if problem is not None:
+            raise StoreError(problem)
         with self._tx(write=True):
             if self.is_erased(person.person_id):
                 if not recreate:

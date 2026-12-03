@@ -47,12 +47,15 @@ from hivewise_core.schema import (
     new_item_id,
 )
 from hivewise_core.store import (
+    BAD_PERSON_ID,
+    ERASED_ID_MAX,
     SEARCH_MAX,
     InsertOutcome,
     Reader,
     SearchQuery,
     Store,
     StoreSnapshot,
+    erasable_ids,
     superseded_predecessors,
 )
 from hivewise_core.testing.factories import (
@@ -2765,6 +2768,24 @@ class StoreContract:
         # recreate on an id never erased stores it as a plain put does.
         store.put_person(BOB_PERSON, actor="t", recreate=True)
         assert store.get_person("p2") == BOB_PERSON
+
+    @pytest.mark.parametrize("person_id", ["p" * 65, "two\nlines", "tab\there", "ingest", "server"])
+    def test_put_person_refuses_an_id_the_erased_set_cannot_hold(
+        self, store: Store, person_id: str
+    ) -> None:  # decision 57
+        before = len(store.query_audit())
+        with pytest.raises(StoreError) as e:
+            store.put_person(Person.build(person_id=person_id, display_name="X"), actor="p0")
+        assert str(e.value) == BAD_PERSON_ID
+        assert store.get_person(person_id) is None
+        assert len(store.query_audit()) == before
+
+    def test_the_longest_person_id_is_stored_erased_and_marked(self, store: Store) -> None:
+        longest = "p" * ERASED_ID_MAX
+        store.put_person(Person.build(person_id=longest, display_name="X"), actor="p0")
+        assert store.delete_person(longest, actor="p0") is True
+        assert store.erased_person_ids() == [longest]
+        assert erasable_ids(store.erased_person_ids()) == [longest]  # so a restore accepts it
 
     def test_erased_person_ids_lists_the_set_and_mark_erased_restores_it(
         self, store: Store, clock: FakeClock

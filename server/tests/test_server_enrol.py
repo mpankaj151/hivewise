@@ -500,6 +500,40 @@ def test_keys_api_lists_mine_and_revokes_through_compromise_key(
     assert revoked_at(bobs.key_id) is not None and revoked_at(second.key_id) is None
 
 
+def test_a_compromise_time_that_overflows_utc_is_refused(
+    client: TestClient, store: Store, issuer: FakeIssuer
+) -> None:
+    """An aware compromise time whose conversion to UTC overflows is refused as one with no
+    offset is, before anything is written; the earliest time that converts is taken."""
+    persons(store)
+    key = _key("p1")
+    store.put_key(key, actor="test")
+    p1 = person_bearer(issuer, "p1")
+
+    def revoke(compromised_since: str) -> httpx.Response:
+        return client.post(
+            f"/v1/keys/{key.key_id}/revoke",
+            json={"compromised_since": compromised_since},
+            headers=p1,
+        )
+
+    def stored() -> KeyRecord:
+        record = store.get_key(key.key_id)
+        assert record is not None
+        return record
+
+    seen = len(store.query_audit())
+    refused = revoke("0001-01-01T00:00:00+14:00")
+    assert refused.status_code == 400 and refused.json()["error"] == "ValueError"
+    assert stored().revoked_at is None
+    assert audit_rows(store, seen) == []
+    # control: the same moment at offset zero converts, and revokes the key.
+    done = revoke("0001-01-01T00:00:00+00:00")
+    assert done.status_code == 200, done.text
+    assert stored().revoked_at is not None
+    assert stored().compromised_since == datetime(1, 1, 1, tzinfo=UTC)
+
+
 def test_revoking_an_unknown_key_is_audited_and_answered_as_an_unreadable_one(
     client: TestClient, store: Store, issuer: FakeIssuer
 ) -> None:

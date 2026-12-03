@@ -80,6 +80,7 @@ from hivewise_core.store import (
     merged_in_order,
     message_matches,
     normalised_names,
+    person_id_problem,
     persons_named,
     refuse_erased,
     refuse_managed_collections,
@@ -972,6 +973,9 @@ class MemoryStore(ActingFor):
     # --- persons and keys ----------------------------------------------------------------
 
     def put_person(self, person: Person, *, actor: str, recreate: bool = False) -> None:
+        problem = person_id_problem(person.person_id)
+        if problem is not None:
+            raise StoreError(problem)
         if person.person_id in self._erased:
             if not recreate:
                 raise ErasedPerson("the write names an erased person")

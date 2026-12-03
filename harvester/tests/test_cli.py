@@ -2927,6 +2927,18 @@ def test_kb_review_decline_and_a_reapproval_that_declines(
     assert _stored(tmp_path, kept).status is Status.ACTIVE
 
 
+def test_kb_key_revoke_refuses_a_compromise_time_that_overflows_utc(tmp_path: Path) -> None:
+    # An aware time whose conversion to UTC overflows is refused as one with no offset is,
+    # before anything is written.
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    [key] = _solo_keys(tmp_path)
+    result = _revoke(key.key_id, "--compromised-since", "0001-01-01T00:00:00+14:00", "--dir", d)
+    assert (result.exit_code, result.stdout, result.stderr) == (2, "", _NEEDS_OFFSET)
+    code, lines, _ = _key_list("--dir", d)
+    assert (code, lines) == (0, [_key_line(key)])  # still unrevoked
+
+
 def test_kb_key_revoke_refuses_another_persons_key_and_revokes_without_a_time(
     tmp_path: Path,
 ) -> None:

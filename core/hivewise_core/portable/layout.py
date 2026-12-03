@@ -309,14 +309,21 @@ def check_times(record: BaseModel) -> None:
     _check_times(record.model_dump())
 
 
+def converts_to_utc(moment: datetime) -> bool:
+    """Whether `moment` converts to UTC: False for an aware time such as
+    `0001-01-01T00:00:00+14:00`, which validates yet overflows on conversion. Every path that
+    stores a caller-supplied aware time treats one that does not convert as one that does not
+    parse."""
+    try:
+        moment.astimezone(UTC)
+    except (OverflowError, ValueError):
+        return False
+    return True
+
+
 def _check_times(value: Any) -> None:
     if isinstance(value, datetime):
-        overflows = False
-        try:
-            value.astimezone(UTC)
-        except (OverflowError, ValueError):
-            overflows = True
-        if overflows:
+        if not converts_to_utc(value):
             raise ValueError("a time out of range")
     elif isinstance(value, dict):
         for held in value.values():
