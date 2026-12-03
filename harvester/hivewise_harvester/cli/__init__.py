@@ -203,6 +203,9 @@ NO_DEVICE_KEY_YET = (
     "no device key yet: the first kb add, kb review accept or kb key list enrols one for "
     "the [solo] person kb.toml names then"
 )
+# `kb status`'s line on a clone of a shared git store the `[solo]` person has not joined
+# (`team.unjoined`), where every command that writes under them refuses.
+NOT_JOINED = "[solo]: not a person of this shared git store; run kb store join, or copy [solo]"
 
 
 def _refuse_init(message: str) -> NoReturn:
@@ -266,7 +269,9 @@ def init(
         typer.echo(f"device key {record.key_id} in {directory / DEVICE_KEY_FILENAME}")
         return 0
 
-    _with_solo(directory, body)
+    # A second machine's init clones a store that already holds people; its --remote body
+    # writes nothing under [solo]. Without --remote no store is unjoined.
+    _with_solo(directory, body, unjoined_ok=True)
 
 
 @app.command()
@@ -526,7 +531,10 @@ def status(
         # disputes reported without one are those routing finds no one for now. The context
         # classifies nothing, so it has no spend to keep.
         context = team.ingest_context(solo, build_classifier(solo.config))
-        if not store_blocked(solo.store):  # a blocked store writes nothing (M5b2b-R8-1)
+        # A blocked store writes nothing (M5b2b-R8-1); nor does a clone the [solo] person has
+        # not joined, where the reroute's actor would be no person of the store.
+        unjoined = team.unjoined(solo)
+        if not store_blocked(solo.store) and not unjoined:
             reroute_open_disputes(solo.store, context=context, actor=solo.person_id)
         # Contested items with no eligible listed expert are an admin's, who can retract
         # them: a fallback owner from routing can only confirm (spec Data flows > Feedback).
@@ -681,6 +689,8 @@ def status(
         typer.echo("text leaves this machine: " + ("; ".join(leaves) if leaves else "no"))
         if git_remote is not None:
             typer.echo(git_remote[0])
+        if unjoined:
+            typer.echo(NOT_JOINED)
         if remote:
             signed = report["signed_in"]
             typer.echo(
@@ -735,7 +745,7 @@ def status(
                 typer.echo(line)
         return _server_failure(solo, server)
 
-    _with_solo(directory, body)
+    _with_solo(directory, body, unjoined_ok=True)
 
 
 def _team_lines(

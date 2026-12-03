@@ -236,7 +236,7 @@ def _export_plain(out: Path, scopes: list[str] | None, *, as_json: bool, directo
         typer.echo(_PLAIN_READERS, err=True)
         return 0
 
-    _with_solo(directory, body)
+    _with_solo(directory, body, unjoined_ok=True)
 
 
 def _plain_report(report: FallbackReport, out: Path, *, as_json: bool) -> None:

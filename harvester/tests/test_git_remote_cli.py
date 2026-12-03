@@ -1,7 +1,8 @@
 """A git store with a remote through the kb command line (Task 11): `kb init --remote`, the
 clone's secret, `kb status`'s `git remote:` line, `kb store sync` and `kb store reclone`, and a
 blocked clone's way out, which writes nothing before its own work (rulings M5b2b-R3-1 and
-M5b2b-R8-1)."""
+M5b2b-R8-1). And a clone of a shared store, which creates no person until `kb store join`
+(M5c Decision 4)."""
 
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import os
 import shutil
 import tomllib
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +20,8 @@ from typer.testing import CliRunner
 
 import hivewise_git.repos
 from hivewise_core.config import CONFIG_FILENAME, load_config
-from hivewise_core.schema import Status
+from hivewise_core.records import Dispute
+from hivewise_core.schema import Status, new_item_id
 from hivewise_git import open_git_store
 from hivewise_git.git import Git
 from hivewise_git.index import VectorIndex
@@ -27,12 +30,19 @@ from hivewise_git.repos import RepoSet
 from hivewise_git.store import DIVERGED, SECRET_NEEDED, UNPUSHED, GitStore
 from hivewise_git.sync import Sync
 from hivewise_git.testing import _bare_hook, _bare_main_of, _secret_of
-from hivewise_harvester.cli import NO_DEVICE_KEY_YET, app
+from hivewise_harvester.cli import NO_DEVICE_KEY_YET, NOT_JOINED, app
 from hivewise_harvester.cli._common import REMOTE_LEAVES
 from hivewise_harvester.cli.export_cmd import BLOCKED_EXPORT
-from hivewise_harvester.cli.store_cmd import DISCARDED, NEEDS_A_REMOTE, RECLONED
+from hivewise_harvester.cli.store_cmd import (
+    ALREADY_JOINED,
+    DISCARDED,
+    JOINED,
+    NEEDS_A_REMOTE,
+    RECLONED,
+)
 from hivewise_harvester.keys import DEVICE_KEY_FILENAME
 from hivewise_harvester.solo import open_solo
+from hivewise_harvester.team import NOT_A_STORE_PERSON
 
 runner = CliRunner()
 
@@ -641,3 +651,212 @@ def test_store_commands_need_a_git_store_with_a_remote(tmp_path: Path) -> None:
             code, out, err = run(*args, "--dir", str(d))
             assert code == 1, (d, args)
             assert NEEDS_A_REMOTE in err, (d, args)
+
+
+# --- a clone of a shared store, and kb store join (Decision 4) -------------------------------
+
+
+def _solo_named(d: Path, person_id: str) -> None:
+    """kb.toml's `[solo]` naming `person_id`, its person scope with it: `[solo]` as it is when
+    copied from another machine. rewrite_solo_identity takes only the ids sign-in mints."""
+    path = d / CONFIG_FILENAME
+    text = path.read_text()
+    assert 'person_id = "solo"' in text and 'scope = "person:solo"' in text  # the default
+    text = text.replace('person_id = "solo"', f'person_id = "{person_id}"', 1)
+    path.write_text(text.replace('scope = "person:solo"', f'scope = "person:{person_id}"', 1))
+
+
+def _persons(d: Path) -> list[str]:
+    store = _store(d)
+    try:
+        return [person.person_id for person in store.list_persons()]
+    finally:
+        store.close()
+
+
+def _tips(remote: Path) -> dict[str, str]:
+    """Every bare repository under `remote`, by its path there, with its `refs/heads/main`,
+    read as `_remote_keys` reads the remote."""
+    git = Git(remote.parent / "tips-home")
+    tips: dict[str, str] = {}
+    for head in sorted(remote.rglob("HEAD")):
+        repo = head.parent
+        if not (repo / "objects").is_dir():
+            continue
+        done = git.run(repo, "rev-parse", "--verify", "refs/heads/main", bare=True, ok=(0, 128))
+        tips[str(repo.relative_to(remote))] = done.stdout.decode().strip()
+    assert tips  # the control: the remote's repositories were found
+    return tips
+
+
+def _audited(d: Path) -> int:
+    store = _store(d)
+    try:
+        return len(store.query_audit())
+    finally:
+        store.close()
+
+
+def _seeded(tmp_path: Path) -> tuple[Path, Path]:
+    """one, seeding `tmp_path / "remote"` with `[solo]` person "alice", then one kb add, so the
+    store holds alice; then an open dispute whose stored owner, "ghost", is no one, which a
+    reroute gives an owner, and kb store sync. The remote and one."""
+    remote = _directory(tmp_path / "remote")
+    one = tmp_path / "one"
+    _init(one, remote)
+    _solo_named(one, "alice")
+    item_id = _added(CLAIM, one)
+    store = _store(one)
+    try:
+        (item,) = [item for item in store.snapshot().items if item.core.id == item_id]
+        dispute = Dispute(
+            id=new_item_id(),
+            scope=str(item.core.scope),
+            item_ids=[item_id],
+            owner="ghost",
+            opened_at=datetime.now(UTC),
+        )
+        store.open_dispute(dispute, actor="alice")
+    finally:
+        store.close()
+    code, out, err = run("store", "sync", "--dir", str(one))
+    assert code == 0
+    return remote, one
+
+
+def _machines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
+    """`_seeded`'s remote and one, then two, cloning the remote with the variable set, its
+    `[solo]` left at the default "solo": a clone of a shared store, not joined. The remote,
+    one and two."""
+    remote, one = _seeded(tmp_path)
+    _cloned_with(monkeypatch, one / "kb-store")
+    two = tmp_path / "two"
+    _init(two, remote)
+    return remote, one, two
+
+
+def _placed(command: tuple[str, ...], tmp_path: Path) -> tuple[str, ...]:
+    return tuple(str(tmp_path / "out") if word == "OUT" else word for word in command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("add", CLAIM),
+        ("review", "list"),
+        ("key", "list"),
+        ("harvest",),
+        ("questions", "list"),
+        ("export", "--out", "OUT"),
+        ("ask", "Who tags the deploys?"),
+        ("disputes",),
+    ],
+    ids=lambda c: c[0],
+)
+def test_an_unjoined_clone_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: tuple[str, ...]
+) -> None:
+    remote, one, two = _machines(tmp_path, monkeypatch)
+    persons, tips, audited = _persons(two), _tips(remote), _audited(two)
+    code, out, err = run(*_placed(command, tmp_path), "--dir", str(two))
+    leaked = _leaked(out + err)
+    assert not leaked
+    assert code == 1
+    assert err.splitlines() == [NOT_A_STORE_PERSON]
+    assert _persons(two) == persons == ["alice"]
+    assert _tips(remote) == tips
+    assert _audited(two) == audited  # no refused_export row, nor any other
+    assert not (two / DEVICE_KEY_FILENAME).exists()
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [("status",), ("store", "sync"), ("export", "--plain", "--out", "OUT")],
+    ids=lambda c: " ".join(c[:2]),
+)
+def test_the_commands_an_unjoined_clone_may_run_write_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: tuple[str, ...]
+) -> None:
+    remote, one, two = _machines(tmp_path, monkeypatch)
+    tips, audited = _tips(remote), _audited(two)
+    code, out, err = run(*_placed(command, tmp_path), "--dir", str(two))
+    assert code == 0
+    assert _persons(two) == ["alice"]
+    assert _tips(remote) == tips
+    # status reroutes no dispute here; the plain export audits nothing
+    assert _audited(two) == audited
+    if command == ("status",):
+        assert NOT_JOINED in out.splitlines()
+    if command[0] == "export":
+        assert (tmp_path / "out").is_dir()  # the control: the export ran
+
+
+def test_init_clones_a_shared_store_and_writes_no_person(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote, one = _seeded(tmp_path)
+    tips = _tips(remote)
+    _cloned_with(monkeypatch, one / "kb-store")
+    three = tmp_path / "three"
+    code, out, err = run("init", "--adapter", "git", "--remote", str(remote), "--dir", str(three))
+    assert code == 0
+    assert _persons(three) == ["alice"]
+    assert _tips(remote) == tips
+    assert not (three / DEVICE_KEY_FILENAME).exists()
+    # The control: init let the clone through, and the rule still holds for a write.
+    code, out, err = run("add", CLAIM + " again", "--dir", str(three))
+    assert code == 1
+    assert err.splitlines() == [NOT_A_STORE_PERSON]
+
+
+def test_store_join_adds_the_person_and_every_clone_sees_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote, one, two = _machines(tmp_path, monkeypatch)
+    code, out, err = run("store", "join", "--dir", str(two))
+    assert code == 0 and out.splitlines()[-1] == JOINED.format(person_id="solo")
+    assert _persons(two) == ["alice", "solo"]
+    assert run("store", "sync", "--dir", str(one))[0] == 0
+    assert _persons(one) == ["alice", "solo"]
+    assert run("store", "join", "--dir", str(two))[1].splitlines()[-1] == ALREADY_JOINED
+    assert run("add", CLAIM + " again", "--dir", str(two))[0] == 0  # the control: joined, it writes
+
+
+def test_store_join_needs_a_remote_and_an_unblocked_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writes: list[str]
+) -> None:  # ruling M5b2b-R8-1: a blocked store is never joined, and nothing is written
+    plain = tmp_path / "plain"
+    _init(plain)
+    code, out, err = run("store", "join", "--dir", str(plain))
+    assert code == 1
+    assert err.splitlines() == [NEEDS_A_REMOTE]
+
+    _, _, two = _conflicted(tmp_path, monkeypatch)
+    writes.clear()
+    code, out, err = run("store", "join", "--dir", str(two))
+    assert code == 1
+    assert err.splitlines() == ["git remote: diverged (conflict); run kb store reclone"]
+    assert writes == []
+
+
+def test_a_copied_solo_table_needs_no_join(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    remote, one, two = _machines(tmp_path, monkeypatch)
+    _solo_named(two, "alice")
+    assert run("add", CLAIM + " too", "--dir", str(two))[0] == 0
+    assert _persons(two) == ["alice"]
+
+
+def test_the_seeding_machine_and_a_store_with_no_remote_create_their_person(
+    tmp_path: Path,
+) -> None:
+    remote = _directory(tmp_path / "remote")
+    seeding = tmp_path / "seeding"
+    _init(seeding, remote)
+    _added(CLAIM, seeding)
+    assert _persons(seeding) == ["solo"]
+
+    plain = tmp_path / "plain"
+    _init(plain)
+    _added(CLAIM, plain)
+    assert _persons(plain) == ["solo"]
