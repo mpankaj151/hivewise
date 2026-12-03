@@ -217,10 +217,10 @@ Every line carried to M5b-2, each planned in a part of it. A ruling is settled; 
 - **A leak probe over git objects** reads `git cat-file --batch-all-objects --batch` of every repository of the store (the root and every `scopes/<kind>/<name>` holding a `.git`), which prints loose and packed objects, reachable or not. It looks for the text as the file writes it (`json.dumps(text, ensure_ascii=True)` with `<` and `>` escaped, without the quotes) and as raw UTF-8.
 - **A test that would hang** (a FIFO, a lock) runs under a stdlib timer guard (`signal.setitimer`), so a missing guard in the code fails the test instead of hanging it.
 - **A crash is simulated** by a `Git` subclass whose `run` raises a `BaseException` subclass at a chosen call, never by killing a process.
-- **Run steps:** every run step begins with `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m5b2-venv` and runs each tool through `uv run --project .`. `pyproject.toml`'s `addopts` already holds `-q`, so no run step adds one. The baseline at e0dc526 is 4157 passed, 4 skipped, with Postgres. "Run → FAIL" means `uv run --project . pytest -p no:cacheprovider <the task's test files>`. The **PASS gate** of every task is the full gate, with `HIVEWISE_PG_DSN` set:
+- **Run steps:** every run step begins with `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m5b2-venv` and runs each tool through `uv run --project .`. `pyproject.toml`'s `addopts` already holds `-q`, so no run step adds one. The baseline at e0dc526 is 4157 passed, 4 skipped, with Postgres. "Run → FAIL" means `uv run --project . pytest -p no:cacheprovider <the task's test files>`. The **PASS gate** of every task is the full gate, with `HIVEWISE_PG_DSN` set:
 
   ```
-  export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m5b2-venv && uv run --project . pytest -p no:cacheprovider && uv run --project . mypy && uv run --project . ruff check . && uv run --project . ruff format --check . && uv lock --check
+  export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m5b2-venv && uv run --project . pytest -p no:cacheprovider && uv run --project . mypy && uv run --project . ruff check . && uv run --project . ruff format --check . && uv lock --check
   ```
 
 - **Any command that prints environment or rendered config** starts with `env -u HIVEWISE_MODEL_API_KEY -u HIVEWISE_EMBED_API_KEY -u HIVEWISE_SLACK_BOT_TOKEN -u HIVEWISE_SMTP_PASSWORD -u HIVEWISE_SLACK_SIGNING_SECRET -u HIVEWISE_SESSION_SECRET -u ANTHROPIC_API_KEY -u HIVEWISE_KB_SECRET`. This part adds no secret variable.

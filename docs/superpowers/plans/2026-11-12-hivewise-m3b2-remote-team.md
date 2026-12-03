@@ -118,10 +118,10 @@ The constraints restated below are the ones this plan's tasks touch, or new ones
 - **Docker in tests:** the Compose end-to-end module skips unless `HIVEWISE_COMPOSE_URL` is set, with the reason `HIVEWISE_COMPOSE_URL is not set; the compose-e2e CI job runs it`. Only the `compose-e2e` CI job sets it. Every image is pinned by exact tag.
 - **OIDC in tests:** offline, through `hivewise_core.testing.oidc.FakeIssuer`. In the Compose job the same class is served over HTTP inside the Compose network by the test-only module `hivewise_server.testing_issuer`. `kb server` never imports that module, and it is never in the production Compose file.
 - **No model API key exists here.** The 85% real-model conflict-accuracy exit is a controller step, recorded "not measured (no key)" when none is present (Task 15).
-- **Run steps:** every run step begins with `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b2-venv` and runs each tool through `uv run --project .`. "Run → FAIL" means `uv run --project . pytest <the task's test files> -q`. The **PASS gate** of every task is the full gate, which every task's last run step names:
+- **Run steps:** every run step begins with `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m3b2-venv` and runs each tool through `uv run --project .`. "Run → FAIL" means `uv run --project . pytest <the task's test files> -q`. The **PASS gate** of every task is the full gate, which every task's last run step names:
 
   ```
-  export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b2-venv && uv run --project . pytest -q && uv run --project . mypy && uv run --project . ruff check . && uv run --project . ruff format --check .
+  export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m3b2-venv && uv run --project . pytest -q && uv run --project . mypy && uv run --project . ruff check . && uv run --project . ruff format --check .
   ```
 - **Test module basenames stay unique** across the workspace: no `tests/__init__.py`, default import mode. The new modules are:
   - `adapters/postgres/tests/test_pg_roles.py`;
@@ -1277,7 +1277,7 @@ def test_the_compose_team_tier_harvests_approves_ingests_and_serves_an_agent(tmp
 - [ ] **Step 3: Full gate**
 
   ```
-  export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b2-venv && uv run --project . pytest && uv run --project . python -m hivewise_evals --threshold 1.0 && uv run --project . python -m hivewise_evals --suite corpus && uv run --project . ruff check . && uv run --project . ruff format --check . && uv run --project . mypy && uv lock --check
+  export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m3b2-venv && uv run --project . pytest && uv run --project . python -m hivewise_evals --threshold 1.0 && uv run --project . python -m hivewise_evals --suite corpus && uv run --project . ruff check . && uv run --project . ruff format --check . && uv run --project . mypy && uv lock --check
   ```
 
   → all green. The corpus gates must show `cross_scope_leaks == 0`, `followed_injections == 0`, `conflict_outcomes_ok`, `disagreements_preserved`, and both recalls 1.0. The Postgres suites and the Compose e2e skip locally. The implementer's gate ends here.
@@ -1285,7 +1285,7 @@ def test_the_compose_team_tier_harvests_approves_ingests_and_serves_an_agent(tmp
 - [ ] **Step 5: The conflict-accuracy exit.** A controller step, not part of the implementer's commit. As M3b-1 Task 13 Step 4 did: with a developer `kb.toml` outside the repo whose `[models.classify]` names a real provider and whose `api_key_env` variable is set, run:
 
   ```
-  export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b2-venv && uv run --project . python -m hivewise_evals --suite corpus --classify <dir>
+  export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m3b2-venv && uv run --project . python -m hivewise_evals --suite corpus --classify <dir>
   ```
 
   Record `conflict_accuracy` in the M3b-2 deferral record. Otherwise record `conflict_accuracy: not measured (no key)`.

@@ -1,0 +1,4 @@
+# Lines kept public on purpose, one entry per file as <path>\t<line>\t<reason>; release/private_check.py and core/tests/test_repo_hygiene.py read it.
+NOTICE	session-browser (https://github.com/mpankaj151/session-browser), MIT License	the source of the code adapted from session-browser, kept by the user's choice (Decision 11)
+core/NOTICE	session-browser (https://github.com/mpankaj151/session-browser), MIT License	the source of the code adapted from session-browser, kept by the user's choice (Decision 11)
+connectors/NOTICE	session-browser (https://github.com/mpankaj151/session-browser), MIT License	the source of the code adapted from session-browser, kept by the user's choice (Decision 11)

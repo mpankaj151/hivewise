@@ -1,0 +1,1 @@
+# History hits accepted as public under Decision 3's option A, each one exact hit as <kind>\t<location>\t<entry>\t<reason>; release/private_check.py reads it.

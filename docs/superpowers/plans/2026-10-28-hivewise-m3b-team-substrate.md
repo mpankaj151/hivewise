@@ -43,7 +43,7 @@ An honest plan for everything the M3a Scope split assigned to M3b runs past twen
 - **Adapter rules shared, not copied.** `insert_outcome`, `upserted_key`, `upserted_token`, `revoked_key`, `updated_dispute`, `closed_dispute`, `still_superseded` and `superseded_predecessors` in `core/hivewise_core/store.py` are the one implementation of each rule; `PgStore`, `SqliteStore` and `MemoryStore` call them. A Postgres behaviour that differs from SQLite's is a contract failure, fixed in the adapter.
 - Defaults, each overridable in `kb.toml`: `[store] adapter = "sqlite"`, `dsn_env = "HIVEWISE_PG_DSN"`; `[team] server_url` unset (solo mode); `[server] host = "127.0.0.1"`, `port = 8787`, `session_secret_env = "HIVEWISE_SESSION_SECRET"`, `session_hours = 12`, `obo_minutes = 60`, `admin_emails = []`; `[oidc] client_secret_env = "HIVEWISE_OIDC_CLIENT_SECRET"`, `scopes = ["openid", "email", "profile"]`, `algorithms = ["RS256", "ES256"]`, `audience` = the client id. `kb server` requires `[server] public_url`, `[oidc] issuer` and `client_id`, and `[store] adapter = "postgres"` (spec Store adapter interface: SQLite serves a single user; Task 6).
 - **Postgres in tests.** Every Postgres test calls `hivewise_postgres.testing.require_dsn()`, which `pytest.skip`s with the reason `HIVEWISE_PG_DSN is not set; see CONTRIBUTING.md` when the variable is unset, and runs in a fresh schema (`fresh_schema`) it drops afterwards. CI starts the `pgvector/pgvector:0.8.7-pg17` service and sets `HIVEWISE_PG_DSN`. Every other test is offline, and OIDC tests use `hivewise_core.testing.oidc.FakeIssuer` with locally generated RSA keys and an `httpx.MockTransport`: never a network call.
-- **Every run step uses the M3b venv.** This worktree lives in iCloud-synced `~/Documents`, where an in-tree `.venv` breaks editable installs, so every run step begins with `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b-venv` and runs each tool through `uv run --project .` (`pytest`, `mypy`, `ruff`, `python -m hivewise_evals`); `uv add`, `uv sync` and `uv lock` run under the same export. A step that says only "Run → FAIL" or "→ PASS" means `uv run --project . pytest <the task's Test files> -q` under that export.
+- **Every run step uses the M3b venv.** This worktree lives in iCloud-synced `~/Documents`, where an in-tree `.venv` breaks editable installs, so every run step begins with `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m3b-venv` and runs each tool through `uv run --project .` (`pytest`, `mypy`, `ruff`, `python -m hivewise_evals`); `uv add`, `uv sync` and `uv lock` run under the same export. A step that says only "Run → FAIL" or "→ PASS" means `uv run --project . pytest <the task's Test files> -q` under that export.
 - Test module basenames are unique across the workspace (no `tests/__init__.py`, default import mode): the new modules are `test_pg_connection.py`, `test_pg_store.py`, `test_pg_scope_leaks.py`, `test_pg_rls.py`, `test_oidc.py`, `test_identity.py`, `test_server_app.py`, `test_server_tokens.py`, `test_server_serving.py`, `test_server_enrol.py`, `test_server_push.py`, `test_server_persons.py`, `test_server_leaks.py`, `test_e2e_team_server.py`, `test_push_queue.py`, `test_tokens.py`, `test_merged_erasure.py`.
 - Commit after every task with a `Co-Authored-By` trailer naming the model that made the commit.
 
@@ -179,7 +179,7 @@ def test_insert_outcome_matches_the_sqlite_rule() -> None:
 ```
 
 - [ ] **Step 2:** Run → FAIL. Implement records, the protocol, the helpers, the migration and both adapters (`MemoryStore.batch` snapshots `_tokens` and `_on_behalf_of` with the rest: the Task 3 M3a test over `vars(store)` already covers a new container).
-- [ ] **Step 3:** `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b-venv && uv run --project . pytest core adapters -q && uv run --project . mypy` → PASS and clean
+- [ ] **Step 3:** `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m3b-venv && uv run --project . pytest core adapters -q && uv run --project . mypy` → PASS and clean
 - [ ] **Step 4: Commit** — `git commit -m "feat(store): token records, acting_for on audit rows, shared insert rule"`
 
 ---
@@ -313,8 +313,8 @@ def test_every_postgres_test_skips_cleanly_without_a_dsn(monkeypatch) -> None:
     ...  # monkeypatch.delenv("HIVEWISE_PG_DSN", raising=False); with pytest.raises(pytest.skip.Exception): require_dsn()
 ```
 
-- [ ] **Step 2:** `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b-venv && uv add --package hivewise-postgres "psycopg[binary]>=3.3,<4" "pgvector>=0.5,<0.6"` after creating the package; run → the suite skips without the DSN; with `HIVEWISE_PG_DSN` set to a local container → FAIL; implement; → PASS. `uv lock --check` clean. The implementer runs the Postgres tests against a local container when Docker is available and otherwise relies on CI's run; either way the module skips, never errors, without the variable.
-- [ ] **Step 3:** `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b-venv && uv run --project . pytest adapters -q && uv run --project . mypy && uv run --project . ruff check .` → PASS and clean
+- [ ] **Step 2:** `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m3b-venv && uv add --package hivewise-postgres "psycopg[binary]>=3.3,<4" "pgvector>=0.5,<0.6"` after creating the package; run → the suite skips without the DSN; with `HIVEWISE_PG_DSN` set to a local container → FAIL; implement; → PASS. `uv lock --check` clean. The implementer runs the Postgres tests against a local container when Docker is available and otherwise relies on CI's run; either way the module skips, never errors, without the variable.
+- [ ] **Step 3:** `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m3b-venv && uv run --project . pytest adapters -q && uv run --project . mypy && uv run --project . ruff check .` → PASS and clean
 - [ ] **Step 4: Commit** — `git commit -m "feat(postgres): pgvector store adapter with row-level security under the contract; CI service"`
 
 ---
@@ -379,7 +379,7 @@ def test_reject_discards_and_edit_revalidates(store) -> None:
 ```
 
 - [ ] **Step 2:** Run → FAIL (or skip without the DSN); implement; → PASS. `uv run --project . pytest adapters harvester core/tests/test_config.py -q` green locally (Postgres cases skipped) and the implementer notes that CI runs them.
-- [ ] **Step 3:** `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b-venv && uv lock && uv lock --check` → clean; `uv.lock` now lists the `postgres` extra under `hivewise-harvester`'s `[package.optional-dependencies]` and `provides-extras` (CI's `uv sync --locked` fails on a stale lock), and the commit includes it.
+- [ ] **Step 3:** `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m3b-venv && uv lock && uv lock --check` → clean; `uv.lock` now lists the `postgres` extra under `hivewise-harvester`'s `[package.optional-dependencies]` and `provides-extras` (CI's `uv sync --locked` fails on a stale lock), and the commit includes it.
 - [ ] **Step 4: Commit** — `git commit -m "test(postgres): scope-leak contract and RLS pin; kb opens the team store"`
 
 ---
@@ -441,7 +441,7 @@ def test_display_name_falls_back_in_order_and_is_one_safe_line(store) -> None:
     #    name="" and name="\n\t", each with preferred_username="alice", -> "alice"; claims whose only non-empty value is sub "s1" (name " ", preferred_username "\u200b", email None) -> "s1"; sign_in on those claims creates the person
 ```
 
-- [ ] **Step 2:** Create the package, `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b-venv && uv add --package hivewise-server "mcp>=2.3,<3" "starlette>=1.10,<2" "uvicorn>=0.54,<1" "PyJWT[crypto]>=2.15,<3" "httpx>=0.27,<1" hivewise-core hivewise-sqlite hivewise-postgres`; run → FAIL; implement; → PASS. `uv lock --check` clean.
+- [ ] **Step 2:** Create the package, `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m3b-venv && uv add --package hivewise-server "mcp>=2.3,<3" "starlette>=1.10,<2" "uvicorn>=0.54,<1" "PyJWT[crypto]>=2.15,<3" "httpx>=0.27,<1" hivewise-core hivewise-sqlite hivewise-postgres`; run → FAIL; implement; → PASS. `uv lock --check` clean.
 - [ ] **Step 3: Commit** — `git commit -m "feat(server): OIDC client with offline fake issuer; sign-in creates the person"`
 
 ---
@@ -517,8 +517,8 @@ def test_kb_server_runs_the_server_entry_point(tmp_path, monkeypatch) -> None:
 ```
 
 - [ ] **Step 2:** Run → FAIL; implement; → PASS.
-- [ ] **Step 3:** `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b-venv && uv lock && uv lock --check` → clean; `uv.lock` now lists the `server` extra under `hivewise-harvester`'s `[package.optional-dependencies]` and `provides-extras` (CI's `uv sync --locked` fails on a stale lock), and the commit includes it.
-- [ ] **Step 4:** `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b-venv && uv run --project . pytest server harvester/tests/test_cli.py harvester/tests/test_mcp_server.py -q && uv run --project . mypy` → PASS and clean
+- [ ] **Step 3:** `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m3b-venv && uv lock && uv lock --check` → clean; `uv.lock` now lists the `server` extra under `hivewise-harvester`'s `[package.optional-dependencies]` and `provides-extras` (CI's `uv sync --locked` fails on a stale lock), and the commit includes it.
+- [ ] **Step 4:** `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m3b-venv && uv run --project . pytest server harvester/tests/test_cli.py harvester/tests/test_mcp_server.py -q && uv run --project . mypy` → PASS and clean
 - [ ] **Step 5: Commit** — `git commit -m "feat(server): the app, signed sessions, OIDC sign-in routes and kb server"`
 
 ---
@@ -641,7 +641,7 @@ def test_concurrent_requests_never_share_an_on_behalf_of_stamp(client, store, is
 ```
 
 - [ ] **Step 2:** Run → FAIL. Move `review.py` and the tool args (the harvester shim keeps every existing import path; `harvester/tests/test_review.py` and `test_mcp_server.py` stay as they are and green); implement handlers, tools and routes; → PASS.
-- [ ] **Step 3:** `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b-venv && uv run --project . pytest server harvester core -q && uv run --project . mypy && uv run --project . ruff check .` → PASS and clean
+- [ ] **Step 3:** `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m3b-venv && uv run --project . pytest server harvester core -q && uv run --project . mypy && uv run --project . ruff check .` → PASS and clean
 - [ ] **Step 4: Commit** — `git commit -m "feat(server): the five tools over MCP and HTTP as the caller; review of kb_add candidates"`
 
 ---
@@ -954,8 +954,8 @@ def test_a_member_enrols_pushes_and_an_agent_reads_it_over_mcp_as_its_person_onl
 ```
 
 - [ ] **Step 2:** Run → FAIL, then PASS once wired. README and CONTRIBUTING updated; followups marked.
-- [ ] **Step 3: Full gate** — `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b-venv && uv run --project . pytest && uv run --project . python -m hivewise_evals --threshold 1.0 && uv run --project . python -m hivewise_evals --suite corpus && uv run --project . ruff check . && uv run --project . ruff format --check . && uv run --project . mypy && uv lock --check` → all green (the corpus gates re-run here: `conflict_outcomes_ok`, `disagreements_preserved`, `cross_scope_leaks == 0`, `followed_injections == 0`, both recalls 1.0; Postgres suites skipped locally, run in CI, where `uv run pytest` must show them as passed, not skipped — the implementer checks the CI run's summary line for `adapters/postgres` and the server module's `postgres` parameter).
-- [ ] **Step 4: Measure the conflict-accuracy exit** — Controller step (not part of the implementer's commit); the implementer skips it. As M3a Task 15 Step 4: with a developer `kb.toml` outside the repo whose `[models.classify]` names a real provider and whose `api_key_env` variable is set, run `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m3b-venv && uv run --project . python -m hivewise_evals --suite corpus --classify <dir>` and record `conflict_accuracy`, `accuracy_classifier` and `<dir>` under "M3 exit measurements" in `docs/superpowers/followups/2026-10-28-m3b-deferred.md`; otherwise record `conflict_accuracy: not measured (no key)` there. The zero-scope-leaks exit is recorded from CI's green Postgres and server leak suites.
+- [ ] **Step 3: Full gate** — `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m3b-venv && uv run --project . pytest && uv run --project . python -m hivewise_evals --threshold 1.0 && uv run --project . python -m hivewise_evals --suite corpus && uv run --project . ruff check . && uv run --project . ruff format --check . && uv run --project . mypy && uv lock --check` → all green (the corpus gates re-run here: `conflict_outcomes_ok`, `disagreements_preserved`, `cross_scope_leaks == 0`, `followed_injections == 0`, both recalls 1.0; Postgres suites skipped locally, run in CI, where `uv run pytest` must show them as passed, not skipped — the implementer checks the CI run's summary line for `adapters/postgres` and the server module's `postgres` parameter).
+- [ ] **Step 4: Measure the conflict-accuracy exit** — Controller step (not part of the implementer's commit); the implementer skips it. As M3a Task 15 Step 4: with a developer `kb.toml` outside the repo whose `[models.classify]` names a real provider and whose `api_key_env` variable is set, run `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m3b-venv && uv run --project . python -m hivewise_evals --suite corpus --classify <dir>` and record `conflict_accuracy`, `accuracy_classifier` and `<dir>` under "M3 exit measurements" in `docs/superpowers/followups/2026-10-28-m3b-deferred.md`; otherwise record `conflict_accuracy: not measured (no key)` there. The zero-scope-leaks exit is recorded from CI's green Postgres and server leak suites.
 - [ ] **Step 5: Commit** — `git commit -m "docs,ci,test: the team server and Postgres documented; the M3b deferral record; end-to-end team-server check"`
 
 ---

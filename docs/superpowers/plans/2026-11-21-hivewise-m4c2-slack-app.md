@@ -148,10 +148,10 @@ Each line is a decision, why, and its cost if wrong.
 
 - **Postgres in tests:** every Postgres test calls `hivewise_postgres.testing.require_dsn()`, which skips cleanly without `HIVEWISE_PG_DSN`. CI runs `pgvector/pgvector:0.8.7-pg17`.
 - **No network and no socket in any test.** Slack is `FakeSlack` behind `httpx.MockTransport`; OIDC is `FakeIssuer`; models are the fake, offline or scripted completers.
-- **Run steps:** every run step begins with `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m4c2-venv` and runs each tool through `uv run --project .`. `pyproject.toml`'s `addopts` already holds `-q`, so no run step adds one. The baseline is the count the controller records on fa4f360; M4c-1's record measured 2922 passed, 4 skipped with Postgres. "Run → FAIL" means `uv run --project . pytest -p no:cacheprovider <the task's test files>`. The **PASS gate** of every task is the full gate:
+- **Run steps:** every run step begins with `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m4c2-venv` and runs each tool through `uv run --project .`. `pyproject.toml`'s `addopts` already holds `-q`, so no run step adds one. The baseline is the count the controller records on fa4f360; M4c-1's record measured 2922 passed, 4 skipped with Postgres. "Run → FAIL" means `uv run --project . pytest -p no:cacheprovider <the task's test files>`. The **PASS gate** of every task is the full gate:
 
   ```
-  export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m4c2-venv && uv run --project . pytest -p no:cacheprovider && uv run --project . mypy && uv run --project . ruff check . && uv run --project . ruff format --check . && uv lock --check
+  export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m4c2-venv && uv run --project . pytest -p no:cacheprovider && uv run --project . mypy && uv run --project . ruff check . && uv run --project . ruff format --check . && uv lock --check
   ```
 
   When `HIVEWISE_PG_DSN` is set, the Postgres parameters run in it and must pass.
