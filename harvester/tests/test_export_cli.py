@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import stat
 from pathlib import Path
+from typing import NoReturn
 
+import pytest
 from typer.testing import CliRunner
 
-from hivewise_harvester.cli import app
+from hivewise_harvester.cli import app, export_cmd
 from hivewise_harvester.solo import open_solo
 
 runner = CliRunner()
@@ -130,6 +133,45 @@ def test_a_refused_export_leaves_no_secret_file(tmp_path: Path) -> None:
     assert (code, out) == (1, "not allowed: only an admin exports a whole store\n")
     assert not secret_out.exists()
     assert not archive.exists()
+
+
+def _failed_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, swap: bool) -> Path:
+    """`kb export --secret-out tmp_path/secret` whose archive write fails with an OSError, and
+    with `swap`, first replaces the reserved secret file with another file at the same path."""
+    d = _init(tmp_path / "kb")
+    _added("Deploys happen on Tuesday.", d)
+    secret_out = tmp_path / "secret"
+    reserved: list[bool] = []
+
+    def failing_write(*args: object, **kwargs: object) -> NoReturn:
+        reserved.append(secret_out.is_file())
+        if swap:
+            sibling = tmp_path / "secret.new"
+            sibling.write_text("someone else's")
+            os.replace(sibling, secret_out)
+        raise OSError("the archive write failed")
+
+    monkeypatch.setattr(export_cmd, "export_store", failing_write)
+    archive = tmp_path / "a"
+    code, out = run("export", "--out", str(archive), "--secret-out", str(secret_out), "--dir", d)
+    assert (code, out) == (1, "kb export: the archive was not written (OSError)\n")
+    # The secret file was reserved before the write that failed.
+    assert reserved == [True]
+    return secret_out
+
+
+def test_a_failed_export_leaves_a_file_swapped_in_at_secret_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret_out = _failed_export(tmp_path, monkeypatch, swap=True)
+    assert secret_out.read_text() == "someone else's"
+
+
+def test_a_failed_export_removes_the_secret_file_it_reserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret_out = _failed_export(tmp_path, monkeypatch, swap=False)
+    assert not secret_out.exists()
 
 
 def test_export_prints_no_claim(tmp_path: Path) -> None:

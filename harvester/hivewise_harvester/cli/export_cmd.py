@@ -69,13 +69,21 @@ def _reserve(path: Path) -> int:
     return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 
 
-def _discard(fd: int | None, path: Path) -> None:
-    """Close (when `fd` is given) and remove the file `_reserve` created, best-effort."""
+def _discard(fd: int | None, path: Path, reserved: os.stat_result | None) -> None:
+    """Remove the file `_reserve` created and close `fd` (when given), best-effort.
+
+    `reserved` is `os.fstat` of that file, taken right after `_reserve`. `path` is removed
+    only while it is still that file (the same device and inode), never a file swapped in at
+    it since; with no `reserved`, nothing is removed. The check runs before `fd` is closed,
+    so the reserved inode cannot be freed and its number reused in between."""
+    with contextlib.suppress(OSError):
+        if reserved is not None:
+            now = os.lstat(path)
+            if (now.st_dev, now.st_ino) == (reserved.st_dev, reserved.st_ino):
+                os.unlink(path)
     if fd is not None:
         with contextlib.suppress(OSError):
             os.close(fd)
-    with contextlib.suppress(OSError):
-        os.unlink(path)
 
 
 def _write_secret(fd: int, secret: str) -> None:
@@ -153,6 +161,7 @@ def export_command(
         # The secret file is reserved before the archive is written, so a --secret-out that
         # cannot be created leaves no archive behind, and a failed export leaves no file.
         fd: int | None = None
+        reserved: os.stat_result | None = None
         if secret_out is not None:
             try:
                 fd = _reserve(secret_out)
@@ -163,13 +172,16 @@ def export_command(
                     err=True,
                 )
                 return 1
+            # Which file was reserved, so a failure removes that file and no other.
+            with contextlib.suppress(OSError):
+                reserved = os.fstat(fd)
         try:
             report = export_store(
                 solo.store, out, runner=solo.person_id, graph=graph, now=datetime.now(UTC)
             )
         except BaseException as exc:
             if fd is not None and secret_out is not None:
-                _discard(fd, secret_out)
+                _discard(fd, secret_out, reserved)
             if isinstance(exc, OSError):  # the directory went, or cannot be written
                 typer.echo(
                     f"kb export: the archive was not written ({type(exc).__name__})", err=True
@@ -180,7 +192,7 @@ def export_command(
             try:
                 _write_secret(fd, solo.store.get_meta().secret)
             except OSError as exc:
-                _discard(None, secret_out)
+                _discard(None, secret_out, reserved)
                 typer.echo(
                     f"kb export: the KB secret was not written ({type(exc).__name__}); "
                     f"delete the archive at {one_line_safe(report.path)}",

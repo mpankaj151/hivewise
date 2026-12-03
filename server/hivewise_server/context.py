@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 import httpx
 
@@ -60,7 +61,7 @@ EXPIRY_SWEEP_EVERY = timedelta(minutes=10)
 QUESTION_SWEEP_EVERY = timedelta(minutes=10)
 # kb server's and kb worker's refusal of each store but Postgres (user decision U2-2), after
 # kb.toml's path: a fixed line for each adapter `[store] adapter` accepts.
-_NOT_POSTGRES: dict[str, str] = {
+_NOT_POSTGRES: dict[Literal["sqlite", "git"], str] = {
     "sqlite": 'kb server needs [store] adapter = "postgres"; SQLite serves a single user',
     "git": (
         'kb server needs [store] adapter = "postgres"; the git store serves the kb on one machine'
