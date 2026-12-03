@@ -6,6 +6,7 @@ exactly once."""
 from __future__ import annotations
 
 import copy
+import os
 import re
 import shlex
 import subprocess
@@ -216,21 +217,45 @@ def test_the_shards_run_every_test_once() -> None:
     assert shard_problems(_shards()) == []
 
 
+_COLLECTED = re.compile(r"^(\d+)(?:/\d+)? tests? collected\b")
+
+
 def _collected(args: list[str]) -> list[str]:
+    """The node ids pytest selects for `args`, checked against the count it prints."""
+    # One node id per line needs exactly one -q: `addopts` is replaced, and no PYTEST_*
+    # variable of the caller's (PYTEST_ADDOPTS above all) reaches the child.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
     run = subprocess.run(
-        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--collect-only", *args],
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-o",
+            "addopts=",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "--collect-only",
+            *args,
+        ],
         cwd=ROOT,
+        env=env,
         capture_output=True,
         text=True,
     )
     assert run.returncode == 0, f"collection failed for {args}"
-    return [line for line in run.stdout.splitlines() if "::" in line]
+    lines = run.stdout.splitlines()
+    counts = [int(m.group(1)) for line in lines if (m := _COLLECTED.match(line))]
+    ids = [line for line in lines if "::" in line]
+    assert len(counts) == 1 and len(ids) == counts[0], f"unreadable collection for {args}"
+    return ids
 
 
 def test_pytest_collects_every_test_in_exactly_one_shard() -> None:
     # The table read as pytest reads it, which is not always as it reads: an `--ignore` of a
     # `testpaths` entry ignores nothing.
     every = _collected([])
+    assert every != []
     ran = [test for s in _shards() for test in _collected(shlex.split(s["args"]))]
     assert len(ran) == len(every) and sorted(ran) == sorted(every)
 
