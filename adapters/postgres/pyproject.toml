@@ -1,9 +1,10 @@
 [project]
 name = "hivewise-postgres"
-version = "0.1.0"
+version = "1.0.0rc1"
 description = "Hivewise store adapter for Postgres with pgvector and row-level security"
 requires-python = ">=3.12"
 license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = [
   "hivewise-core",
   "pgvector>=0.5,<0.6",
