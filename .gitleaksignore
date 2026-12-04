@@ -28,7 +28,7 @@ docs/superpowers/plans/2026-11-22-hivewise-m5b-git.md:curl-auth-user:269
 harvester/hivewise_harvester/push.py:generic-api-key:433
 
 # a synthetic password a CLI test puts in a throwaway DSN that reaches no server
-harvester/tests/test_cli.py:generic-api-key:4219
+harvester/tests/test_cli.py:generic-api-key:4223
 
 # a synthetic password a CLI test plants in a store error, to check the output never shows it
 harvester/tests/test_pilot_cli.py:generic-api-key:59
