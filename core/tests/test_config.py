@@ -586,10 +586,14 @@ def test_a_remote_with_a_control_character_is_refused(tmp_path: Path, remote: st
     # control character is written as a TOML escape (json.dumps), never raw.
     text = _git_store_with_remote(tmp_path, remote)
     assert tomllib.loads(text)["store"]["remote"] == remote  # the positive control
+    # The probe is in every case's value (in "/srv/\x1bkb" too, which "/srv/kb" is not), so a
+    # message that quoted the value would hold it.
+    probe = "/srv/"
+    assert probe in remote
     with pytest.raises(ConfigError) as info:
         load_config(tmp_path)
     message = str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
-    leaked = "/srv/kb" in message
+    leaked = probe in message
     assert not leaked
     assert "[store] remote is a directory, never a URL" in message
 

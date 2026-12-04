@@ -15,6 +15,7 @@ import secrets
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -863,6 +864,52 @@ def test_a_dumped_file_is_read_for_each_kind(
 
 def test_the_control_finds_everything_it_plants(repo: Path) -> None:
     assert control((PLANTED,), (TREE_ONLY,)) == []
+
+
+def _control_repo_config(
+    monkeypatch: pytest.MonkeyPatch, *, ignore_no_ff: bool = False
+) -> list[bool]:
+    """`merge.ff=only` set in the control's own throwaway repository, right after its `init`
+    (never in any global config), with each `_history` call's answer to whether `HEAD^2`
+    resolves there recorded in the list returned. With `ignore_no_ff`, a merge's `--no-ff` is
+    dropped, as a git that honoured the config over the flag would, so no merge is made."""
+    import release.private_check as checker
+
+    real_git, real_history = checker._git, checker._history
+    merged: list[bool] = []
+
+    def git(repo: Path, *args: str | bytes, **kwargs: Any) -> bytes:
+        if ignore_no_ff and "merge" in args:
+            args = tuple(arg for arg in args if arg != "--no-ff")
+        out = real_git(repo, *args, **kwargs)
+        if "init" in args:
+            real_git(repo, "config", "--local", "merge.ff", "only")
+        return out
+
+    def history(repo: Path, *args: Any, **kwargs: Any) -> Any:
+        done = checker._run(repo, ["rev-parse", "--verify", "-q", "HEAD^2"])
+        merged.append(done.returncode == 0)
+        return real_history(repo, *args, **kwargs)
+
+    monkeypatch.setattr(checker, "_git", git)
+    monkeypatch.setattr(checker, "_history", history)
+    return merged
+
+
+def test_the_control_plants_its_merge_under_merge_ff_only(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    merged = _control_repo_config(monkeypatch)
+    assert control((PLANTED,), (TREE_ONLY,)) == []
+    assert merged == [True]  # the planted merge is a merge, whatever the config says
+
+
+def test_the_control_reports_a_merge_it_could_not_plant(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    merged = _control_repo_config(monkeypatch, ignore_no_ff=True)
+    assert "merge" in control((PLANTED,), (TREE_ONLY,))
+    assert merged == [False]  # the control: no merge was made
 
 
 def test_main_refuses_an_entry_on_both_the_private_and_the_public_list(

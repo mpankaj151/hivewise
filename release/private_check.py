@@ -1087,8 +1087,9 @@ def identity_kinds(repo: Path) -> dict[str, int]:
 def control(private: Sequence[str], tree: Sequence[str]) -> list[str]:
     """Plants `private[0]`, a home, an address and a host in every place the checks read, in a
     throwaway repository under the machine's own config with its hooks off, runs the code the
-    checks run, and returns each kind it expected and did not get, and `tree-list-in-history`
-    when the history reported `tree[0]`."""
+    checks run, and returns each kind it expected and did not get, `merge` when the merge it
+    plants (`--no-ff`, so a `merge.ff=only` in the machine's config cannot turn it away) is
+    not a merge, and `tree-list-in-history` when the history reported `tree[0]`."""
     secret, machine = private[0], tree[0]
     home = "/Users/" + "ctl" + "owner" + "/x"
     address = "ctl.person" + "@" + "control-mail" + ".io"
@@ -1138,8 +1139,11 @@ def control(private: Sequence[str], tree: Sequence[str]) -> list[str]:
         commit({"c.md": "side\n"}, "side")
         run("checkout", "-q", "-")
         commit({"c.md": "home\n"}, "home")
-        run("merge", "-q", "--no-edit", "control-side", check=False)
+        # --no-ff: a merge.ff=only in the machine's config would otherwise refuse it, and the
+        # commit below would then be no merge (its conflict is what keeps it from fast-forwarding)
+        run("merge", "-q", "--no-ff", "--no-edit", "control-side", check=False)
         commit({"c.md": f"{planted}\n"}, "merge")
+        planted_merge = bool(run("rev-parse", "--verify", "-q", "HEAD^2", check=False))
         run("tag", "-a", "control", "-m", planted, who=(planted, plain[1]))
         # the merge, the planted commit and the machine's (its first parent's line), the tag
         ids = run("rev-parse", "HEAD", "HEAD~3", "HEAD~2", "refs/tags/control").split()
@@ -1177,6 +1181,8 @@ def control(private: Sequence[str], tree: Sequence[str]) -> list[str]:
             for hit in pool
         )
     ]
+    if not planted_merge:
+        missed.append("merge")
     if any(
         hit.kind.startswith("name:") and hit.location.startswith(f"{machine_commit} ")
         for hit in history
