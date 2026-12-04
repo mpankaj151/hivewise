@@ -615,6 +615,17 @@ def test_an_ingress_without_a_rate_limit_a_host_or_tls_is_refused(
     refused("--set", unset)
 
 
+def test_an_ingress_with_an_empty_rate_limit_is_refused(helm: dict[str, str]) -> None:
+    # Decision 8: the chart's default `rateLimitAnnotations: {}` with the Ingress on, and the
+    # host and TLS secret valid. `--set-json` replaces the CI values' map with the empty one.
+    stderr = refused("--set-json", "ingress.rateLimitAnnotations={}")
+    # the rate-limit rule refused it, not some other failure (a minProperties error prints
+    # no value)
+    assert "rateLimitAnnotations" in stderr and "minProperties" in stderr
+    # the control: one rate-limit annotation renders the Ingress
+    assert one(render(), "Ingress", "hivewise")["metadata"]["annotations"]
+
+
 def test_a_disabled_ingress_needs_none_of_them(helm: dict[str, str]) -> None:
     docs = render(
         "--set",
