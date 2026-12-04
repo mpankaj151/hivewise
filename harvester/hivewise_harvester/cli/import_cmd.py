@@ -87,7 +87,7 @@ def import_command(
     target first. The target must hold nothing yet: a fresh kb init, or an empty team schema.
 
     With --pre-team and no PATH, in team mode on this install's own store, put each live
-    item you wrote before joining the team back into your review queue, under your [solo]
+    item you wrote before joining the team back into your review queue, under your \\[solo]
     person and unapproved, so your approval signs it and kb push carries it. Rulings and
     items of other source types stay on this machine."""
     if sum((restore, scope is not None, pre_team)) > 1:

@@ -147,9 +147,9 @@ def reclone_command(
 
 @store_app.command(name="join")
 def join_command(directory: DirOption = Path(".")) -> None:
-    """Join a shared git store as the [solo] person: create their person record there, as an
+    """Join a shared git store as the \\[solo] person: create their person record there, as an
     admin, which every clone then holds. A clone of a store that already holds people
-    creates no person until this runs (or until kb.toml's [solo] is copied from a machine
+    creates no person until this runs (or until kb.toml's \\[solo] is copied from a machine
     whose person the store holds). Exits 1 on a blocked store, writing nothing."""
 
     def body(solo: Solo) -> int:

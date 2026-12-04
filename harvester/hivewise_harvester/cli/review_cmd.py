@@ -644,7 +644,7 @@ def review_accept(
 ) -> None:
     """Approve, sign with this device's key and write each target's candidates;
     injection-suspect ones need a flag. A rejected candidate prints `rejected ID: REASON`.
-    In team mode ([team] server_url set) each one is queued instead (`queued ID`) and the
+    In team mode (\\[team] server_url set) each one is queued instead (`queued ID`) and the
     queue pushed to the server, which needs this device's key enrolled there (kb enrol).
     With --server, the team server approves and writes each target's candidates in its
     kb_add queue, as you: no device key, since a kb_add candidate is verified by its
@@ -791,7 +791,7 @@ def review_requeue(
     directory: DirOption = Path("."),
 ) -> None:
     """Move a document's expired candidates back into the queue. With --server, your expired
-    candidates in the team server's kb_add queue, which its sweep expires after [harvest]
+    candidates in the team server's kb_add queue, which its sweep expires after \\[harvest]
     review_expiry_days."""
     if server:
 

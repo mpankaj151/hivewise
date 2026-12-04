@@ -144,7 +144,7 @@ def key_revoke(
     or decline it in kb review, and its merged entries since then are removed. A rerun
     completes holds an earlier run left undone. A reason is stored as the deterministic
     redaction rules and kb.toml's privacy blocklist leave it, as one line. On a member
-    machine in remote mode ([team] server_url set, the store not Postgres) it revokes the
+    machine in remote mode (\\[team] server_url set, the store not Postgres) it revokes the
     key on the server through your kb login session; kb enrol then replaces this device's
     key if it was the one revoked."""
     since: datetime | None = None

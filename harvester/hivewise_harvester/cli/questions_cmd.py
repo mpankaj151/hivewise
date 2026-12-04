@@ -103,7 +103,7 @@ def kb_ask_command(
 ) -> None:
     """Ask an open question; it stays open until someone confirms an answer. A question the
     screen flags waits for its reviewer in kb review. The question, its link and its topics
-    are stored as the deterministic redaction rules and [privacy] blocklist leave them; a
+    are stored as the deterministic redaction rules and \\[privacy] blocklist leave them; a
     forgotten question is refused, exit 2. In a solo install you review your own flagged
     question; on the team store an asker never does. In remote mode the team server opens
     it, as you, each text redacted here first."""
@@ -199,7 +199,7 @@ def questions_list(as_json: JsonOption = False, directory: DirOption = Path(".")
     """List the open questions you asked or are the expert on, each with the answers
     proposed for it that you read; one you may confirm now is marked. Off the team store
     each question is first routed again when its expert is none or can no longer read it,
-    and escalated when it has waited past [questions] escalate_days; on the team store the
+    and escalated when it has waited past \\[questions] escalate_days; on the team store the
     server's sweep does that. In remote mode the team server lists yours there."""
 
     def remote_body(solo: Solo, remote: Remote) -> int:
@@ -278,7 +278,7 @@ def questions_confirm(
     question: QuestionArg, answer: AnswerArg, directory: DirOption = Path(".")
 ) -> None:
     """Confirm a proposed answer to a question, which closes it and every duplicate of it.
-    The asker may confirm at once; the assigned expert once [questions] escalate_days have
+    The asker may confirm at once; the assigned expert once \\[questions] escalate_days have
     passed since it was proposed. In remote mode the team server confirms it, as you."""
     line = f"answered {one_line_safe(question)} with {one_line_safe(answer)}"
     _settle("confirm", question, answer, directory, line)

@@ -4331,6 +4331,38 @@ def test_status_prints_source_and_outbox_lines() -> None:
     assert runner.invoke(app, ["worker", "--help"]).exit_code == 0
 
 
+_BRACKETED = re.compile(r"\[[a-z_]+\]")  # a kb.toml table, such as [solo] or [worker]
+
+
+def _helps() -> list[tuple[tuple[str, ...], str]]:
+    """Every kb command path with the help text its function gives, read from the Typer app."""
+    import typer.main
+
+    found: list[tuple[tuple[str, ...], str]] = []
+
+    def walk(command: Any, path: tuple[str, ...]) -> None:
+        found.append((path, command.help or ""))
+        for name, sub in getattr(command, "commands", {}).items():
+            walk(sub, (*path, name))
+
+    walk(typer.main.get_command(app), ())
+    return found
+
+
+def test_every_kb_toml_table_a_help_names_shows_in_its_help() -> None:
+    """Rich reads an unescaped `[solo]` as markup and drops it from --help (the final review's
+    must-fix for `kb store join`); each table a command's help names must show."""
+    named = [(path, set(_BRACKETED.findall(text))) for path, text in _helps()]
+    named = [(path, tables) for path, tables in named if tables]
+    assert (("store", "join"), {"[solo]"}) in named  # the control: the check reads join's help
+    for path, tables in named:
+        result = runner.invoke(app, [*path, "--help"])
+        assert result.exit_code == 0, path
+        shown = " ".join(result.stdout.split())
+        missing = sorted(table for table in tables if table not in shown)
+        assert missing == [], path
+
+
 # --- open questions in the review queue and in search ----------------------------------------
 
 
