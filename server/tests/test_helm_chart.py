@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -36,21 +37,32 @@ SERVER_ENV = {
 }
 _PINNED = ("v3.22.1", "v4.3.2")
 _TIMEOUT = 120  # seconds for one helm run; a render takes well under one
+# The only variables Helm is given from the environment, each when it is set. Never the whole
+# environment: it holds real credentials, and pytest prints a fixture's value under -l or
+# --tb=long.
+_PASSED_THROUGH = ("PATH", "HOME", "TMPDIR")
+_HELM_DIRS = ("HELM_CONFIG_HOME", "HELM_CACHE_HOME", "HELM_DATA_HOME")
 
 # The `helm` fixture's environment, which `render` and `refused` read (preflight M10): their
 # signatures take only Helm's arguments.
 _helm_env: dict[str, str] | None = None
 
 
+def _passed_through(environ: Mapping[str, str]) -> dict[str, str]:
+    """The allowlisted variables of `environ` that are set; nothing else."""
+    return {name: environ[name] for name in _PASSED_THROUGH if name in environ}
+
+
 @pytest.fixture(scope="session")
 def helm(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
-    """os.environ with HELM_CONFIG_HOME, HELM_CACHE_HOME and HELM_DATA_HOME pointed at three
-    new directories. Skips unless `helm` is on PATH and is one of the two pinned versions."""
+    """PATH, HOME and TMPDIR (each when set), and HELM_CONFIG_HOME, HELM_CACHE_HOME and
+    HELM_DATA_HOME pointed at three new directories. Skips unless `helm` is on PATH and is one
+    of the two pinned versions."""
     global _helm_env
     if shutil.which("helm") is None:
         pytest.skip("helm is not on PATH")
-    helm_env = dict(os.environ)
-    for name in ("HELM_CONFIG_HOME", "HELM_CACHE_HOME", "HELM_DATA_HOME"):
+    helm_env = _passed_through(os.environ)
+    for name in _HELM_DIRS:
         helm_env[name] = str(tmp_path_factory.mktemp(name.lower()))
     version = subprocess.run(
         ["helm", "version", "--short"],
@@ -111,6 +123,20 @@ def _server(docs: list[dict[str, Any]]) -> dict[str, Any]:
 def _pod(deployment: dict[str, Any]) -> dict[str, Any]:
     pod: dict[str, Any] = deployment["spec"]["template"]["spec"]
     return pod
+
+
+def test_helm_is_given_only_the_allowlisted_variables(helm: dict[str, str]) -> None:
+    # the positive control: a synthetic environment holding a variable off the allowlist
+    sentinel = "HIVEWISE_HELM_ENV_SENTINEL"
+    source = {"PATH": "/usr/bin", sentinel: "synthetic"}
+    assert sentinel in source
+    kept = _passed_through(source)
+    dropped = sentinel not in kept
+    assert dropped and set(kept) == {"PATH"}
+    # the fixture's own environment: names only, never a value
+    leaked = bool(set(helm) - set(_PASSED_THROUGH) - set(_HELM_DIRS))
+    assert not leaked
+    assert set(_HELM_DIRS) <= set(helm)
 
 
 def test_chart_yaml_is_a_v2_application(helm: dict[str, str]) -> None:
