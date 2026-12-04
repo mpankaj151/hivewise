@@ -625,12 +625,13 @@ class GitStore:
             return False
 
     def _record_base(self, sync: Sync) -> bool:
-        """The `synced` row: `base`, with `remote` the identity, recorded when it differs."""
+        """The `synced` row: `base`, with `remote` the identity (and `seeded` ended), recorded
+        when it differs."""
         try:
             mine = self._repos.tip("")
             identity = sync.remote.identity()
             if sync.current().base != mine or read_sync(self._root).remote != identity:
-                self._record(base=mine, remote=identity)
+                self._record(base=mine, remote=identity, seeded=None)
         except StoreError as error:
             self._record(last=_word(error))
             return False
@@ -825,32 +826,37 @@ class GitStore:
         """`sync(seed=True)` at the `missing` row (U2b-3, the operator's explicit seed): when
         the remote has no root `main`, bound afresh, then the seed push; else `last =
         "unreachable"`. The standing taken first has settled the remote. The identity is the
-        remote's own when it has one; else the store's binding while the store has never
-        landed a push or a pull (`base` None: a seed cut short, since `Sync.bind` leaves `base`
-        None), so a second seed keeps the identity the first one bound (M-3); else a new one,
-        so a store that has landed and rebuilds its remote in a new, empty directory gives the
-        rebuilt remote a new identity (ruling M5b2b-R13-2)."""
+        remote's own when it has one; else the store's binding when its own seed drew that
+        identity and has not landed (`seeded` equal to `remote`, `base` None: a seed cut short),
+        so a second seed keeps the identity the first one bound (M-3); else a new one. So a
+        store that has landed and rebuilds its remote in a new, empty directory gives the
+        rebuilt remote a new identity (ruling M5b2b-R13-2), and a binding a clone or a reclone
+        made (a reclone refused UNPUSHED, or killed, after its `Sync.bind`) is never carried
+        into a new directory, where a clean clone of that other remote would adopt it (the
+        final review's I-1). A failure to read the remote or the sync file is recorded."""
         try:
             empty = sync.remote.tip("") is None
             identity = sync.remote.identity()
+            state = sync.current()
         except StoreError as error:
             self._record(last=_word(error))
             return False
         if not empty:
             self._record(last="unreachable")
             return False
+        own = state.seeded if state.base is None and state.seeded == state.remote else None
         if identity is None:
-            state = read_sync(self._root)
-            identity = state.remote if state.base is None else None
-        return self._seed(sync, identity or secrets.token_hex(16))
+            return self._seed(sync, own or secrets.token_hex(16), drawn=True)
+        return self._seed(sync, identity, drawn=identity == own)
 
-    def _seed(self, sync: Sync, identity: str) -> bool:
-        """Bind to `identity` (durable before any git call in the remote), then the seed push;
-        a `Moved` or any failure of the push is recorded, never raised. `sync.bind` itself may
-        raise StoreError(CANNOT_WRITE), which passes: at the open's seed `_first_commit()` has
-        then committed, so the open fails and the store is one that waits for `kb store sync
+    def _seed(self, sync: Sync, identity: str, *, drawn: bool) -> bool:
+        """Bind to `identity` (durable before any git call in the remote), recording it as
+        `seeded` when this store's seed drew it (`drawn`), then the seed push; a `Moved` or any
+        failure of the push is recorded, never raised. `sync.bind` itself may raise
+        StoreError(CANNOT_WRITE), which passes: at the open's seed `_first_commit()` has then
+        committed, so the open fails and the store is one that waits for `kb store sync
         --seed` (ruling M5b2b-R13-2)."""
-        sync.bind(identity)
+        sync.bind(identity, seeded=drawn)
         pushed = self._push(sync, seed=True)
         if pushed is None:
             self._record(last="failed")
@@ -883,7 +889,7 @@ class GitStore:
                 standing = sync.standing()
                 if standing == "seed" and clone_secret is None and not _exists(self._root / SECRET):
                     self._first_commit()
-                    self._seed(sync, secrets.token_hex(16))
+                    self._seed(sync, secrets.token_hex(16), drawn=True)
                 elif standing == "clone":
                     self._clone(sync, clone_secret)
                 else:

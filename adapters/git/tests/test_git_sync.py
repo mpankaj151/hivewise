@@ -429,6 +429,28 @@ def test_a_second_seed_keeps_the_identity_the_store_bound(tmp_path: Path) -> Non
         store.close()
 
 
+@pytest.mark.parametrize("seeded", [False, True])
+def test_a_seed_reuses_only_an_identity_its_own_seed_drew(tmp_path: Path, seeded: bool) -> None:
+    """A binding with `base` None that no seed of this store drew (a reclone's, killed or
+    refused after its `Sync.bind`) is never carried into a new directory (the final review's
+    I-1); the control: one its own seed drew and recorded is (M-3)."""
+    embedder, clock = FakeEmbedder(16), FakeClock()
+    root, first = tmp_path / "kb", _directory(tmp_path / "remote")
+    GitStore(root, embedder, clock=clock, remote=first).close()  # seeded and landed
+    write_sync(root, SyncFile(remote=ID1, seeded=ID1 if seeded else None))
+    empty = _directory(tmp_path / "empty")
+    store = GitStore(root, embedder, clock=clock, remote=empty)
+    try:
+        assert os.listdir(empty) == [LOCK]  # the open wrote nothing: bound, not seeding
+        assert store.sync(seed=True) == SyncState(False, None, "ok")
+        drawn = read_sync(root).remote
+        assert _identity_at(empty, tmp_path / "id-home") == drawn
+        assert (drawn == ID1) is seeded
+        assert read_sync(root).seeded is None  # the record ends when the seed lands
+    finally:
+        store.close()
+
+
 def test_push_and_pull_refuse_a_directory_they_are_not_bound_to(tmp_path: Path) -> None:
     empty = _directory(tmp_path / "empty")
     s = _sync(tmp_path, "s", empty)
@@ -697,6 +719,7 @@ def test_the_sync_file_is_durable_and_strict(
         SyncFile(base="ef" * 20),
         SyncFile(check="01" * 32),
         SyncFile(remote=ID2),
+        SyncFile(remote=ID2, seeded=ID2),
         SyncFile(blocked="stale"),
         SyncFile(blocked="rules"),
         SyncFile(last="unreachable"),
@@ -707,6 +730,15 @@ def test_the_sync_file_is_durable_and_strict(
     ):
         write_sync(root, state)
         assert read_sync(root) == state
+    # `seeded` is written only while it is set, so every other file keeps the five keys
+    write_sync(root, SyncFile(remote=ID2))
+    assert sorted(json.loads((root / SYNC).read_bytes())) == [
+        "base",
+        "blocked",
+        "check",
+        "last",
+        "remote",
+    ]
 
     shaped = {"base": None, "check": None, "remote": None, "blocked": None, "last": "ok"}
     bad = [
@@ -715,6 +747,7 @@ def test_the_sync_file_is_durable_and_strict(
         json.dumps({**shaped, "base": "zebrafish" + "a" * 31}).encode(),
         json.dumps({**shaped, "check": "a" * 63}).encode(),
         json.dumps({**shaped, "remote": "zebrafish"}).encode(),
+        json.dumps({**shaped, "seeded": "zebrafish"}).encode(),
         json.dumps({**shaped, "blocked": "zebrafish"}).encode(),
         json.dumps({**shaped, "last": "zebrafish"}).encode(),
         json.dumps({**shaped, "last": None}).encode(),
@@ -732,4 +765,4 @@ def test_the_sync_file_is_durable_and_strict(
         assert not quoted
         assert caught.value.__cause__ is None and caught.value.__context__ is None
     marked = sum(b"zebrafish" in data for data in bad)
-    assert marked == 7  # control: the files hold the text the check looks for
+    assert marked == 8  # control: the files hold the text the check looks for

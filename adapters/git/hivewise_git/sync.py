@@ -2,7 +2,9 @@
 
 `local/sync.json` (`repos.SYNC`) records the store's binding (`remote`, the identity of the
 remote it is bound to, ruling M5b2b-R13-1), the root commit it and that remote last both held
-(`base`), the remote's check at that time, a blocked outcome and the last sync's word.
+(`base`), the remote's check at that time, a blocked outcome and the last sync's word; and,
+while the store's own seed has bound an identity it drew and has not yet landed, that identity
+(`seeded`), so that a seed cut short is the only binding a later seed reuses.
 `read_sync` reads it strictly, and `write_sync` is the journal's own writer
 (`repos.write_sync_record`), the one writer of the file.
 
@@ -21,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer
 
 from hivewise_core.errors import StoreError
 from hivewise_git import remote as remotes
@@ -48,6 +50,16 @@ class SyncFile(BaseModel):
     remote: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     blocked: Blocked | None = None
     last: Last = "ok"
+    seeded: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+
+    @model_serializer(mode="wrap")
+    def _dumped(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        """Every key, but `seeded` only while it is set: a file with no seed in flight keeps
+        the five keys a store before `seeded` reads."""
+        data: dict[str, object] = handler(self)
+        if data.get("seeded") is None:
+            data.pop("seeded", None)
+        return data
 
 
 def _load(path: Path) -> SyncFile:
@@ -89,15 +101,23 @@ class Sync:
                 return state.model_copy(update={"base": None, "check": None})
         return state
 
-    def bind(self, remote_id: str) -> None:
+    def bind(self, remote_id: str, *, seeded: bool = False) -> None:
         """Bind the store to the remote identity `remote_id` (32 hex digits; ValueError for
         any other): the sync file with that `remote`, `base` and `check` None, `blocked` and
-        `last` kept, durable before it returns."""
+        `last` kept, durable before it returns. With `seeded` (the store's own seed, which drew
+        `remote_id`), `seeded` records that identity in the same write; without it, `seeded` is
+        None, so any other binding (a clone's, a reclone's) ends a seed's record."""
         if not (isinstance(remote_id, str) and _ID.fullmatch(remote_id)):
             raise ValueError("not a remote identity")
         kept = read_sync(self.repos.root)
         write_sync(
-            self.repos.root, SyncFile(remote=remote_id, blocked=kept.blocked, last=kept.last)
+            self.repos.root,
+            SyncFile(
+                remote=remote_id,
+                blocked=kept.blocked,
+                last=kept.last,
+                seeded=remote_id if seeded else None,
+            ),
         )
 
     def standing(self) -> Standing:
@@ -172,11 +192,11 @@ class Sync:
         scope R pins whose local tip differs) is walked at the remote and must be at its pin,
         else StoreError(REMOTE_DAMAGED) before any fetch. The commit is a rewrite when the
         base is set and is not an ancestor of R at the remote. Its journal carries the new
-        sync record (`base` R, `remote` the identity, the rest kept), which the commit or
-        `recover()` writes (ruling M5b2b-R15-1). A remote no longer there is REMOTE_UNREACHABLE,
-        asked first. The standing is taken again here, whatever the caller took: that second
-        `standing()` settles the remote and walks its root again, which costs a few more git
-        calls in the remote on every pull."""
+        sync record (`base` R, `remote` the identity, `seeded` None, the rest kept), which the
+        commit or `recover()` writes (ruling M5b2b-R15-1). A remote no longer there is
+        REMOTE_UNREACHABLE, asked first. The standing is taken again here, whatever the caller
+        took: that second `standing()` settles the remote and walks its root again, which
+        costs a few more git calls in the remote on every pull."""
         self._reachable()
         self._bound()
         standing = self.standing()
@@ -195,7 +215,7 @@ class Sync:
         base = self.current().base
         rewrite = base is not None and not self.remote.descends("", base, theirs)
         record = read_sync(self.repos.root).model_copy(
-            update={"base": theirs, "remote": self.remote.identity()}
+            update={"base": theirs, "remote": self.remote.identity(), "seeded": None}
         )
         self.repos.commit(
             name, {}, (), at=at, rewrite=rewrite, onto=onto, sync_record=record.model_dump()
@@ -203,11 +223,11 @@ class Sync:
 
     def push(self, check: str, *, seed: bool = False) -> None:
         """Land the local root's `main` (L) and every local repository's tip at the remote,
-        with `check` to stand there, then record `base` L, that check, the identity and `last`
-        "ok", `blocked` kept. ValueError before `receive` unless the store is bound and, without
-        `seed`, the directory's identity is its binding, or, with `seed`, the remote has no
-        root `main` and its identity is None or the binding. `Moved` passes to the caller. A
-        remote no longer there is REMOTE_UNREACHABLE, asked first."""
+        with `check` to stand there, then record `base` L, that check, the identity, `last`
+        "ok" and `seeded` None, `blocked` kept. ValueError before `receive` unless the store is
+        bound and, without `seed`, the directory's identity is its binding, or, with `seed`,
+        the remote has no root `main` and its identity is None or the binding. `Moved` passes
+        to the caller. A remote no longer there is REMOTE_UNREACHABLE, asked first."""
         self._reachable()
         state = read_sync(self.repos.root)
         bound = state.remote
@@ -240,6 +260,7 @@ class Sync:
                     "check": check,
                     "remote": self.remote.identity(),
                     "last": "ok",
+                    "seeded": None,
                 }
             ),
         )

@@ -1322,6 +1322,61 @@ def test_a_clean_clone_behind_a_rebuilt_remote_reclones(
     assert _tips(kb2) == before
 
 
+def test_a_refused_reclone_never_lends_its_binding_to_a_later_seed(
+    tmp_path: Path, embedder: FakeEmbedder, clock: FakeClock, closing: ExitStack
+) -> None:  # the final review's I-1: a seed reuses only an identity its own seed drew
+    kb1, kb2, kb3 = tmp_path / "kb-1", tmp_path / "kb-2", tmp_path / "kb-3"
+    a, b, c, d = _clones(tmp_path, embedder, clock, count=4)
+    _kept(closing, a, b, c, d)
+    with _offline(tmp_path, 2):  # c: one write of its own, never pushed
+        c.insert([make_item(claim="Written by the third clone alone.")], actor="ingest")
+    x = make_item(claim="Written by the first clone after the others cloned.")
+    a.insert([x], actor="ingest")
+
+    rebuilt = _directory(tmp_path / "N")
+    _point(tmp_path / "remote-0", "N")
+    assert a.sync(seed=True) == SyncState(False, None, "ok")  # U2b-3's rebuild
+    rebuilt_id = _identity(rebuilt)
+    assert rebuilt_id is not None
+    for index, clean in ((1, b), (3, d)):  # b and d, clean, adopt N
+        _point(tmp_path / f"remote-{index}", "N")
+        clean.reclone()
+        assert read_sync(tmp_path / f"kb-{index}").remote == rebuilt_id
+    _point(tmp_path / "remote-2", "N")
+    with pytest.raises(StoreError) as refused:
+        c.reclone()  # c holds a write N lacks
+    assert str(refused.value) == UNPUSHED
+
+    # c, pointed at a new, empty directory M, seeds it: M must never carry N's identity.
+    moved = _directory(tmp_path / "M")
+    _point(tmp_path / "remote-2", "M")
+    assert c.sync(seed=True) == SyncState(False, None, "ok")
+    seeded_id = _identity(moved)
+    assert seeded_id is not None and seeded_id != rebuilt_id
+    assert read_sync(kb2).remote == seeded_id
+    # b, a clean clone of N pointed at M, is refused as stale, never re-cloned onto c's lineage.
+    before = _tips(kb1)
+    _point(tmp_path / "remote-1", "M")
+    state = b.sync()
+    assert state is not None and state.blocked == "stale"
+    assert _tips(kb1) == before
+    assert b.get(x.core.id, SOLO) is not None
+    assert read_sync(kb1).remote == rebuilt_id
+
+    # The control: a directory seeded by a store that has landed gets a fresh identity, and d,
+    # a clean clone of N like b, pointed at it reads stale too.
+    fresh = _directory(tmp_path / "F")
+    _point(tmp_path / "remote-0", "F")
+    assert a.sync(seed=True) == SyncState(False, None, "ok")
+    fresh_id = _identity(fresh)
+    assert fresh_id is not None and fresh_id not in (rebuilt_id, seeded_id)
+    before = _tips(kb3)
+    _point(tmp_path / "remote-3", "F")
+    state = d.sync()
+    assert state is not None and state.blocked == "stale"
+    assert _tips(kb3) == before
+
+
 def test_a_reclone_removes_a_scope_the_remote_lacks(
     tmp_path: Path, embedder: FakeEmbedder, clock: FakeClock, closing: ExitStack
 ) -> None:
