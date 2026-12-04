@@ -1,0 +1,16 @@
+# The server's port inside the cluster. TLS in front of it is the operator's.
+apiVersion: v1
+kind: Service
+metadata:
+  name: hivewise-server
+  labels:
+    {{- include "hivewise.labels" (dict "root" . "component" "server") | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "hivewise.selectorLabels" (dict "root" . "component" "server") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP

@@ -1,0 +1,57 @@
+# The Hivewise chart's values. values.schema.json refuses any key it does not name.
+#
+# The chart runs exactly one server pod, with the Recreate strategy, and no value changes
+# that: there is no replicaCount and no autoscaling. The store's acting block, the Slack
+# app's duplicate filter and the worker's advisory lock all assume one process of each.
+#
+# These defaults hold no credential and do not render: set image, existingSecret and
+# config.kbToml first.
+
+image:
+  # The image built from deploy/compose/Dockerfile (uid 10001, entrypoint kb, port 8787).
+  repository: ""
+  # At least one of tag and digest. A digest (sha256: and 64 hex characters) wins.
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# The name of a Secret the operator made in the release's namespace. The chart renders no
+# Secret and never holds a credential.
+existingSecret: ""
+
+# The name of the key in existingSecret that holds each credential: a name, never a value.
+# An empty name leaves that variable unset.
+secretKeys:
+  pgDsn: HIVEWISE_PG_DSN
+  sessionSecret: HIVEWISE_SESSION_SECRET
+  oidcClientSecret: ""
+  slackBotToken: ""
+  slackSigningSecret: ""
+  smtpPassword: ""
+  modelApiKey: ""
+  embedApiKey: ""
+
+config:
+  # The text of kb.toml, mounted read-only at /config/kb.toml. It names the variable that
+  # holds each credential (dsn_env, session_secret_env, api_key_env), never a value.
+  kbToml: ""
+  # The text of owners.toml, mounted beside it when set.
+  ownersToml: ""
+
+server:
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+service:
+  type: ClusterIP
+  port: 8787

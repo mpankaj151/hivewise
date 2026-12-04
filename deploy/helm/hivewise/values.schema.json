@@ -1,0 +1,97 @@
+{
+  "title": "Values of the Hivewise chart",
+  "description": "No pattern, format, const or enum on existingSecret, secretKeys or config: Helm's errors for those keywords print the value, which may be a pasted credential. _helpers.tpl checks their shapes with fixed messages.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["image", "existingSecret", "secretKeys", "config", "server", "service"],
+  "properties": {
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "tag", "digest", "pullPolicy"],
+      "properties": {
+        "repository": {"type": "string", "minLength": 1},
+        "tag": {"type": "string", "pattern": "^([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$"},
+        "digest": {"type": "string", "pattern": "^(sha256:[0-9a-f]{64})?$"},
+        "pullPolicy": {"type": "string", "enum": ["Always", "IfNotPresent", "Never"]}
+      }
+    },
+    "imagePullSecrets": {"type": "array"},
+    "existingSecret": {"type": "string", "minLength": 1},
+    "secretKeys": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pgDsn",
+        "sessionSecret",
+        "oidcClientSecret",
+        "slackBotToken",
+        "slackSigningSecret",
+        "smtpPassword",
+        "modelApiKey",
+        "embedApiKey"
+      ],
+      "properties": {
+        "pgDsn": {"type": "string", "minLength": 1},
+        "sessionSecret": {"type": "string", "minLength": 1},
+        "oidcClientSecret": {"type": "string"},
+        "slackBotToken": {"type": "string"},
+        "slackSigningSecret": {"type": "string"},
+        "smtpPassword": {"type": "string"},
+        "modelApiKey": {"type": "string"},
+        "embedApiKey": {"type": "string"}
+      }
+    },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kbToml", "ownersToml"],
+      "properties": {
+        "kbToml": {"type": "string", "minLength": 1},
+        "ownersToml": {"type": "string"}
+      }
+    },
+    "server": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resources"],
+      "properties": {
+        "resources": {
+          "type": "object",
+          "required": ["requests"],
+          "properties": {
+            "requests": {"type": "object", "required": ["cpu", "memory"]}
+          }
+        },
+        "podAnnotations": {"type": "object"},
+        "nodeSelector": {"type": "object"},
+        "tolerations": {"type": "array"},
+        "affinity": {"type": "object"}
+      }
+    },
+    "worker": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "port"],
+      "properties": {
+        "type": {"type": "string", "enum": ["ClusterIP", "NodePort", "LoadBalancer"]},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    }
+  }
+}

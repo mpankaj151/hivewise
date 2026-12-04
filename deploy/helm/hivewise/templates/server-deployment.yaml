@@ -1,0 +1,111 @@
+# kb server: exactly one pod, replaced with Recreate (decisions 40 and 41). The store's acting
+# block is store-wide and the Slack app's duplicate filter is in memory, so two servers must
+# never run at once; no value changes the replica count.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hivewise-server
+  labels:
+    {{- include "hivewise.labels" (dict "root" . "component" "server") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "hivewise.selectorLabels" (dict "root" . "component" "server") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "hivewise.labels" (dict "root" . "component" "server") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "hivewise.configData" . | sha256sum }}
+        {{- with .Values.server.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "hivewise.name" . }}
+      automountServiceAccountToken: false
+      # No HIVEWISE_* variables from the namespace's Services.
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "hivewise.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: server
+          image: {{ include "hivewise.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # The chart's listen address and port, whatever kb.toml's [server] says, so the
+          # probes and the Service reach it.
+          args: ["server", "--dir", "/config", "--host", "0.0.0.0", "--port", "8787"]
+          ports:
+            - name: http
+              containerPort: 8787
+              protocol: TCP
+          env:
+            {{- include "hivewise.env" (dict "root" . "names" (list
+                "HIVEWISE_PG_DSN"
+                "HIVEWISE_SESSION_SECRET"
+                "HIVEWISE_OIDC_CLIENT_SECRET"
+                "HIVEWISE_SLACK_BOT_TOKEN"
+                "HIVEWISE_SLACK_SIGNING_SECRET"
+                "HIVEWISE_MODEL_API_KEY"
+                "HIVEWISE_EMBED_API_KEY")) | nindent 12 }}
+          # Decision 42: a Slack job or /v1/answer blocks the event loop for up to 450 s of
+          # model calls and rate-limit waits, so liveness tolerates 600 s and readiness 300 s.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+            timeoutSeconds: 3
+            successThreshold: 1
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 30
+            timeoutSeconds: 5
+            successThreshold: 1
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            failureThreshold: 20
+            timeoutSeconds: 10
+            successThreshold: 1
+          resources:
+            {{- toYaml .Values.server.resources | nindent 12 }}
+          securityContext:
+            {{- include "hivewise.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: hivewise-config
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.server.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
