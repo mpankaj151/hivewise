@@ -32,7 +32,7 @@ uv run kb add "Deploys are tagged by the release captain" --dir ../kb
 uv run kb search "who tags the deploys" --dir ../kb
 ```
 
-`kb init` writes `kb.toml`, an empty SQLite store and this device's signing key in `../kb`, outside the clone. Every model role starts as `fake`, the offline rules, so nothing leaves the machine until you name a provider in `kb.toml`. Next, `uv run kb harvest --dir ../kb` reads your AI sessions (Claude Code, Codex, Copilot CLI and OpenCode) and your memory files into a review queue, `uv run kb review list --dir ../kb` shows it, and `uv run kb status --dir ../kb` lists every path by which text leaves the machine. To give an agent the knowledge base, see [Serving](docs/reference.md#serving) in the reference.
+`kb init` writes `kb.toml`, an empty SQLite store and this device's signing key in `../kb`, outside the clone. Every model role starts as `fake`, the offline rules, so no model call leaves the machine until you name a provider in `kb.toml`. Next, `uv run kb harvest --dir ../kb` reads your AI sessions (Claude Code, Codex, Copilot CLI and OpenCode) and your memory files into a review queue, `uv run kb review list --dir ../kb` shows it, and `uv run kb status --dir ../kb` lists every path by which text leaves the machine. To give an agent the knowledge base, see [Serving](docs/reference.md#serving) in the reference.
 
 ## Documentation
 
