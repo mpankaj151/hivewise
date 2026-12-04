@@ -19,7 +19,7 @@ This is version `1.0.0rc1`, a release candidate.
 
 **Team, with Docker Compose.** `kb server` runs over Postgres with pgvector: browser sign-in through your OIDC issuer, the HTTP API and MCP for agents and bots, and a Slack app. `kb worker` reads the team's meetings and Slack channels and sends notices. Members' installs push what they accept to the server. See [Team tier with Docker Compose](docs/reference.md#team-tier-with-docker-compose) in the reference.
 
-**Kubernetes.** A Helm chart runs one server pod and one worker pod over your own Postgres, from an image you build. See [docs/deploy-kubernetes.md](docs/deploy-kubernetes.md).
+**Kubernetes.** A Helm chart runs one server pod and, when you enable it (it is off by default), one worker pod over your own Postgres, from an image you build. See [docs/deploy-kubernetes.md](docs/deploy-kubernetes.md).
 
 ## Solo quick start
 

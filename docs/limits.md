@@ -4,8 +4,8 @@ What Hivewise `1.0.0rc1` does not do, and, where there is one, what to do about 
 
 ## Kubernetes
 
-- The chart runs one server pod and one worker pod, and does not scale. No value changes that.
-- Every upgrade and every config change restarts both pods: a short outage each time.
+- The chart runs one server pod and, when `worker.enabled` is set (it is off by default), one worker pod, and does not scale: no value runs a second server or a second worker.
+- A config change restarts every pod the chart runs (the server's, and the worker's when it is enabled), and an upgrade restarts each pod whose template it changes: a short outage each time.
 - One server at a time is guaranteed across `helm upgrade` only. When a node is drained, or the pod is evicted through the API or deleted, the replacement starts at once, and two servers overlap for up to the delete's grace period: 30 seconds, unless the delete or drain passes `--grace-period`. When a node is unreachable, cut off or has its kubelet stopped, but its containers still run, its old server keeps running beside the replacement until the node rejoins.
 - A mention answered during an overlap may be answered twice. The worker's advisory lock covers its own overlap.
 - A hung server restarts after 10 minutes. A Slack job or `/v1/answer` call that blocks the server for longer than that restarts it, and a mention it was answering may then be answered twice.
@@ -52,7 +52,7 @@ What Hivewise `1.0.0rc1` does not do, and, where there is one, what to do about 
 - Copies already taken elsewhere, model providers' logs and session-browser's facets are out of reach, as the erasure report lists.
 - Every machine that writes tombstones needs a correct clock, kept by NTP or the like: an operator CLI whose clock runs more than 5 minutes behind the server's can write a tombstone that members never sync.
 - An archive taken before an erasure brings nothing back on import, on every adapter. A restore of such an archive brings the erased data back: delete every older archive after an erasure.
-- A person whose id is longer than 64 characters, holds a line break or is a reserved id cannot be created.
+- A person whose id is empty or longer than 64 characters, holds a control or format character (a line break, a tab, a zero-width character) or any white space other than single spaces between other characters, or is a reserved id cannot be created.
 - A person with such an id stored by an older build can be erased but not updated, and an archive taken after the erasure cannot be restored.
 - A `[solo] person_id` of that kind fails every command that writes its person, with `put_person refuses an id the erased set cannot hold`.
 
