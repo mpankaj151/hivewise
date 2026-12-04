@@ -185,7 +185,8 @@ def test_the_git_extra_is_named_when_it_is_missing(
     assert run("status", "--dir", d) == (
         1,
         "",
-        "[store] adapter = \"git\" needs the git extra: uv pip install 'hivewise-harvester[git]'\n",
+        '[store] adapter = "git" needs the git extra: '
+        "uv sync --package hivewise-harvester --extra git\n",
     )
 
 

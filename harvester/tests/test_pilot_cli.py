@@ -88,5 +88,7 @@ def test_kb_pilot_without_the_extra_names_it(
 
     monkeypatch.setattr(importlib.util, "find_spec", find_spec)
     result = runner.invoke(app, ["pilot", "--dir", str(tmp_path)])
-    message = "kb pilot needs the server extra: uv pip install 'hivewise-harvester[server]'\n"
+    message = (
+        "kb pilot needs the server extra: uv sync --package hivewise-harvester --extra server\n"
+    )
     assert (result.exit_code, result.stdout, result.stderr) == (1, "", message)

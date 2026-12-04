@@ -32,10 +32,10 @@ _RESERVED_HARVESTER_IDS = frozenset(
 
 _NO_POSTGRES_EXTRA = (
     '[store] adapter = "postgres" needs the postgres extra: '
-    "uv pip install 'hivewise-harvester[postgres]'"
+    "uv sync --package hivewise-harvester --extra postgres"
 )
 _NO_GIT_EXTRA = (
-    "[store] adapter = \"git\" needs the git extra: uv pip install 'hivewise-harvester[git]'"
+    '[store] adapter = "git" needs the git extra: uv sync --package hivewise-harvester --extra git'
 )
 NOT_A_TEAM_PERSON = "[solo] person_id is not a person on the team store; sign in to kb server first"
 _EMPTY_ON_TEAM_STORE = (

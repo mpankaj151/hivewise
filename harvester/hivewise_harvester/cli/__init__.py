@@ -1176,8 +1176,7 @@ def hook_session_start(directory: DirOption = Path(".")) -> None:
 
 
 _NO_SERVE_EXTRA = (
-    "kb serve needs the serve extra: pip install 'hivewise-harvester[serve]' "
-    "(or uv pip install 'hivewise-harvester[serve]')"
+    "kb serve needs the serve extra: uv sync --package hivewise-harvester --extra serve"
 )
 _TEAM_STORE_SERVE = (
     "kb serve is the solo stdio server; on the team store agents use kb server's /mcp"
@@ -1206,8 +1205,12 @@ def serve(directory: DirOption = Path(".")) -> None:
     _with_solo(directory, body)
 
 
-_NO_SERVER_EXTRA = "kb server needs the server extra: uv pip install 'hivewise-harvester[server]'"
-_NO_WORKER_EXTRA = "kb worker needs the server extra: uv pip install 'hivewise-harvester[server]'"
+_NO_SERVER_EXTRA = (
+    "kb server needs the server extra: uv sync --package hivewise-harvester --extra server"
+)
+_NO_WORKER_EXTRA = (
+    "kb worker needs the server extra: uv sync --package hivewise-harvester --extra server"
+)
 
 
 @app.command(name="server")
@@ -1259,7 +1262,9 @@ def worker_command(
         raise typer.Exit(1) from None
 
 
-_NO_PILOT_EXTRA = "kb pilot needs the server extra: uv pip install 'hivewise-harvester[server]'"
+_NO_PILOT_EXTRA = (
+    "kb pilot needs the server extra: uv sync --package hivewise-harvester --extra server"
+)
 _SINCE_USAGE = "--since needs an ISO time with an offset"
 
 

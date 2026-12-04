@@ -282,6 +282,29 @@ def test_the_docs_state_the_versions_the_code_has() -> None:
     assert 'appVersion: "1.0.0rc1"' in chart and "1.0.0rc1" in (ROOT / "README.md").read_text()
 
 
+# A package-index install of a Hivewise package: none is published, so such a line would fetch
+# whatever someone else registered under the name (the final review's I-2).
+_INDEX_INSTALL = re.compile(r"pip install[^\n`]*hivewise")
+
+
+def index_installs() -> list[str]:
+    """Each public doc and each harvester source file holding `_INDEX_INSTALL`, by path."""
+    paths = [ROOT / name for name in PUBLIC_DOCS]
+    paths += sorted((ROOT / "harvester/hivewise_harvester").rglob("*.py"))
+    return [
+        path.relative_to(ROOT).as_posix()
+        for path in paths
+        if _INDEX_INSTALL.search(path.read_text())
+    ]
+
+
+def test_no_doc_or_refusal_installs_hivewise_from_a_package_index() -> None:
+    assert index_installs() == []
+    # the control: the form the CLI used to print is caught, the clone's form is not
+    assert _INDEX_INSTALL.search("needs the extra: uv pip install 'hivewise-harvester[git]'")
+    assert not _INDEX_INSTALL.search("uv sync --package hivewise-harvester --extra git")
+
+
 def test_the_security_policy_says_how_to_report_and_publishes_no_address() -> None:
     policy = (ROOT / "SECURITY.md").read_text()
     assert "Report a vulnerability" in policy and "@" not in policy

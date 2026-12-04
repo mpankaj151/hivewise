@@ -3101,7 +3101,7 @@ def test_a_postgres_kb_toml_without_the_postgres_extra_says_how_to_install_it(
     assert (result.exit_code, result.stderr) == (
         1,
         '[store] adapter = "postgres" needs the postgres extra: '
-        "uv pip install 'hivewise-harvester[postgres]'\n",
+        "uv sync --package hivewise-harvester --extra postgres\n",
     )
 
 
@@ -4136,8 +4136,12 @@ def test_kb_push_without_team_mode_exits_2(tmp_path: Path, monkeypatch: pytest.M
 
 # --- kb server ----------------------------------------------------------------------------
 
-_NO_SERVER_EXTRA = "kb server needs the server extra: uv pip install 'hivewise-harvester[server]'"
-_NO_WORKER_EXTRA = "kb worker needs the server extra: uv pip install 'hivewise-harvester[server]'"
+_NO_SERVER_EXTRA = (
+    "kb server needs the server extra: uv sync --package hivewise-harvester --extra server"
+)
+_NO_WORKER_EXTRA = (
+    "kb worker needs the server extra: uv sync --package hivewise-harvester --extra server"
+)
 
 
 def test_kb_server_without_the_extra_names_it(
