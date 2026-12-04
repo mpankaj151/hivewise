@@ -9,13 +9,13 @@ Never paste a secret (the bot token, the signing secret, a link code, a session)
 You need all of these. Check each one off.
 
 - **A deployment Slack can reach at an `https` URL.** `[server] public_url` is that URL. Slack calls only `https`, and `kb server` refuses to start the Slack app without it. You should see `/healthz` answer `{"ok": true}` at `<public_url>/healthz` from outside the host.
-- **`kb server` and exactly one `kb worker` running** (README, Team tier with Docker Compose; the worker is the `worker` profile there). You should see both services healthy in `docker compose -f deploy/compose/docker-compose.yml --profile worker ps`.
+- **`kb server` and exactly one `kb worker` running** (docs/reference.md, Team tier with Docker Compose; the worker is the `worker` profile there). You should see both services healthy in `docker compose -f deploy/compose/docker-compose.yml --profile worker ps`.
 - **A real `classify` and `answer` model configured** in the server's `kb.toml` (`[models.classify]` and `[models.answer]`, neither `provider = "fake"`), with their keys in the deployment's `.env`. The offline run in CI scripts the classifier and uses the offline answer rule; the pilot measures the real ones.
-- **At least two members, A and B, each with `kb` installed, enrolled and signed in** (README, Team mode on a member machine, then Remote commands on a member machine). You should see `signed in: HOST as PERSON_ID until TIME` in each one's `kb status`.
+- **At least two members, A and B, each with `kb` installed, enrolled and signed in** (docs/reference.md, Team mode on a member machine, then Remote commands on a member machine). You should see `signed in: HOST as PERSON_ID until TIME` in each one's `kb status`.
 - **Member A's `[solo] scope` set to the team's scope** (for example `team:platform`), so what A harvests and accepts is written where B can read it.
-- **Both members in the pilot team.** An admin has put A and B in the team with `PATCH /v1/persons/{id}` `{"teams": [...]}` (README, Persons, under Team server): the team whose scope the `[slack.channels]` line in section 3 maps, and the team A's `[solo] scope` names. You should see the team in each one's `GET /me` scopes.
+- **Both members in the pilot team.** An admin has put A and B in the team with `PATCH /v1/persons/{id}` `{"teams": [...]}` (docs/reference.md, Persons, under Team server): the team whose scope the `[slack.channels]` line in section 3 maps, and the team A's `[solo] scope` names. You should see the team in each one's `GET /me` scopes.
 - **Member A's harvest settings.** On A's machine a session is harvested only once it has been idle for `[harvest.sessions] settle_hours` (2 by default). Where session-browser is installed it is harvested only once its summary (facet) exists, or once `facet_grace_hours` (48 by default) has passed. For the pilot, set `facet_grace_hours` under 24 in A's `kb.toml` (or run session-browser's summariser before harvesting), and run `kb harvest` by hand rather than waiting for the daily schedule.
-- **The reverse proxy rate-limits by client** on `/auth/*` (`/auth/cli/token` included), on `/slack/*` and on 401 answers. The server does not rate-limit (README, Running it). Every unsigned request to `/slack/*` writes an audit row, so an unlimited flood grows the audit table.
+- **The reverse proxy rate-limits by client** on `/auth/*` (`/auth/cli/token` included), on `/slack/*` and on 401 answers. The server does not rate-limit (docs/reference.md, Running it, under Team server). Every unsigned request to `/slack/*` writes an audit row, so an unlimited flood grows the audit table.
 
 ## 2. Create the app
 
@@ -116,4 +116,4 @@ Each check is a thing the build could not verify offline. Do each, and record an
 
 ## 9. What leaves the deployment during the pilot
 
-Questions typed in Slack and the item claims in the answers go to `slack.com`. Nothing else changes (README, Where a team source's text goes).
+Questions typed in Slack and the item claims in the answers go to `slack.com`. Nothing else changes (docs/reference.md, Where a team source's text goes).
