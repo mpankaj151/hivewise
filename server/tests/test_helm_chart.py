@@ -297,6 +297,11 @@ def _values(tmp_path: Path, dotted: str, value: str) -> str:
             "hunter2",
             'dsn = "postgresql://hivewise@db.example.test/kb"',
         ),
+        (  # an empty user: the password alone before the host
+            'dsn = "postgresql://:e-planted@db.example.test/kb"',
+            "e-planted",
+            'dsn = "postgresql://db.example.test/kb"',
+        ),
         (
             'base_url = "https://user:pw-planted@llm.example.test/v1"',
             "pw-planted",
@@ -670,7 +675,7 @@ def test_the_network_policies_can_be_turned_off(helm: dict[str, str]) -> None:
     assert "NetworkPolicy" not in [d["kind"] for d in docs]
 
 
-_USERINFO = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+_USERINFO = re.compile(r"://[^/\s:@]*:[^/\s@]+@")  # the user may be empty
 
 
 def _strings(node: Any, path: tuple[Any, ...] = ()) -> list[tuple[tuple[Any, ...], str]]:

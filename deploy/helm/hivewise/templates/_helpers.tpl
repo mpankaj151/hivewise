@@ -118,7 +118,7 @@ format print it, and a value pasted here may be a credential. Each message names
 */}}
 {{- define "hivewise.validate" -}}
 {{- $kbToml := .Values.config.kbToml -}}
-{{- if or (regexMatch `://[^/\s:@]+:[^/\s@]+@` $kbToml) (regexMatch `(?i)password\s*=` $kbToml) -}}
+{{- if or (regexMatch `://[^/\s:@]*:[^/\s@]+@` $kbToml) (regexMatch `(?i)password\s*=` $kbToml) -}}
 {{- fail "config.kbToml holds a password; kb.toml names variables, never values" -}}
 {{- end -}}
 {{- range $name, $key := .Values.secretKeys -}}
