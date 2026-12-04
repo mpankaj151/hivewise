@@ -53,5 +53,18 @@ config:
     provider = "fake"
     model = "offline-rules-v1"
     api_key_env = "HIVEWISE_MODEL_API_KEY"
+
+    [worker]
+    enabled = true
   ownersToml: |
     # No owner is named yet.
+
+worker:
+  enabled: true
+
+ingress:
+  enabled: true
+  host: kb.example.test
+  tlsSecretName: hivewise-tls
+  rateLimitAnnotations:
+    example.test/rate-limit: "10"

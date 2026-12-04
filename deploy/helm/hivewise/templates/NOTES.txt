@@ -4,3 +4,7 @@ The chart makes none of these; the operator owns each of them:
   1. The Secret named by existingSecret, holding every key secretKeys names.
   2. The database: a Postgres with pgvector, which the DSN in that Secret reaches.
   3. TLS in front of the Service, serving kb.toml's [server] public_url over https.
+{{- if .Values.worker.enabled }}
+
+The worker is enabled: [worker] enabled must be true in kb.toml
+{{- end }}

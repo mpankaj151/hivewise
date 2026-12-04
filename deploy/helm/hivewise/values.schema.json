@@ -3,7 +3,17 @@
   "description": "No pattern, format, const or enum on existingSecret, secretKeys or config: Helm's errors for those keywords print the value, which may be a pasted credential. _helpers.tpl checks their shapes with fixed messages.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["image", "existingSecret", "secretKeys", "config", "server", "service"],
+  "required": [
+    "image",
+    "existingSecret",
+    "secretKeys",
+    "config",
+    "server",
+    "worker",
+    "service",
+    "ingress",
+    "networkPolicy"
+  ],
   "properties": {
     "image": {
       "type": "object",
@@ -72,7 +82,23 @@
     "worker": {
       "type": "object",
       "additionalProperties": false,
-      "properties": {}
+      "required": ["enabled", "resources"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "resources": {
+          "type": "object",
+          "required": ["requests"],
+          "properties": {
+            "requests": {"type": "object", "required": ["cpu", "memory"]}
+          }
+        },
+        "extraVolumes": {"type": "array", "items": {"type": "object"}},
+        "extraVolumeMounts": {"type": "array", "items": {"type": "object"}},
+        "podAnnotations": {"type": "object"},
+        "nodeSelector": {"type": "object"},
+        "tolerations": {"type": "array"},
+        "affinity": {"type": "object"}
+      }
     },
     "service": {
       "type": "object",
@@ -86,12 +112,33 @@
     "ingress": {
       "type": "object",
       "additionalProperties": false,
-      "properties": {}
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "className": {"type": "string"},
+        "host": {"type": "string"},
+        "tlsSecretName": {"type": "string"},
+        "annotations": {"type": "object", "additionalProperties": {"type": "string"}},
+        "rateLimitAnnotations": {"type": "object", "additionalProperties": {"type": "string"}}
+      },
+      "if": {"properties": {"enabled": {"const": true}}},
+      "then": {
+        "required": ["host", "tlsSecretName", "rateLimitAnnotations"],
+        "properties": {
+          "host": {"minLength": 1},
+          "tlsSecretName": {"minLength": 1},
+          "rateLimitAnnotations": {"minProperties": 1}
+        }
+      }
     },
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,
-      "properties": {}
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "serverFrom": {"type": "array", "items": {"type": "object"}}
+      }
     }
   }
 }

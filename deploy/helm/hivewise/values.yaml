@@ -1,7 +1,7 @@
 # The Hivewise chart's values. values.schema.json refuses any key it does not name.
 #
-# The chart runs exactly one server pod, with the Recreate strategy, and no value changes
-# that: there is no replicaCount and no autoscaling. The store's acting block, the Slack
+# The chart runs exactly one server pod, and one worker pod when it is enabled, each with the
+# Recreate strategy, and no value changes that: there is no replicaCount and no autoscaling. The store's acting block, the Slack
 # app's duplicate filter and the worker's advisory lock all assume one process of each.
 #
 # These defaults hold no credential and do not render: set image, existingSecret and
@@ -52,6 +52,46 @@ server:
   tolerations: []
   affinity: {}
 
+# kb worker: team sources, the notifier and the sweeps. Exactly one pod, replaced with
+# Recreate; it holds a session advisory lock, so a second worker would only wait. It serves
+# no port and has no probe.
+worker:
+  # Also set [worker] enabled = true in kb.toml: kb worker exits without it.
+  enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+  # The meetings folders and the [fallback] directory: absolute paths on volumes added here,
+  # since the root file system and /config are read-only.
+  extraVolumes: []
+  extraVolumeMounts: []
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
 service:
   type: ClusterIP
   port: 8787
+
+# An Ingress to the server's Service. The Slack app needs an https [server] public_url, so
+# TLS is required, and so is a rate limit: rateLimitAnnotations holds your ingress
+# controller's own rate-limit annotations, and must not be empty when the Ingress is on.
+ingress:
+  enabled: false
+  className: ""
+  host: ""
+  tlsSecretName: ""
+  annotations: {}
+  rateLimitAnnotations: {}
+
+# NetworkPolicies for ingress only: the server accepts its port from serverFrom (any source
+# when the list is empty), and the worker accepts nothing. Egress is not restricted. They have
+# no effect unless the cluster's network plugin enforces NetworkPolicies.
+networkPolicy:
+  enabled: true
+  # NetworkPolicy peers (podSelector, namespaceSelector, ipBlock) allowed to the server.
+  serverFrom: []

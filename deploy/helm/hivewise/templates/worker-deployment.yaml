@@ -1,0 +1,88 @@
+{{- if .Values.worker.enabled }}
+# kb worker: exactly one pod, replaced with Recreate (decisions 40 and 41); it holds a session
+# advisory lock, one worker per deployment. kb.toml must also set [worker] enabled = true.
+# It serves no port, so it has no Service and no probe (decision 43). It gets the variables
+# the worker uses, and never the OIDC client secret or the Slack signing secret: it signs no
+# one in and verifies no request.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hivewise-worker
+  labels:
+    {{- include "hivewise.labels" (dict "root" . "component" "worker") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "hivewise.selectorLabels" (dict "root" . "component" "worker") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "hivewise.labels" (dict "root" . "component" "worker") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "hivewise.configData" . | sha256sum }}
+        {{- with .Values.worker.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "hivewise.name" . }}
+      automountServiceAccountToken: false
+      # No HIVEWISE_* variables from the namespace's Services.
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "hivewise.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: worker
+          image: {{ include "hivewise.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["worker", "--dir", "/config"]
+          env:
+            {{- include "hivewise.env" (dict "root" . "names" (list
+                "HIVEWISE_PG_DSN"
+                "HIVEWISE_SESSION_SECRET"
+                "HIVEWISE_SLACK_BOT_TOKEN"
+                "HIVEWISE_SMTP_PASSWORD"
+                "HIVEWISE_MODEL_API_KEY"
+                "HIVEWISE_EMBED_API_KEY")) | nindent 12 }}
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+          securityContext:
+            {{- include "hivewise.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- with .Values.worker.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: hivewise-config
+        - name: tmp
+          emptyDir: {}
+        {{- with .Values.worker.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.worker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

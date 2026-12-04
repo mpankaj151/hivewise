@@ -1,0 +1,37 @@
+{{- if .Values.ingress.enabled }}
+# The server's Service behind the operator's ingress controller, over TLS (the Slack app needs
+# an https public_url) and rate limited by the controller's own annotations. The schema
+# requires host, tlsSecretName and a non-empty rateLimitAnnotations when this is enabled.
+{{- /* the rate limit wins over another annotation of the same name */}}
+{{- $rateLimit := .Values.ingress.rateLimitAnnotations | default (dict) }}
+{{- $annotations := merge (dict) $rateLimit (.Values.ingress.annotations | default (dict)) }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: hivewise
+  labels:
+    {{- include "hivewise.labels" (dict "root" . "component" "server") | nindent 4 }}
+  {{- with $annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  tls:
+    - hosts:
+        - {{ .Values.ingress.host | quote }}
+      secretName: {{ .Values.ingress.tlsSecretName }}
+  rules:
+    - host: {{ .Values.ingress.host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: hivewise-server
+                port:
+                  name: http
+{{- end }}

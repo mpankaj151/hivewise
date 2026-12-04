@@ -285,3 +285,19 @@ def test_the_gate_job_needs_every_other_job() -> None:
 def test_ci_builds_the_wheels_and_checks_their_licence() -> None:
     steps = "\n".join(str(s.get("run", "")) for s in workflows()["ci.yml"]["jobs"]["lint"]["steps"])
     assert "uv build --all-packages --wheel" in steps and "licenses/LICENSE" in steps
+
+
+# The checks a branch rule on main requires (Task 14): `gate` covers ci.yml's jobs only.
+REQUIRED_CHECKS = ("gate", "scan", "chart (helm v3.22.1)", "chart (helm v4.3.2)")
+
+
+def test_the_required_checks_are_the_jobs_that_gate_a_merge() -> None:
+    found = workflows()
+    assert found["ci.yml"]["jobs"]["gate"]["name"] == REQUIRED_CHECKS[0]
+    assert found["secrets.yml"]["jobs"]["scan"]["name"] == REQUIRED_CHECKS[1]
+    chart = found["chart.yml"]["jobs"]["chart"]
+    assert chart["name"] == "chart (helm ${{ matrix.helm }})"
+    names = [f"chart (helm {m['helm']})" for m in chart["strategy"]["matrix"]["include"]]
+    assert names == list(REQUIRED_CHECKS[2:])
+    for name in ("ci.yml", "secrets.yml", "chart.yml"):
+        assert "pull_request" in found[name][True]  # PyYAML reads the key `on` as True
