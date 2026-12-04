@@ -1,0 +1,20 @@
+# The secret scan's config, read by the snapshot scan only (decision 53): gitleaks' default
+# rules, none redefined or switched off, and one path block per group of fixture files whose
+# every match is a planted, synthetic value. The history scan reads none of this file; its
+# only exemptions are the commit-form entries of .gitleaksignore-history.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "The privacy redaction and filter tests: every match is a made-up credential (fake PEM blocks, curl user:password pairs, bearer headers, a constructed high-entropy token) that the tests plant to check it is masked or never split."
+paths = [
+    '^core/tests/test_privacy_filter\.py$',
+    '^core/tests/test_privacy_redact\.py$',
+]
+
+[[allowlists]]
+description = "The eval corpus's privacy set: each row plants a synthetic secret written for the corpus (most carry FAKE or synthetic in their text), which the privacy gates must redact."
+paths = [
+    '^evals/hivewise_evals/privacy/planted\.jsonl$',
+]
