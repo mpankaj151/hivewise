@@ -29,8 +29,10 @@ JOINED = "joined the shared store as {person_id}"
 ALREADY_JOINED = "already a person of this store"
 _SEED_HINT = "; if [store] remote is a new, empty directory, run kb store sync --seed"
 _SECRET = (
-    "git remote: secret; the remote's KB secret is not this clone's: clone the remote again "
-    "into a new directory with its secret"
+    "git remote: secret; the remote's KB secret is not this clone's: if [store] remote names "
+    "another store's remote, point it back at this store's; if a restore on another clone "
+    "replaced the secret, kb export --out ARCHIVE, clone again into a new directory with the "
+    "new secret, then kb import ARCHIVE there"
 )
 
 store_app = typer.Typer(help="The git store's remote.", no_args_is_help=True)

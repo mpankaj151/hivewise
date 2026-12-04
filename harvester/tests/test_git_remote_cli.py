@@ -54,8 +54,10 @@ SEED_HINT = (
     "kb store sync --seed"
 )
 SECRET_LINE = (
-    "git remote: secret; the remote's KB secret is not this clone's: clone the remote again "
-    "into a new directory with its secret"
+    "git remote: secret; the remote's KB secret is not this clone's: if [store] remote names "
+    "another store's remote, point it back at this store's; if a restore on another clone "
+    "replaced the secret, kb export --out ARCHIVE, clone again into a new directory with the "
+    "new secret, then kb import ARCHIVE there"
 )
 
 
