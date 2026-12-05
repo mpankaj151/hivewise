@@ -1,29 +1,63 @@
 # Hivewise
 
-Hivewise harvests knowledge from a team's AI sessions, meeting transcripts, Slack and agent memory into one self-improving knowledge base that any LLM or agent can query, over MCP and HTTP. A question is answered from the knowledge base first. When it cannot be answered, the asker opens a question, which stays open until new material fills it or a named expert answers.
+**A shared memory for your team that its AI tools can use.**
 
-Everything harvested passes a privacy pipeline (deterministic redaction, an injection screen, extraction and model redaction) before a person sees it, and nothing reaches the knowledge base until a person accepts it. Contradictions are classified at ingest: a change supersedes, a different context keeps both, and a real disagreement becomes a dispute for the topic's owner to rule on. Scopes (a person, a team, an org) decide who reads what. `kb forget` erases an item or a person, and its report lists what lies out of its reach.
+- It reads where your team's know-how already lives: AI coding sessions, agent memory files, meetings and Slack.
+- It turns that into short notes, and a person approves each one.
+- Any AI agent can then ask the knowledge base questions, over MCP (the standard way AI agents call tools) or HTTP.
 
-Hivewise is self-hosted, and you bring your own models: the offline rules, any OpenAI-compatible server (Ollama or vLLM, say), or Claude through Anthropic's API. This repository holds code only. Each team's knowledge lives in its own private store and never enters it.
+## How it works
+
+```mermaid
+flowchart TD
+    S["Where know-how lives<br/>AI sessions, memory files,<br/>meetings, Slack"] --> F["Privacy filter<br/>masks secrets and<br/>personal details"]
+    F --> Q["Review queue"]
+    Q --> R{"A person<br/>reviews"}
+    R -- accepts --> K[("Knowledge base")]
+    R -- rejects --> X["Not added"]
+    K <--> A["AI agents and bots<br/>ask questions"]
+    A -- "no answer yet:<br/>open a question" --> O["Open question"]
+    O -- "new material or<br/>an expert answers" --> K
+```
+
+## What it does
+
+- **Collects** notes from Claude Code, Codex, Copilot CLI and OpenCode sessions and from memory files; a team server also reads meetings and Slack.
+- **Protects your data:**
+  - secrets and personal details are masked before anyone sees them;
+  - nothing enters the knowledge base until a person accepts it.
+- **Answers questions** from the knowledge base. If there is no answer, you can open a question; it stays open until new material or a named expert answers it.
+- **Controls who can read what:** each note is shared with one person, a team or the whole organisation, and only they can read it.
+- **Forgets on request:** `kb forget` erases a note or a person, and reports anything it could not reach.
+- **Sorts out conflicts** between a new note and an old one:
+
+```mermaid
+flowchart LR
+    N["A new note conflicts<br/>with an old one"] --> C{"Why?"}
+    C -- "the fact changed" --> U["The new note<br/>replaces the old one"]
+    C -- "each is true in a<br/>different situation" --> B["Both are kept"]
+    C -- "people really<br/>disagree" --> D["The topic's owner<br/>decides"]
+```
+
+## Your data, your models
+
+- Hivewise runs on your own machines.
+- You choose the AI models:
+  - built-in offline rules, which make no AI calls (the default);
+  - any OpenAI-compatible server, such as Ollama or vLLM;
+  - Claude, through Anthropic's API.
+- This repository holds code only. Your team's knowledge stays in your own store.
 
 ## Status
 
-This is version `1.0.0rc1`, a release candidate.
+- Version `1.0.0rc1`: a release candidate, the last test version before 1.0.
+- The [live pilot](docs/pilot/m4-pilot-runbook.md) with a real team has not run yet.
+- Nothing is on PyPI or any other registry yet. Install from a clone of this repository.
 
-- The live pilot has not run. Its runbook is [docs/pilot/m4-pilot-runbook.md](docs/pilot/m4-pilot-runbook.md).
-- Nothing is published to a registry: no package on PyPI, no container image and no Helm chart repository. Install from a clone of the repository.
+## Try it
 
-## Three tiers
-
-**Solo.** One person on their own machine. The `kb` CLI harvests your sessions and memory files into a SQLite store (or a git store, which can keep a copy in a directory your other machines clone), and `kb serve` gives your agents the knowledge base over MCP on stdio. See [docs/install.md](docs/install.md), then the quick start below.
-
-**Team, with Docker Compose.** `kb server` runs over Postgres with pgvector: browser sign-in through your OIDC issuer, the HTTP API and MCP for agents and bots, and a Slack app. `kb worker` reads the team's meetings and Slack channels and sends notices. Members' installs push what they accept to the server. See [Team tier with Docker Compose](docs/reference.md#team-tier-with-docker-compose) in the reference.
-
-**Kubernetes.** A Helm chart runs one server pod and, when you enable it (it is off by default), one worker pod over your own Postgres, from an image you build. See [docs/deploy-kubernetes.md](docs/deploy-kubernetes.md).
-
-## Solo quick start
-
-From a clone of the repository, with Python 3.12 and uv (see [docs/install.md](docs/install.md)):
+- **You need:** Python 3.12 and uv. The [install guide](docs/install.md) says how to get them.
+- **Run these** from the root of the clone:
 
 ```sh
 uv sync
@@ -32,19 +66,48 @@ uv run kb add "Deploys are tagged by the release captain" --dir ../kb
 uv run kb search "who tags the deploys" --dir ../kb
 ```
 
-`kb init` writes `kb.toml`, an empty SQLite store and this device's signing key in `../kb`, outside the clone. Every model role starts as `fake`, the offline rules, so no model call leaves the machine until you name a provider in `kb.toml`. Next, `uv run kb harvest --dir ../kb` reads your AI sessions (Claude Code, Codex, Copilot CLI and OpenCode) and your memory files into a review queue, `uv run kb review list --dir ../kb` shows it, and `uv run kb status --dir ../kb` lists every path by which text leaves the machine. To give an agent the knowledge base, see [Serving](docs/reference.md#serving) in the reference.
+- **What they do:**
+  1. install Hivewise;
+  2. create a knowledge base in `../kb`, outside the clone;
+  3. save one note;
+  4. find it again.
+- **It starts offline:** every model setting starts as `fake` (the built-in rules), so nothing is sent to an AI provider until you name one in `kb.toml`.
+- **Next steps:**
+  - `uv run kb harvest --dir ../kb` collects notes from your AI sessions and memory files for review;
+  - `uv run kb review list --dir ../kb` shows what is waiting for you;
+  - `uv run kb status --dir ../kb` lists every way text can leave your machine;
+  - [Serving](docs/reference.md#serving) shows how to connect an AI agent.
+
+## Three ways to run it
+
+| Setup | What runs | Start here |
+| --- | --- | --- |
+| **Solo** | The `kb` command on one machine, storing notes in a local SQLite file, or in a git store to share them across your machines. `kb serve` connects your agents over MCP. | [Install guide](docs/install.md) |
+| **Team (Docker Compose)** | `kb server` on Postgres with pgvector, with browser sign-in, an API, MCP and a Slack app. `kb worker` reads meetings and Slack and sends notices. Members' own installs push the notes they accept. | [Team tier](docs/reference.md#team-tier-with-docker-compose) |
+| **Kubernetes** | The same team server from a Helm chart, on your own Postgres, from an image you build. The worker is off by default. | [Kubernetes guide](docs/deploy-kubernetes.md) |
+
+How a team setup fits together:
+
+```mermaid
+flowchart LR
+    M["Team members' machines<br/>(their own installs)"] -- "push the notes<br/>they accept" --> S["Team server<br/>on Postgres"]
+    W["Worker"] -- "reads meetings<br/>and Slack" --> S
+    P["People in a browser"] -- "sign in" --> S
+    S <--> A["AI agents and bots<br/>(API and MCP)"]
+    S <--> L["Slack app"]
+```
 
 ## Documentation
 
-- [The reference](docs/reference.md): every command, setting and behaviour.
-- [Installing](docs/install.md): what you need, the extras, and running the tests.
+- [Installing](docs/install.md): what you need, and how to run the tests.
+- [Reference](docs/reference.md): every command and setting, in full.
 - [Limits](docs/limits.md): what Hivewise does not do, and what to do about it.
 - [Deploying on Kubernetes](docs/deploy-kubernetes.md).
 - [Upgrading a store made before 1.0](docs/upgrading-from-pre-releases.md).
-- [Security policy](SECURITY.md): how to report a vulnerability.
+- [Security policy](SECURITY.md): how to report a vulnerability privately.
 - [Contributing](CONTRIBUTING.md).
-- [The design](docs/superpowers/specs/2026-10-10-hivewise-design.md). Beside it, `docs/superpowers` holds each milestone's plan and its record.
+- [The design](docs/superpowers/specs/2026-10-10-hivewise-design.md), with each milestone's plan and record beside it in `docs/superpowers`.
 
 ## Licence
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+- Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

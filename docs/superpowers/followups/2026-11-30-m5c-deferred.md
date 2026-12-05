@@ -75,6 +75,7 @@ Measured on the build machine (macOS, APFS, `git version 2.54.0 (Apple Git-157)`
   - Project boards: the token used cannot read projects, and the repository has projects turned on, so the user looked: the Projects tab is empty (2026-12-05).
   - Both dump directories were deleted at the end of the step.
 - **Step 6, the docs against the final tree** (39c1ffc, 2026-12-05): `harvester/tests/test_docs_pins.py` and `core/tests/test_repo_hygiene.py` 43 passed (3.55 s). The README's solo quick start, run word for word in a fresh clone in the controller's scratchpad: `uv sync` exit 0; `kb init` wrote `kb.toml`, `kb.sqlite` and `device.key` in `../kb`; `kb add` exit 0; `kb search` found the added item at rank 1; the paragraph's next commands, `kb review list` and `kb status`, exit 0.
+- **After Step 6, at the user's request** (2026-12-05): the README and `docs/install.md` were rewritten to be easier to read: points instead of paragraphs, tables, and three diagrams in the README. Docs only; no fact was changed, and a separate review checked them against the reference. Because the files changed after Steps 1 to 3 were measured on 39c1ffc, Steps 1 to 3 are run again on the commit that is published, and their figures are given in the release request.
 - **The manifests:** `uv.lock` adds PyYAML 6.0.4 (68 packages) and the root `pyproject.toml` gains one line; no runtime dependency is new. The branch changes 129 files (+12918, -1143) to 39c1ffc.
 - **Git.** `git version 2.54.0 (Apple Git-157)` here, the floor; CI's runners ran the suite too (Step 4).
 
