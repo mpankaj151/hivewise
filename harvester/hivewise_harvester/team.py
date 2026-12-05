@@ -3,7 +3,11 @@ ingest context built from them, and the adoption of an M2b store's disagreement 
 
 On a SQLite store the single person is the admin, and their record follows `[solo]`. On the
 team store the persons are many people's, created and changed only by kb server (sign-in and
-the admin API): the `[solo]` person is read there, never written.
+the admin API): the `[solo]` person is read there, never written. A git store with a remote
+that already holds people is shared: there the `[solo]` person is created only by `kb store
+join` (`unjoined`), and until then the clone writes nothing under them. A git store with a
+remote that holds no person yet is the seeding machine's, and creates its `[solo]` person as
+SQLite does.
 """
 
 from __future__ import annotations
@@ -26,17 +30,42 @@ from hivewise_harvester.solo import NOT_A_TEAM_PERSON, Solo, store_blocked
 
 OWNERS_FILENAME = "owners.toml"
 
+NOT_A_STORE_PERSON = (
+    "[solo] person_id is not a person of this shared git store; copy [solo] from the machine "
+    "that seeded it, or run kb store join"
+)
 
-def ensure_person(solo: Solo) -> Person:
+
+def unjoined(solo: Solo) -> bool:
+    """Whether the install is a clone of a shared git store that its `[solo]` person has not
+    joined: the store is not the team store, `[store] remote` is set, the store is not
+    blocked, it holds no person with the `[solo]` person's id, and it holds some person.
+
+    A store with a remote that holds no person yet is the seeding machine's, and a blocked
+    store is never unjoined, so its way out stays as it was (ruling M5b2b-R8-1).
+    """
+    if solo.on_team_store or solo.config.store.remote is None:
+        return False
+    if store_blocked(solo.store):
+        return False
+    if solo.store.get_person(solo.person_id) is not None:
+        return False
+    return bool(solo.store.list_persons())
+
+
+def ensure_person(solo: Solo, *, join: bool = False) -> Person:
     """The `[solo]` person's record, upserted to follow `[solo]`; the record as stored.
 
     On the team store it is the stored record, never created or changed (ConfigError when
-    there is none, as open_solo raises). On SQLite a missing record is written as the admin,
-    a member of the `[solo] scope`'s team or org. A stored one is rewritten only when its
-    display name differs from `[solo]`'s or it lacks the scope's team or org: the display
-    name is taken, the team added to the teams it keeps and the org set. Otherwise nothing is
-    written. An erased `[solo]` id is re-created, and leaves the erased-persons set (ruling
-    R10-2): the one caller of put_person that passes `recreate`.
+    there is none, as open_solo raises). On a clone of a shared git store that the `[solo]`
+    person has not joined (`unjoined`) it is ConfigError(NOT_A_STORE_PERSON), nothing
+    written, unless `join`: `kb store join` creates the person there. Elsewhere (SQLite, a
+    git store) a missing record is written as the admin, a member of the `[solo] scope`'s
+    team or org. A stored one is rewritten only when its display name differs from
+    `[solo]`'s or it lacks the scope's team or org: the display name is taken, the team
+    added to the teams it keeps and the org set. Otherwise nothing is written. An erased
+    `[solo]` id is re-created, and leaves the erased-persons set (ruling R10-2): the one
+    caller of put_person that passes `recreate`.
     """
     person_id = solo.person_id
     display_name = solo.config.solo.display_name
@@ -46,6 +75,8 @@ def ensure_person(solo: Solo) -> Person:
         if stored is None:
             raise ConfigError(NOT_A_TEAM_PERSON)
         return stored
+    if not join and unjoined(solo):
+        raise ConfigError(NOT_A_STORE_PERSON)
     if stored is None:
         person = Person.build(
             person_id=person_id,
@@ -76,9 +107,11 @@ def graph_for(solo: Solo) -> ScopeGraph:
 
     On a blocked git store (`store_blocked`) ensure_person is not called: the graph is built
     from what is stored, so a `[solo]` person erased there is missing from it (ruling
-    M5b2b-R8-1).
+    M5b2b-R8-1). Nor on a clone the `[solo]` person has not joined (`unjoined`): the graph is
+    built from what is stored, with no write: the `[solo]` person is no person in it, and
+    reads only the `[solo] scope`.
     """
-    if store_blocked(solo.store):
+    if store_blocked(solo.store) or unjoined(solo):
         extra = {solo.person_id: [str(solo.scope)]}
         return ScopeGraph.from_persons(solo.store.list_persons(), extra=extra)
     person = ensure_person(solo)
@@ -129,11 +162,14 @@ def adopt_legacy_pairs(solo: Solo) -> list[Dispute]:
     With no pair it returns [] and builds no context, so it upserts no person and reads no
     owners.toml. A pair is routed as any dispute is, with the classify role `[models]` names
     (adoption classifies nothing, so it spends nothing). On a blocked git store it returns []
-    before it reads any pair (ruling M5b2b-R8-1).
+    before it reads any pair (ruling M5b2b-R8-1); on a clone the `[solo]` person has not
+    joined (`unjoined`) it returns [] too, nothing written, and the pairs wait for the join.
     """
     if store_blocked(solo.store):
         return []
     if not legacy_disagreement_pairs(solo.store):
+        return []
+    if unjoined(solo):
         return []
     context = ingest_context(solo, build_classifier(solo.config))
     return adopt_legacy_disagreements(solo.store, context=context, actor=solo.person_id)

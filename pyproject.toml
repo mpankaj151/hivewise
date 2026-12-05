@@ -36,6 +36,7 @@ dev = [
   "ruff>=0.9",
   "mypy>=1.14",
   "mcp>=2.3,<3",
+  "pyyaml>=6.0.4,<7",
   "hivewise-core",
   "hivewise-sqlite",
   "hivewise-postgres",

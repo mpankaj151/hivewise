@@ -1,0 +1,91 @@
+# The history scan's only entries (commit form, commit:file:rule-id:line): only the history scan reads this file.
+
+# not a secret: the type annotation `key:` and a key's type name, read as a key
+b8e31d29cf4a41da688bd9af49b7aeefde68ecdf:core/hivewise_core/keys.py:generic-api-key:42
+
+# a fake PEM block the privacy filter tests build, to check a cut never splits it
+b5d2a447cf045fc417fb4a0a49f8f5cd88b4b40d:core/tests/test_privacy_filter.py:private-key:10
+
+# a constructed 32-symbol token the high-entropy redaction test masks
+705ede45320acbdca07844d4edef17107ee37b2e:core/tests/test_privacy_redact.py:generic-api-key:95
+
+# a made-up bearer header in the redaction tests' mixed-secrets sample
+705ede45320acbdca07844d4edef17107ee37b2e:core/tests/test_privacy_redact.py:curl-auth-header:116
+
+# a made-up curl user:password the redaction tests mask as basic-auth
+e318582ffe73b452abd115d70b37a99e37f1ed4e:core/tests/test_privacy_redact.py:curl-auth-user:234
+
+# a made-up curl user:password the redaction tests mask as basic-auth
+e318582ffe73b452abd115d70b37a99e37f1ed4e:core/tests/test_privacy_redact.py:curl-auth-user:281
+
+# a made-up curl user:password the redaction tests mask as basic-auth
+dde04071e72193755c26738d497c6a6637131da3:core/tests/test_privacy_redact.py:curl-auth-user:329
+
+# a made-up curl user:password the redaction tests mask as basic-auth
+dde04071e72193755c26738d497c6a6637131da3:core/tests/test_privacy_redact.py:curl-auth-user:336
+
+# a made-up curl user:password the redaction tests mask as basic-auth
+0629c6013207b632120c60e77e7102138fe3c6cc:core/tests/test_privacy_redact.py:curl-auth-user:519
+
+# a made-up curl user:password the redaction tests mask as basic-auth
+c5c1343727fc0a72e6bb5116e7a100fe7e48142d:core/tests/test_privacy_redact.py:curl-auth-user:476
+
+# a token_id of the wrong shape, a case of the records validation test
+54151dccb330988d2203f880ce63ac146e960657:core/tests/test_records.py:generic-api-key:250
+
+# the round-5 synthetic secret body the team pipeline privacy test plants
+ee3111a363382ae947d2f4c357d78df2bf1acb26:core/tests/test_team_pipeline.py:curl-auth-user:210
+
+# not a secret: the type annotation `key:` and a key's type name, read as a key
+59b064aede47ed273e7f0b96b08a176451a823b5:docs/superpowers/plans/2026-10-26-hivewise-m3a-team-semantics.md:generic-api-key:263
+
+# not a secret: the type annotation `key:` and a key's type name, read as a key
+b32922ca718c53c1ab8329fad9908210aab9c00d:docs/superpowers/plans/2026-10-26-hivewise-m3a-team-semantics.md:generic-api-key:288
+
+# a plan's example: the redaction tests' round-5 synthetic secret body, quoted
+229f451a8ea02e6ebf0b385eb7e2bc26c35a08f9:docs/superpowers/plans/2026-11-16-hivewise-m4b-team-sources.md:curl-auth-user:24
+
+# a plan's example: the redaction tests' round-5 synthetic secret body, quoted
+229f451a8ea02e6ebf0b385eb7e2bc26c35a08f9:docs/superpowers/plans/2026-11-16-hivewise-m4b-team-sources.md:curl-auth-user:288
+
+# a plan's example: the redaction tests' round-5 synthetic secret body, quoted
+229f451a8ea02e6ebf0b385eb7e2bc26c35a08f9:docs/superpowers/plans/2026-11-16-hivewise-m4b-team-sources.md:curl-auth-user:496
+
+# a plan's example: the redaction tests' made-up basic-auth case, quoted
+5d84f1a8aca4607500413fa38772018eafbc9a30:docs/superpowers/plans/2026-11-22-hivewise-m5b-git.md:curl-auth-user:269
+
+# a planted fake secret of the eval corpus's privacy set, the stripe-access-token case
+705ede45320acbdca07844d4edef17107ee37b2e:evals/hivewise_evals/privacy/planted.jsonl:stripe-access-token:14
+
+# a planted fake secret of the eval corpus's privacy set, the curl-auth-header case
+705ede45320acbdca07844d4edef17107ee37b2e:evals/hivewise_evals/privacy/planted.jsonl:curl-auth-header:18
+
+# a planted fake secret of the eval corpus's privacy set, the gitlab-pat case
+705ede45320acbdca07844d4edef17107ee37b2e:evals/hivewise_evals/privacy/planted.jsonl:gitlab-pat:18
+
+# a planted fake secret of the eval corpus's privacy set, the jwt case
+705ede45320acbdca07844d4edef17107ee37b2e:evals/hivewise_evals/privacy/planted.jsonl:jwt:25
+
+# a planted fake secret of the eval corpus's privacy set, the private-key case
+705ede45320acbdca07844d4edef17107ee37b2e:evals/hivewise_evals/privacy/planted.jsonl:private-key:26
+
+# a planted fake secret of the eval corpus's privacy set, the curl-auth-user case
+e318582ffe73b452abd115d70b37a99e37f1ed4e:evals/hivewise_evals/privacy/planted.jsonl:curl-auth-user:52
+
+# a planted fake secret of the eval corpus's privacy set, the curl-auth-user case
+e318582ffe73b452abd115d70b37a99e37f1ed4e:evals/hivewise_evals/privacy/planted.jsonl:curl-auth-user:53
+
+# a planted fake secret of the eval corpus's privacy set, the curl-auth-user case
+dde04071e72193755c26738d497c6a6637131da3:evals/hivewise_evals/privacy/planted.jsonl:curl-auth-user:63
+
+# not a secret: the type annotation `key:` and a key's type name, read as a key
+6cb68cef95a0cece2dd188154ac66602660a7fbe:harvester/hivewise_harvester/push.py:generic-api-key:259
+
+# a synthetic password a CLI test puts in a throwaway DSN that reaches no server
+60c80a0085fa7bd822f850fe046e62d4f5c28e2a:harvester/tests/test_cli.py:generic-api-key:4095
+
+# a synthetic password a CLI test plants in a store error, to check the output never shows it
+b64d91ad3fc2e367965d27f45696ae7ac87751a8:harvester/tests/test_pilot_cli.py:generic-api-key:59
+
+# a synthetic SMTP password the worker transport test sets in its environment
+980c3c9fe104f3e8b31c4434ca3c180d5b7c0157:server/tests/test_worker.py:generic-api-key:635

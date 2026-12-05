@@ -42,9 +42,18 @@ services:
       HIVEWISE_EMBED_API_KEY: ${HIVEWISE_EMBED_API_KEY:-}
     volumes:
       - ./kb.toml:/config/kb.toml:ro
+    # As the Helm chart runs it: a read-only root with /tmp the one writable place, no
+    # capability and no privilege escalation.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
     ports:
       # Plain HTTP, so on loopback only: a TLS-terminating reverse proxy on this host serves
-      # [server] public_url (see README, Team tier with Docker Compose).
+      # [server] public_url (see docs/reference.md, Team tier with Docker Compose).
       - "127.0.0.1:8787:8787"
     depends_on:
       postgres:
@@ -81,6 +90,15 @@ services:
       - ./kb.toml:/config/kb.toml:ro
       # Read-only: each meetings source's folder is under /data/meetings.
       - ${HIVEWISE_MEETINGS_DIR:-./meetings}:/data/meetings:ro
+    # As the Helm chart runs it: a read-only root with /tmp the one writable place, no
+    # capability and no privilege escalation.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
     # The server runs the migrations before it reports healthy.
     depends_on:
       server:

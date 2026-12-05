@@ -11,6 +11,7 @@ from hivewise_core.errors import BudgetExhausted, CompletionInvalid, HivewiseErr
 from hivewise_core.models import (
     DATA_CLOSE,
     DATA_OPEN,
+    EMBED_BATCH,
     AnthropicCompleter,
     Completer,
     Completion,
@@ -228,6 +229,50 @@ def test_embedder_transport_errors_chain_nothing() -> None:
         e.embed(["a"])
     assert str(info.value) == "embedding request failed: LocalProtocolError"
     assert "SECRET" not in "".join(traceback.format_exception(info.value))
+
+
+def _sizing_embedder(sizes: list[int], *, fail_from: int | None = None) -> OpenAICompatibleEmbedder:
+    """An embedder whose server records each request's text count and answers each text
+    with [its length, 0.0]; from request `fail_from` (0-based) on it answers 500."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        texts = json.loads(request.content)["input"]
+        sizes.append(len(texts))
+        if fail_from is not None and len(sizes) > fail_from:
+            return httpx.Response(500, text="boom")
+        rows = [{"index": i, "embedding": [float(len(t)), 0.0]} for i, t in enumerate(texts)]
+        return httpx.Response(200, json={"data": rows})
+
+    return OpenAICompatibleEmbedder(
+        base_url="http://embed.example.test/v1",
+        model="m",
+        dimension=2,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+
+def test_embed_sends_at_most_embed_batch_texts_in_a_request() -> None:  # decision 58
+    sizes: list[int] = []
+    embedder = _sizing_embedder(sizes)
+    texts = ["x" * (n + 1) for n in range(2 * EMBED_BATCH + 50)]
+    vectors = embedder.embed(texts)
+    assert sizes == [EMBED_BATCH, EMBED_BATCH, 50]
+    assert [v[0] for v in vectors] == [float(len(t)) for t in texts]  # the texts' own order
+
+
+def test_embed_of_nothing_sends_nothing() -> None:
+    sizes: list[int] = []
+    embedder = _sizing_embedder(sizes)
+    assert embedder.embed([]) == [] and sizes == []
+
+
+def test_embed_fails_whole_when_a_later_request_fails() -> None:
+    sizes: list[int] = []
+    embedder = _sizing_embedder(sizes, fail_from=1)
+    with pytest.raises(HivewiseError) as e:
+        embedder.embed(["a"] * (EMBED_BATCH + 1))
+    assert str(e.value) == "embedding request failed: 500"
+    assert sizes == [EMBED_BATCH, 1]
 
 
 def test_fake_completer_returns_completion_with_usage() -> None:

@@ -133,6 +133,7 @@ from hivewise_core.store import (
     insert_outcome,
     merged_in_order,
     normalised_names,
+    person_id_problem,
     persons_named,
     refuse_erased,
     refuse_managed_collections,
@@ -153,6 +154,7 @@ from hivewise_postgres.connection import (
     ensure_meta,
     grant_app_role,
     open_connection,
+    refuse_bypassing,
     set_role,
 )
 from hivewise_postgres.rows import item_to_params, row_to_item
@@ -239,6 +241,9 @@ class PgStore(ActingFor):
     ) -> None:
         self._conn = open_connection(dsn)
         try:
+            # Before anything is written: a role a DBA made bypass row security is refused
+            # with no migration run, no grant given and no secret written.
+            refuse_bypassing(self._conn, app_role)
             apply_migrations(self._conn)
             # Before ensure_meta writes the secret: 0001_init.sql grants hivewise_app SELECT
             # on meta, and a deployment of its own role must have taken that away first.
@@ -1559,6 +1564,9 @@ class PgStore(ActingFor):
     # --- persons and keys ------------------------------------------------------------------
 
     def put_person(self, person: Person, *, actor: str, recreate: bool = False) -> None:
+        problem = person_id_problem(person.person_id)
+        if problem is not None:
+            raise StoreError(problem)
         with self._tx(write=True):
             if self.is_erased(person.person_id):
                 if not recreate:

@@ -1,0 +1,11 @@
+{{- include "hivewise.validate" . }}
+# kb.toml and owners.toml, mounted read-only at /config. kb.toml names the variable that holds
+# each credential; the credentials come only from existingSecret.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hivewise-config
+  labels:
+    {{- include "hivewise.labels" (dict "root" . "component" "") | nindent 4 }}
+data:
+  {{- include "hivewise.configData" . | nindent 2 }}

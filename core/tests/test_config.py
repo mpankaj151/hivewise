@@ -568,14 +568,34 @@ def test_a_remote_is_a_path_never_a_url(tmp_path: Path) -> None:
         with pytest.raises(ConfigError) as info:
             load_config(tmp_path)
         error = str(info.value)
-        assert "[store] remote is a directory, never a URL" in error, bad
+        # The leak boolean first, before any other assertion on the message.
         if "example.invalid" in bad:
             leaked = "example.invalid" in error
-            assert not leaked, bad
-        elif bad.strip():
+        else:
             message = error.removeprefix(str(tmp_path / CONFIG_FILENAME))
-            leaked = bad in message
-            assert not leaked, bad
+            leaked = bool(bad.strip()) and bad in message
+        assert not leaked, bad
+        assert "[store] remote is a directory, never a URL" in error, bad
+
+
+@pytest.mark.parametrize(
+    "remote", ["/srv/kb\x00", "/srv/kb\n", "/srv/kb\r", "/srv/\x1bkb", "/srv/kb\tx", "/srv/kb\x7f"]
+)
+def test_a_remote_with_a_control_character_is_refused(tmp_path: Path, remote: str) -> None:
+    # Through load_config, whose ConfigError is built with errors(include_input=False); the
+    # control character is written as a TOML escape (json.dumps), never raw.
+    text = _git_store_with_remote(tmp_path, remote)
+    assert tomllib.loads(text)["store"]["remote"] == remote  # the positive control
+    # The probe is in every case's value (in "/srv/\x1bkb" too, which "/srv/kb" is not), so a
+    # message that quoted the value would hold it.
+    probe = "/srv/"
+    assert probe in remote
+    with pytest.raises(ConfigError) as info:
+        load_config(tmp_path)
+    message = str(info.value).removeprefix(str(tmp_path / CONFIG_FILENAME))
+    leaked = probe in message
+    assert not leaked
+    assert "[store] remote is a directory, never a URL" in message
 
 
 def test_a_remote_needs_the_git_adapter(tmp_path: Path) -> None:
@@ -592,9 +612,9 @@ def test_a_remote_needs_the_git_adapter(tmp_path: Path) -> None:
 
 
 def test_init_writes_the_remote_as_a_toml_string(tmp_path: Path) -> None:
-    # The value comes back as given: a space, a quote, a backslash and a control character
-    # are escaped, never written raw.
-    for remote in ('/srv/a dir/it\'s "here"', "/srv/back\\slash", "/srv/tab\u0009and\u007fdel"):
+    # The value comes back as given: a space, a quote and a backslash are escaped, never
+    # written raw. A control character is refused, as the test above pins.
+    for remote in ('/srv/a dir/it\'s "here"', "/srv/back\\slash"):
         (tmp_path / CONFIG_FILENAME).write_text(default_config_toml("git", remote=remote))
         store = load_config(tmp_path).store
         assert (store.adapter, store.remote) == ("git", remote)

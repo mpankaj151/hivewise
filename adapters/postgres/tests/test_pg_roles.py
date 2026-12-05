@@ -229,3 +229,59 @@ def test_a_role_that_bypasses_row_security_is_refused(
         StoreError, match=rf"^postgres: {re.escape(app_role)} bypasses row security$"
     ):
         PgStore(pg_schema_dsn, FakeEmbedder(16), app_role=app_role)
+
+
+def test_a_bypassing_role_is_refused_before_the_migrations(
+    app_role: str, pg_dsn: str, pg_schema_dsn: str
+) -> None:
+    admin = plain_connection(pg_dsn)
+    try:
+        if not _is_superuser(admin):
+            pytest.skip("creating a BYPASSRLS role needs a superuser DSN")
+        admin.execute(sql.SQL("CREATE ROLE {} NOLOGIN BYPASSRLS").format(sql.Identifier(app_role)))
+    finally:
+        admin.close()
+    with pytest.raises(
+        StoreError, match=rf"^postgres: {re.escape(app_role)} bypasses row security$"
+    ):
+        PgStore(pg_schema_dsn, FakeEmbedder(16), app_role=app_role)
+    probe = plain_connection(pg_schema_dsn)
+    try:
+        row = probe.execute("SELECT to_regclass('meta') IS NOT NULL AS there").fetchone()
+        assert row == {"there": False}  # no migration ran, so no grant and no secret either
+    finally:
+        probe.close()
+
+
+def test_a_role_made_to_bypass_while_open_is_refused_on_reopen(
+    app_role: str, pg_dsn: str, pg_schema_dsn: str
+) -> None:
+    # PgStore.__init__ refuses a bypassing role before it migrates, so only set_role's own
+    # check guards a reopened connection: a DBA alters the role while the store is open, and
+    # the connection then breaks.
+    admin = plain_connection(pg_dsn)
+    try:
+        if not _is_superuser(admin):
+            pytest.skip("altering a role to BYPASSRLS needs a superuser DSN")
+        store = PgStore(pg_schema_dsn, FakeEmbedder(16), app_role=app_role)
+        try:
+            store.insert([make_item()], actor="ingest")
+            admin.execute(sql.SQL("ALTER ROLE {} BYPASSRLS").format(sql.Identifier(app_role)))
+            pid = store._conn.info.backend_pid
+            admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+            with pytest.raises(StoreError, match=r"^postgres: \w+$"):
+                store.insert([make_item()], actor="ingest")  # finds the connection broken
+            with pytest.raises(
+                StoreError, match=rf"^postgres: {re.escape(app_role)} bypasses row security$"
+            ):
+                store.insert([make_item()], actor="ingest")  # the reopen is refused
+        finally:
+            store.close()
+    finally:
+        admin.close()
+    probe = plain_connection(pg_schema_dsn)  # a superuser, which row security never hides
+    try:
+        row = probe.execute("SELECT count(*) AS n FROM items").fetchone()
+        assert row == {"n": 1}  # the first insert only: nothing was written after the alter
+    finally:
+        probe.close()

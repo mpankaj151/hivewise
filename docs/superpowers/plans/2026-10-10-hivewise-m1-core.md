@@ -103,7 +103,7 @@ Interface ownership. `Store` (Task 3) is the M1 subset of the spec's interface: 
 - [ ] **Step 1: Pin the interpreter and write the root project file**
 
 ```bash
-cd /Users/nehamodi/Documents/Projects/personal-projects/self/hivewise
+cd ~/Documents/Projects/personal-projects/self/hivewise
 uv python install 3.12
 echo "3.12" > .python-version
 ```

@@ -38,6 +38,11 @@ HIVEWISE_WRITE_LOCK = 0x6869766577697365
 # (`hivewise_postgres.worker_lock`): no two workers run one store's schedule at once.
 HIVEWISE_WORKER_LOCK = HIVEWISE_WRITE_LOCK + 1
 
+# The oldest server the store opens: `grant_app_role` relies on the SET option of role
+# membership, which PostgreSQL 16 introduced, and nothing older was ever tested.
+MIN_SERVER_VERSION_NUM = 160000
+OLD_SERVER = "postgres: the server is older than PostgreSQL 16"
+
 # The first statement of every transaction that reads or writes as the store's own authority:
 # under FORCE ROW LEVEL SECURITY an owner that is not a superuser sees nothing without it.
 _AS_THE_STORE = "SELECT set_config('hivewise.scopes', '*', true)"
@@ -75,25 +80,45 @@ def _error(exc: psycopg.Error) -> StoreError:
     return StoreError(f"postgres: {type(exc).__name__}")
 
 
+def server_version_num(conn: Connection) -> int:
+    """The server's version as one integer, 170002 for 17.2."""
+    row = conn.execute("SELECT current_setting('server_version_num')::int AS v").fetchone()
+    if row is None:
+        raise StoreError("postgres: no server version")
+    return int(row["v"])
+
+
+def refuse_old_server(version_num: int) -> None:
+    """StoreError(OLD_SERVER) for a server older than PostgreSQL 16."""
+    if version_num < MIN_SERVER_VERSION_NUM:
+        raise StoreError(OLD_SERVER)
+
+
 def open_connection(dsn: str) -> Connection:
     """An autocommit connection with dict rows, in UTC, with the vector type registered.
 
-    The session's zone is UTC whatever the server's default, so every timestamptz comes back
-    as a UTC datetime, as SQLite's ISO strings do. The extension is created in public, never
-    in the first schema on the search path: a test schema's DROP ... CASCADE would take it
-    from every other schema.
+    A server older than PostgreSQL 16 is refused first, before the extension is created or
+    anything else runs. The session's zone is UTC whatever the server's default, so every
+    timestamptz comes back as a UTC datetime, as SQLite's ISO strings do. The extension is
+    created in public, never in the first schema on the search path: a test schema's
+    DROP ... CASCADE would take it from every other schema.
     """
     try:
         conn = psycopg.connect(dsn, autocommit=True, row_factory=dict_row)
     except psycopg.Error as exc:
         raise _error(exc) from None
     try:
+        # A module global looked up at each call, so a test's patch of it is seen.
+        refuse_old_server(server_version_num(conn))
         conn.execute("SET TIME ZONE 'UTC'")
         conn.execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
         register_vector(conn)
     except psycopg.Error as exc:
         conn.close()
         raise _error(exc) from None
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -170,9 +195,9 @@ def grant_app_role(conn: Connection, role: str) -> None:
     1. the role is created NOLOGIN when absent; one another database of the cluster created
        first or at the same moment (advisory locks are per database) counts as present;
     2. it is granted the schema, every table and every sequence in it;
-    3. it is granted to the DSN user unless that user may already SET ROLE to it: from
-       PostgreSQL 16 only a superuser or a holder of ADMIN OPTION may grant it, so a member
-       owner must not attempt the grant (0001_init.sql's guard, with the role a parameter);
+    3. it is granted to the DSN user unless that user may already SET ROLE to it: only a
+       superuser or a holder of ADMIN OPTION may grant it, so a member owner must not attempt
+       the grant (0001_init.sql's guard, with the role a parameter);
     4. when it is not hivewise_app, hivewise_app loses every privilege on the schema: any
        member of it, every migrating owner on the cluster included, could otherwise SET ROLE
        to it and set the scopes to '*'.
@@ -210,10 +235,7 @@ def grant_app_role(conn: Connection, role: str) -> None:
                 )
             )
             held = conn.execute(
-                "SELECT pg_has_role(current_user, %s::name, CASE WHEN "
-                "current_setting('server_version_num')::int >= 160000 THEN 'SET' "
-                "ELSE 'MEMBER' END) AS held",
-                (role,),
+                "SELECT pg_has_role(current_user, %s::name, 'SET') AS held", (role,)
             ).fetchone()
             if held is None or not held["held"]:
                 conn.execute(sql.SQL("GRANT {} TO CURRENT_USER").format(name))
@@ -296,13 +318,12 @@ def _verified(existing: dict[str, str], embedder: Embedder) -> KBMeta:
     return meta
 
 
-def set_role(conn: Connection, role: str = APP_ROLE) -> None:
-    """Switch the session to the store's role, the non-owner role every policy binds.
+def refuse_bypassing(conn: Connection, role: str) -> None:
+    """StoreError when `role` exists and is a superuser or bypasses row security.
 
-    Refused when the role is a superuser or bypasses row security: neither the migration nor
-    `grant_app_role` alters a role that exists, so one a DBA altered would leave every policy
-    silently unenforced. Before the switch, still as the DSN user, the search path the
-    migrations ran under is pinned for the session.
+    Neither the migration nor `grant_app_role` alters a role that exists, so one a DBA
+    altered would leave every policy silently unenforced. A role that does not exist yet
+    passes: `grant_app_role` creates it NOLOGIN, which bypasses nothing.
     """
     try:
         row = conn.execute(
@@ -313,6 +334,16 @@ def set_role(conn: Connection, role: str = APP_ROLE) -> None:
         raise _error(exc) from None
     if row is not None and row["bypasses"]:
         raise StoreError(f"postgres: {role} bypasses row security")
+
+
+def set_role(conn: Connection, role: str = APP_ROLE) -> None:
+    """Switch the session to the store's role, the non-owner role every policy binds.
+
+    Refused when the role is a superuser or bypasses row security (`refuse_bypassing`), on
+    every switch, a reopened connection's included. Before the switch, still as the DSN user,
+    the search path the migrations ran under is pinned for the session.
+    """
+    refuse_bypassing(conn, role)
     try:
         conn.execute(_PIN_SEARCH_PATH)
         conn.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))

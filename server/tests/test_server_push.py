@@ -8,7 +8,7 @@ does.
 """
 
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -499,6 +499,30 @@ def test_push_refuses_an_item_id_not_of_the_item_id_shape(
         ("reject_id_shape", "p1", None, None) for _ in malformed
     ]
     assert all(store.get(bad, INGEST_READER) is None for bad in malformed)
+    assert store.counts_by_status() == {"active": 1}
+
+
+def test_a_pushed_item_whose_time_overflows_utc_is_refused(
+    client: TestClient, store: Store, clock: FakeClock
+) -> None:
+    """An aware time that passes validation but overflows on conversion to UTC is one no
+    adapter can hold: it is refused `time_range`, audited, and stored nowhere; an ordinary
+    item beside it is written."""
+    persons(store)
+    alice = _Member(store, clock, "p1", "Alice")
+    early = datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=14)))
+    overflowing = alice.signed("Deploys happen on Monday.", valid_from=early)
+    assert overflowing.core.valid_from == early
+    good = alice.signed("Deploys happen on Tuesday.")
+    since = len(store.query_audit())
+    results = _results(alice.push(client, [overflowing, good], sent_at=clock.now))
+    assert results == [
+        (overflowing.core.id, "rejected", "time_range"),
+        (good.core.id, "written", None),
+    ]
+    assert audit_rows(store, since)[0] == ("reject_time_range", "p1", overflowing.core.id, None)
+    assert _absent(store, overflowing)
+    assert store.get(good.core.id, INGEST_READER) is not None
     assert store.counts_by_status() == {"active": 1}
 
 

@@ -18,6 +18,7 @@ from hivewise_core.disputes import RulingOutcome, RulingResult, reroute_open_dis
 from hivewise_core.errors import RulingBlocked
 from hivewise_core.feedback import FeedbackResult, confirm
 from hivewise_core.models import TokenBudget
+from hivewise_core.portable.layout import converts_to_utc
 from hivewise_core.privacy.redact import redact_line, redact_text
 from hivewise_core.records import Dispute, KeyRecord, Principal
 from hivewise_core.sanitize import one_line_safe
@@ -110,12 +111,15 @@ def key_list(as_json: JsonOption = False, directory: DirOption = Path(".")) -> N
 
 def _compromise_time(text: str) -> datetime | None:
     """The time `text` gives in ISO 8601 with a UTC offset; None for any other text, since a
-    key-compromise time is never given an assumed zone."""
+    key-compromise time is never given an assumed zone, and for a time that overflows on
+    conversion to UTC, which no store holds."""
     try:
         moment = datetime.fromisoformat(text)
     except ValueError:
         return None
-    return None if moment.utcoffset() is None else moment
+    if moment.utcoffset() is None or not converts_to_utc(moment):
+        return None
+    return moment
 
 
 @key_app.command(name="revoke")
@@ -140,7 +144,7 @@ def key_revoke(
     or decline it in kb review, and its merged entries since then are removed. A rerun
     completes holds an earlier run left undone. A reason is stored as the deterministic
     redaction rules and kb.toml's privacy blocklist leave it, as one line. On a member
-    machine in remote mode ([team] server_url set, the store not Postgres) it revokes the
+    machine in remote mode (\\[team] server_url set, the store not Postgres) it revokes the
     key on the server through your kb login session; kb enrol then replaces this device's
     key if it was the one revoked."""
     since: datetime | None = None

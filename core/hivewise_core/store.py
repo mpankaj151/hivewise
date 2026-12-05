@@ -459,7 +459,9 @@ class Store(Protocol):
     # stored compromised_since or reason (see revoked_key). These audit with item_id None.
     # put_person raises ErasedPerson for an id the erased-persons set holds unless `recreate` is
     # True, which stores the person and removes the id from the set in its own transaction
-    # (ruling R10-2). Only team.ensure_person passes it, for `[solo]`.
+    # (ruling R10-2). Only team.ensure_person passes it, for `[solo]`. Before any of that, and
+    # with nothing written or audited, it raises StoreError(BAD_PERSON_ID) for an id the
+    # erased set cannot hold (`person_id_problem`, decision 57).
     def put_person(self, person: Person, *, actor: str, recreate: bool = False) -> None: ...
     def get_person(self, person_id: str) -> Person | None: ...
     def list_persons(self) -> list[Person]:
@@ -852,6 +854,21 @@ def erasable_ids(person_ids: Collection[str]) -> list[str]:
         if person_id in RESERVED_PERSON_IDS:
             raise StoreError("mark_erased refuses a reserved id")
     return list(dict.fromkeys(person_ids))
+
+
+BAD_PERSON_ID = "put_person refuses an id the erased set cannot hold"
+
+
+def person_id_problem(person_id: str) -> str | None:
+    """BAD_PERSON_ID when `erasable_ids` would refuse `person_id`, else None (decision 57).
+
+    Every adapter's put_person runs it first, so every stored person is one delete_person can
+    erase and a restore can mark erased again."""
+    try:
+        erasable_ids([person_id])
+    except StoreError:
+        return BAD_PERSON_ID
+    return None
 
 
 def _shares_an_id(ids: Iterable[object]) -> bool:

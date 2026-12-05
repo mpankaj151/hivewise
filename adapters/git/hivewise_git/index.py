@@ -282,9 +282,11 @@ class VectorIndex:
     ) -> None:
         """Store each id's (tag, vector) in the file now at the path (made, as an open makes
         it, when missing), then delete every id not in `keep`, in one transaction: a failure,
-        a vector of another length among them, changes no row. A file found corrupt here is
-        `INDEX_FAILED` too; the store's next write (`rebuild`) or next open's `load` rebuilds
-        it."""
+        a vector of another length among them, changes no row. A file now at the path that is
+        not the one open and that this index cannot use is rebuilt empty first, with no error
+        (`_follow`); the rows it lost are refilled at the next load, which embeds each claim
+        with no row again. A file found corrupt inside the transaction is `INDEX_FAILED`; the
+        store's next write (`rebuild`) or next open's `load` rebuilds it."""
         if any(len(vector) != self._dimension for _, vector in rows.values()):
             raise StoreError(INDEX_FAILED)
         self._follow(rebuild=True)

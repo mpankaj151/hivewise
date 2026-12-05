@@ -18,12 +18,14 @@ import pytest
 import hivewise_git.git
 import hivewise_git.repos
 from hivewise_core.errors import StoreError
+from hivewise_core.models import FakeEmbedder
 from hivewise_core.portable.layout import batch_name
-from hivewise_core.testing.factories import T0
+from hivewise_core.testing.factories import T0, FakeClock
 from hivewise_core.testing.portability import SYNTHETIC_SECRET
 from hivewise_git.git import Git, GitError
 from hivewise_git.remote import LOCK, PUSH, REMOTE_UNREACHABLE, Moved, RemoteSet, secret_check
 from hivewise_git.repos import DAMAGED, LOCAL, REMOTE_DAMAGED, SYNC, RepoSet
+from hivewise_git.store import GitStore, SyncState
 from hivewise_git.sync import Sync, SyncFile, read_sync, write_sync
 from hivewise_git.testing import (
     CrashingGit,
@@ -384,6 +386,71 @@ def test_an_empty_directory_where_the_remote_was_is_missing(tmp_path: Path) -> N
     assert read_sync(b.repos.root) == SyncFile(remote=identity)
 
 
+def _identity_at(remote_root: Path, home: Path) -> str | None:
+    """The remote's identity, read under its lock by a runner of its own."""
+    found = RemoteSet(remote_root, Git(home))
+    with found.held():
+        return found.identity()
+
+
+def test_a_second_seed_keeps_the_identity_the_store_bound(tmp_path: Path) -> None:  # M-3
+    embedder, clock = FakeEmbedder(16), FakeClock()
+    root, remote_root = tmp_path / "kb", _directory(tmp_path / "remote")
+    # The store's first seed: bound to a new identity I, its push killed at its first fetch,
+    # after the journal (P3).
+    crashing = CrashingGit(tmp_path / "crash-home", _Crash(), _crash_on("fetch", 1))
+    with pytest.raises(_Crash):
+        GitStore(root, embedder, clock=clock, remote=remote_root, remote_git=crashing)
+    bound = read_sync(root).remote
+    assert bound is not None
+    assert json.loads((remote_root / PUSH).read_bytes())["id"] == bound  # the push stood at P3
+    store = GitStore(root, embedder, clock=clock, remote=remote_root)
+    try:
+        assert not (remote_root / PUSH).exists()  # the open's standing settled: undone
+        assert read_sync(root).base is None
+        assert _identity_at(remote_root, tmp_path / "id-home") is None
+        assert store.sync(seed=True) == SyncState(False, None, "ok")  # the operator's seed
+        assert read_sync(root).remote == bound
+        assert _identity_at(remote_root, tmp_path / "id-home") == bound
+    finally:
+        store.close()
+
+    # The control: the same store, its seed landed (base set), seeding a new, empty directory
+    # draws an identity other than I.
+    assert read_sync(root).base is not None
+    other = _directory(tmp_path / "other")
+    store = GitStore(root, embedder, clock=clock, remote=other)
+    try:
+        assert store.sync(seed=True) == SyncState(False, None, "ok")
+        drawn = read_sync(root).remote
+        assert drawn is not None and drawn != bound
+        assert _identity_at(other, tmp_path / "id-home") == drawn
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("seeded", [False, True])
+def test_a_seed_reuses_only_an_identity_its_own_seed_drew(tmp_path: Path, seeded: bool) -> None:
+    """A binding with `base` None that no seed of this store drew (a reclone's, killed or
+    refused after its `Sync.bind`) is never carried into a new directory (the final review's
+    I-1); the control: one its own seed drew and recorded is (M-3)."""
+    embedder, clock = FakeEmbedder(16), FakeClock()
+    root, first = tmp_path / "kb", _directory(tmp_path / "remote")
+    GitStore(root, embedder, clock=clock, remote=first).close()  # seeded and landed
+    write_sync(root, SyncFile(remote=ID1, seeded=ID1 if seeded else None))
+    empty = _directory(tmp_path / "empty")
+    store = GitStore(root, embedder, clock=clock, remote=empty)
+    try:
+        assert os.listdir(empty) == [LOCK]  # the open wrote nothing: bound, not seeding
+        assert store.sync(seed=True) == SyncState(False, None, "ok")
+        drawn = read_sync(root).remote
+        assert _identity_at(empty, tmp_path / "id-home") == drawn
+        assert (drawn == ID1) is seeded
+        assert read_sync(root).seeded is None  # the record ends when the seed lands
+    finally:
+        store.close()
+
+
 def test_push_and_pull_refuse_a_directory_they_are_not_bound_to(tmp_path: Path) -> None:
     empty = _directory(tmp_path / "empty")
     s = _sync(tmp_path, "s", empty)
@@ -652,6 +719,7 @@ def test_the_sync_file_is_durable_and_strict(
         SyncFile(base="ef" * 20),
         SyncFile(check="01" * 32),
         SyncFile(remote=ID2),
+        SyncFile(remote=ID2, seeded=ID2),
         SyncFile(blocked="stale"),
         SyncFile(blocked="rules"),
         SyncFile(last="unreachable"),
@@ -662,6 +730,15 @@ def test_the_sync_file_is_durable_and_strict(
     ):
         write_sync(root, state)
         assert read_sync(root) == state
+    # `seeded` is written only while it is set, so every other file keeps the five keys
+    write_sync(root, SyncFile(remote=ID2))
+    assert sorted(json.loads((root / SYNC).read_bytes())) == [
+        "base",
+        "blocked",
+        "check",
+        "last",
+        "remote",
+    ]
 
     shaped = {"base": None, "check": None, "remote": None, "blocked": None, "last": "ok"}
     bad = [
@@ -670,6 +747,7 @@ def test_the_sync_file_is_durable_and_strict(
         json.dumps({**shaped, "base": "zebrafish" + "a" * 31}).encode(),
         json.dumps({**shaped, "check": "a" * 63}).encode(),
         json.dumps({**shaped, "remote": "zebrafish"}).encode(),
+        json.dumps({**shaped, "seeded": "zebrafish"}).encode(),
         json.dumps({**shaped, "blocked": "zebrafish"}).encode(),
         json.dumps({**shaped, "last": "zebrafish"}).encode(),
         json.dumps({**shaped, "last": None}).encode(),
@@ -687,4 +765,4 @@ def test_the_sync_file_is_durable_and_strict(
         assert not quoted
         assert caught.value.__cause__ is None and caught.value.__context__ is None
     marked = sum(b"zebrafish" in data for data in bad)
-    assert marked == 7  # control: the files hold the text the check looks for
+    assert marked == 8  # control: the files hold the text the check looks for

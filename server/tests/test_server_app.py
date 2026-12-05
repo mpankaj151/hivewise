@@ -885,6 +885,8 @@ def test_kb_server_refuses_the_git_store(tmp_path: Path, monkeypatch: pytest.Mon
     # User decision U2-2: kb server (and kb worker, which opens the same context) is Postgres
     # only; the git store serves the kb on one machine. Refused before the session secret is
     # read and before any store opens, with a DSN set so the Postgres path would be reached.
+    # The DSN names a socket directory, so a regression that reached the store looks no
+    # host name up.
     path = tmp_path / CONFIG_FILENAME
     tables = (
         '\n[server]\npublic_url = "https://kb.example.test/"\n'
@@ -892,7 +894,7 @@ def test_kb_server_refuses_the_git_store(tmp_path: Path, monkeypatch: pytest.Mon
     )
     path.write_text(default_config_toml("git") + tables)
     monkeypatch.delenv("HIVEWISE_SESSION_SECRET", raising=False)
-    monkeypatch.setenv("HIVEWISE_PG_DSN", "postgresql://unused.invalid/x")
+    monkeypatch.setenv("HIVEWISE_PG_DSN", "postgresql:///x?host=/nonexistent-hivewise-test")
     with pytest.raises(ConfigError) as e:
         ServerContext.open(tmp_path)
     assert str(e.value) == (

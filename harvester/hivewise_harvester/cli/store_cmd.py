@@ -1,9 +1,10 @@
-"""`kb store sync` and `kb store reclone`: a git store's remote, run by hand, and the `git
-remote:` line `kb status` and `kb store sync` print.
+"""`kb store sync`, `kb store reclone` and `kb store join`: a git store's remote, run by hand,
+and the `git remote:` line `kb status` and `kb store sync` print.
 
-Both commands need `[store] adapter = "git"` and a `[store] remote`. The `git` extra stays
+The commands need `[store] adapter = "git"` and a `[store] remote`. The `git` extra stays
 optional: `hivewise_git` is imported inside each call. The line names one fixed word for each
-state, never a path, a secret or a check.
+state, never a path, a secret or a check. All three run on a clone the `[solo]` person has
+not joined (`team.unjoined`); only `kb store join` writes there, the `[solo]` person.
 """
 
 from __future__ import annotations
@@ -13,8 +14,10 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
 
+from hivewise_core.sanitize import one_line_safe
+from hivewise_harvester import team
 from hivewise_harvester.cli._common import DirOption, _with_solo
-from hivewise_harvester.solo import Solo
+from hivewise_harvester.solo import Solo, store_blocked
 
 if TYPE_CHECKING:
     from hivewise_git.store import GitStore
@@ -22,10 +25,14 @@ if TYPE_CHECKING:
 NEEDS_A_REMOTE = 'kb store needs [store] adapter = "git" and a [store] remote'
 RECLONED = "re-cloned from the git remote"
 DISCARDED = "unpushed local changes were discarded; make them again, a forget among them"
+JOINED = "joined the shared store as {person_id}"
+ALREADY_JOINED = "already a person of this store"
 _SEED_HINT = "; if [store] remote is a new, empty directory, run kb store sync --seed"
 _SECRET = (
-    "git remote: secret; the remote's KB secret is not this clone's: clone the remote again "
-    "into a new directory with its secret"
+    "git remote: secret; the remote's KB secret is not this clone's: if [store] remote names "
+    "another store's remote, point it back at this store's; if a restore on another clone "
+    "replaced the secret, kb export --out ARCHIVE, clone again into a new directory with the "
+    "new secret, then kb import ARCHIVE there"
 )
 
 store_app = typer.Typer(help="The git store's remote.", no_args_is_help=True)
@@ -106,7 +113,7 @@ def sync_command(
         typer.echo(report[0])
         return 1 if state.blocked is not None or state.last != "ok" else 0
 
-    _with_solo(directory, body)
+    _with_solo(directory, body, unjoined_ok=True)
 
 
 @store_app.command(name="reclone")
@@ -137,4 +144,30 @@ def reclone_command(
             typer.echo(DISCARDED)
         return 0
 
-    _with_solo(directory, body)
+    _with_solo(directory, body, unjoined_ok=True)
+
+
+@store_app.command(name="join")
+def join_command(directory: DirOption = Path(".")) -> None:
+    """Join a shared git store as the \\[solo] person: create their person record there, as an
+    admin, which every clone then holds. A clone of a store that already holds people
+    creates no person until this runs (or until kb.toml's \\[solo] is copied from a machine
+    whose person the store holds). Exits 1 on a blocked store, writing nothing."""
+
+    def body(solo: Solo) -> int:
+        if _git_store(solo) is None:
+            typer.echo(NEEDS_A_REMOTE, err=True)
+            return 1
+        if store_blocked(solo.store):  # nothing is written (ruling M5b2b-R8-1)
+            report = remote_report(solo)
+            assert report is not None
+            typer.echo(report[0], err=True)
+            return 1
+        if solo.store.get_person(solo.person_id) is not None:
+            typer.echo(ALREADY_JOINED)
+            return 0
+        person = team.ensure_person(solo, join=True)
+        typer.echo(JOINED.format(person_id=one_line_safe(person.person_id)))
+        return 0
+
+    _with_solo(directory, body, unjoined_ok=True)

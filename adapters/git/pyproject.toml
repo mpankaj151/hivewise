@@ -1,9 +1,10 @@
 [project]
 name = "hivewise-git"
-version = "0.1.0"
+version = "1.0.0rc1"
 description = "Hivewise store adapter for git repositories"
 requires-python = ">=3.12"
 license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = [
   "hivewise-core",
 ]

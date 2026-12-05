@@ -228,3 +228,8 @@ kb.toml
 !deploy/compose/**/kb.toml
 # The Compose worker's default meetings folder (HIVEWISE_MEETINGS_DIR unset): transcripts.
 deploy/compose/meetings/
+# Local build notes, agent state, and a kb directory's key files.
+.superpowers/
+.claude/
+device.key*
+enrolment.json

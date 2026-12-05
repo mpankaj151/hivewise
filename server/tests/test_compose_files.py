@@ -1,7 +1,8 @@
-"""The Docker Compose tier's files, read as text: the lock holds no YAML parser, and none
-is added. The worker service is a profile that waits for the server, no compose file holds
-a secret, every published port is on loopback, the e2e stack takes no host secret, and
-kb.toml's commented example is a valid config once uncommented."""
+"""The Docker Compose tier's files, read as text: PyYAML is now in the lock's dev group, but
+these hand-written files keep one fact on a line, which a line match reads. The services
+run as the Helm chart's pods do. The worker service is a profile that waits for the server,
+no compose file holds a secret, every published port is on loopback, the e2e stack takes no
+host secret, and kb.toml's commented example is a valid config once uncommented."""
 
 from __future__ import annotations
 
@@ -246,6 +247,18 @@ def test_the_env_example_names_the_new_variables_empty() -> None:
     lines = (COMPOSE / ".env.example").read_text().splitlines()
     assert "HIVEWISE_SLACK_BOT_TOKEN=" in lines
     assert "HIVEWISE_SMTP_PASSWORD=" in lines
+
+
+@pytest.mark.parametrize("service", ["server", "worker"])
+def test_the_services_run_as_the_chart_pods_do(service: str) -> None:
+    # The chart's container security context, in Compose: a read-only root with /tmp the one
+    # writable place, no capability and no privilege escalation. The compose-e2e job runs the
+    # real image this way.
+    block = _settings(_service_block((COMPOSE / "docker-compose.yml").read_text(), service))
+    assert "read_only: true" in block
+    assert "- no-new-privileges:true" in block
+    assert block[block.index("cap_drop:") + 1] == "- ALL"
+    assert block[block.index("tmpfs:") + 1] == "- /tmp"
 
 
 def test_the_e2e_config_enables_the_worker() -> None:

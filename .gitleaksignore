@@ -1,0 +1,37 @@
+# The snapshot scan's entries (global form, file:rule-id:line, the line in the tree): read by the snapshot scan only.
+
+# not a secret: the type annotation `key:` and a key's type name, read as a key
+core/hivewise_core/keys.py:generic-api-key:51
+
+# a token_id of the wrong shape, a case of the records validation test
+core/tests/test_records.py:generic-api-key:268
+
+# the round-5 synthetic secret body the team pipeline privacy test plants
+core/tests/test_team_pipeline.py:curl-auth-user:225
+
+# not a secret: the type annotation `key:` and a key's type name, read as a key
+docs/superpowers/plans/2026-10-26-hivewise-m3a-team-semantics.md:generic-api-key:334
+
+# a plan's example: the redaction tests' round-5 synthetic secret body, quoted
+docs/superpowers/plans/2026-11-16-hivewise-m4b-team-sources.md:curl-auth-user:24
+
+# a plan's example: the redaction tests' round-5 synthetic secret body, quoted
+docs/superpowers/plans/2026-11-16-hivewise-m4b-team-sources.md:curl-auth-user:288
+
+# a plan's example: the redaction tests' round-5 synthetic secret body, quoted
+docs/superpowers/plans/2026-11-16-hivewise-m4b-team-sources.md:curl-auth-user:496
+
+# a plan's example: the redaction tests' made-up basic-auth case, quoted
+docs/superpowers/plans/2026-11-22-hivewise-m5b-git.md:curl-auth-user:269
+
+# not a secret: the type annotation `key:` and a key's type name, read as a key
+harvester/hivewise_harvester/push.py:generic-api-key:433
+
+# a synthetic password a CLI test puts in a throwaway DSN that reaches no server
+harvester/tests/test_cli.py:generic-api-key:4223
+
+# a synthetic password a CLI test plants in a store error, to check the output never shows it
+harvester/tests/test_pilot_cli.py:generic-api-key:59
+
+# a synthetic SMTP password the worker transport test sets in its environment
+server/tests/test_worker.py:generic-api-key:686

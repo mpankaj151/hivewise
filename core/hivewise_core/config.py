@@ -63,9 +63,10 @@ class StoreConfig(_Section):
 
     @model_validator(mode="after")
     def _remote_is_a_git_directory(self) -> StoreConfig:
-        """A remote needs the git adapter and is one line naming a directory: no `://`, and no
-        `:` before its first `/` (git reads `host:path` as scp-style SSH). Each message is a
-        fixed phrase; the value is never named."""
+        """A remote needs the git adapter and is one line naming a directory: printable (no
+        control character: a NUL is a path no system call takes), no `://`, and no `:` before
+        its first `/` (git reads `host:path` as scp-style SSH). Each message is a fixed phrase;
+        the value is never named."""
         remote = self.remote
         if remote is None:
             return self
@@ -73,7 +74,7 @@ class StoreConfig(_Section):
             raise ValueError('[store] remote needs adapter = "git"')
         one_line = len(remote.splitlines()) == 1 and remote.strip() != ""
         scp_style = ":" in remote.split("/", 1)[0]
-        if not one_line or "://" in remote or scp_style:
+        if not one_line or not remote.isprintable() or "://" in remote or scp_style:
             raise ValueError("[store] remote is a directory, never a URL")
         return self
 

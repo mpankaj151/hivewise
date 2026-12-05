@@ -16,7 +16,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from hivewise_connectors.sessions.facets import latest_facet_model, session_browser_present
 from hivewise_core.classify import ClassifyRole
 from hivewise_core.config import Config, build_classifier, load_config
-from hivewise_core.errors import HivewiseError, NotAuthorised, NotFound, RedactionError
+from hivewise_core.errors import (
+    ConfigError,
+    HivewiseError,
+    NotAuthorised,
+    NotFound,
+    RedactionError,
+)
 from hivewise_core.ingest import check_person_input
 from hivewise_core.ingest_context import INGEST_READER
 from hivewise_core.records import KeyRecord
@@ -44,20 +50,34 @@ def _this_machine_only(verb: Literal["forgot", "retracted"]) -> str:
     return f"{verb} on this machine only: the server holds no such item for you"
 
 
-def _ensure_solo_person(solo: Solo) -> None:
+def _ensure_solo_person(solo: Solo, *, unjoined_ok: bool = False) -> None:
     """Re-create the `[solo]` person when a local `kb forget --person` erased them (a solo
     install's, or a member's self-erasure), before any command writes under them: no later
     `put_key` (`ensure_device_key`) or `put_candidate` calls `ensure_person` first, and the
     store refuses an erased id (ruling R10-2). On the team store it never re-creates: there
     the `[solo]` person is a server person. On a blocked git store it re-creates nothing:
-    the way-out commands write nothing first (ruling M5b2b-R8-1)."""
+    the way-out commands write nothing first (ruling M5b2b-R8-1).
+
+    On a clone of a shared git store the `[solo]` person has not joined (`team.unjoined`) it
+    is ConfigError(NOT_A_STORE_PERSON) first, nothing written; with `unjoined_ok` it returns
+    there without a write, for the commands that may run on such a clone."""
+    if team.unjoined(solo):
+        if unjoined_ok:
+            return
+        raise ConfigError(team.NOT_A_STORE_PERSON)
     if store_blocked(solo.store):
         return
     if not solo.on_team_store and solo.store.is_erased(solo.person_id):
         team.ensure_person(solo)
 
 
-def _with_solo(directory: Path, body: Callable[[Solo], int]) -> None:
+def _with_solo(directory: Path, body: Callable[[Solo], int], *, unjoined_ok: bool = False) -> None:
+    """Open the install in `directory` and run `body` on it, as `_run_local` runs it; a
+    non-zero code exits with it. The `[solo]` person is ensured first
+    (`_ensure_solo_person`): without `unjoined_ok`, a clone of a shared git store the
+    `[solo]` person has not joined prints NOT_A_STORE_PERSON on stderr and exits 1 before
+    `body` runs. Only `kb init`, `kb status`, `kb export --plain`, `kb store sync`, `kb store
+    reclone` and `kb store join` pass it."""
     try:
         solo = open_solo(directory)
     except HivewiseError as exc:
@@ -65,7 +85,7 @@ def _with_solo(directory: Path, body: Callable[[Solo], int]) -> None:
         raise typer.Exit(1) from exc
 
     def ensured(opened: Solo) -> int:
-        _ensure_solo_person(opened)
+        _ensure_solo_person(opened, unjoined_ok=unjoined_ok)
         return body(opened)
 
     try:

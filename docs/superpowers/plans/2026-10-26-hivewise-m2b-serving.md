@@ -83,7 +83,7 @@ The M2a `cli.py` is 555 lines; the final reviewer named this the first M2b commi
 **Interfaces:**
 - Produces: `hivewise_harvester.cli.app` and `hivewise_harvester.cli.write_line` (re-exported from `__init__`). Shared helpers in `cli/_common.py`; the review sub-app in `cli/review_cmd.py` imports them from there, breaking the cycle. The orchestration stays `from hivewise_harvester import review`. The submodule is `review_cmd`, never `review`.
 
-- [ ] **Step 1: Baseline** — `UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m2b-venv uv run --project . pytest harvester/tests/test_cli.py -q` → PASS
+- [ ] **Step 1: Baseline** — `UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m2b-venv uv run --project . pytest harvester/tests/test_cli.py -q` → PASS
 - [ ] **Step 2:** Create `cli/_common.py` with the shared helpers (verbatim).
 - [ ] **Step 3:** Create `cli/review_cmd.py` with the review sub-app, importing shared helpers from `cli._common` and the orchestration as `from hivewise_harvester import review`.
 - [ ] **Step 4:** Create `cli/__init__.py` with the top-level app; `from hivewise_harvester.cli.review_cmd import review_app, write_line` then `app.add_typer(review_app, name="review")`; re-export `app`, `write_line`, and keep `build_roles`/`run_harvest` imports here.
@@ -609,7 +609,7 @@ def test_harvest_accept_then_answer_over_mcp(tmp_path) -> None:
 ```
 
 - [ ] **Step 2:** Run → FAIL, then PASS once wired. README gets a Serving section (the four tools), a Cold start section (the hook, its `settings.json` `matcher: "startup"` entry, the sources list including `fork`, the 10000-char cap), and the deferred `kb review show` excerpt/topics/project/valid_from lines. CI runs the corpus suite. The followups doc marks picked-up items and records the two deferrals.
-- [ ] **Step 3: Full gate** — `UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m2b-venv uv run --project . pytest && uv run --project . python -m hivewise_evals --threshold 1.0 && uv run --project . python -m hivewise_evals --suite corpus && uv run --project . ruff check . && uv run --project . ruff format --check . && uv run --project . mypy` → all green
+- [ ] **Step 3: Full gate** — `UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m2b-venv uv run --project . pytest && uv run --project . python -m hivewise_evals --threshold 1.0 && uv run --project . python -m hivewise_evals --suite corpus && uv run --project . ruff check . && uv run --project . ruff format --check . && uv run --project . mypy` → all green
 - [ ] **Step 4: Commit**
 
 ```bash

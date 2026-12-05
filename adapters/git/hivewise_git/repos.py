@@ -129,7 +129,11 @@ BARE_RULES = Rules(
 
 
 class _Damaged(Exception):
-    """A file or directory a check refuses; always raised as `StoreError(DAMAGED)`."""
+    """A file or directory a check refuses; never raised out of this package. For the store's
+    own files `_reading` raises it as `StoreError(DAMAGED)`. For what a remote holds it is
+    `StoreError(REMOTE_DAMAGED)`: `check_blobs` and `RepoSet._fetch` turn it so here, and
+    `hivewise_git.remote`, which raises it too (its walk, `_value` and the push journal's
+    parse), turns it so through `_remote_reading`."""
 
 
 def _is_scope(path: str) -> bool:
@@ -1109,7 +1113,7 @@ class RepoSet:
 
     def _tree(self, repo: Path, name: str) -> dict[str, str]:
         """The branch tip's files by tree path, each its blob id; {} when unborn. The root's
-        git links are left out (`_listing`)."""
+        git links are left out (`tree_of`'s files only)."""
         if self._branch(repo) is None:
             return {}
         return tree_of(self.git, repo, name, MAIN, bare=False)[0]

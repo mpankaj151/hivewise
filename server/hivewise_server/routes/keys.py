@@ -21,6 +21,7 @@ from starlette.responses import JSONResponse, Response
 from hivewise_core.errors import NotFound
 from hivewise_core.ingest_context import audit
 from hivewise_core.keys import KEY_ID_PATTERN
+from hivewise_core.portable.layout import converts_to_utc
 from hivewise_core.privacy.redact import redact_line
 from hivewise_core.records import KeyRecord
 from hivewise_core.withdrawal import compromise_key
@@ -77,11 +78,12 @@ async def revoke(request: Request) -> Response:
     Only a human revokes: an agent, a bot and an on-behalf-of caller are `humans_only`,
     audited `refused_revoke_key` (an on-behalf-of caller's row names whom it acted for). Text
     holding U+0000 is refused, and a `compromised_since` without a UTC offset is a
-    `ValueError` (never read as UTC), before compromise_key runs. The reason is stored as the
-    deterministic redaction rules and [privacy] blocklist leave it, as one line, as `kb key
-    revoke` stores it (`redact_line`). An unknown key, and one the caller may not revoke, are
-    404 alike, and each is audited: an unknown one `refused_revoke_key` here (on the key id
-    when it has the key-id shape), an unreadable one `refused_revoke` by core.
+    `ValueError` (never read as UTC), as is one that overflows on conversion to UTC, before
+    compromise_key runs. The reason is stored as the deterministic redaction rules and
+    [privacy] blocklist leave it, as one line, as `kb key revoke` stores it (`redact_line`).
+    An unknown key, and one the caller may not revoke, are 404 alike, and each is audited: an
+    unknown one `refused_revoke_key` here (on the key id when it has the key-id shape), an
+    unreadable one `refused_revoke` by core.
     """
     ctx = ctx_of(request)
     caller = resolve_caller(request, ctx=ctx)
@@ -95,7 +97,8 @@ async def revoke(request: Request) -> Response:
     with caller.acting(ctx.store):
         refuse_nul(KEYS_API_TEXT, (key_id, body.reason))
         since = body.compromised_since
-        if since is not None and since.utcoffset() is None:
+        # One that overflows on conversion to UTC is refused alike: no adapter stores it.
+        if since is not None and (since.utcoffset() is None or not converts_to_utc(since)):
             raise ValueError("compromised_since needs a UTC offset")
         shaped = _key_shaped(key_id)
         if shaped is None or ctx.store.get_key(shaped) is None:

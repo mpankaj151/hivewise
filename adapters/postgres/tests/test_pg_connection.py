@@ -5,10 +5,17 @@ import psycopg
 import pytest
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
+import hivewise_postgres.connection as connection
 from hivewise_core.errors import EmbedderMismatch, StoreError
 from hivewise_core.models import FakeEmbedder
 from hivewise_core.testing.factories import SOLO, FakeClock, make_item
-from hivewise_postgres.connection import apply_migrations, open_connection
+from hivewise_postgres.connection import (
+    MIN_SERVER_VERSION_NUM,
+    OLD_SERVER,
+    apply_migrations,
+    open_connection,
+    refuse_old_server,
+)
 from hivewise_postgres.store import PgStore
 from hivewise_postgres.testing import fresh_schema, owner_with_schema, plain_connection
 from hivewise_postgres.worker_lock import WorkerLock, worker_lock_key
@@ -266,6 +273,51 @@ def test_a_malformed_dsn_names_no_part_of_it(dsn: str) -> None:
     assert str(e.value) == "postgres: ProgrammingError"
     assert not any(part in str(e.value) for part in ("p%zz", "secret", "u:"))
     assert e.value.__cause__ is None and e.value.__suppress_context__
+
+
+# --- the server version floor ---------------------------------------------------------------
+
+
+def _has_meta(dsn: str) -> bool:
+    admin = plain_connection(dsn)
+    try:
+        row = admin.execute("SELECT to_regclass('meta') IS NOT NULL AS there").fetchone()
+        return bool(row and row["there"])
+    finally:
+        admin.close()
+
+
+@pytest.mark.parametrize("version_num", [90624, 150014, MIN_SERVER_VERSION_NUM - 1])
+def test_a_server_below_the_floor_is_refused(version_num: int) -> None:  # needs no server
+    with pytest.raises(StoreError) as e:
+        refuse_old_server(version_num)
+    assert str(e.value) == OLD_SERVER
+
+
+@pytest.mark.parametrize("version_num", [MIN_SERVER_VERSION_NUM, 160004, 170002, 180000])
+def test_a_server_at_or_above_the_floor_passes(version_num: int) -> None:  # needs no server
+    assert refuse_old_server(version_num) is None
+
+
+def test_an_old_server_is_refused_before_anything_is_written(
+    pg_schema_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(connection, "server_version_num", lambda conn: 150014)
+    with pytest.raises(StoreError) as e:
+        PgStore(pg_schema_dsn, FakeEmbedder(16))
+    assert str(e.value) == OLD_SERVER
+    assert not _has_meta(pg_schema_dsn)
+    monkeypatch.undo()
+    PgStore(pg_schema_dsn, FakeEmbedder(16)).close()
+    assert _has_meta(pg_schema_dsn)  # the control: an accepted server is migrated
+
+
+def test_the_server_under_test_is_at_the_floor(pg_schema_dsn: str) -> None:
+    conn = connection.open_connection(pg_schema_dsn)
+    try:
+        assert connection.server_version_num(conn) >= MIN_SERVER_VERSION_NUM
+    finally:
+        conn.close()
 
 
 # --- the kb worker lock ---------------------------------------------------------------------

@@ -238,10 +238,10 @@ Every line carried to M5b-2b, with its task. `grep -rn -i "M5b-2b" docs/superpow
   - **`<x> root`.** For stores from `testing._clones(top, ...)`, `a root` is `top / "kb-0"`, `b root` is `top / "kb-1"`, and so on (`GitStore` keeps its root private).
 - **A test that could wait on a lock** runs under `testing._within`.
 - **`durable` is stubbed only in contract and matrix fixtures** (`testing._fast`, decision 30). Every test of a crash, of ordering or of erasure runs the real helper.
-- **Run steps:** every run step begins with `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m5b2-venv` and runs each tool through `uv run --project .`. `pyproject.toml`'s `addopts` holds `-q`; no run step adds one. The baseline at d3357fe is about 4594 passed, 4 skipped, with Postgres (the controller confirms it). "Run → FAIL" means `uv run --project . pytest -p no:cacheprovider <the task's test files>`. The **PASS gate** of every task is the full gate, with `HIVEWISE_PG_DSN` set:
+- **Run steps:** every run step begins with `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m5b2-venv` and runs each tool through `uv run --project .`. `pyproject.toml`'s `addopts` holds `-q`; no run step adds one. The baseline at d3357fe is about 4594 passed, 4 skipped, with Postgres (the controller confirms it). "Run → FAIL" means `uv run --project . pytest -p no:cacheprovider <the task's test files>`. The **PASS gate** of every task is the full gate, with `HIVEWISE_PG_DSN` set:
 
   ```
-  export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m5b2-venv && uv run --project . pytest -p no:cacheprovider && uv run --project . mypy && uv run --project . ruff check . && uv run --project . ruff format --check . && uv lock --check
+  export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m5b2-venv && uv run --project . pytest -p no:cacheprovider && uv run --project . mypy && uv run --project . ruff check . && uv run --project . ruff format --check . && uv lock --check
   ```
 
 - **Any command that prints environment or rendered config** starts with `env -u HIVEWISE_MODEL_API_KEY -u HIVEWISE_EMBED_API_KEY -u HIVEWISE_SLACK_BOT_TOKEN -u HIVEWISE_SMTP_PASSWORD -u HIVEWISE_SLACK_SIGNING_SECRET -u HIVEWISE_SESSION_SECRET -u ANTHROPIC_API_KEY -u HIVEWISE_KB_SECRET`.

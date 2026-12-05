@@ -1,0 +1,7 @@
+apiVersion: v2
+name: hivewise
+description: The Hivewise team server, kb server over the operator's own Postgres with pgvector.
+type: application
+version: 1.0.0-rc.1
+appVersion: "1.0.0rc1"
+kubeVersion: ">=1.25.0-0"

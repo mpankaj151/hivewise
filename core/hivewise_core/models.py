@@ -272,8 +272,16 @@ def _http_client(
     return client
 
 
+# The most texts one embedding request carries: a server caps its input list, and a long
+# document's chunks or a restore's items would overrun it in one request (decision 58).
+EMBED_BATCH = 100
+
+
 class OpenAICompatibleEmbedder:
-    """POST /embeddings against any OpenAI-compatible server, including Ollama and vLLM."""
+    """POST /embeddings against any OpenAI-compatible server, including Ollama and vLLM.
+
+    It sends the texts in runs of at most EMBED_BATCH, in order, and fails whole if any run
+    fails: no partial result is returned."""
 
     def __init__(
         self,
@@ -290,6 +298,13 @@ class OpenAICompatibleEmbedder:
         self._client = _http_client(api_key, client, timeout=60.0)
 
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), EMBED_BATCH):
+            vectors.extend(self._embed_run(texts[start : start + EMBED_BATCH]))
+        return vectors
+
+    def _embed_run(self, texts: Sequence[str]) -> list[list[float]]:
+        """One request: the vectors of at most EMBED_BATCH texts, in their order."""
         try:
             response = self._client.post(
                 self._url, json={"model": self.model_id, "input": list(texts)}

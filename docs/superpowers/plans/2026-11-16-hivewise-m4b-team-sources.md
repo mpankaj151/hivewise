@@ -140,10 +140,10 @@ Each line is a decision, why, and its cost if wrong.
 
 - **Postgres in tests:** every Postgres test calls `hivewise_postgres.testing.require_dsn()`, which skips cleanly without `HIVEWISE_PG_DSN`. CI runs them against `pgvector/pgvector:0.8.7-pg17`.
 - **No model API key, no connector and no transport in any test.**
-- **Run steps:** every run step begins with `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m4b-venv` and runs each tool through `uv run --project .`. The baseline is M4a's final count, which the controller records when M4a merges. "Run → FAIL" means `uv run --project . pytest <the task's test files> -q`. The **PASS gate** of every task is the full gate:
+- **Run steps:** every run step begins with `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m4b-venv` and runs each tool through `uv run --project .`. The baseline is M4a's final count, which the controller records when M4a merges. "Run → FAIL" means `uv run --project . pytest <the task's test files> -q`. The **PASS gate** of every task is the full gate:
 
   ```
-  export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m4b-venv && uv run --project . pytest -q && uv run --project . mypy && uv run --project . ruff check . && uv run --project . ruff format --check .
+  export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m4b-venv && uv run --project . pytest -q && uv run --project . mypy && uv run --project . ruff check . && uv run --project . ruff format --check .
   ```
 
   When `HIVEWISE_PG_DSN` is set, the Postgres parameters run in it and must pass.
@@ -2080,7 +2080,7 @@ def test_main_team_suite_prints_one_line_and_fails_on_a_missed_gate(capsys, monk
 - [ ] **Step 3: Full gate**
 
   ```
-  export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m4b-venv && uv run --project . pytest && uv run --project . python -m hivewise_evals --threshold 1.0 && uv run --project . python -m hivewise_evals --suite corpus && uv run --project . python -m hivewise_evals --suite team && uv run --project . ruff check . && uv run --project . ruff format --check . && uv run --project . mypy && uv lock --check
+  export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m4b-venv && uv run --project . pytest && uv run --project . python -m hivewise_evals --threshold 1.0 && uv run --project . python -m hivewise_evals --suite corpus && uv run --project . python -m hivewise_evals --suite team && uv run --project . ruff check . && uv run --project . ruff format --check . && uv run --project . mypy && uv lock --check
   ```
 
   → all green. The corpus's two lines must still show every M4a gate met, and the team line every gate of Task 15's table. The implementer's gate ends here.

@@ -3,9 +3,94 @@ on:
   push:
     branches: [main]
   pull_request:
+# Every job reads the repository and nothing else; every permission not named is `none`.
+permissions:
+  contents: read
+# GitHub adds `-o pipefail` only when `shell: bash` is given, so every run step uses it.
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: "ci-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv lock --check
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+      - run: uv run python -m hivewise_evals --threshold 1.0
+      - name: corpus gates (scripted classifier; privacy, injections, conflict outcomes, disputes, cross-scope leaks)
+        run: uv run python -m hivewise_evals --suite corpus
+      - name: team pipeline privacy gates (redaction recall, names in prompts, planted injections)
+        run: uv run python -m hivewise_evals --suite team
+      - name: sources corpus gates (meetings and Slack through harvest, review and ingest)
+        run: uv run python -m hivewise_evals --suite sources
+      - name: build the wheels
+        run: uv build --all-packages --wheel --out-dir dist
+      - name: every wheel carries the licence
+        run: |
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          if [ "${#wheels[@]}" -eq 0 ]; then
+            echo "no wheel was built"
+            exit 1
+          fi
+          for wheel in "${wheels[@]}"; do
+            # read whole before matching: `grep -q` on a pipe can kill unzip under pipefail
+            listing=$(unzip -Z1 "$wheel")
+            if ! grep -Eq '^[^/]+\.dist-info/licenses/LICENSE$' <<< "$listing"; then
+              echo "$wheel lists no licenses/LICENSE"
+              exit 1
+            fi
+          done
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # Every test runs in exactly one shard (server/tests/test_ci_workflow.py). `rest`,
+      # `git-recovery-rest` and `git-b` are catch-alls: a new test lands in one of them.
+      # `rest` deselects the git tests: pytest never ignores a `testpaths` entry.
+      matrix:
+        include:
+          - shard: rest
+            args: --deselect=adapters/git/tests
+          - shard: git-recovery-rewrite
+            args: adapters/git/tests/test_git_sync_recovery.py::test_a_rewrite_killed_at_any_step_leaves_the_text_nowhere_in_the_end
+          - shard: git-recovery-pulled
+            args: adapters/git/tests/test_git_sync_recovery.py::test_a_pulled_rewrite_killed_at_any_step_leaves_the_text_nowhere
+          - shard: git-recovery-rest
+            args: >-
+              adapters/git/tests/test_git_sync_recovery.py
+              --deselect adapters/git/tests/test_git_sync_recovery.py::test_a_rewrite_killed_at_any_step_leaves_the_text_nowhere_in_the_end
+              --deselect adapters/git/tests/test_git_sync_recovery.py::test_a_pulled_rewrite_killed_at_any_step_leaves_the_text_nowhere
+          - shard: git-remote-suites
+            args: adapters/git/tests/test_git_remote_suites.py
+          - shard: git-a
+            args: >-
+              adapters/git/tests/test_git_adopt.py
+              adapters/git/tests/test_git_rebase.py
+              adapters/git/tests/test_git_clones.py
+              adapters/git/tests/test_git_remote_leaks.py
+          - shard: git-b
+            args: >-
+              adapters/git/tests
+              --ignore=adapters/git/tests/test_git_sync_recovery.py
+              --ignore=adapters/git/tests/test_git_remote_suites.py
+              --ignore=adapters/git/tests/test_git_adopt.py
+              --ignore=adapters/git/tests/test_git_rebase.py
+              --ignore=adapters/git/tests/test_git_clones.py
+              --ignore=adapters/git/tests/test_git_remote_leaks.py
     services:
       postgres:
         image: pgvector/pgvector:0.8.7-pg17
@@ -21,23 +106,15 @@ jobs:
     env:
       HIVEWISE_PG_DSN: postgresql://postgres:postgres@localhost:5432/postgres
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           python-version: "3.12"
       - run: uv sync --locked
-      - run: uv run ruff check .
-      - run: uv run ruff format --check .
-      - run: uv run mypy
       - run: git --version
-      - run: uv run pytest
-      - run: uv run python -m hivewise_evals --threshold 1.0
-      - name: corpus gates (scripted classifier; privacy, injections, conflict outcomes, disputes, cross-scope leaks)
-        run: uv run python -m hivewise_evals --suite corpus
-      - name: team pipeline privacy gates (redaction recall, names in prompts, planted injections)
-        run: uv run python -m hivewise_evals --suite team
-      - name: sources corpus gates (meetings and Slack through harvest, review and ingest)
-        run: uv run python -m hivewise_evals --suite sources
+      - run: uv run pytest ${{ matrix.args }}
   compose-e2e:
     runs-on: ubuntu-latest
     # Compose interpolates the whole file for every subcommand, logs and down included, and
@@ -46,8 +123,10 @@ jobs:
       POSTGRES_PASSWORD: e2e-postgres
       HIVEWISE_SESSION_SECRET: e2e-session-secret-0123456789abcdefghij
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           python-version: "3.12"
       - run: uv sync --locked
@@ -85,3 +164,19 @@ jobs:
       - name: compose down
         if: always()
         run: docker compose -p hivewise-e2e -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml --profile worker down -v
+  gate:
+    name: gate
+    # The one required check for ci.yml's jobs; it runs, and fails, when any of them did not
+    # succeed (a skipped or cancelled job included).
+    needs: [lint, test, compose-e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: every needed job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          if ! jq -e 'all(.[]; .result == "success")' <<< "$NEEDS" > /dev/null; then
+            exit 1
+          fi

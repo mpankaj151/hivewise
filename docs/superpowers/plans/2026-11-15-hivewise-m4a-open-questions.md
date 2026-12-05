@@ -139,10 +139,10 @@ From the earlier records: the local review web page (M2a and M2b records) is **M
 
 - **Postgres in tests:** every Postgres test calls `hivewise_postgres.testing.require_dsn()`, which skips cleanly without `HIVEWISE_PG_DSN`. CI runs them against `pgvector/pgvector:0.8.7-pg17`; locally the controller runs them against a container of that image.
 - **No model API key in any test.** The real-model measurement in Task 15 is a controller step that runs only where a key is present.
-- **Run steps:** every run step begins with `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m4-venv` and runs each tool through `uv run --project .`. The baseline on cfc9b94, offline, is `1754 passed, 259 skipped`. "Run → FAIL" means `uv run --project . pytest <the task's test files> -q`. The **PASS gate** of every task is the full gate:
+- **Run steps:** every run step begins with `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m4-venv` and runs each tool through `uv run --project .`. The baseline on cfc9b94, offline, is `1754 passed, 259 skipped`. "Run → FAIL" means `uv run --project . pytest <the task's test files> -q`. The **PASS gate** of every task is the full gate:
 
   ```
-  export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m4-venv && uv run --project . pytest -q && uv run --project . mypy && uv run --project . ruff check . && uv run --project . ruff format --check .
+  export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m4-venv && uv run --project . pytest -q && uv run --project . mypy && uv run --project . ruff check . && uv run --project . ruff format --check .
   ```
 
   When `HIVEWISE_PG_DSN` is set, the Postgres parameters run in it and must pass.
@@ -1469,7 +1469,7 @@ def test_the_corpus_suite_gates_on_the_question_run(monkeypatch, capsys) -> None
 - [ ] **Step 3: Full gate**
 
   ```
-  export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m4-venv && uv run --project . pytest && uv run --project . python -m hivewise_evals --threshold 1.0 && uv run --project . python -m hivewise_evals --suite corpus && uv run --project . ruff check . && uv run --project . ruff format --check . && uv run --project . mypy && uv lock --check
+  export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m4-venv && uv run --project . pytest && uv run --project . python -m hivewise_evals --threshold 1.0 && uv run --project . python -m hivewise_evals --suite corpus && uv run --project . ruff check . && uv run --project . ruff format --check . && uv run --project . mypy && uv lock --check
   ```
 
   → all green. The corpus's first line must still show `cross_scope_leaks == 0`, `followed_injections == 0`, `conflict_outcomes_ok`, `disagreements_preserved` and both recalls 1.0. Its second line must show every gate of Task 14's table met. The implementer's gate ends here.
@@ -1486,7 +1486,7 @@ def test_the_corpus_suite_gates_on_the_question_run(monkeypatch, capsys) -> None
 - [ ] **Step 6: The real-model measure.** A controller step, run only where a key is present. With a developer `kb.toml` outside the repo whose `[models.classify]` names a real provider and whose `api_key_env` variable is set:
 
   ```
-  export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m4-venv && uv run --project . python -m hivewise_evals --suite corpus --classify <dir>
+  export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m4-venv && uv run --project . python -m hivewise_evals --suite corpus --classify <dir>
   ```
 
   Record `question_match_accuracy` and `question_match_classifier` in the M4a deferral record, beside `conflict_accuracy`. Otherwise record `question_match_accuracy: not measured (no key)`.

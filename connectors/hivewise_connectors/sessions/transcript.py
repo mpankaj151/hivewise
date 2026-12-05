@@ -15,6 +15,8 @@ from typing import Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
+from hivewise_core.portable.layout import converts_to_utc
+
 
 class Turn(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -69,7 +71,8 @@ def iter_records(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
 def parse_timestamp(value: object) -> datetime | None:
     """An ISO 8601 timestamp, with ``Z`` or an offset; a naive one is read as UTC.
 
-    Anything that is not a string or does not parse gives None.
+    Anything that is not a string or does not parse gives None, as does a time that overflows
+    on conversion to UTC, which no store holds.
     """
     if not isinstance(value, str):
         return None
@@ -79,7 +82,8 @@ def parse_timestamp(value: object) -> datetime | None:
         parsed = datetime.fromisoformat(value)
     except ValueError:
         return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    moment = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    return moment if converts_to_utc(moment) else None
 
 
 def file_mtime(path: Path) -> datetime:

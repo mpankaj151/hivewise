@@ -142,10 +142,10 @@ Every line marked for M5 in the deferral records, each planned in a part of M5 o
 - **A test that needs an env var unset** deletes it with `monkeypatch.delenv(NAME, raising=False)`; one that needs it set uses a synthetic `setenv`.
 - **Test helpers that take a secret or code** start with `__tracebackhide__ = True`.
 - **Every test must be able to fail.** Each task has a bite-check step: the implementer copies the named module into the session scratchpad, applies the named mutation there, runs the named test against the copy (the scratchpad first on `PYTHONPATH`), sees it fail, and confirms `git status --short` is empty. The worktree is never edited for a bite check.
-- **Run steps:** every run step begins with `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m5-venv` and runs each tool through `uv run --project .`. `pyproject.toml`'s `addopts` already holds `-q`, so no run step adds one. The baseline is the count the controller records on 3df6c97; M4c-2's record measured 3378 passed, 4 skipped with Postgres. "Run → FAIL" means `uv run --project . pytest -p no:cacheprovider <the task's test files>`. The **PASS gate** of every task is the full gate, with `HIVEWISE_PG_DSN` set:
+- **Run steps:** every run step begins with `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m5-venv` and runs each tool through `uv run --project .`. `pyproject.toml`'s `addopts` already holds `-q`, so no run step adds one. The baseline is the count the controller records on 3df6c97; M4c-2's record measured 3378 passed, 4 skipped with Postgres. "Run → FAIL" means `uv run --project . pytest -p no:cacheprovider <the task's test files>`. The **PASS gate** of every task is the full gate, with `HIVEWISE_PG_DSN` set:
 
   ```
-  export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m5-venv && uv run --project . pytest -p no:cacheprovider && uv run --project . mypy && uv run --project . ruff check . && uv run --project . ruff format --check . && uv lock --check
+  export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m5-venv && uv run --project . pytest -p no:cacheprovider && uv run --project . mypy && uv run --project . ruff check . && uv run --project . ruff format --check . && uv lock --check
   ```
 
 - **Any command that prints environment or rendered config** starts with `env -u HIVEWISE_MODEL_API_KEY -u HIVEWISE_EMBED_API_KEY -u HIVEWISE_SLACK_BOT_TOKEN -u HIVEWISE_SMTP_PASSWORD -u HIVEWISE_SLACK_SIGNING_SECRET -u HIVEWISE_SESSION_SECRET -u ANTHROPIC_API_KEY`. M5a adds no secret variable.

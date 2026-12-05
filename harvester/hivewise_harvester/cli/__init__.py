@@ -203,6 +203,9 @@ NO_DEVICE_KEY_YET = (
     "no device key yet: the first kb add, kb review accept or kb key list enrols one for "
     "the [solo] person kb.toml names then"
 )
+# `kb status`'s line on a clone of a shared git store the `[solo]` person has not joined
+# (`team.unjoined`), where every command that writes under them refuses.
+NOT_JOINED = "[solo]: not a person of this shared git store; run kb store join, or copy [solo]"
 
 
 def _refuse_init(message: str) -> NoReturn:
@@ -229,8 +232,8 @@ def init(
 ) -> None:
     """Create kb.toml, an empty store and this device's signing key in DIRECTORY. With
     --remote, the git store seeds that directory when it is empty, or clones the store it
-    holds, given its KB secret in the variable [store] secret_env names, and no key is
-    enrolled: the first signing command enrols it, for the [solo] person copied by then."""
+    holds, given its KB secret in the variable \\[store] secret_env names, and no key is
+    enrolled: the first signing command enrols it, for the \\[solo] person copied by then."""
     path = directory / CONFIG_FILENAME
     if path.exists():
         _refuse_init(f"{path} already exists; refusing to overwrite")
@@ -266,7 +269,9 @@ def init(
         typer.echo(f"device key {record.key_id} in {directory / DEVICE_KEY_FILENAME}")
         return 0
 
-    _with_solo(directory, body)
+    # A second machine's init clones a store that already holds people; its --remote body
+    # writes nothing under [solo]. Without --remote no store is unjoined.
+    _with_solo(directory, body, unjoined_ok=True)
 
 
 @app.command()
@@ -291,10 +296,10 @@ def add(
 ) -> None:
     """Add one claim by hand. It is approved by you, signed with this device's key and
     written immediately, unless the classify budget is spent; then `kb review accept ID`
-    writes it. In team mode ([team] server_url set) it is queued instead and the queue
+    writes it. In team mode (\\[team] server_url set) it is queued instead and the queue
     pushed to the server, which needs this device's key enrolled there (kb enrol). The
     claim, its topics, its source link and a project you give are stored as the
-    deterministic redaction rules and [privacy] blocklist leave them, the topics, link and
+    deterministic redaction rules and \\[privacy] blocklist leave them, the topics, link and
     project each as one line."""
     _check_person_input(claim, kind)
 
@@ -437,7 +442,7 @@ def search(
     directory: DirOption = Path("."),
 ) -> None:
     """Search the knowledge base by keyword and meaning. The query is searched, and so
-    embedded, as the deterministic redaction rules and [privacy] blocklist leave it; if
+    embedded, as the deterministic redaction rules and \\[privacy] blocklist leave it; if
     redaction fails nothing is searched and it exits 1. In remote mode the team server
     searches what you read there, and its results carry no score."""
     # A date with no offset is UTC.
@@ -526,7 +531,10 @@ def status(
         # disputes reported without one are those routing finds no one for now. The context
         # classifies nothing, so it has no spend to keep.
         context = team.ingest_context(solo, build_classifier(solo.config))
-        if not store_blocked(solo.store):  # a blocked store writes nothing (M5b2b-R8-1)
+        # A blocked store writes nothing (M5b2b-R8-1); nor does a clone the [solo] person has
+        # not joined, where the reroute's actor would be no person of the store.
+        unjoined = team.unjoined(solo)
+        if not store_blocked(solo.store) and not unjoined:
             reroute_open_disputes(solo.store, context=context, actor=solo.person_id)
         # Contested items with no eligible listed expert are an admin's, who can retract
         # them: a fallback owner from routing can only confirm (spec Data flows > Feedback).
@@ -681,6 +689,8 @@ def status(
         typer.echo("text leaves this machine: " + ("; ".join(leaves) if leaves else "no"))
         if git_remote is not None:
             typer.echo(git_remote[0])
+        if unjoined:
+            typer.echo(NOT_JOINED)
         if remote:
             signed = report["signed_in"]
             typer.echo(
@@ -735,7 +745,7 @@ def status(
                 typer.echo(line)
         return _server_failure(solo, server)
 
-    _with_solo(directory, body)
+    _with_solo(directory, body, unjoined_ok=True)
 
 
 def _team_lines(
@@ -1129,7 +1139,7 @@ def brief(
 ) -> None:
     """Show a project's recent decisions, open questions and active disputes. In remote mode
     the team server's brief, of what you read there; the project is sent as the
-    deterministic redaction rules and [privacy] blocklist leave it."""
+    deterministic redaction rules and \\[privacy] blocklist leave it."""
     chosen = project_for_cwd(os.getcwd()) if project is None else project
 
     def remote_body(solo: Solo, remote: Remote) -> int:
@@ -1166,8 +1176,7 @@ def hook_session_start(directory: DirOption = Path(".")) -> None:
 
 
 _NO_SERVE_EXTRA = (
-    "kb serve needs the serve extra: pip install 'hivewise-harvester[serve]' "
-    "(or uv pip install 'hivewise-harvester[serve]')"
+    "kb serve needs the serve extra: uv sync --package hivewise-harvester --extra serve"
 )
 _TEAM_STORE_SERVE = (
     "kb serve is the solo stdio server; on the team store agents use kb server's /mcp"
@@ -1196,8 +1205,12 @@ def serve(directory: DirOption = Path(".")) -> None:
     _with_solo(directory, body)
 
 
-_NO_SERVER_EXTRA = "kb server needs the server extra: uv pip install 'hivewise-harvester[server]'"
-_NO_WORKER_EXTRA = "kb worker needs the server extra: uv pip install 'hivewise-harvester[server]'"
+_NO_SERVER_EXTRA = (
+    "kb server needs the server extra: uv sync --package hivewise-harvester --extra server"
+)
+_NO_WORKER_EXTRA = (
+    "kb worker needs the server extra: uv sync --package hivewise-harvester --extra server"
+)
 
 
 @app.command(name="server")
@@ -1249,7 +1262,9 @@ def worker_command(
         raise typer.Exit(1) from None
 
 
-_NO_PILOT_EXTRA = "kb pilot needs the server extra: uv pip install 'hivewise-harvester[server]'"
+_NO_PILOT_EXTRA = (
+    "kb pilot needs the server extra: uv sync --package hivewise-harvester --extra server"
+)
 _SINCE_USAGE = "--since needs an ISO time with an offset"
 
 
@@ -1384,8 +1399,8 @@ def enrol(
     """Enrol this device's key on a team server. Open the printed link signed in, check the
     key id it shows against the one printed here, and type its last 4 characters; this waits
     until the server reports the key enrolled. With --person-id and --display-name (the line
-    the server's /me and enrol page show), [solo] is first rewritten to name that person, so
-    your approvals and pushed items name them. Before the link is printed, [team] server_url
+    the server's /me and enrol page show), \\[solo] is first rewritten to name that person, so
+    your approvals and pushed items name them. Before the link is printed, \\[team] server_url
     is set to the server's URL: from then on kb add and kb review accept queue for the
     server, and refuse until it has reported this key enrolled. Only the public key is
     sent."""
@@ -1453,7 +1468,7 @@ def login(
     ] = None,
     directory: DirOption = Path("."),
 ) -> None:
-    """Sign in to the team server ([team] server_url) as the [solo] person, so the team's
+    """Sign in to the team server (\\[team] server_url) as the \\[solo] person, so the team's
     commands run there as you. Without --code this prints a link: open it signed in, then
     run kb login --code with the code the page shows, within 10 minutes. The session is
     kept in session.json, readable by you alone, and never printed; the server decides when
@@ -1593,7 +1608,7 @@ def _sync_tombstones(solo: Solo, *, err: bool) -> None:
 
 @app.command(name="push")
 def push_command(as_json: JsonOption = False, directory: DirOption = Path(".")) -> None:
-    """Send the push queue to the team server ([team] server_url), oldest batch first, each
+    """Send the push queue to the team server (\\[team] server_url), oldest batch first, each
     signed as a whole by this device's key, and show what the server wrote, merged, rejected
     and blocked. A batch stays queued until the server answers it; one the server refuses as
     invalid moves to push-queue/refused. Exits 1 when a push fails. Signed in to the team

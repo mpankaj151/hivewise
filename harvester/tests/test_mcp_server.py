@@ -436,4 +436,6 @@ def test_kb_serve_without_the_serve_extra_names_it(tmp_path: Path) -> None:
     assert result.returncode == 1, result.stderr
     assert result.stdout == ""
     [line] = result.stderr.splitlines()
-    assert "pip install 'hivewise-harvester[serve]'" in line
+    assert (
+        line == "kb serve needs the serve extra: uv sync --package hivewise-harvester --extra serve"
+    )

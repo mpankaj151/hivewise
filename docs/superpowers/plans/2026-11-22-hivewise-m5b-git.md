@@ -176,10 +176,10 @@ No other line under `docs/superpowers/followups/` is marked for M5b (`grep -rn "
 - **Every test must be able to fail.** Each task has a bite-check step: the implementer copies the named module into the session scratchpad, applies the named mutation there, runs the named test against the copy (the scratchpad first on `PYTHONPATH`), sees it fail, and confirms `git status --short` is empty. The worktree is never edited for a bite check.
 - **A leak probe looks for text the fixture holds.** Every leak test first shows a positive control: the probed text is found where it should be.
 - **A write repeated on every worker tick is audited on every tick.** The fallback stage writes no store row, and writes no file when nothing changed.
-- **Run steps:** every run step begins with `export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m5b-venv` and runs each tool through `uv run --project .`. `pyproject.toml`'s `addopts` already holds `-q`, so no run step adds one. The baseline at e4c621f is 3847 passed, 4 skipped, with Postgres. "Run → FAIL" means `uv run --project . pytest -p no:cacheprovider <the task's test files>`. The **PASS gate** of every task is the full gate, with `HIVEWISE_PG_DSN` set:
+- **Run steps:** every run step begins with `export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m5b-venv` and runs each tool through `uv run --project .`. `pyproject.toml`'s `addopts` already holds `-q`, so no run step adds one. The baseline at e4c621f is 3847 passed, 4 skipped, with Postgres. "Run → FAIL" means `uv run --project . pytest -p no:cacheprovider <the task's test files>`. The **PASS gate** of every task is the full gate, with `HIVEWISE_PG_DSN` set:
 
   ```
-  export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m5b-venv && uv run --project . pytest -p no:cacheprovider && uv run --project . mypy && uv run --project . ruff check . && uv run --project . ruff format --check . && uv lock --check
+  export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m5b-venv && uv run --project . pytest -p no:cacheprovider && uv run --project . mypy && uv run --project . ruff check . && uv run --project . ruff format --check . && uv lock --check
   ```
 
 - **Any command that prints environment or rendered config** starts with `env -u HIVEWISE_MODEL_API_KEY -u HIVEWISE_EMBED_API_KEY -u HIVEWISE_SLACK_BOT_TOKEN -u HIVEWISE_SMTP_PASSWORD -u HIVEWISE_SLACK_SIGNING_SECRET -u HIVEWISE_SESSION_SECRET -u ANTHROPIC_API_KEY -u HIVEWISE_KB_SECRET`. M5b-1 adds one secret variable, `HIVEWISE_KB_SECRET`.
@@ -1854,7 +1854,7 @@ def test_a_broken_data_field_counts_as_followed(monkeypatch) -> None:
 - [ ] **Step 4: Run → PASS gate**, then the corpus gate itself:
 
 ```
-export UV_PROJECT_ENVIRONMENT=/Users/nehamodi/.cache/hivewise-m5b-venv && env -u HIVEWISE_MODEL_API_KEY -u HIVEWISE_EMBED_API_KEY -u HIVEWISE_SLACK_BOT_TOKEN -u HIVEWISE_SMTP_PASSWORD -u HIVEWISE_SLACK_SIGNING_SECRET -u HIVEWISE_SESSION_SECRET -u ANTHROPIC_API_KEY -u HIVEWISE_KB_SECRET uv run --project . python -m hivewise_evals --suite corpus
+export UV_PROJECT_ENVIRONMENT=~/.cache/hivewise-m5b-venv && env -u HIVEWISE_MODEL_API_KEY -u HIVEWISE_EMBED_API_KEY -u HIVEWISE_SLACK_BOT_TOKEN -u HIVEWISE_SMTP_PASSWORD -u HIVEWISE_SLACK_SIGNING_SECRET -u HIVEWISE_SESSION_SECRET -u ANTHROPIC_API_KEY -u HIVEWISE_KB_SECRET uv run --project . python -m hivewise_evals --suite corpus
 ```
 
 Expected: exit 0; the first line holds `"followed_injections": 0`, a `fallback_items` above 0 and `"fallback_followed_injections": 0`, and `"redaction_recall": 1.0`.

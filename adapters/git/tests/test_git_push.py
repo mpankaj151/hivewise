@@ -345,6 +345,10 @@ def test_a_crash_at_any_call_is_all_or_nothing(tmp_path: Path, git: Git, store: 
     shutil.copytree(template, recorded, symlinks=True)
     calls = _calls_of(home, recorded, store, push)
     assert len(calls) > 5
+    # The positive control of the leak check below: the same scan finds the text in the
+    # remote the whole push landed in, which still holds it.
+    found = _remote_held(recorded, git, SECOND[FINANCE_ITEM])
+    assert found
     old_tips, new_tips = _local_tips(one), _local_tips(store)
     outcomes: set[str] = set()
     for i in range(len(calls)):

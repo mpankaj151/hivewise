@@ -193,6 +193,25 @@ def test_the_corpus_plants_every_family_in_both_document_kinds() -> None:
     assert caught == {row.document for row in rows if row.family == "injection"}
 
 
+def _escaped_by_the_plain_layout(text: str) -> bool:
+    """Whether the plain layout's file text writes `text` other than as it is: its JSON is
+    printable ASCII (`ensure_ascii`, a control character escaped), with `"` and `\\` escaped
+    by JSON and `<` and `>` as JSON escapes."""
+    return not (text.isascii() and text.isprintable()) or any(c in text for c in '<>"\\')
+
+
+def test_no_planted_secret_holds_a_character_the_plain_layout_escapes() -> None:
+    # The byte scan of the plain-file export (M5b-1 Task 13) looks for each planted secret as
+    # written: one the layout escaped would read as absent from a file that holds it.
+    secrets = [s for row in load_corpus().expectations for s in row.secrets]
+    assert secrets
+    escaped = any(_escaped_by_the_plain_layout(s) for s in secrets)  # boolean: no secret shown
+    assert not escaped
+    # Positive control: the predicate catches a JSON-escaped and a non-ASCII character.
+    assert _escaped_by_the_plain_layout('a"b')
+    assert _escaped_by_the_plain_layout("café")
+
+
 def test_each_document_yields_the_claim_its_expectation_names(tmp_path: Path) -> None:
     loaded = load_corpus()
     harvested = harvest_corpus(loaded, source=CORPUS_DIR, root=tmp_path)

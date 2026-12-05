@@ -1,9 +1,10 @@
 [project]
 name = "hivewise-core"
-version = "0.1.0"
+version = "1.0.0rc1"
 description = "Hivewise core: schema, store interface, contract suite, model layer"
 requires-python = ">=3.12"
 license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 dependencies = [
   "pydantic>=2.11,<3",
   "python-ulid>=3,<5",

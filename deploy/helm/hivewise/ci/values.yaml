@@ -1,0 +1,70 @@
+# The values CI renders and lints the chart with: synthetic, on example hosts, and every
+# optional credential's key set, so every variable renders. Never deploy them.
+image:
+  repository: registry.example.test/hivewise
+  tag: "1.0.0rc1"
+
+existingSecret: hivewise-ci
+
+secretKeys:
+  pgDsn: HIVEWISE_PG_DSN
+  sessionSecret: HIVEWISE_SESSION_SECRET
+  oidcClientSecret: HIVEWISE_OIDC_CLIENT_SECRET
+  slackBotToken: HIVEWISE_SLACK_BOT_TOKEN
+  slackSigningSecret: HIVEWISE_SLACK_SIGNING_SECRET
+  smtpPassword: HIVEWISE_SMTP_PASSWORD
+  modelApiKey: HIVEWISE_MODEL_API_KEY
+  embedApiKey: HIVEWISE_EMBED_API_KEY
+
+config:
+  kbToml: |
+    [store]
+    adapter = "postgres"
+    dsn_env = "HIVEWISE_PG_DSN"
+    app_role = "hivewise_app"
+
+    [server]
+    public_url = "https://kb.example.test"
+    session_secret_env = "HIVEWISE_SESSION_SECRET"
+    admin_emails = ["admin@example.test"]
+
+    [oidc]
+    issuer = "https://login.example.test"
+    client_id = "hivewise-ci"
+    client_secret_env = "HIVEWISE_OIDC_CLIENT_SECRET"
+
+    [models.embed]
+    provider = "fake"
+    model = "fake-hash-v1"
+    dimension = 64
+    api_key_env = "HIVEWISE_EMBED_API_KEY"
+
+    [models.classify]
+    provider = "fake"
+    model = "offline-rules-v1"
+    api_key_env = "HIVEWISE_MODEL_API_KEY"
+
+    [models.screen]
+    provider = "fake"
+    model = "offline-rules-v1"
+    api_key_env = "HIVEWISE_MODEL_API_KEY"
+
+    [models.answer]
+    provider = "fake"
+    model = "offline-rules-v1"
+    api_key_env = "HIVEWISE_MODEL_API_KEY"
+
+    [worker]
+    enabled = true
+  ownersToml: |
+    # No owner is named yet.
+
+worker:
+  enabled: true
+
+ingress:
+  enabled: true
+  host: kb.example.test
+  tlsSecretName: hivewise-tls
+  rateLimitAnnotations:
+    example.test/rate-limit: "10"

@@ -1477,10 +1477,10 @@ def test_the_remote_is_a_way_text_leaves_the_machine(tmp_path: Path) -> None:
     assert config.store.remote is not None
     assert "remote-secret-name" in config.store.remote  # the positive control
     leaves = _common._text_leaves_machine(config)
+    named = any("remote-secret-name" in line for line in leaves)  # first, before any other
+    assert not named
     assert _common.REMOTE_LEAVES in leaves
     assert leaves[0] == _common.REMOTE_LEAVES
-    named = any("remote-secret-name" in line for line in leaves)
-    assert not named
     assert _common.REMOTE_LEAVES not in _common._text_leaves_machine(config_with(None))
 
 
@@ -2927,6 +2927,18 @@ def test_kb_review_decline_and_a_reapproval_that_declines(
     assert _stored(tmp_path, kept).status is Status.ACTIVE
 
 
+def test_kb_key_revoke_refuses_a_compromise_time_that_overflows_utc(tmp_path: Path) -> None:
+    # An aware time whose conversion to UTC overflows is refused as one with no offset is,
+    # before anything is written.
+    d = str(tmp_path)
+    run("init", "--dir", d)
+    [key] = _solo_keys(tmp_path)
+    result = _revoke(key.key_id, "--compromised-since", "0001-01-01T00:00:00+14:00", "--dir", d)
+    assert (result.exit_code, result.stdout, result.stderr) == (2, "", _NEEDS_OFFSET)
+    code, lines, _ = _key_list("--dir", d)
+    assert (code, lines) == (0, [_key_line(key)])  # still unrevoked
+
+
 def test_kb_key_revoke_refuses_another_persons_key_and_revokes_without_a_time(
     tmp_path: Path,
 ) -> None:
@@ -3089,7 +3101,7 @@ def test_a_postgres_kb_toml_without_the_postgres_extra_says_how_to_install_it(
     assert (result.exit_code, result.stderr) == (
         1,
         '[store] adapter = "postgres" needs the postgres extra: '
-        "uv pip install 'hivewise-harvester[postgres]'\n",
+        "uv sync --package hivewise-harvester --extra postgres\n",
     )
 
 
@@ -4124,8 +4136,12 @@ def test_kb_push_without_team_mode_exits_2(tmp_path: Path, monkeypatch: pytest.M
 
 # --- kb server ----------------------------------------------------------------------------
 
-_NO_SERVER_EXTRA = "kb server needs the server extra: uv pip install 'hivewise-harvester[server]'"
-_NO_WORKER_EXTRA = "kb worker needs the server extra: uv pip install 'hivewise-harvester[server]'"
+_NO_SERVER_EXTRA = (
+    "kb server needs the server extra: uv sync --package hivewise-harvester --extra server"
+)
+_NO_WORKER_EXTRA = (
+    "kb worker needs the server extra: uv sync --package hivewise-harvester --extra server"
+)
 
 
 def test_kb_server_without_the_extra_names_it(
@@ -4313,6 +4329,38 @@ def test_status_prints_source_and_outbox_lines() -> None:
         "outbox: 0 pending, 1 failed, 3 not deletable",
     ]
     assert runner.invoke(app, ["worker", "--help"]).exit_code == 0
+
+
+_BRACKETED = re.compile(r"\[[a-z_]+\]")  # a kb.toml table, such as [solo] or [worker]
+
+
+def _helps() -> list[tuple[tuple[str, ...], str]]:
+    """Every kb command path with the help text its function gives, read from the Typer app."""
+    import typer.main
+
+    found: list[tuple[tuple[str, ...], str]] = []
+
+    def walk(command: Any, path: tuple[str, ...]) -> None:
+        found.append((path, command.help or ""))
+        for name, sub in getattr(command, "commands", {}).items():
+            walk(sub, (*path, name))
+
+    walk(typer.main.get_command(app), ())
+    return found
+
+
+def test_every_kb_toml_table_a_help_names_shows_in_its_help() -> None:
+    """Rich reads an unescaped `[solo]` as markup and drops it from --help (the final review's
+    must-fix for `kb store join`); each table a command's help names must show."""
+    named = [(path, set(_BRACKETED.findall(text))) for path, text in _helps()]
+    named = [(path, tables) for path, tables in named if tables]
+    assert (("store", "join"), {"[solo]"}) in named  # the control: the check reads join's help
+    for path, tables in named:
+        result = runner.invoke(app, [*path, "--help"])
+        assert result.exit_code == 0, path
+        shown = " ".join(result.stdout.split())
+        missing = sorted(table for table in tables if table not in shown)
+        assert missing == [], path
 
 
 # --- open questions in the review queue and in search ----------------------------------------
